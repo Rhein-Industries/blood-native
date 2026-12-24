@@ -40,10 +40,14 @@ priv const ASK_COLOR: u8 = 34
 priv const ASK_SHARE: u8 = 35
 priv const ASK_HANDOFF: u8 = 36
 priv const ASK_DOCK_MENU: u8 = 37
+priv const ASK_PICTURES: u8 = 38
+priv const ASK_PERFORM: u8 = 39
 /// On Linux answered in Blood, by `Desk`, and the host never sees it. Elsewhere it is the host's.
 priv const ASK_AUTOSTART: u8 = 40
 /// What the app opens: see `encode_links`. Only the host for Windows gets it.
 priv const ASK_LINKS: u8 = 41
+priv const ASK_COPY_DATA: u8 = 42
+priv const ASK_PASTE_DATA: u8 = 43
 
 priv const EVENT_DONE: u8 = 1
 priv const EVENT_FAILED: u8 = 2
@@ -69,6 +73,8 @@ priv const EVENT_MEDIA: u8 = 21
 priv const EVENT_COLOR: u8 = 22
 priv const EVENT_SHARE_ENDED: u8 = 23
 priv const EVENT_SHARED: u8 = 24
+priv const EVENT_PICTURES: u8 = 25
+priv const EVENT_DATA: u8 = 26
 priv const EVENT_WINDOW: u8 = 30
 priv const EVENT_DISPLAYS: u8 = 31
 
@@ -209,16 +215,35 @@ priv fn encode_ask(a: Ask) -> Vec<u8> {
             let o = begin(ASK_ALERT, tag)
             o.text(alert.title); o.text(alert.text); o.texts(alert.buttons)
             o.u32(place(alert.cancel, alert.buttons)); o.u32(place(alert.preferred, alert.buttons))
+            o.flag(alert.input.is_some())
+            if alert.input is .Some(field) { o.text(field.text); o.text(field.hint); o.flag(field.secret); o.flag(field.required) }
+            o.u32(place(alert.destructive, alert.buttons))
             finish(move o)
         }
         .Clipboard { tag, request } => encode_clipboard(tag, request)
         .CopyFiles { tag, paths } => { let o = begin(ASK_COPY_FILES, tag); o.texts(paths); finish(move o) }
-        .Notify { note, buttons } => {
+        .Pictures { tag, pick } => {
+            let o = begin(ASK_PICTURES, tag)
+            o.u32(std.num.clamp(pick.limit, 1, MOST_PICTURES).to_u32())
+            o.u32(std.num.min(pick.largest ?? 0, 0x7fff_ffff).to_u32())
+            o.number(pick.quality); o.flag(pick.keeps_format)
+            finish(move o)
+        }
+        .CopyData { tag, data } => {
+            let o = begin(ASK_COPY_DATA, tag)
+            o.u32(data.len().to_u32())
+            for d in data { o.text(d.kind); o.bytes(d.bytes) }
+            finish(move o)
+        }
+        .PasteData { tag, kind } => { let o = begin(ASK_PASTE_DATA, tag); o.text(kind); finish(move o) }
+        .Perform { tag, role } => { let o = begin(ASK_PERFORM, tag); o.text(role.name()); finish(move o) }
+        .Notify { note, buttons, picture } => {
             let o = begin(ASK_NOTIFY, note.id)
             o.text(note.title); o.text(note.body); o.flag(note.is_silent)
             o.text(if note.is_silent { "" } else { note.sound.clone() ?? "" })
             o.u32(buttons.len().to_u32())
             for b in buttons { o.text(b.id); o.text(b.label) }
+            o.text(picture)
             finish(move o)
         }
         .MayNotify { tag, ask } => { let o = begin(ASK_MAY_NOTIFY, tag); o.flag(ask); finish(move o) }
@@ -243,6 +268,12 @@ priv fn encode_ask(a: Ask) -> Vec<u8> {
             let o = begin(ASK_TRAY, tag)
             o.text(t.icon); o.text(t.tooltip); o.text(t.title_text()); o.flag(t.takes_clicks); o.flag(t.tells_opening)
             add_menu(mut o, t.menu)
+            o.flag(t.title_side == menus.TitleSide.Left)
+            o.u32(t.title.len().to_u32())
+            for run in t.title {
+                o.text(run.text); o.flag(run.color.is_some())
+                if run.color is .Some(c) { o.u32(c.rgba) }
+            }
             finish(move o)
         }
         .RemoveTray { tag } => finish(begin(ASK_NO_TRAY, tag))
@@ -255,7 +286,7 @@ priv fn encode_ask(a: Ask) -> Vec<u8> {
         }
         .Shortcut { tag, keys, what } => {
             let o = begin(ASK_SHORTCUT, tag)
-            add_keys(mut o, .Some(keys)); o.text(what)
+            add_keys(mut o, .Some(keys.resolve(HERE))); o.text(what)
             finish(move o)
         }
         .RemoveShortcut { tag } => finish(begin(ASK_NO_SHORTCUT, tag))
@@ -345,6 +376,20 @@ priv fn decode_handoff(bytes: Vec<u8>) -> Option<str> {
     i.maybe()
 }
 
+/// The kinds of an `Ask.CopyData` or `Ask.PasteData`.
+priv fn decode_kinds(bytes: Vec<u8>) -> Vec<str> {
+    let (_, i) = body_of(bytes)
+    if kind_of(bytes) == ASK_PASTE_DATA { return [i.text()] }
+    let out: Vec<str> = []
+    let left = i.u32()
+    while left > 0 && i.at < i.b.len() {
+        out.push(i.text())
+        let _ = i.bytes()
+        left -= 1
+    }
+    out
+}
+
 /// The requests that `Ask.of` gives.
 priv fn decode_ask(bytes: Vec<u8>) -> Option<Ask> {
     let (tag, i) = body_of(bytes)
@@ -353,6 +398,11 @@ priv fn decode_ask(bytes: Vec<u8>) -> Option<Ask> {
             let dialog = i.dialog()
             let folders = i.flag()
             .Some(.Files { tag, request: .Open { dialog, picks: if folders { .Folders } else { .Files }, several: i.flag() } })
+        }
+        ASK_PICTURES => {
+            let limit = i.u32().to_u64()
+            let largest = i.u32().to_u64()
+            .Some(.Pictures { tag, pick: PicturePick { limit, largest: if largest > 0 { .Some(largest) } else { .None }, quality: i.number(), keeps_format: i.flag() } })
         }
         ASK_SAVE => .Some(.Files { tag, request: .Save { dialog: i.dialog() } })
         ASK_OPEN_PATH => .Some(.Files { tag, request: .OpenPath { path: i.text() } })
@@ -430,17 +480,17 @@ priv fn add_menu(mut o: Out, items: Vec<menus.Item>) {
         let id = match numbers.command(e.number) { .Some(c) => c.id.clone(), .None => "" }
         // The request is made without knowing the one before, so the number comes from what the item is.
         // It stays the same while the item is in the menu, and a late click still finds what was meant.
-        let key = if id.is_empty() { "$parent/${e.kind}:${e.label}" } else { "#$id" }
+        let key = if id.is_empty() { "$parent/${e.kind}:${e.title}" } else { "#$id" }
         let number = number_of(key)
         while number == 0 || used.contains(number) { number = number_of("$key\u{0}$number") }
         used.put(number, true)
         lasting.put(e.number, number)
         o.u32(number); o.u32(parent)
         o.u8(match e.kind { .Action | .Section => 0, .Submenu => 1, .Separator => 2, .Heading => 3 })
-        o.text(e.label); o.text(id); o.text(match e.role { .Some(r) => r.name(), .None => "" })
-        o.flag(e.disabled)
+        o.text(e.title); o.text(id); o.text(match e.role { .Some(r) => r.name(), .None => "" })
+        o.flag(!e.enabled)
         o.u8(match e.checked { .None => 0, .Some(on) => if on { 2 } else { 1 } })
-        o.flag(e.radio); o.text(e.icon)
+        o.flag(e.radio); o.text(e.icon); o.text(e.symbol); o.text(e.text)
         add_keys(mut o, e.shortcut)
     }
 }
@@ -449,26 +499,20 @@ priv fn add_menu(mut o: Out, items: Vec<menus.Item>) {
 priv fn number_of(key: str) -> u32 { (std.hash.wyhash(std.bytes.of_str(key), 0) & 0x7fff_ffff).to_u32() }
 
 /// The modifiers as bits, 1 for Control, 2 for Alt, 4 for Shift and 8 for the Super key or Command, and
-/// the key's name as `menus.Shortcut.parse` reads it. An empty name for none.
-priv fn add_keys(mut o: Out, keys: Option<menus.Shortcut>) {
-    let .Some(asked) = keys else {
+/// the key's name as `keymap.Key.named` reads it. An empty name for none.
+priv fn add_keys(mut o: Out, keys: Option<keymap.Keystroke>) {
+    let .Some(stroke) = keys else {
         o.u8(0); o.text("")
         return
     }
-    let s = asked.resolve(HERE)
+    let held = stroke.modifiers
     let mods: u8 = 0
-    if s.ctrl { mods += 1 }
-    if s.alt { mods += 2 }
-    if s.shift { mods += 4 }
-    if s.meta { mods += 8 }
+    if held.ctrl { mods += 1 }
+    if held.alt { mods += 2 }
+    if held.shift { mods += 4 }
+    if held.cmd { mods += 8 }
     o.u8(mods)
-    o.text(match s.key {
-        .Char(c) => std.text.from_scalar(c)
-        .Enter => "enter", .Escape => "escape", .Tab => "tab", .Backspace => "backspace", .Delete => "delete"
-        .Insert => "insert", .Space => "space", .Up => "up", .Down => "down", .Left => "left", .Right => "right"
-        .Home => "home", .End => "end", .PageUp => "pageup", .PageDown => "pagedown", .PrintScreen => "print"
-        .F(n) => "f$n"
-    })
+    o.text(stroke.key.name())
 }
 
 priv fn encode_event(e: Event) -> Vec<u8> {
@@ -476,9 +520,10 @@ priv fn encode_event(e: Event) -> Vec<u8> {
         .Done { tag } => finish(begin(EVENT_DONE, tag))
         .Failed { tag, why, reason } => { let o = begin(EVENT_FAILED, tag); o.u8(reason_number(reason)); o.text(why); finish(move o) }
         .Files { tag, paths } => { let o = begin(EVENT_FILES, tag); o.texts(paths); finish(move o) }
-        .Chosen { tag, button } => {
+        .Chosen { tag, button, text } => {
             let o = begin(EVENT_CHOSEN, tag)
             o.u32(match button { .Some(i) => i.to_u32(), .None => NONE })
+            o.text(text)
             finish(move o)
         }
         .Text { tag, item } => {
@@ -495,6 +540,18 @@ priv fn encode_event(e: Event) -> Vec<u8> {
                 .Some(x) => { o.u8(1); o.bytes(x.bytes) }
                 .None => o.u8(0)
             }
+            finish(move o)
+        }
+        .Pictures { tag, pictures } => {
+            let o = begin(EVENT_PICTURES, tag)
+            o.u32(pictures.len().to_u32())
+            for p in pictures { o.text(p.path); o.text(p.name); o.text(p.mime_type); o.u32(p.width.to_u32()); o.u32(p.height.to_u32()) }
+            finish(move o)
+        }
+        .Data { tag, kind, bytes } => {
+            let o = begin(EVENT_DATA, tag)
+            o.text(kind); o.flag(bytes.is_some())
+            if bytes is .Some(b) { o.bytes(b) }
             finish(move o)
         }
         .Has { tag, has } => { let o = begin(EVENT_HAS, tag); o.flag(has); finish(move o) }
@@ -566,7 +623,7 @@ priv fn decode_event(bytes: Vec<u8>) -> Option<Event> {
         EVENT_FILES => .Files { tag, paths: i.texts() }
         EVENT_CHOSEN => {
             let at = i.u32()
-            .Chosen { tag, button: if at == NONE { .None } else { .Some(at.to_u64()) } }
+            .Chosen { tag, button: if at == NONE { .None } else { .Some(at.to_u64()) }, text: i.text() }
         }
         EVENT_TEXT => .Text { tag, item: if i.flag() { .Some(appdata.ClipboardItem { text: i.text(), html: i.maybe() }) } else { .None } }
         EVENT_IMAGE => {
@@ -574,6 +631,19 @@ priv fn decode_event(bytes: Vec<u8>) -> Option<Event> {
             try { Event.Image { tag: tag.clone(), image: .Some(appdata.ClipboardImage.of(i.bytes())?) } } catch {
                 appdata.Refused { why } => .Failed { tag, why }
             }
+        }
+        EVENT_PICTURES => {
+            let pictures: Vec<Picture> = []
+            let left = i.u32()
+            while left > 0 && i.at < i.b.len() {
+                pictures.push(Picture { path: i.text(), name: i.text(), mime_type: i.text(), width: i.u32().to_u64(), height: i.u32().to_u64() })
+                left -= 1
+            }
+            .Pictures { tag, pictures }
+        }
+        EVENT_DATA => {
+            let kind = i.text()
+            .Data { tag, kind, bytes: if i.flag() { .Some(i.bytes()) } else { .None } }
         }
         EVENT_HAS => .Has { tag, has: i.flag() }
         EVENT_MAY_NOTIFY => .MayNotify { tag, permission: appdata.NotificationPermission.of(i.text()) }
@@ -669,7 +739,10 @@ test "every event comes back as it was" {
     let image = appdata.ClipboardImage.of(std.slice.to_vec(png))?
     let all: Vec<Event> = [
         .Done { tag: "a" }, .Failed { tag: "a", why: "no \"dad\"" }, .Files { tag: "", paths: ["/a b", "/ü"] }, .Files { tag: "a", paths: [] }
-        .Chosen { tag: "a", button: .Some(0) }, .Chosen { tag: "a", button: .None }, .Text { tag: "a", item: .None }
+        .Chosen { tag: "a", button: .Some(0) }, .Chosen { tag: "a", button: .None }, .Chosen { tag: "a", button: .Some(1), text: "Ann" }
+        .Pictures { tag: "a", pictures: [] }, .Pictures { tag: "a", pictures: [Picture { path: "/a.jpg", name: "a.jpg", mime_type: "image/jpeg", width: 40, height: 30 }, Picture { path: "/b" }] }
+        .Data { tag: "a", kind: "application/x-cards", bytes: .Some([0, 255, 7]) }, .Data { tag: "a", kind: "x/y", bytes: .None }, .Data { tag: "a", kind: "x/y", bytes: .Some([]) }
+        .Text { tag: "a", item: .None }
         .Text { tag: "a", item: .Some(appdata.ClipboardItem { text: "x\ny" }) }
         .Text { tag: "a", item: .Some(appdata.ClipboardItem { text: "", html: .Some("<b>x</b>") }) }
         .Image { tag: "a", image: .None }, .Image { tag: "a", image: .Some(image) }, .Has { tag: "a", has: true }
@@ -728,11 +801,12 @@ priv fn entries(a: Ask) -> Vec<(u32, u32, str, str)> {
         let (label, id) = (i.text(), i.text())
         let _ = i.text()
         for _ in 0..3 { let _ = i.u8() }
-        let _ = i.text()
+        for _ in 0..3 { let _ = i.text() }
         let _ = i.u8()
         let _ = i.text()
         out.push((number, parent, label, id))
     }
+    assert i.u8() == 0 && i.u32() == 0
     assert i.at == i.b.len()
     out
 }
@@ -771,10 +845,10 @@ test "progress says whether it is there and how far" {
 }
 
 test "keys are named for every platform" {
-    let i = In { b: encode_ask(.Shortcut { tag: "s", keys: menus.primary('k').with_shift(), what: "Find" }) }
+    let i = In { b: encode_ask(.Shortcut { tag: "s", keys: keymap.primary('k').with_shift(), what: "Find" }) }
     assert i.u8() == ASK_SHORTCUT && i.text() == "s"
     assert i.u8() == (if HERE is .MacOs { 12 } else { 5 }) && i.text() == "k" && i.text() == "Find"
-    let f = In { b: encode_ask(.Shortcut { tag: "s", keys: menus.plain(.F(12)).with_meta(), what: "" }) }
+    let f = In { b: encode_ask(.Shortcut { tag: "s", keys: keymap.plain(.F { n: 12 }).with_cmd(), what: "" }) }
     let _ = f.u8()
     let _ = f.text()
     assert f.u8() == 8 && f.text() == "f12"
@@ -784,10 +858,42 @@ test "a silent notification has no sound, and a button that is not there is none
     let note = appdata.Notification { id: "n", title: "T", is_silent: true, sound: .Some("/a.ogg") }
     let i = In { b: encode_ask(.Notify { note, buttons: [NoticeButton { id: "ok", label: "OK" }] }) }
     assert i.u8() == ASK_NOTIFY && i.text() == "n" && i.text() == "T" && i.text() == "" && i.flag() && i.text() == ""
-    assert i.u32() == 1 && i.text() == "ok" && i.text() == "OK"
+    assert i.u32() == 1 && i.text() == "ok" && i.text() == "OK" && i.text() == "" && i.at == i.b.len()
     let a = In { b: encode_ask(.Alert { tag: "a", alert: Alert { title: "T", buttons: ["Yes"], cancel: .Some(3), preferred: .Some(0) } }) }
     assert a.u8() == ASK_ALERT && a.text() == "a" && a.text() == "T" && a.text() == "" && a.texts().len() == 1
-    assert a.u32() == NONE && a.u32() == 0
+    assert a.u32() == NONE && a.u32() == 0 && !a.flag() && a.u32() == NONE && a.at == a.b.len()
+}
+
+test "a message box says what its field is like" {
+    let alert = Alert { title: "Name?", buttons: ["Delete", "Keep"], destructive: .Some(0), input: .Some(AlertInput { text: "Ann", hint: "Name", required: true }) }
+    let a = In { b: encode_ask(.Alert { tag: "a", alert }) }
+    assert a.u8() == ASK_ALERT && a.text() == "a" && a.text() == "Name?" && a.text() == "" && a.texts().len() == 2 && a.u32() == NONE && a.u32() == NONE
+    assert a.flag() && a.text() == "Ann" && a.text() == "Name" && !a.flag() && a.flag() && a.u32() == 0 && a.at == a.b.len()
+}
+
+test "a pick of pictures comes to whoever answers it" {
+    let asked: [PicturePick; 3] = [PicturePick {}, PicturePick { limit: 7, largest: .Some(1600), quality: .Some(0.5) }, PicturePick { keeps_format: true }]
+    for pick in asked { assert Ask.of(Ask.Pictures { tag: "p", pick }.post()) is .Some(.Pictures { tag, pick: got }) && tag == "p" && got == pick }
+    // No system has a dialog for none, or answers with thousands.
+    for (limit, most) in [(0u64, 1u64), (5000, MOST_PICTURES)] {
+        assert Ask.of(Ask.Pictures { tag: "p", pick: PicturePick { limit } }.post()) is .Some(.Pictures { pick: got, .. }) && got.limit == most
+    }
+}
+
+test "the title of a tray icon keeps its colors where the system shows them" {
+    let tray = menus.Tray { title: [menus.TitleRun { text: "3", color: .Some(style.rgb(0xff3b30)) }, menus.TitleRun { text: " new" }], title_side: .Left }
+    let i = In { b: encode_ask(.Tray { tag: "t", tray }) }
+    assert i.u8() == ASK_TRAY && i.text() == "t" && i.text() == "" && i.text() == "" && i.text() == "3 new" && !i.flag() && !i.flag() && i.u32() == 0
+    let mac = HERE is .MacOs
+    assert i.flag() == mac && i.u32() == 2 && i.text() == "3" && i.flag() == mac
+    if mac { assert i.u32() == 0xff3b30ff }
+    assert i.text() == " new" && !i.flag() && i.at == i.b.len()
+}
+
+test "data for the clipboard goes in every kind it has" {
+    let i = In { b: encode_ask(.CopyData { tag: "c", data: [ClipboardData { kind: "application/x-cards", bytes: [0, 1] }, ClipboardData { kind: "text/plain", bytes: [65] }] }) }
+    assert i.u8() == ASK_COPY_DATA && i.text() == "c" && i.u32() == 2
+    assert i.text() == "application/x-cards" && i.bytes() == [0, 1] && i.text() == "text/plain" && i.bytes() == [65] && i.at == i.b.len()
 }
 
 test "what an app opens comes to Windows with its extensions" {

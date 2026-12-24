@@ -1,0 +1,139 @@
+// Ported from nsh crates/nsh-engine/src/net.rs and crates/nsh-core/src/{fetch,websocket}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Loads from the web and talks to servers. All of it waits for the network, so it belongs into a job
+/// (see the package `work`), and the app goes on drawing meanwhile.
+///
+///     pub enum Job { Posts(u64), Ask(str) }
+///
+///     fn do_job(move job: Job, mut t: work.Task<Msg>) -> Msg needs { net.Net } {
+///         match move job {
+///             .Posts(page) => .GotPosts(try net.get("https://example.com/posts").with_query("page", "$page").fetch_json<Vec<Post>>())
+///             // Word by word, as the answer comes.
+///             .Ask(question) => .Answered(try net.post("https://example.com/chat").with_text(question).events { e => t.tell(.Word(e.data.clone())) })
+///         }
+///     }
+///
+/// In `on`, `work.start(mut cx, "posts", Job.Posts(2))` begins it. A new one of that name replaces the
+/// old, and `work.cancel(mut cx, "posts")` ends it: the connection closes at once. In `main`, `net.Live`
+/// brings the real network:
+///
+///     provide { desktop.Host, desktop.Bell, std.sys.Host, std.tasks.PoolTasks, net.Live } {
+///         desktop.run_working("Posts", 480.0, 640.0, State {}, draw, on, do_job)
+///     }
+///
+/// `net.Only` around it lists the hosts that the app may reach. In tests `net.Scripted` stands in for
+/// the network, with answers that the test gives.
+///
+/// Cookies are kept while the app runs, connections are used again, and compressed answers are
+/// unpacked. Certificates, proxies and IPv6 are as the system has them.
+namespace net
+
+/// The network. Apps give it to their jobs with `needs { net.Net }` and use what stands on it:
+/// `Request`, `talk`, `dial`.
+///
+/// A call is named by a number. One thread at a time asks for its events.
+pub shareable service Net {
+    /// Begins a call. What the network has against it comes as an event. This fails only if the app may
+    /// not make it.
+    fn begin(call: Call) -> u64 fails { Failure };
+    /// The next that happens to a call. Waits up to `ms` milliseconds for it, or without end if that is
+    /// negative. `.Nothing` also comes when the work that waits is over.
+    fn next(id: u64, ms: f64) -> Event;
+    /// Hands over the next piece of a body or of a connection. Returns how many bytes wait to go out.
+    fn write(id: u64, bytes: [u8], what: Piece) -> u64;
+    /// Nothing more is written. The code and the reason are for a WebSocket.
+    fn finish(id: u64, code: u16, reason: str);
+    /// Forgets a call. If it still runs, its connection closes. Once for each call.
+    fn end(id: u64);
+    /// Forgets all cookies, as when the user signs out.
+    fn forget_cookies();
+    /// Bytes that nobody can guess.
+    fn random(n: u64) -> Vec<u8>;
+}
+
+/// What a call is.
+@derive(Copy, Eq, Show) pub enum Kind {
+    Request
+    /// A connection that carries bytes. `Call.url` is `http://host:port`, or `https` for one within TLS.
+    Connection
+    WebSocket
+}
+
+/// What `Net.write` gets.
+@derive(Copy, Eq, Show) pub enum Piece {
+    Bytes
+    /// A message of a WebSocket, for a platform that speaks its protocol itself.
+    TextMessage
+    BinaryMessage
+}
+
+/// One call to a server: a request without its redirects.
+@derive(Eq) pub struct Call {
+    pub kind: Kind = .Request
+    /// In capital letters.
+    pub method: str = "GET"
+    /// Complete and in its normal form, without user and fragment.
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    /// The body, one part after the other.
+    pub body: Vec<Part> = []
+    /// Whether more of the body comes with `Net.write`, until `Net.finish`.
+    pub more: bool = false
+    /// How long connecting may take, in milliseconds.
+    pub connect_limit: f64 = 30000.0
+    pub proxy: Proxy = .System
+    pub cookies: bool = true
+    pub unpack: bool = true
+    /// Of a WebSocket: the protocols it offers, the best first.
+    pub protocols: Vec<str> = []
+    /// Of a WebSocket: how many bytes a message may have. `0`: any number.
+    pub most: u64 = 0
+}
+
+/// A part of a body.
+@derive(Eq, Show) pub enum Part {
+    Bytes(Vec<u8>)
+    /// The bytes of the file at this path, read while they are sent.
+    File(str)
+}
+
+/// The way to the server.
+@derive(Eq, Show) pub enum Proxy {
+    /// As the system says: on Linux the variables `https_proxy`, `http_proxy`, `all_proxy` and
+    /// `no_proxy`, on Windows its settings.
+    System
+    /// Straight to the server.
+    None
+    /// Through this one: `http://proxy.example.com:3128`, `socks5h://127.0.0.1:1080`.
+    At(str)
+}
+
+/// What happens to a call.
+@derive(Eq) pub enum Event {
+    /// Nothing within the time.
+    Nothing
+    /// The connection stands.
+    Reached
+    /// So many bytes of the body went out up to now, of so many in all if that is known.
+    Sent { bytes: u64, of: Option<u64> }
+    /// The answer begins: its status and headers. For a WebSocket: the platform speaks its protocol, and
+    /// messages follow.
+    Head { status: u16, headers: Vec<(str, str)> }
+    /// The next bytes of the answer or of the connection.
+    Data(Vec<u8>)
+    /// A whole message of a WebSocket.
+    Text(str)
+    Binary(Vec<u8>)
+    /// The WebSocket is closed, with the code and the reason of the server. The last event.
+    Closed { code: u16, reason: str }
+    /// All of it is there. The last event.
+    End
+    /// It did not work. The last event.
+    Failed(Why)
+}
+
+/// Forgets all cookies, as when the user signs out.
+pub fn forget_cookies() needs { Net } { Net.forget_cookies() }
+
+/// How much may wait: bytes of an answer that the app did not take yet, and bytes of a body that did
+/// not go out yet. Then the other side has to wait.
+pub const MOST_WAITING: u64 = 1048576

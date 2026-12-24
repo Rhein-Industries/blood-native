@@ -119,6 +119,70 @@ fn DisplayMap.new(text: editing.Rope, move settings: DisplaySettings) -> Display
     d
 }
 
+/// Takes in how wide the host measured clusters that `unknown` gave, of the
+/// editor's font or of `face` of those from `set_fonts`. Rows that wrap are
+/// laid out again. Whether anything moved.
+fn DisplayMap.learn(mut d: DisplayMap, face: Option<u64>, found: [ClusterWidth]) -> bool {
+    let own: Face = if face is .Some(i) {
+        if i >= d.fonts.faces.len() {
+            return false
+        }
+        d.fonts.faces[i].clone()
+    } else {
+        d.fonts.base.clone()
+    }
+    let moved = found.any({ one => (own.width(one.cluster) - one.width).abs() > 0.01 })
+    if face is .Some(i) { d.fonts.faces[i].learn(found) } else { d.fonts.base.learn(found) }
+    if !moved {
+        return false
+    }
+    if d.wrap_width is .Some(_) {
+        d.rebuild()
+        return true
+    }
+    // The rows are the same, some of them wider or narrower. A long text goes on
+    // with the widest row it has seen.
+    let widest = d.widest
+    d.widths = Vec.filled<f64>(d.rows.len(), NOT_MEASURED)
+    d.widest = if d.rows.len() > EAGER_ROWS { widest } else { .None }
+    true
+}
+
+/// The clusters in `range` whose widths are guesses, each with the face it is
+/// in (None: the editor's font), for the host to measure and `learn`.
+fn DisplayMap.unknown(d: DisplayMap, range: editing.Span) -> Vec<(Option<u64>, str)> {
+    let text = d.text.slice(range)
+    let out: Vec<(Option<u64>, str)> = []
+    if is_signs(text) {
+        return out
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.skip_bytes(text, at) { b => b >= FIRST_SIGN && b <= LAST_SIGN || b == '\t' || b == '\n' }
+        if end >= text.len() {
+            break
+        }
+        // A letter may go with a mark that follows it.
+        let start = if end > at && text.byte(end - 1) >= FIRST_SIGN { end - 1 } else { end }
+        let next = std.text.next_grapheme(text, start)
+        let cluster: view str = text[start..next]
+        let face = d.face_of(range.start + start)
+        let known = if face is .Some(i) { d.fonts.faces[i].knows(cluster) } else { d.fonts.base.knows(cluster) }
+        if !known && !out.any({ one => one.0 == face && one.1 == cluster }) {
+            out.push((face, cluster.to_owned()))
+        }
+        at = next
+    }
+    out
+}
+
+/// Which of the fonts from `set_fonts` the text at `offset` is in; None: the
+/// editor's.
+fn DisplayMap.face_of(d: DisplayMap, offset: u64) -> Option<u64> {
+    let run = run_from(d.fonts, offset)
+    if run < d.fonts.runs.len() && d.fonts.runs[run].range.start <= offset { .Some(d.fonts.runs[run].face) } else { .None }
+}
+
 /// The settings it was laid out with.
 fn DisplayMap.settings(d: DisplayMap) -> DisplaySettings {
     DisplaySettings {
@@ -608,7 +672,7 @@ priv fn wrap_line(fonts: Fonts, width: f64, line: u64, start: u64, text: str, mu
     let most = std.num.max(width, 1.0)
     let ascii = text.is_ascii()
     let whole = editing.Span { start, end: start + text.len() }
-    if ascii && is_plain(fonts) && !text.contains("\t") {
+    if ascii && is_plain(fonts) && is_signs(text) {
         wrap_cells(fonts.base.advance, most, line, start, text, mut out)
         return
     }
@@ -728,9 +792,9 @@ priv fn cells_in(width: f64, advance: f64, count: u64) -> u64 {
     if width < count.to_f64() * advance { (width / advance + 0.0001).to_u64() } else { count }
 }
 
-/// Whether every ASCII char is as wide as a cell.
+/// Whether every letter and sign of ASCII is as wide as a cell.
 priv fn is_plain(fonts: Fonts) -> bool {
-    fonts.runs.is_empty() && fonts.inlays.is_empty() && fonts.base.others.is_empty()
+    fonts.runs.is_empty() && fonts.inlays.is_empty() && fonts.base.signs.is_empty()
 }
 
 /// Where the row from `row_start` of a line's `text` may break last, past the
@@ -925,6 +989,9 @@ priv fn DisplayMap.update_tops(mut d: DisplayMap, r0: u64, old_count: u64, new_c
     }
 }
 
+/// The editor's own font.
+fn DisplayMap.font(d: DisplayMap) -> view Face from { d } { d.fonts.base }
+
 /// How tall a row is that has nothing taller in it.
 fn DisplayMap.line_height(d: DisplayMap) -> f64 { d.fonts.base.line_height }
 
@@ -1052,12 +1119,16 @@ fn DisplayMap.hiding_fold(d: DisplayMap, line: u64) -> Option<FoldRange> {
 fn DisplayMap.is_hidden(d: DisplayMap, line: u64) -> bool { d.hiding_fold(line) is .Some(_) }
 
 /// Whether `line` shows, with lines folded under it.
-fn DisplayMap.is_folded(d: DisplayMap, line: u64) -> bool {
+fn DisplayMap.is_folded(d: DisplayMap, line: u64) -> bool { d.fold_on(line) is .Some(_) }
+
+/// The fold whose first line is `line`.
+fn DisplayMap.fold_on(d: DisplayMap, line: u64) -> Option<FoldRange> {
     let at = d.folds.view_of().partition_point { fold => fold.start < line }
-    at < d.folds.len() && d.folds[at].start == line
+    if at < d.folds.len() && d.folds[at].start == line { .Some(d.folds[at]) } else { .None }
 }
 
-priv fn DisplayMap.is_last_of_line(d: DisplayMap, row: u64) -> bool {
+/// Whether the line of `row` ends there, and does not go on in the next one.
+fn DisplayMap.is_last_of_line(d: DisplayMap, row: u64) -> bool {
     row + 1 >= d.rows.len() || d.rows[row + 1].first
 }
 
@@ -1188,6 +1259,13 @@ impl editing.RowLayout for DisplayMap {
         let info = l.rows[index]
         let text = l.text.slice(info.range)
         let target = x - info.indent
+        if is_plain(l.fonts) && l.fonts.base.advance > 0.0 && is_signs(text) {
+            // All cells: no need to look at each.
+            let cell = l.fonts.base.advance
+            let at = if target <= 0.0 { 0 } else { (target / cell + (if l.cells { 0.0 } else { 0.5 })).to_u64() }
+            let most = if l.is_last_of_line(index) || text.is_empty() { text.len() } else { text.len() - 1 }
+            return info.range.start + std.num.min(at, most)
+        }
         let so_far = 0.0
         let last: Option<u64> = .None
         let run = run_from(l.fonts, info.range.start)

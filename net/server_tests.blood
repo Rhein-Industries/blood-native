@@ -1,0 +1,258 @@
+/// A small server for the tests, on this machine: it speaks HTTP, WebSocket and plain lines, and does
+/// what no good server does when the tests want it.
+namespace net
+
+/// What the tests see of it.
+priv struct Hall {
+    listener: std.os.Fd
+    over: std.sync.Atomic<bool>
+    /// How many connections came, and how many of them the other side closed while the server had
+    /// something to wait for.
+    came: std.sync.Atomic<u64>
+    left: std.sync.Atomic<u64>
+}
+
+/// Runs `body` with the base address of a server, `http://127.0.0.1:port`.
+priv fn with_server(body: (Hall, str) -> ()) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    serve_at(std.sys.SocketAddr.localhost(0), "127.0.0.1", body)?
+}
+
+priv fn serve_at(at: std.sys.SocketAddr, name: str, body: (Hall, str) -> ()) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let h = Hall { listener: move listener, over: std.sync.Atomic.new(false), came: std.sync.Atomic.new(0), left: std.sync.Atomic.new(0) }
+    scope {
+        let door = fork { let_in(h) }
+        body(h, "http://$name:$port")
+        h.over.store(true, .Release)
+        std.tasks.Task.join_ok(move door)
+    }
+    let Hall { listener, .. } = move h
+    std.sys.Net.close_quiet(move listener)
+}
+
+priv fn doze(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Many of the same, each with one connection at a time.
+priv fn let_in(h: Hall) needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let porters: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..16 {
+            let porter = fork { open_door(h) }
+            porters.push_linear(move porter)
+        }
+        for p in move porters { std.tasks.Task.join_ok(move p) }
+    }
+}
+
+priv fn open_door(h: Hall) needs { std.sys.Net, std.sys.Clock } {
+    while !h.over.load(.Acquire) {
+        match move (try std.sys.Net.accept_nonblocking(h.listener)) {
+            .Ok(fd) => attend(h, move fd)
+            .Err(_) => doze(2)
+        }
+    }
+}
+
+priv fn attend(h: Hall, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let number = h.came.fetch_add(1, .AcqRel) + 1
+    let c = Guest { fd: move fd, number }
+    while c.serve(h) {}
+    let Guest { fd: used, .. } = move c
+    std.sys.Net.close_quiet(move used)
+}
+
+priv struct Guest { fd: std.os.Fd, number: u64, b: std.bytes.Bytes = std.bytes.Bytes.new() }
+
+/// Reads more. `false` when the other side is gone or the test is over.
+priv fn Guest.more(mut c: Guest, h: Hall) -> bool needs { std.sys.Net, std.sys.Clock } {
+    while !h.over.load(.Acquire) {
+        match (try std.sys.Net.recv_upto(c.fd, mut c.b, 65536)) {
+            .Ok(n) => return n > 0
+            .Err(e) => if !(e.kind is .WouldBlock) { return false }
+        }
+        doze(1)
+    }
+    false
+}
+
+priv fn Guest.put(c: Guest, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(bytes)
+    let at: u64 = 0
+    let tries: u64 = 0
+    while at < b.len() {
+        match (try std.sys.Net.send_from(c.fd, b, at)) {
+            .Ok(n) => {
+                at += n
+                tries = 0
+            }
+            .Err(e) => {
+                tries += 1
+                if !(e.kind is .WouldBlock) || tries > 5000 { return false }
+                doze(1)
+            }
+        }
+    }
+    true
+}
+
+/// Takes `n` bytes from the front of what came.
+priv fn Guest.take(mut c: Guest, n: u64) -> Vec<u8> {
+    let all = std.mem.replace(mut c.b, std.bytes.Bytes.new())
+    c.b.push_bytes(all.view_of()[n..all.len()])
+    std.slice.to_vec(all.view_of()[0..n])
+}
+
+/// Waits until the other side is gone.
+priv fn Guest.wait_gone(mut c: Guest, h: Hall) needs { std.sys.Net, std.sys.Clock } {
+    while c.more(h) {}
+    if !h.over.load(.Acquire) { let _ = h.left.fetch_add(1, .AcqRel) }
+}
+
+priv fn Guest.reply(c: Guest, status: u16, headers: str, body: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let b = std.bytes.of_str("HTTP/1.1 $status X\r\nContent-Length: ${body.len()}\r\n$headers\r\n")
+    b.append_move(std.slice.to_vec(body))
+    c.put(b)
+}
+
+/// Answers one request. `false`: the connection is done.
+priv fn Guest.serve(mut c: Guest, h: Hall) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let end = head_end(c.b.view_of())
+    while end.is_none() {
+        // Plain lines: each comes back.
+        if c.b.len() > 0 && c.b.view_of()[c.b.len() - 1] == '\n' && c.b.view_of()[0] == '>' {
+            let line = c.take(c.b.len())
+            if !c.put(line) { return false }
+        }
+        if !c.more(h) {
+            // The answer of plain lines to the end of the other side.
+            let _ = c.put("bye")
+            return false
+        }
+        end = head_end(c.b.view_of())
+    }
+    let head = std.text.from_utf8_lossy(c.take(end ?? 0))
+    let line = head[0..head.find("\r\n") ?? 0].clone()
+    let first = line.split(" ")
+    let method = first[0].clone()
+    let target = first[1].clone()
+    let .Head { headers, .. } = read_head("HTTP/1.1 200 X\r\n${head[(head.find("\r\n") ?? 0) + 2..head.len()]}") else { return false }
+    let path = target[0..target.find("?") ?? target.len()].clone()
+    if path == "/ws" { return c.chat(h, headers) }
+    if path == "/early" { return c.reply(413, "Connection: close\r\n", "too much") && false }
+    let body: Vec<u8> = []
+    if find_header(headers, "content-length") is .Some(n) {
+        let n = std.num.parse_u64(n) ?? 0
+        while c.b.len() < n { if !c.more(h) { return false } }
+        body = c.take(n)
+    }
+    if find_header(headers, "transfer-encoding") is .Some(_) {
+        while true {
+            while !(c.b.to_str() ?? "").contains("\r\n") { if !c.more(h) { return false } }
+            let text = std.text.from_utf8_lossy(c.b.view_of())
+            let at = text.find("\r\n") ?? 0
+            let n: u64 = 0
+            for i in 0..at { n = n * 16 + (hex(text.byte(i)) ?? 0).to_u64() }
+            while c.b.len() < at + 2 + n + 2 { if !c.more(h) { return false } }
+            let piece = c.take(at + 2 + n + 2)
+            if n == 0 { break }
+            body.append_move(std.slice.to_vec(piece[at + 2..at + 2 + n]))
+        }
+    }
+    match path {
+        "/hello" => c.reply(200, "Content-Type: text/plain\r\nX-Two: a\r\nx-two: b\r\n", "hello")
+        "/number" => c.reply(200, "", "${c.number}")
+        "/echo" => {
+            let s = "$method $target\n"
+            for x in headers { s.push("${std.text.lower(x.0)}: ${x.1}\n") }
+            s.push("\n")
+            let all = std.bytes.of_str(s)
+            all.append_move(move body)
+            c.reply(200, "", all)
+        }
+        "/size" => c.reply(200, "", "${body.len()}")
+        "/gone" => c.reply(404, "", "not here")
+        "/to" => c.reply(307, "Location: ${query_of(target, "u") ?? "/"}\r\nSet-Cookie: hop=1; Path=/\r\n", "")
+        "/cookie" => c.reply(200, "Set-Cookie: a=1; Path=/\r\n", find_header(headers, "cookie") ?? "none")
+        "/packed" => c.reply(200, "Content-Encoding: gzip\r\n", GZIP_HELLO)
+        "/drip" => {
+            let on = c.put("HTTP/1.1 200 X\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+            // The euro sign is cut in two.
+            let pieces: Vec<Vec<u8>> = [std.bytes.of_str("data: a\n\n"), [100, 97, 116, 97, 58, 0xe2], [0x82, 0xac, 10, 10], std.bytes.of_str("data: c\n\n")]
+            for p in pieces {
+                on = on && c.put("${std.text.show(p.len())}\r\n") && c.put(p) && c.put("\r\n")
+                doze(20)
+            }
+            on && c.put("0\r\n\r\n")
+        }
+        "/endless" => {
+            let piece: Vec<u8> = [120 for _ in 0..65536]
+            let on = c.put("HTTP/1.1 200 X\r\n\r\n")
+            while on && !h.over.load(.Acquire) { on = c.put(piece) }
+            if !on { let _ = h.left.fetch_add(1, .AcqRel) }
+            false
+        }
+        "/big" => {
+            let n = std.num.parse_u64(query_of(target, "n") ?? "0") ?? 0
+            c.reply(200, "", letters(n))
+        }
+        "/cut" => {
+            let _ = c.put("HTTP/1.1 200 X\r\nContent-Length: 100\r\n\r\nonly this")
+            false
+        }
+        "/silent" => {
+            c.wait_gone(h)
+            false
+        }
+        _ => c.reply(404, "", "")
+    }
+}
+
+/// "hello" as `gzip` packs it.
+priv const GZIP_HELLO: [u8; 25] = [31, 139, 8, 0, 0, 0, 0, 0, 2, 255, 203, 72, 205, 201, 201, 7, 0, 134, 166, 16, 54, 5, 0, 0, 0]
+
+/// Sends back what it hears. `close` makes it close with 4001, `cut` makes it leave without a word, `ping`
+/// makes it send a ping and say what came back.
+priv fn Guest.chat(mut c: Guest, h: Hall, headers: Vec<(str, str)>) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let own = if find_header(headers, "sec-websocket-protocol") is .Some(p) { "Sec-WebSocket-Protocol: ${p.split(",")[0].trim()}\r\n" } else { "" }
+    let _ = c.put("HTTP/1.1 101 X\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept_for(find_header(headers, "sec-websocket-key") ?? "")}\r\n$own\r\n")
+    let _ = c.put(plain_frame(0x81, "token ${find_header(headers, "x-token") ?? "none"}"))
+    while true {
+        let b = c.b.view_of()
+        let (kind, n, at): (u8, u64, u64) = if b.len() < 2 { (0, 0, 0) } else if b[1] & 127 < 126 { (b[0] & 15, (b[1] & 127).to_u64(), 2) } else if b.len() < 10 { (0, 0, 0) } else if b[1] & 127 == 126 {
+            (b[0] & 15, (b[2].to_u64() << 8) | b[3].to_u64(), 4)
+        } else {
+            (b[0] & 15, (b[6].to_u64() << 24) | (b[7].to_u64() << 16) | (b[8].to_u64() << 8) | b[9].to_u64(), 10)
+        }
+        if at == 0 || c.b.len() < at + 4 + n {
+            if !c.more(h) {
+                if !h.over.load(.Acquire) { let _ = h.left.fetch_add(1, .AcqRel) }
+                return false
+            }
+            continue
+        }
+        let f = c.take(at + 4 + n)
+        let text: Vec<u8> = [f[at + 4 + i] ^ f[at + (i & 3)] for i in 0..n]
+        let said = std.text.from_utf8_lossy(text)
+        if kind == 8 {
+            let _ = c.put(plain_frame(0x88, text))
+            return false
+        }
+        if kind == 10 { let _ = c.put(plain_frame(0x81, "pong $said")) } else if said == "close" {
+            let _ = c.put(plain_frame(0x88, [15, 161, 'b', 'y', 'e']))
+            c.wait_gone(h)
+            return false
+        } else if said == "cut" {
+            return false
+        } else if said == "ping" {
+            let _ = c.put(plain_frame(0x89, "xy"))
+        } else if n > 60000 {
+            let _ = c.put(plain_frame(0x81, "$n"))
+        } else {
+            let _ = c.put(plain_frame(0x80 | kind, text))
+        }
+    }
+    false
+}

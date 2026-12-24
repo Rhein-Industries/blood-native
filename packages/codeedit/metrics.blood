@@ -11,6 +11,10 @@ struct ClusterWidth {
     width: f64,
 }
 
+/// The first and the last byte that is a letter, a sign or a space: the others of ASCII are controls.
+priv const FIRST_SIGN: u8 = 0x20
+priv const LAST_SIGN: u8 = 0x7e
+
 /// A font as numbers. `Face.fixed` makes one.
 @derive(Eq, Show)
 struct Face {
@@ -20,7 +24,9 @@ struct Face {
     wide: f64,
     /// How tall a row with text in this font is, at least.
     line_height: f64,
-    /// The widths that are neither, by their cluster.
+    /// How far each of the bytes from a space to `~` goes; empty while all go as far as a cell.
+    priv signs: Vec<f64> = [],
+    /// The widths of what else is not as wide as its cells, by the cluster.
     priv others: Vec<ClusterWidth> = [],
 }
 
@@ -32,20 +38,79 @@ fn Face.fixed(advance: f64, line_height: f64) -> Face { Face { advance, wide: ad
 /// proportional font is laid out too: kerning aside, a row is as wide as its
 /// clusters together.
 fn Face.with_widths(move face: Face, move list: Vec<ClusterWidth>) -> Face {
-    face.others = move list
-    face.others.sort_by { a, b => a.cluster.cmp(b.cluster) }
+    face.signs = []
+    face.others = []
+    face.learn(list)
     face
+}
+
+/// Takes in more widths that the host measured, over those it had.
+fn Face.learn(mut face: Face, list: [ClusterWidth]) {
+    for one in list {
+        let byte = if one.cluster.len() == 1 { one.cluster.byte(0) } else { 0 }
+        if byte >= FIRST_SIGN && byte <= LAST_SIGN {
+            if face.signs.is_empty() {
+                face.signs = Vec.filled<f64>((LAST_SIGN - FIRST_SIGN).to_u64() + 1, face.advance)
+            }
+            face.signs[(byte - FIRST_SIGN).to_u64()] = one.width
+            continue
+        }
+        let at = face.place_of(one.cluster)
+        if at < face.others.len() && face.others[at].cluster == one.cluster {
+            face.others[at].width = one.width
+        } else {
+            face.others.insert(at, one.clone()) ?? ()
+        }
+    }
+}
+
+/// Where `cluster` is among `others`, or would be.
+priv fn Face.place_of(face: Face, cluster: str) -> u64 {
+    face.others.view_of().partition_point { one => one.cluster.cmp(cluster) == .Less }
+}
+
+/// Whether the width of `cluster` is more than a guess: it was measured, or it
+/// is a letter or sign of ASCII, which the font is known by.
+fn Face.knows(face: Face, cluster: str) -> bool {
+    if cluster.len() == 1 && (cluster.byte(0) >= FIRST_SIGN && cluster.byte(0) <= LAST_SIGN || cluster == "\t") {
+        return true
+    }
+    let at = face.place_of(cluster)
+    at < face.others.len() && face.others[at].cluster == cluster
+}
+
+/// The clusters of `text` whose widths are guesses, once each, for a host that
+/// draws a text which is not the editor's.
+fn Face.unknown(face: Face, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if is_signs(text) {
+        return out
+    }
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        let cluster: view str = text[at..next]
+        if cluster != "\n" && !face.knows(cluster) && !out.any({ one => one == cluster }) {
+            out.push(cluster.to_owned())
+        }
+        at = next
+    }
+    out
 }
 
 /// How wide `cluster` is, a tab aside: that goes to the next stop.
 fn Face.width(face: Face, cluster: str) -> f64 {
+    let single = cluster.len() == 1
+    if single && cluster.byte(0) >= FIRST_SIGN && cluster.byte(0) <= LAST_SIGN {
+        return face.sign_width(cluster.byte(0))
+    }
     if !face.others.is_empty() {
-        let at = face.others.view_of().partition_point { one => one.cluster.cmp(cluster) == .Less }
+        let at = face.place_of(cluster)
         if at < face.others.len() && face.others[at].cluster == cluster {
             return face.others[at].width
         }
     }
-    if cluster.len() == 1 {
+    if single {
         return face.advance
     }
     match std.text.grapheme_width(cluster) {
@@ -53,6 +118,11 @@ fn Face.width(face: Face, cluster: str) -> f64 {
         1 => face.advance,
         _ => face.wide,
     }
+}
+
+/// How wide a byte from a space to `~` is.
+priv fn Face.sign_width(face: Face, byte: u8) -> f64 {
+    if face.signs.is_empty() { face.advance } else { face.signs[(byte - FIRST_SIGN).to_u64()] }
 }
 
 /// How far `cluster` goes when it starts at `x`: a tab to the next of the
@@ -74,14 +144,39 @@ fn Face.advance_at(face: Face, cluster: str, x: f64, tab_size: u64) -> f64 {
 fn Face.text_width(face: Face, text: str, tab_size: u64) -> f64 {
     let x = 0.0
     let at: u64 = 0
-    let ascii = text.is_ascii()
+    if !text.is_ascii() {
+        while at < text.len() {
+            let next = std.text.next_grapheme(text, at)
+            let cluster: view str = text[at..next]
+            x += face.advance_at(cluster, x, tab_size)
+            at = next
+        }
+        return x
+    }
     while at < text.len() {
-        let next = if ascii { at + 1 } else { std.text.next_grapheme(text, at) }
-        let cluster: view str = text[at..next]
-        x += face.advance_at(cluster, x, tab_size)
-        at = next
+        // As far as there are only letters and signs.
+        let end = std.text.skip_bytes(text, at) { b => b >= FIRST_SIGN && b <= LAST_SIGN }
+        if face.signs.is_empty() {
+            x += (end - at).to_f64() * face.advance
+        } else {
+            for i in at..end {
+                x += face.signs[(text.byte(i) - FIRST_SIGN).to_u64()]
+            }
+        }
+        if end < text.len() {
+            let cluster: view str = text[end..end + 1]
+            x += face.advance_at(cluster, x, tab_size)
+            end += 1
+        }
+        at = end
     }
     x
+}
+
+/// Whether `text` is nothing but letters, signs and spaces of ASCII: in most
+/// fonts for code each of them takes one cell.
+priv fn is_signs(text: str) -> bool {
+    std.text.skip_bytes(text, 0) { b => b >= FIRST_SIGN && b <= LAST_SIGN } == text.len()
 }
 
 /// A stretch of the text in another font than the editor's.

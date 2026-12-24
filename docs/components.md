@@ -26,6 +26,26 @@ They all follow one pattern:
 - The value goes in, and the new one comes back as a message. The app owns it.
 - `style` changes the look, `label` is what a screen reader says.
 
+The same thing has the same name everywhere, in options and in items such as `choices.Item`, `menus.Item` or `base.Crumb`:
+
+| Name | What it is |
+|---|---|
+| `title` | The words that show |
+| `text` | A second line below them, that explains |
+| `note`, `badge` | A short text at the end, such as a size; how much is new |
+| `label` | What a screen reader says instead of the title |
+| `hint` | What a screen reader adds to it |
+| `placeholder` | What stands in an empty field |
+| `value`, `id` | What stands for an item in messages: the value it chooses, or the place, command or panel that it is |
+| `enabled` | `false` greys it out and takes no input |
+| `variant`, `size`, `axis`, `framed` | A ready-made look: which one, how large, in which direction, with a line around it |
+| `style`, `row_style` and the like | Your own look, for the whole and for a part |
+| `words`, `close_label` and the like | What the component says by itself, for another language |
+
+Some components have a state of their own that is too large for a value: a tree, a data table, an editor, a terminal. The app
+keeps it, for example a `base.DataTableState`. The component sends a step (`base.DataTableStep`), the app passes it to
+`state.update(step)`, and gets back what happened (`base.DataTableEvent`).
+
 `blood show base.input` prints the comment and the code of one, `blood map --sig base` the signatures of all, and
 `blood run gallery.main` in a checkout of this repository shows them on screen.
 

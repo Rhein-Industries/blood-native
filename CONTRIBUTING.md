@@ -44,21 +44,25 @@ blood test base -k "slider"
 blood lint base
 ```
 
-Before you send it, run everything once:
+Before you send it, run everything once. The script leaves out what your machine lacks the tools for, and says so at the end:
 
 ```sh
 scripts/check.sh
+scripts/check.sh types tests    # only these parts; the head of the script lists them all
 ```
 
 | Step | On its own |
 |---|---|
-| Docs: samples, links, names in the text, table of packages | `scripts/docs.py --check` |
+| Docs: samples, links, names in the text, table of packages, and the gallery's list of pages | `scripts/docs.py --check`, `scripts/gallery.py --check` |
 | Types and ownership | `blood check` |
 | Lint: no warnings in our own code | `scripts/lint.py` |
 | All tests, in parts, for 8 GB of memory | `scripts/test.py` |
-| Real widgets of this platform, on Linux without a display through Xvfb | `blood build checks.main -o checks-app`, then run it |
+| Real widgets of this platform, on Linux without a display through Xvfb | `scripts/check.sh widgets` |
+| What a screen reader is told of the task list and of every page of the gallery, on Linux | `scripts/check.sh access` |
+| The hosts, a phone's loop, WebAssembly and browsers, each with its own tools | `scripts/check.sh host mobile wasm web gnustep win32` |
 
-If you changed the GTK host, run `checks/host.sh` as well. It needs Clang's sanitizers: `libclang-rt-18-dev` on Ubuntu 24.04.
+The checks of the GTK host need Clang's sanitizers: `libclang-rt-18-dev` on Ubuntu 24.04. Those with a screen reader need
+`python3-gi`, `gir1.2-atspi-2.0`, `at-spi2-core`, `dbus` and `xdotool`.
 
 If you changed `native/` or `packages/layout`, measure before and after, and put both numbers into the pull request:
 

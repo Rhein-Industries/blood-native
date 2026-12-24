@@ -1,0 +1,227 @@
+/// Requests and talks against answers that the test gives, and the work of an app around them.
+namespace net
+
+@derive(std.Json, Eq, Show) priv struct Post { id: u64, title: str }
+
+/// The failure in words, or an empty text.
+priv fn words(r: Result<Answer, Failure>) -> str { match r { .Ok(_) => "", .Err(e) => "$e" } }
+
+/// The failure of opening it, in words.
+priv fn refusal(w: WebSocket) -> str needs { Net } {
+    match move (try w.open()) {
+        .Ok(s) => {
+            s.drop()
+            ""
+        }
+        .Err(e) => "$e"
+    }
+}
+
+test "one call loads text, bytes and JSON" {
+    provide { Scripted([answers("https://a.org/posts?page=2", "[{\"id\":1,\"title\":\"x\"}]"), answers("https://a.org/t", "hi")]) } {
+        assert get("https://a.org/posts").with_query("page", "2").fetch_json<Vec<Post>>()? == [Post { id: 1, title: "x" }]
+        assert get("https://a.org/t").fetch_text()? == "hi" && get("https://a.org/t").fetch_bytes()? == ['h', 'i']
+        let e = try get("https://a.org/t").fetch_json<Vec<Post>>()
+        assert e is .Err(f) && f.why is .NotJson(_) && f.of == "a.org"
+        assert Script.asked()[0].headers.contains(("Accept", "application/json"))
+    }
+}
+
+test "an error status is an answer, and a failure where only a good one is of use" {
+    provide { Scripted([answers_with("https://a.org/x", Answer { status: 404, headers: [("X-Why", "gone")], body: ['n', 'o'] })]) } {
+        let a = get("https://a.org/x").fetch()?
+        assert a.status == 404 && !a.is_ok() && a.text() == "no" && a.header("x-why") == .Some("gone")
+        let e = try get("https://a.org/x").fetch_text()
+        assert e is .Err(f) && "$f" == "a.org: The server answered 404 Not Found"
+    }
+}
+
+test "a body brings its type along unless the app says another" {
+    provide { Scripted([answers("*", "")]) } {
+        let _ = post("https://a.org/").with_json(Post { id: 1, title: "é" }).fetch()?
+        let _ = post("https://a.org/").with_form([("a b", "1&2"), ("c", "é")]).fetch()?
+        let _ = post("https://a.org/").with_text("x").with_header("content-type", "text/csv").fetch()?
+        let _ = post("https://a.org/").with_header("Content-Type", "wrong").with_parts([field("a", "1")]).fetch()?
+        let c = Script.asked()
+        assert c[0].body == [.Bytes(std.bytes.of_str("{\"id\":1,\"title\":\"é\"}"))] && find_header(c[0].headers, "content-type") == .Some("application/json")
+        assert c[1].body == [.Bytes(std.bytes.of_str("a+b=1%262&c=%C3%A9"))]
+        assert find_header(c[2].headers, "content-type") == .Some("text/csv")
+        assert (find_header(c[3].headers, "content-type") ?? "").starts_with("multipart/form-data; boundary=")
+    }
+}
+
+test "a request that makes no sense does not go out" {
+    provide { Scripted([answers("*", "")]) } {
+        assert words(try get("a.org").fetch()) == "\"a.org\" is not an address"
+        assert words(try get("ftp://a.org/").fetch()) == "\"ftp://a.org/\" is not an address of the web"
+        assert words(try get("https://a.org/").with_header("A", "x\r\nB: y").fetch()).contains("line break")
+        assert words(try get("https://a.org/").with_header("A b", "x").fetch()).contains("not the name of a header")
+        assert words(try request("GE T", "https://a.org/").fetch()).contains("not a method")
+        assert words(try Request { cache: .OnlyCached, ..get("https://a.org/") }.fetch()) == "a.org: Not in the cache"
+        assert Script.asked().is_empty()
+    }
+}
+
+priv fn sends_on(url: str, status: u16, to: str) -> Given { answers_with(url, Answer { status, headers: [("Location", to.clone())] }) }
+
+test "a redirect is followed, and what is secret stays behind on another origin" {
+    provide { Scripted([
+        sends_on("https://a.org/1", 302, "/2"), sends_on("https://a.org/2", 302, "https://b.org/3"),
+        sends_on("https://b.org/3", 302, "https://a.org/4"), answers("https://a.org/4", "there"),
+    ]) } {
+        let a = get("https://a.org/1#part").with_bearer("s3cret").with_header("Cookie", "a=1").with_header("X-Own", "y").fetch()?
+        assert a.text() == "there" && a.redirected && a.url == "https://a.org/4#part"
+        let c = Script.asked()
+        assert c.len() == 4 && find_header(c[1].headers, "authorization").is_some()
+        // Also when it comes back.
+        for i in 2..4 {
+            assert find_header(c[i].headers, "authorization").is_none() && find_header(c[i].headers, "cookie").is_none()
+            assert find_header(c[i].headers, "x-own") == .Some("y")
+        }
+    }
+}
+
+test "after a redirect a post becomes a get, or stays one with its body" {
+    provide { Scripted([sends_on("https://a.org/303", 303, "/end"), sends_on("https://a.org/308", 308, "/end"), answers("https://a.org/end", "")]) } {
+        let _ = post("https://a.org/303").with_text("x").fetch()?
+        let _ = post("https://a.org/308").with_text("x").fetch()?
+        let c = Script.asked()
+        assert c[1].method == "GET" && c[1].body.is_empty() && find_header(c[1].headers, "content-type").is_none()
+        assert c[3].method == "POST" && c[3].body == [.Bytes(['x'])]
+        // One that was made piece by piece is gone.
+        let left: u64 = 2
+        let e = words(try post("https://a.org/308").fetch_from { =>
+            left -= 1
+            if left == 0 { .None } else { .Some(['a']) }
+        })
+        assert e.contains("wants the body again")
+    }
+}
+
+test "redirects can be refused or taken by hand, and end after twenty" {
+    provide { Scripted([sends_on("https://a.org/x", 301, "https://b.org/"), sends_on("https://a.org/round", 302, "/round")]) } {
+        assert words(try Request { redirects: .Refuse, ..get("https://a.org/x") }.fetch()) == "a.org: Redirected to https://b.org/"
+        let a = Request { redirects: .ByHand, ..get("https://a.org/x") }.fetch()?
+        assert a.status == 301 && a.header("location") == .Some("https://b.org/")
+        let before = Script.asked().len()
+        assert words(try get("https://a.org/round").fetch()) == "a.org: Too many redirects"
+        assert Script.asked().len() == before + 21
+    }
+}
+
+test "only hosts on the list are asked, also after a redirect" {
+    provide { Scripted([sends_on("https://a.org/out", 302, "https://evil.io/x"), answers("*", "ok")]), Only(Hosts { hosts: ["a.org"] }) } {
+        assert get("https://a.org/").fetch_text()? == "ok"
+        assert words(try get("https://evil.io/").fetch()) == "evil.io: The app may not reach https://evil.io/"
+        assert words(try get("https://a.org/out").fetch()) == "evil.io: The app may not reach https://evil.io/x"
+        assert refusal(WebSocket { url: "wss://evil.io/" }) == "evil.io: The app may not reach wss://evil.io/"
+        assert Script.asked().len() == 2
+    }
+}
+
+test "both lists have to allow a host" {
+    provide { Scripted([answers("*", "ok")]), Only(Hosts { hosts: ["*.a.org"] }), Only(Hosts { hosts: ["x.a.org", "b.org"] }) } {
+        assert get("https://x.a.org/").fetch_text()? == "ok"
+        assert !(try get("https://y.a.org/").fetch()).is_ok() && !(try get("https://b.org/").fetch()).is_ok()
+    }
+}
+
+test "pieces come as text, lines and events, and can be stopped" {
+    provide { Scripted([streams("https://a.org/s", ["data: a\n\nda", "ta: b\r\n\r\nda", "ta: c\n\n"]), streams("https://a.org/t", ["é€\n", "x"])]) } {
+        let got: Vec<str> = []
+        let a = get("https://a.org/s").events { e =>
+            got.push(e.data.clone())
+            got.len() < 2
+        }?
+        assert got == ["a", "b"] && a.is_ok()
+        got = []
+        let _ = get("https://a.org/t").lines { line =>
+            got.push(line.clone())
+            true
+        }?
+        assert got == ["é€", "x"]
+    }
+}
+
+test "an error does not go into the stream but into the answer" {
+    provide { Scripted([answers_with("https://a.org/s", Answer { status: 400, body: std.bytes.of_str("{\"error\":1}") })]) } {
+        let called = false
+        let a = get("https://a.org/s").events { _ =>
+            called = true
+            true
+        }?
+        assert !called && a.status == 400 && a.text() == "{\"error\":1}"
+    }
+}
+
+test "an answer over the limit is not taken" {
+    provide { Scripted([answers("https://a.org/", "0123456789"), answers_with("https://a.org/says", Answer { status: 200, headers: [("Content-Length", "11")] })]) } {
+        assert Request { most: work.ByteSize { bytes: 10 }, ..get("https://a.org/") }.fetch()?.body.len() == 10
+        assert words(try Request { most: work.ByteSize { bytes: 9 }, ..get("https://a.org/") }.fetch()) == "a.org: Larger than 9 bytes"
+        assert words(try Request { most: work.ByteSize { bytes: 9 }, ..get("https://a.org/says") }.fetch()) == "a.org: Larger than 9 bytes"
+    }
+}
+
+test "a data address answers without a network" {
+    provide { Scripted([]) } {
+        let a = get("data:text/html;charset=windows-1252,%e9%20x#y").fetch()?
+        assert a.mime() == "text/html" && a.text() == "é x"
+        assert get("data:;base64,aGk=").fetch_text()? == "hi" && get("DATA:,a%2").fetch_text()? == "a%2"
+        assert !(try get("data:nothing").fetch()).is_ok()
+        assert Script.asked().is_empty()
+    }
+}
+
+// ---- in an app ----
+
+priv enum J { Load, Chat }
+priv enum M { Got(Result<str, Failure>), Said(str), Left(Result<Closed, Failure>) }
+
+priv fn do_j(move job: J, mut t: work.Task<M>) -> M needs { Net, std.tasks.Tasks } {
+    match move job {
+        .Load => .Got(try get("https://a.org/").fetch_text())
+        .Chat => .Left(try talk(WebSocket { url: "wss://a.org/chat", protocols: ["v1"] }, mut t) { mut t, move said =>
+            t.tell(.Said(match said { .Open(p) => "open $p", .Text(s) => s.clone(), .Binary(b) => "${b.len()} bytes" }))
+        })
+    }
+}
+
+/// What the app hears for what it asks.
+priv fn hear_all(ask: (mut native.Cx<M>) -> ()) -> Vec<str> needs { Net, std.tasks.Tasks } {
+    let cx: native.Cx<M> = native.Cx.new(native.Env {})
+    ask(mut cx)
+    let out: Vec<str> = []
+    for p in work.answers<J, M>(cx.commands, do_j) {
+        for m in p.open<M>() {
+            out.push(match m {
+                .Got(.Ok(s)) => "got $s"
+                .Got(.Err(e)) => "$e"
+                .Said(s) => s.clone()
+                .Left(.Ok(c)) => "left ${c.code}"
+                .Left(.Err(e)) => "$e"
+            })
+        }
+    }
+    out
+}
+
+test "an app hears what a job loads and what a chat says" {
+    provide { std.tasks.PoolTasks, Scripted([answers("https://a.org/", "hello"), chats("wss://a.org/chat", ["one", "two"])]) } {
+        assert hear_all({ mut cx => work.start(mut cx, "load", J.Load) }) == ["got hello"]
+        let heard = hear_all { mut cx =>
+            work.start(mut cx, "chat", J.Chat)
+            say(mut cx, "chat", "hi")
+            say_bytes(mut cx, "chat", [1, 2])
+        }
+        assert heard == ["open ", "one", "two", "left 1000"]
+        let c = Script.asked()
+        assert c[1].protocols == ["v1"] && c[1].body == [.Bytes(['h', 'i']), .Bytes([1, 2])]
+    }
+}
+
+test "a network that is away says so in words" {
+    provide { std.tasks.PoolTasks, Scripted([breaks("https://a.org/", .NoHost), breaks("wss://a.org/chat", .TimedOut(.Connect))]) } {
+        assert hear_all({ mut cx => work.start(mut cx, "load", J.Load) }) == ["a.org: Could not find the server"]
+        assert hear_all({ mut cx => work.start(mut cx, "chat", J.Chat) }) == ["a.org: Connecting took too long"]
+    }
+}

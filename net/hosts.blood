@@ -1,0 +1,111 @@
+// Ported from nsh crates/nsh-core/src/access.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Which hosts an app may reach.
+namespace net
+
+/// The hosts an app may reach. Everything else is refused, before anything goes out:
+///
+///     provide { …, net.Live, net.Only(net.Hosts { hosts: ["api.example.com", "*.cdn.example.com"] }) } { … }
+///
+/// Each redirect is checked again, so a host on the list cannot send the app to one that is not. An app
+/// inside another one may get a second `net.Only` around the first: then both have to allow it.
+pub struct Hosts {
+    /// These with any method and path. `api.example.com` is one host, `*.example.com` stands for all below
+    /// `example.com` but not for itself, and `*` for every host.
+    pub hosts: Vec<str> = []
+    /// Finer: only some requests to a host.
+    pub rules: Vec<Rule> = []
+    /// Where `Tcp` may connect to, each as `host:port` (`[::1]:9000` for IPv6). Nothing above covers these.
+    pub sockets: Vec<str> = []
+}
+
+/// Allows some requests to a host. What is left empty does not matter.
+pub struct Rule {
+    /// As in `Hosts.hosts`.
+    pub host: str
+    /// Such as `GET`. A WebSocket counts as a `GET`.
+    pub methods: Vec<str> = []
+    /// `https`, `http`. `wss` and `ws` count as these, and can be named themselves.
+    pub schemes: Vec<str> = []
+    pub port: Option<u16> = .None
+    /// Exactly these paths, without the query, in the form they are sent: `/my%20notes`.
+    pub paths: Vec<str> = []
+    /// What is below these paths: `/v1` covers `/v1` and `/v1/x` but not `/v10`.
+    pub below: Vec<str> = []
+}
+
+/// Whether the app may send a request with this method to `url`. For a WebSocket the method is `GET`. An
+/// address that no request could go to is not allowed; one that starts with `data:` reaches nobody and is.
+pub fn Hosts.allows(h: Hosts, method: str, url: str) -> bool {
+    if url.len() > 5 && std.text.eq_ignore_ascii_case(url[0..5], "data:") { return true }
+    let u = web_address(url) catch { Failure { .. } => return false }
+    for host in h.hosts { if is_host(host, u.host) { return true } }
+    for r in h.rules { if r.allows(method, u) { return true } }
+    false
+}
+
+/// Whether the app may open a TCP connection to this host and port.
+pub fn Hosts.allows_socket(h: Hosts, host: str, port: u16) -> bool {
+    let target = "${socket_host(host)}:$port"
+    for s in h.sockets { if tidy_socket(s) == target { return true } }
+    false
+}
+
+priv fn socket_host(host: str) -> str {
+    let s = std.text.lower(host.trim())
+    if s.contains(":") && !s.starts_with("[") { s = "[$s]" }
+    std.text.trim_matches(s, ".")
+}
+
+priv fn tidy_socket(entry: str) -> str {
+    let at = entry.rfind(":") ?? return ""
+    let host = entry[0..at].clone()
+    "${socket_host(host)}:${entry[at + 1..entry.len()].trim()}"
+}
+
+/// Whether `pattern` of a list means `host`, which is in small letters.
+priv fn is_host(pattern: str, host: str) -> bool {
+    let p = std.text.lower(pattern.trim())
+    if p == "*" { return true }
+    if p.starts_with("*.") {
+        let end = p[1..p.len()].clone()
+        return host.len() > end.len() && end.len() > 1 && host.ends_with(end)
+    }
+    p != "" && p == host
+}
+
+priv fn Rule.allows(r: Rule, method: str, u: std.url.Url) -> bool {
+    if !is_host(r.host, u.host) { return false }
+    if !r.methods.is_empty() && !r.methods.any({ m => std.text.eq_ignore_ascii_case(m, method) }) { return false }
+    let like = match u.scheme { "ws" => "http", "wss" => "https", _ => u.scheme.clone() }
+    if !r.schemes.is_empty() && !r.schemes.any({ s => s == u.scheme || s == like }) { return false }
+    if r.port is .Some(p) && p != port_of(u) { return false }
+    if r.paths.is_empty() && r.below.is_empty() { return true }
+    let path = if u.path.is_empty() { "/" } else { u.path.clone() }
+    r.paths.any({ p => p == path }) || r.below.any({ p =>
+        path.starts_with(p) && (path.len() == p.len() || p.ends_with("/") || path.byte(p.len()) == '/')
+    })
+}
+
+/// The port that is asked, also if the address does not name it.
+fn port_of(u: std.url.Url) -> u16 {
+    if u.port is .Some(p) { return p }
+    if u.scheme == "https" || u.scheme == "wss" { 443 } else { 80 }
+}
+
+/// Lets only those calls through that `hosts` allows. The others fail with `.NotAllowed`.
+pub layer Only(move hosts: Hosts): Net needs { Net } {
+    fn begin(call: Call) -> u64 fails { Failure } {
+        check_call(hosts, call)?
+        Net.begin(call)?
+    }
+    ..
+}
+
+priv fn check_call(hosts: Hosts, call: Call) fails { Failure } {
+    if call.kind != .Connection {
+        if !hosts.allows(call.method, call.url) { fail Failure { of: host_of(call.url), why: .NotAllowed(call.url.clone()) } }
+        return
+    }
+    let u = web_address(call.url)?
+    if !hosts.allows_socket(u.host, port_of(u)) { fail Failure { of: u.host.clone(), why: .NotAllowed("${u.host}:${port_of(u)}") } }
+}

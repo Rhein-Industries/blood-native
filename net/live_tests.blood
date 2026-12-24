@@ -1,0 +1,439 @@
+/// The real network against a server on this machine. TLS, proxies and what else needs other programs is
+/// in `checks/run.sh`.
+namespace net
+
+/// What was not as it should be. Beside other threads nothing can be asserted, so it is written down first.
+priv struct Notes { bad: Vec<str> = [] }
+
+priv fn Notes.see(mut n: Notes, what: str, ok: bool) { if !ok { n.bad.push(what.clone()) } }
+priv fn Notes.all(n: Notes) -> str { std.text.join(n.bad, "; ") }
+priv fn Notes.end(mut n: Notes, r: Result<(), Failure>) { if r is .Err(e) { n.bad.push("failed: $e") } }
+
+/// Straight to the server, whatever the variables of whoever runs the tests say.
+priv fn near(url: str) -> Request { Request { proxy: .None, ..get(url) } }
+
+priv fn see_answers(mut n: Notes, at: str) needs { Net } fails { Failure } {
+    let a = near("$at/hello?x=%C3%A9 b#part").fetch()?
+    n.see("the answer", a.status == 200 && a.text() == "hello" && a.headers_of("X-TWO") == ["a", "b"] && a.size() == .Some(5))
+    n.see("its address: ${a.url}", a.url == "$at/hello?x=%C3%A9%20b#part" && !a.redirected)
+    let s = near("$at/echo?q=1").with_header("X-Own", "ä").with_password("ada", "pw").fetch_text()?
+    n.see("the request: $s", s.starts_with("GET /echo?q=1\n") && s.contains("x-own: ä\n") && s.contains("authorization: Basic YWRhOnB3\n"))
+    n.see("what is added: $s", s.contains("accept: */*\n") && s.contains("user-agent: blood-native") && s.contains("accept-encoding: "))
+    let with_user = at.replace("//", "//ada:p%77@")
+    n.see("the user of an address becomes a header", near("$with_user/echo").fetch_text()?.contains("authorization: Basic YWRhOnB3\n"))
+    n.see("an error has a body", near("$at/gone").fetch()?.text() == "not here")
+}
+
+test "a request goes out and its answer comes back" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        with_server({ _, at =>
+            let r = try see_answers(mut n, at)
+            n.end(r)
+        })?
+        assert n.all() == ""
+    }
+}
+
+priv fn see_bodies(mut n: Notes, at: str, path: str) needs { Net } fails { Failure } {
+    let r = Request { proxy: .None, ..post("$at/echo") }
+    let s = r.clone().with_text("héllo").fetch_text()?
+    n.see("a text: $s", s.starts_with("POST /echo\n") && s.contains("content-type: text/plain;charset=UTF-8\n") && s.contains("content-length: 6\n") && s.ends_with("\n\nhéllo"))
+    let s = r.fetch_text()?
+    n.see("nothing: $s", s.contains("content-length: 0\n") && !s.contains("content-type") && !s.contains("expect"))
+    n.see("PATCH", Request { method: "PATCH", ..r.clone() }.with_bytes([1, 2, 3]).fetch_text()?.starts_with("PATCH /echo\n"))
+    n.see("DELETE", Request { method: "DELETE", ..r.clone() }.fetch_text()?.starts_with("DELETE /echo\n"))
+    n.see("HEAD", Request { method: "HEAD", ..near("$at/hello") }.fetch()?.size() == .Some(5))
+    // A file between other parts, larger than one piece.
+    let s = r.clone().with_parts([field("t", "x"), file_field("f", path)]).fetch_text()?
+    n.see("a form with a file", s.contains("filename=\"a b.bin\"") && s.len() > 200000 && s.trim().ends_with("--"))
+    let p = Progress {}
+    let a = Request { url: "$at/size", ..r.clone() }.with_file(path).fetch_with({ now => p = now })?
+    n.see("a file: ${a.text()} $p", a.text() == "200000" && p.sent == 200000 && p.to_send == .Some(200000) && p.got == 6)
+    n.see("no file", words(try r.clone().with_file("$path.none").fetch()).contains("No such file"))
+}
+
+test "bodies of every kind arrive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        let path = dir.join("a b.bin")?
+        let large: Vec<u8> = [7 for _ in 0..200000]
+        std.sys.Fs.write(path, large)?
+        with_server({ _, at =>
+            let r = try see_bodies(mut n, at, path)
+            n.end(r)
+        })?
+        assert n.all() == ""
+    }
+}
+
+priv fn letters(n: u64) -> Vec<u8> { [65 for _ in 0..n] }
+
+priv fn see_pieces(mut n: Notes, at: str) needs { Net } fails { Failure } {
+    let left: u64 = 100
+    let r = Request { proxy: .None, ..post("$at/size") }
+    let a = r.fetch_from({ =>
+        if left == 0 { return .None }
+        left -= 1
+        .Some(letters(30000))
+    })?
+    n.see("all pieces: ${a.text()}", a.text() == "3000000")
+    let a = Request { url: "$at/echo", ..r.clone() }.fetch_from({ => .None })?
+    n.see("no piece", a.text().contains("transfer-encoding: chunked"))
+    // The server has enough before all is there.
+    let a = Request { url: "$at/early", ..r.clone() }.fetch_from({ => .Some(letters(1000)) })?
+    n.see("an early answer: ${a.status}", a.status == 413 && a.text() == "too much")
+}
+
+test "a body can be made while it is sent" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        with_server({ _, at =>
+            let r = try see_pieces(mut n, at)
+            n.end(r)
+        })?
+        assert n.all() == ""
+    }
+}
+
+priv fn see_cookies(mut n: Notes, at: str) needs { Net } fails { Failure } {
+    forget_cookies()
+    let a = near("$at/to?u=/hello").fetch()?
+    n.see("a redirect", a.text() == "hello" && a.redirected && a.url == "$at/hello")
+    n.see("it set a cookie as well", near("$at/cookie").fetch_text()? == "hop=1")
+    n.see("so did the answer", near("$at/cookie").fetch_text()?.contains("a=1"))
+    n.see("without cookies", Request { cookies: false, ..near("$at/cookie") }.fetch_text()? == "none")
+    forget_cookies()
+    n.see("forgotten", near("$at/cookie").fetch_text()? == "none")
+    let a = near("$at/packed").fetch()?
+    n.see("unpacked", a.text() == "hello" && a.size() == .None)
+    n.see("who asks for it packed gets it packed", near("$at/packed").with_header("Accept-Encoding", "gzip").fetch()?.body.len() == 25)
+    let first = near("$at/number").fetch_text()?
+    for _ in 0..5 { n.see("the same connection", near("$at/number").fetch_text()? == first) }
+}
+
+test "redirects, cookies, compressed answers, and one connection for all" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        let came: u64 = 0
+        with_server({ h, at =>
+            let r = try see_cookies(mut n, at)
+            n.end(r)
+            came = h.came.load(.Acquire)
+        })?
+        // Without cookies it is a connection of its own.
+        assert n.all() == "" && came <= 2
+    }
+}
+
+test "events come while the server still speaks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let got: Vec<str> = []
+        let times: Vec<f64> = []
+        with_server({ _, at =>
+            let _ = try near("$at/drip").events { e =>
+                got.push(e.data.clone())
+                times.push(now_ms())
+                true
+            }
+        })?
+        assert got == ["a", "€", "c"] && times[2] - times[0] > 20.0
+    }
+}
+
+test "a slow app holds the server back, and one that has enough closes the connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let pieces: u64 = 0
+        let left: u64 = 0
+        with_server({ h, at =>
+            let _ = try near("$at/endless").stream { _, bytes =>
+                pieces += 1
+                if pieces == 1 { doze(300) }
+                bytes.len() <= 65536 && pieces < 40
+            }
+            for _ in 0..200 { if h.left.load(.Acquire) == 0 { doze(10) } }
+            left = h.left.load(.Acquire)
+        })?
+        assert pieces == 40 && left == 1
+    }
+}
+
+priv fn see_files(mut n: Notes, at: str, dir: str) needs { Net, std.sys.Fs } fails { Failure } {
+    let path = "$dir/big"
+    let last = Progress {}
+    let _ = near("$at/big?n=300000").save(path, { p => last = p })?
+    n.see("all of it", (std.sys.Fs.read(path) ?? []).len() == 300000)
+    n.see("its progress: $last", last.got == 300000 && last.size == .Some(300000) && last.part() == .Some(1.0))
+    n.see("an error is not saved", near("$at/gone").save(path, { _ => () })?.status == 404)
+    n.see("nor half a file", !(try near("$at/cut").save(path, { _ => () })).is_ok())
+    n.see("and the old one stays", (std.sys.Fs.read(path) ?? []).len() == 300000 && (std.sys.Fs.list(dir) ?? []).len() == 1)
+}
+
+test "a file appears when all of it is there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        let dir = std.r#test.TempDir.with_prefix("net")?
+        defer { std.r#test.TempDir.close(move dir) ?? () }
+        with_server({ _, at =>
+            let r = try see_files(mut n, at, dir.path())
+            n.end(r)
+        })?
+        assert n.all() == ""
+    }
+}
+
+test "what does not work is said in words" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let said: Vec<str> = []
+        let t = now_ms()
+        with_server({ _, at =>
+            said.push(words(try near("$at/cut").fetch()))
+            said.push(words(try Request { answer_limit: 100.0, ..near("$at/silent") }.fetch()))
+            said.push(words(try Request { limit: 100.0, ..near("$at/silent") }.fetch()))
+        })?
+        assert said[0].starts_with("127.0.0.1: The connection broke off")
+        assert said[1] == "127.0.0.1: The server took too long to answer" && said[2] == "127.0.0.1: Took too long"
+        assert now_ms() - t < 5000.0
+        assert words(try near("http://127.0.0.1:1/").fetch()) == "127.0.0.1: The server does not accept connections"
+        assert words(try Request { proxy: .At("http://127.0.0.1:1"), ..get("http://a.invalid/") }.fetch()) != ""
+        assert words(try near("http://nowhere.invalid/").fetch()) == "nowhere.invalid: Could not find the server"
+    }
+}
+
+// ---- WebSocket and TCP ----
+
+priv fn chat_at(at: str) -> WebSocket { WebSocket { url: "${at.replace("http", "ws")}/ws", proxy: .None } }
+
+/// What the socket gets next, or why not.
+priv fn hears(mut s: Socket) -> str needs { Net } {
+    match (try s.next(5000.0)) {
+        .Ok(.Text(t)) => t.clone()
+        .Ok(.Binary(b)) => "${b.len()} bytes"
+        .Ok(.Nothing) => "nothing"
+        .Ok(.Closed(c)) => "closed ${c.code} ${c.reason}"
+        .Err(e) => "$e"
+    }
+}
+
+priv fn see_socket(mut n: Notes, at: str) needs { Net } fails { Failure } {
+    let s = WebSocket { protocols: ["v2", "v1"], headers: [("X-Token", "t")], ..chat_at(at) }.open()?
+    n.see("the protocol", s.protocol == "v2")
+    n.see("the header", hears(mut s) == "token t")
+    s.send("grüße") ?? ()
+    s.send_bytes([0, 255]) ?? ()
+    n.see("a text", hears(mut s) == "grüße")
+    n.see("bytes", hears(mut s) == "2 bytes")
+    n.see("silence", (s.next(20.0) ?? .Text("")) == .Nothing)
+    s.send("ping") ?? ()
+    n.see("a ping", hears(mut s) == "pong xy")
+    s.send_bytes(letters(3000000)) ?? ()
+    n.see("a large message", hears(mut s) == "3000000")
+    n.see("the close", (try s.close(3001, "done")) == .Ok(Closed { code: 3001, reason: "done" }))
+    let s = chat_at(at).open()?
+    let _ = hears(mut s)
+    s.send("close") ?? ()
+    n.see("the server closes", hears(mut s) == "closed 4001 bye")
+    n.see("then nothing goes out", (try s.send("more")).is_err())
+    s.drop()
+    let s = chat_at(at).open()?
+    let _ = hears(mut s)
+    s.send("cut") ?? ()
+    n.see("it leaves without a word", hears(mut s).contains("broke off"))
+    s.drop()
+    n.see("no WebSocket there", refusal(WebSocket { url: "${at.replace("http", "ws")}/hello", ..chat_at(at) }) == "127.0.0.1: The server answered 200 OK")
+    n.see("no answer", refusal(WebSocket { url: "${at.replace("http", "ws")}/silent", connect_limit: 100.0, ..chat_at(at) }).contains("too long"))
+}
+
+test "a WebSocket carries texts and bytes, answers pings and closes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        with_server({ _, at =>
+            let r = try see_socket(mut n, at)
+            n.end(r)
+        })?
+        assert n.all() == ""
+        assert refusal(WebSocket { url: "ws://a.org/", headers: [("Sec-WebSocket-Key", "x")] }).contains("part of the greeting")
+        assert refusal(WebSocket { url: "wss://me@a.org/" }).contains("neither a user") && refusal(WebSocket { url: "https://a.org/" }).contains("goes to ws://")
+    }
+}
+
+priv fn port_at(at: str) -> u16 { (std.num.parse_u64(at[(at.rfind(":") ?? 0) + 1..at.len()]) ?? 0).to_u16() }
+
+/// What the connection gets next, or why not.
+priv fn reads(mut s: Stream, ms: f64 = 5000.0) -> str needs { Net } {
+    match (try s.read(ms)) { .Ok(.Some(b)) => std.text.from_utf8_lossy(b), .Ok(.None) => "end", .Err(e) => "$e" }
+}
+
+priv fn see_stream(mut n: Notes, at: str) needs { Net } fails { Failure } {
+    let s = Tcp { host: "127.0.0.1", port: port_at(at) }.open()?
+    s.write(">one\n") ?? ()
+    n.see("a line", reads(mut s) == ">one\n")
+    n.see("silence", reads(mut s, 20.0).contains("too long"))
+    s.finish()
+    n.see("the end", reads(mut s) == "bye" && reads(mut s) == "end" && reads(mut s) == "end")
+    s.close()
+}
+
+/// Why it does not open, or an empty text.
+priv fn no_way(c: Tcp) -> str needs { Net } {
+    match move (try c.open()) {
+        .Ok(s) => {
+            s.close()
+            ""
+        }
+        .Err(e) => "$e"
+    }
+}
+
+test "TCP carries bytes both ways and says when the other side is done" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        with_server({ _, at =>
+            let r = try see_stream(mut n, at)
+            n.end(r)
+        })?
+        assert n.all() == ""
+        assert no_way(Tcp { host: "127.0.0.1", port: 1 }) == "127.0.0.1: The server does not accept connections"
+        assert no_way(Tcp { host: "a.org/x", port: 80 }).contains("not a host") && no_way(Tcp { host: "x@127.0.0.1", port: 80 }).contains("not a host")
+    }
+}
+
+test "IPv6 works where the machine has it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let got = "none"
+        let r = try serve_at(std.sys.SocketAddr.localhost_v6(0), "[::1]") { _, at =>
+            got = "${near("$at/hello").fetch_text() ?? "?"}${no_way(Tcp { host: "::1", port: port_at(at) })}"
+        }
+        assert got == (if r.is_ok() { "hello" } else { "none" })
+    }
+}
+
+// ---- in an app, on other threads ----
+
+priv enum LiveJob { Wait(str), Endless(str), Chat(str), Lines(u16) }
+priv enum LiveMsg { Ended(str), Piece(u64), Heard(str) }
+
+priv fn do_live(move job: LiveJob, mut t: work.Task<LiveMsg>) -> LiveMsg needs { Net, std.tasks.Tasks } {
+    match move job {
+        .Wait(url) => .Ended(words(try near(url).fetch()))
+        .Endless(url) => .Ended(words(try near(url).stream { _, b => t.tell(.Piece(b.len())) }))
+        .Chat(at) => match (try talk(chat_at(at), mut t, { mut t, move said => t.tell(.Heard(match said { .Text(s) => s.clone(), .Open(_) => "open", .Binary(_) => "bytes" })) })) {
+            .Ok(c) => .Ended("${c.code}${c.reason}")
+            .Err(e) => .Ended("$e")
+        }
+        .Lines(port) => match (try exchange(Tcp { host: "127.0.0.1", port }, mut t, { mut t, move b => t.tell(.Heard(std.text.from_utf8_lossy(b))) })) {
+            .Ok(_) => .Ended("")
+            .Err(e) => .Ended("$e")
+        }
+    }
+}
+
+/// Nothing is around the window.
+priv layer Nobody: native.Outside {
+    fn opened() {}
+    fn send(_post: native.Post) {}
+    fn next() -> Option<native.Post> { .None }
+    fn settled() {}
+}
+
+priv fn ask(d: work.Desk, f: (mut native.Cx<LiveMsg>) -> ()) needs { std.sys.Clock } {
+    let cx: native.Cx<LiveMsg> = native.Cx.new(native.Env {})
+    f(mut cx)
+    provide { Nobody, work.Posts(d) } { for c in cx.commands { if c is .Post(p) { native.Outside.send(p) } } }
+}
+
+/// The next that the app hears, within `ms` milliseconds.
+priv fn hear_next(d: work.Desk, ms: f64 = 10000.0) -> str needs { std.sys.Clock } {
+    let until = now_ms() + ms
+    while now_ms() < until {
+        if d.next(now_ms()) is .Some(p) {
+            for m in p.open<LiveMsg>() { return match m { .Ended(s) => "ended $s", .Piece(_) => "piece", .Heard(s) => s.clone() } }
+        }
+        doze(1)
+    }
+    ""
+}
+
+/// Runs `body` beside a thread that does the work, one piece at a time.
+priv fn with_desk(body: (work.Desk) -> ()) needs { Net, std.tasks.Tasks, std.sys.Clock } {
+    let d = work.Desk.new()
+    scope {
+        let bells = fork { d.toll(|| -> () {}) }
+        let a = fork { d.serve<LiveJob, LiveMsg>(do_live) }
+        d.begin()
+        body(d)
+        d.end()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move bells)
+    }
+    d.close<LiveJob, LiveMsg>()
+}
+
+/// Waits until `n` connections were left by the other side.
+priv fn wait_left(h: Hall, n: u64) -> bool needs { std.sys.Clock } {
+    for _ in 0..500 { if h.left.load(.Acquire) < n { doze(2) } }
+    h.left.load(.Acquire) == n
+}
+
+test "work that is cancelled or replaced closes its connection at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let n = Notes {}
+        with_server({ h, at =>
+            with_desk { d =>
+                ask(d) { mut cx => work.start(mut cx, "a", LiveJob.Wait("$at/silent")) }
+                for _ in 0..500 { if h.came.load(.Acquire) == 0 { doze(10) } }
+                doze(50)
+                ask(d) { mut cx => work.start(mut cx, "a", LiveJob.Endless("$at/endless")) }
+                n.see("the new one takes its place", wait_left(h, 1))
+                n.see("and is heard", hear_next(d) == "piece")
+                // It waits, as nobody takes its other pieces.
+                ask(d) { mut cx => work.cancel(mut cx, "a") }
+                n.see("cancelled", wait_left(h, 2))
+                n.see("nothing more is heard", hear_next(d, 50.0) == "")
+            }
+        })?
+        assert n.all() == ""
+    }
+}
+
+test "an app and a server talk over a WebSocket and over TCP" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let heard: Vec<str> = []
+        with_server({ _, at =>
+            with_desk { d =>
+                ask(d) { mut cx =>
+                    work.start(mut cx, "chat", LiveJob.Chat(at.clone()))
+                    say(mut cx, "chat", "one")
+                }
+                for _ in 0..3 { heard.push(hear_next(d)) }
+                ask(d) { mut cx => say_bytes(mut cx, "chat", [1]) }
+                heard.push(hear_next(d))
+                ask(d) { mut cx =>
+                    say(mut cx, "chat", "two")
+                    hang_up(mut cx, "chat", 3000, "enough")
+                }
+                for _ in 0..2 { heard.push(hear_next(d)) }
+                ask(d) { mut cx =>
+                    work.start(mut cx, "lines", LiveJob.Lines(port_at(at)))
+                    work.send_text(mut cx, "lines", ">a\n")
+                }
+                heard.push(hear_next(d))
+                ask(d) { mut cx => work.end_input(mut cx, "lines") }
+                for _ in 0..2 { heard.push(hear_next(d)) }
+            }
+        })?
+        assert heard == ["open", "token none", "one", "bytes", "two", "ended 3000enough", ">a\n", "bye", "ended "]
+    }
+}
+
+test "many requests at once share one thread of the system" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Live } {
+        let right: Vec<bool> = []
+        with_server({ _, at =>
+            right = std.tasks.par_map([0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], { n => (near("$at/big?n=${n * 50000}").fetch_bytes() ?? []).len() == n * 50000 })
+        })?
+        assert right.len() == 12 && !right.contains(false)
+    }
+}

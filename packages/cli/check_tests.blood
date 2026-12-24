@@ -1,0 +1,131 @@
+// Ported from nsh crates/nsh-cli/src/check.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace blood_native
+
+/// What is wrong with an app of this `app.toml`.
+priv fn wrong_with(toml: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    write_text("/work/app/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+    write_text("/work/app/app.toml", toml)?
+    check_files(find_project("/work/app")?).map { f => "${if f.severity == .Error { "error" } else { "warning" }} ${f.shown()}" }
+}
+
+test "app.toml and the files it names are looked over" {
+    provide { std.sys.MemFs } {
+        write_text("/work/app/icon.svg", ICON)?
+        assert wrong_with("name = \"App\"\nid = \"com.acme.app\"\nicon = \"icon.svg\"\n")?.is_empty()
+        assert wrong_with("name = \"App\"\nid = \"com.example.app\"\n")?[0].starts_with("warning app.toml:2: com.example.app is an example.")
+        assert wrong_with("name = \"App\"\nid = \"com.acme.app\"\ncolour = \"red\"\n")? == ["warning app.toml:3: unknown key `colour`"]
+        let missing = wrong_with("name = \"App\"\nid = \"com.acme.app\"\nicon = \"gone.png\"\n")?
+        // Every system needs the icon, and it is said once.
+        assert missing.len() == 1 && missing[0].starts_with("error app.toml:3: ") && missing[0].contains("gone.png")
+        assert wrong_with("name = \"App\"\nid = \"App!\"\n")?[0].starts_with("error app.toml:2: ")
+    }
+}
+
+test "an app without app.toml is told what it lacks" {
+    provide { std.sys.MemFs } {
+        write_text("/work/app/package.blood", "Package { name: \"app\" }")?
+        let found = check_files(find_project("/work/app")?)
+        assert found.len() == 1 && found[0].severity == .Warning && found[0].message.starts_with("there is no app.toml")
+    }
+}
+
+/// A member of a workspace, whose compiler names files from the root.
+priv fn member_app() -> Project needs { std.sys.Fs } fails { Problem } {
+    write_text("/repo/workspace.blood", "Workspace { members: [\"apps/*\"] }")?
+    write_text("/repo/apps/one/package.blood", "Package { name: \"one\" }")?
+    find_project("/repo/apps/one")?
+}
+
+test "the compiler's errors are taken apart, each once, whatever their form" {
+    provide { std.sys.MemFs } {
+        let p = member_app()?
+        let first = "[load] rejected unbound_name: half (apps/one/a_tests.blood) at apps/one/a_tests.blood:2:28\n --> apps/one/a_tests.blood:2:28\n  |\n2 | test \"x\" { half() }\n  |            ^"
+        let report = r#"{"ok":false,"diagnostics":["$first","$first",{"code":"x","message":"two"},"[check] rejected too_deep","[check] rejected type_mismatch: a: b (one.f) at apps/two/b.blood\n --> apps/two/b.blood"]}"#
+        let report = report.replace("$$first", first.replace("\"", "\\\"").replace("\n", "\\n"))
+        let found = read_diagnostics(p, report)
+        assert found.len() == 4
+        assert found[0].code == "unbound_name"
+        assert found[0].message == "unbound name: half"
+        assert found[0].file == "a_tests.blood"
+        assert found[0].line == 2 && found[0].column == 28
+        assert found[0].excerpt == " --> apps/one/a_tests.blood:2:28\n  |\n2 | test \"x\" { half() }\n  |            ^"
+        assert found[1].code == "blood" && found[1].message == "two" && found[1].file == ""
+        assert found[2].code == "too_deep" && found[2].message == "too deep"
+        assert found[3].code == "type_mismatch" && found[3].message == "type mismatch: a: b (one.f)" && found[3].file == "../two/b.blood" && found[3].line == 0
+        // What is no report has none; the caller shows the text as it is.
+        for text in ["package.lock: external dependency needs blood pkg lock\n", "", "{}", "[]", "{\"diagnostics\":3}", "{\"diagnostics\":[]}"] { assert read_diagnostics(p, text) == [] }
+        assert read_diagnostics(p, "{\"diagnostics\":[\"\",7,null]}").len() == 3
+    }
+}
+
+test "ten thousand errors are read in one go" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        let p = member_app()?
+        let list: Vec<str> = []
+        for i in 0u64..10_000 { list.push("\"[check] rejected unbound_name: n$i at apps/one/main.blood:${i + 1}:1\\n --> apps/one/main.blood:${i + 1}:1\"") }
+        let start = std.sys.Clock.now()
+        let found = read_diagnostics(p, "{\"diagnostics\":[${std.text.join(list, ",")}]}")
+        let text = findings_json(p.folder, found)
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        assert found.len() == 10_000 && found[9_999].line == 10_000 && found[9_999].message == "unbound name: n9999"
+        assert text.contains("\"errors\":10000,")
+        assert took < 4_000
+    } }
+}
+
+test "the findings as JSON, as nsh writes them" {
+    let findings: Vec<Finding> = [
+        Finding { severity: .Error, source: "blood", code: "x", message: "a \"b\"\n", file: "main.blood", line: 3, column: 9, excerpt: "not in it" },
+        Finding { severity: .Warning, source: "app", code: "app-id", message: "c", file: "app.toml" }, Finding { severity: .Warning, source: "app", code: "app-missing", message: "d" },
+    ]
+    assert findings_json("/work/app", findings) == """
+        {"version":1,"ok":false,"root":"/work/app","errors":1,"warnings":2,"diagnostics":[
+        {"code":"x","severity":"error","source":"blood","file":"main.blood","line":3,"column":9,"message":"a \\"b\\"\\n"},
+        {"code":"app-id","severity":"warning","source":"app","file":"app.toml","message":"c"},
+        {"code":"app-missing","severity":"warning","source":"app","message":"d"}]}
+        """.replace("\n", "")
+    assert findings_json("/", []) == r#"{"version":1,"ok":true,"root":"/","errors":0,"warnings":0,"diagnostics":[]}"#
+}
+
+test "a check that cannot start is one finding of its JSON" {
+    provide { std.sys.Host } {
+        provide { std.sys.Stdio.Capture } {
+            assert check_app(Voice {}, CheckOptions { app: "/no/such/app", format: .Json })? == 1
+            assert std.sys.Stdio.Capture.stdout_text()?
+                == "{\"version\":1,\"ok\":false,\"root\":\"/no/such/app\",\"errors\":1,\"warnings\":0,\"diagnostics\":[{\"code\":\"app-check\",\"severity\":\"error\",\"source\":\"app\",\"message\":\"/no/such/app does not exist\"}]}\n"
+        }
+    }
+}
+
+test "a theme, Tailwind scales and the addresses of shipped files are looked over" {
+    provide { std.sys.MemFs } {
+        write_text("/work/app/theme.css", ":root { --background: #fff; }")?
+        write_text("/work/app/pictures/logo.png", "x")?
+        write_text("/work/app/main.blood", "const A: str = \"asset:/pictures/logo.png\"\nconst B: str = \"asset:/sounds/a.wav\"\nconst C: str = \"asset:/$${x}\"\n")?
+        write_text("/work/app/main_tests.blood", "const D: str = \"asset:/no.png\"\n")?
+        let head = "name = \"App\"\nid = \"com.acme.app\"\nassets = [\"pictures\"]\n"
+        assert wrong_with("${head}theme = \"theme.css\"\n")? == ["warning main.blood:2: asset:/sounds/a.wav is not among the files that the app ships: add it, or the folder it is in, to `assets` in app.toml"]
+        write_text("/work/app/main.blood", "")?
+        assert wrong_with("${head}theme = \"gone.css\"\n")? == ["error app.toml:4: theme: cannot read gone.css"]
+        write_text("/work/app/tailwind.json", "{ no")?
+        assert wrong_with("${head}tailwind = \"tailwind.json\"\n")?[0].starts_with("error tailwind.json: this is not JSON")
+        write_text("/work/app/theme.json", "{\"cssVars\":{\"light\":{\"background\":\"rgb(oops\"}}}")?
+        assert wrong_with("${head}theme = \"theme.json\"\n")?[0].starts_with("warning theme.json: ")
+    }
+}
+
+test "only the app and its programs are checked, and none that no longer fits" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        for (path, text) in [("package.blood", "Package { name: \"one\" }"), ("workspace.blood", "Workspace { members: [\".\", \"build/platforms/*\"] }"), ("ui.blood", APP_CODE), ("parts/list.blood", ""), ("assets/a.png", ""), (".blood/pkgs/x/x.blood", "")] { write_text("/one/$path", text)? }
+        let p = find_project("/one")?
+        assert p.check_arguments() == ["--json", "check", "parts", "ui.blood"]
+        let _ = p.write_entry(Voice {}, Target {})?
+        assert p.check_arguments() == ["--json", "check", "parts", "ui.blood", "build/platforms/desktop"]
+        write_text("/one/app.toml", "name = \"Renamed\"\n")?
+        find_project("/one")?.refresh_entries()
+        assert read_file("/one/build/platforms/desktop/main.blood")?.contains("Renamed")
+        write_text("/one/ui.blood", "namespace one\n")?
+        p.refresh_entries()
+        assert !exists("/one/build/platforms/desktop")
+    }
+}

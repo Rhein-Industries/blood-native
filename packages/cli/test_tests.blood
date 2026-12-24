@@ -1,0 +1,146 @@
+// Ported from nsh crates/nsh-cli/src/test.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace blood_native
+
+/// The parts of a report of Blood 0.0.20 that matter here, with some that do not.
+const REPORT: str = r#"{"route":"query-v2","choices":[
+{"name":"app.counts","id":"7:2","refusal":"","observation":{"engine":"native","stop":"Complete","ran":1,"detail":"","seed":null,"stdout":"","stderr":""},"cached":false},
+{"name":"app.kept from last time","refusal":"","observation":null,"cached":true},
+{"name":"app.fails \"loudly\"","refusal":"","observation":{"stop":"Failed","detail":"assert failed at main_tests.blood:5: 1 < 2 & more\nbacktrace:\n  #0 x\n","stdout":"seen\n","stderr":""},"cached":false},
+{"name":"app.does not compile","refusal":"[check] rejected type_mismatch","observation":null,"cached":false},
+{"name":"app.never ran","refusal":"","observation":null,"cached":false}],"refusals":[{"name":"app.does not compile","why":"[check] rejected type_mismatch"},{"name":"notes","why":"unknown test target"}],"passed":2,"ok":false}"#
+
+test "Blood's report becomes one outcome per test" {
+    let cases = read_report(REPORT)?.cases
+    assert cases.map({ c => c.outcome }) == [.Passed, .Passed, .Failed, .Refused, .Skipped]
+    assert cases[2].name == "app.fails \"loudly\""
+    assert cases[2].why == "assert failed at main_tests.blood:5: 1 < 2 & more\nbacktrace:\n  #0 x\nstandard output:\nseen"
+    assert cases[3].why == "[check] rejected type_mismatch"
+    assert (try read_report("error: no such package")) is .Err(_)
+}
+
+test "code that no test can run is not kept back" {
+    let r = read_report(r#"{"choices":[{"name":"app.a","observation":{"stop":"Complete"}}],"refusals":[{"name":"app.wrong","why":"incomplete reach: [check] rejected x\n"}]}"#)?
+    assert r == Report { cases: [Case { name: "app.a", outcome: .Passed }, Case { name: "app.wrong", outcome: .Broken, why: "[check] rejected x" }] }
+    let (code, out) = reported(r.cases, TestOptions {})
+    assert code == 1
+    assert out == "✗ app.wrong (does not compile)\n  [check] rejected x\nerror 1 test passed, but the app has code that does not compile (1.2s)\n"
+    assert junit("App", r.cases, 5).contains("name=\"app.wrong\">\n      <error message=\"[check] rejected x\">")
+}
+
+test "a run that could not start is no run without tests" {
+    assert read_report(r#"{"choices":[],"refusals":[{"name":"request","why":"[load] rejected syntax_error: x\n --> a.blood:1\n"}]}"#)?.trouble
+        == "[load] rejected syntax_error: x\n --> a.blood:1"
+    assert read_report(r#"{"ok":false,"error":"bad_operand","message":"test: --failed cannot combine with targets"}"#)?.trouble == "test: --failed cannot combine with targets"
+    // Nothing matched, and nothing failed last time.
+    assert read_report(r#"{"choices":[],"refusals":[{"name":"zoom","why":"no matching tests"}]}"#)? == Report {}
+    assert read_report(r#"{"schema_version":1,"ok":true,"failed":0,"refused":0,"message":"no failed tests in the last saved run (passed=1)"}"#)? == Report {}
+}
+
+test "a JUnit report says how each test ended" {
+    let xml = junit("My App", read_report(REPORT)?.cases, 2034)
+    assert xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"5\" failures=\"1\" errors=\"1\" skipped=\"1\" time=\"2.034\">\n")
+    assert xml.contains("  <testsuite name=\"My App\" tests=\"5\"")
+    assert xml.contains("<testcase classname=\"My App\" name=\"app.counts\"/>")
+    assert xml.contains("name=\"app.fails &quot;loudly&quot;\">\n      <failure message=\"assert failed at main_tests.blood:5: 1 &lt; 2 &amp; more\">assert failed at main_tests.blood:5: 1 &lt; 2 &amp; more&#10;backtrace:")
+    assert xml.contains("<error message=\"[check] rejected type_mismatch\">")
+    assert xml.contains("name=\"app.never ran\">\n      <skipped/>")
+    assert xml.ends_with("  </testsuite>\n</testsuites>\n")
+    assert xml_text("a\u{1}b\tc\u{fffe}\u{ffff}😀é") == "ab\tc😀é"
+}
+
+/// What the report of the cases writes, and its code.
+priv fn reported(cases: Vec<Case>, o: TestOptions) -> (u8, str) {
+    provide { std.sys.Stdio.Capture } {
+        let code = report_cases(Voice {}, cases, 1200, o)
+        (code, std.sys.Stdio.Capture.stderr_text() ?? "")
+    }
+}
+
+test "failures are said with their reason, one reason once" {
+    let same = "[check] rejected unbound_name: x"
+    let cases: Vec<Case> = [Case { name: "a", outcome: .Passed }, Case { name: "b", outcome: .Refused, why: same.clone() }, Case { name: "c", outcome: .Refused, why: same.clone() }]
+    let (code, out) = reported(cases, TestOptions {})
+    assert code == 1
+    assert out == "✗ b (does not compile)\n  $same\n✗ c (does not compile)\n  for the same reason\nerror 2 of 3 tests failed (1.2s)\n"
+    let (code, out) = reported([Case { name: "a", outcome: .Passed }], TestOptions {})
+    assert code == 0 && out == "✓ 1 test passed (1.2s)\n"
+}
+
+test "a test that fails and then passes is flaky, and is said to be" {
+    let first: Vec<Case> = [
+        Case { name: "a", outcome: .Passed }, Case { name: "b", outcome: .Failed, why: "one" }, Case { name: "c", outcome: .Failed, why: "one" }, Case { name: "d", outcome: .Failed, why: "one" },
+    ]
+    let cases = tried_again(first, [Case { name: "b", outcome: .Passed }, Case { name: "c", outcome: .Failed, why: "two" }], 2)
+    // A test that the second run did not have keeps its first result.
+    assert cases == [
+        Case { name: "a", outcome: .Passed }, Case { name: "b", outcome: .Passed, attempts: 2 }, Case { name: "c", outcome: .Failed, why: "two", attempts: 2 },
+        Case { name: "d", outcome: .Failed, why: "one" },
+    ]
+    let (code, out) = reported(cases, TestOptions {})
+    assert code == 1 && out.contains("warn b passed, but only at attempt 2\n") && out.contains("error 2 of 4 tests failed")
+    assert junit("App", cases, 0).contains("name=\"b\" attempts=\"2\" flaky=\"true\"/>")
+    assert junit("App", cases, 0).contains("name=\"c\" attempts=\"2\">\n      <failure")
+    assert tried_again([], [], 2) == []
+}
+
+test "a report of ten thousand tests is read, merged and written in one go" {
+    provide { std.sys.Host } {
+        let list: Vec<str> = []
+        for i in 0u64..10_000 { list.push("{\"name\":\"app.t$i\",\"observation\":{\"stop\":\"Failed\",\"detail\":\"why $i\"}}") }
+        let start = std.sys.Clock.now()
+        let r = read_report("{\"choices\":[${std.text.join(list, ",")}]}")?
+        let again = r.cases.map { c => Case { name: c.name.clone(), outcome: .Passed } }
+        let cases = tried_again(r.cases.clone(), again, 2)
+        let xml = junit("App", r.cases, 0)
+        let took = (std.sys.Clock.now() - start) / 1_000_000
+        assert count_of(cases, .Passed) == 10_000 && xml.contains("tests=\"10000\" failures=\"10000\"")
+        assert took < 4_000
+    }
+}
+
+test "no test at all is a word, and a filter that finds none a failure" {
+    let (code, out) = reported([], TestOptions {})
+    assert code == 0 && out.contains("has no tests")
+    let (code, out) = reported([], TestOptions { filter: ["zoom", "pan"] })
+    assert code == 1 && out == "error no test has \"zoom\" or \"pan\" in its name\n"
+    let (code, _) = reported([], TestOptions { only_failed: true })
+    assert code == 0
+}
+
+/// Two apps: one in a workspace, and one by itself with tests in some of its files.
+priv fn tested_apps() needs { std.sys.Fs } fails { Problem } {
+    for (path, text) in [
+        ("/repo/workspace.blood", "Workspace { members: [\"apps/*\"] }"), ("/repo/apps/one/package.blood", "Package { name: \"one\" }"),
+        ("/repo/apps/one/one_tests.blood", "namespace one\ntest \"a\" { assert true }\n"), ("/repo/apps/none/package.blood", "Package { name: \"none\" }"),
+        ("/two/package.blood", "Package { name: \"two\" }"), ("/two/main.blood", "namespace two\n// test \"no\"\nfn f() {}\n"),
+        ("/two/main_tests.blood", "namespace two\n@budget(max_heap_allocs: 0) test \"x\" {}\n"), ("/two/parts/deep/list_tests.blood", "namespace two.parts\nprop \"y\" {}\n"),
+        ("/two/parts/list.blood", "namespace two.parts\n"), ("/two/build/old_tests.blood", "test \"old\" {}\n"), ("/two/.blood/x_tests.blood", "test \"old\" {}\n"),
+        ("/two/trees/a/a_tests.blood", "test \"other\" {}\n"), ("/two/trees/a/.git", "gitdir: x"), ("/two/notes.md", "test \"no\"\n"),
+    ] { write_text(path, text)? }
+}
+
+test "the files and folders with tests are what is tested" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        tested_apps()?
+        let one = find_project("/repo/apps/one")?
+        assert test_targets(one, [one.folder.clone()]) == ["apps/one"]
+        let none = find_project("/repo/apps/none")?
+        assert test_targets(none, [none.folder.clone()]) == []
+        let two = find_project("/two")?
+        assert test_targets(two, ["/two"]) == ["main_tests.blood", "parts"]
+        assert test_targets(two, ["/two/parts", "/two/main.blood", "/two/main_tests.blood"]) == ["parts", "main_tests.blood"]
+        let (p, paths) = open_tested(Voice {}, TestOptions { paths: ["/two/parts/deep", "/two/main_tests.blood"] })?
+        assert p.folder == "/two" && paths == ["/two/parts/deep", "/two/main_tests.blood"]
+        // The file that makes a folder an app stands for the app.
+        assert open_tested(Voice {}, TestOptions { paths: ["/two/package.blood"] })?.1 == ["/two"]
+        match (try open_tested(Voice {}, TestOptions { paths: ["/two", "/repo/apps/one"] })) { .Ok(_) => assert false, .Err(p) => assert p.code == 2 && p.message.contains("another app") }
+        match (try open_tested(Voice {}, TestOptions { paths: ["/two/parts"], only_failed: true })) { .Ok(_) => assert false, .Err(p) => assert p.code == 2 }
+    }
+}
+
+test "the options become Blood's" {
+    assert test_arguments(["apps/one"], TestOptions { filter: ["a", "b"], bail: true }, ["--asan"]) == ["--json", "test", "apps/one", "-k", "a", "-k", "b", "--fail-fast", "--asan"]
+    assert test_arguments(["a", "b"], TestOptions { release: true, list: true }, []) == ["--json", "test", "a", "b", "--release", "--list"]
+    // Blood remembers the last run itself.
+    assert test_arguments([], TestOptions { only_failed: true }, []) == ["--json", "test", "--failed"]
+}

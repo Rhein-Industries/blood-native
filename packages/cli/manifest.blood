@@ -1,0 +1,445 @@
+/// Reading `package.blood` and `workspace.blood`: the little this tool has to know of them. Blood itself
+/// checks them.
+namespace blood_native
+
+/// What a package says about itself.
+@derive(Eq)
+pub struct Manifest {
+    pub name: str = ""
+    pub version: str = ""
+    /// The function `blood run` starts, such as `app.main`. A library has none.
+    pub entry: str = ""
+    pub toolchain: str = ""
+    pub deps: Vec<Dependency> = []
+    /// What the package itself may use, such as `Fs`. Empty also when it does not say.
+    pub caps: Vec<str> = []
+    /// It calls C, which a package that uses it has to allow.
+    pub calls_c: bool = false
+}
+
+@derive(Eq)
+pub struct Dependency {
+    pub name: str
+    pub source: Source = .Member
+    pub allow_ffi: bool = false
+    /// What it may use, such as `Fs`.
+    pub caps: Vec<str> = []
+    /// Only for tests.
+    pub for_tests: bool = false
+}
+
+/// Where a dependency comes from.
+@derive(Eq)
+pub enum Source {
+    /// A package of the same workspace, found by its name.
+    Member
+    /// Blood's own.
+    Blood
+    Path(str)
+    Git(GitSource)
+}
+
+/// A repository, and the package's folder in it. One of `rev`, `tag` and `branch` says which state.
+@derive(Eq)
+pub struct GitSource {
+    pub url: str
+    pub rev: str = ""
+    pub tag: str = ""
+    pub branch: str = ""
+    pub path: str = ""
+}
+
+/// A value of the notation the two files are written in, which is the one of Blood's own literals.
+@derive(Eq)
+priv enum Node {
+    Text(str)
+    /// A name or number as it stands there: `true`, `.Blood`, `3`.
+    Word(str)
+    List(Vec<Node>)
+    /// `Dep { name: "x" }`, or `.Path("x")`, whose fields have no names.
+    Record { name: str, fields: Vec<NodeField> }
+}
+
+@derive(Eq)
+priv struct NodeField { name: str, value: Node }
+
+/// Deeper than any real file, and shallow enough for the stack.
+const DEEPEST: u64 = 32
+
+priv struct NodeReader {
+    bytes: Vec<u8>
+    at: u64 = 0
+    depth: u64 = 0
+    /// The `Dep` and `Grant` records that were read, in order.
+    entries: Vec<Entry> = []
+    /// The place of the file's `grants`, and the one after its bracket.
+    grants: Option<(u64, u64)> = .None
+    /// The place of the bracket that closes the file's `members`.
+    members: Option<u64> = .None
+    /// The place of the last closing brace.
+    end: u64 = 0
+}
+
+/// Where a record stands in the file.
+priv struct Entry { name: str, value: Node, from: u64, to: u64 }
+
+/// The file's only value. `file` names it in problems.
+priv fn read_node(text: str, file: str) -> Node fails { Problem } {
+    let (node, _) = read_places(text, file)?
+    node
+}
+
+/// The file's only value, and the reader that knows where things are in it.
+priv fn read_places(text: str, file: str) -> (Node, NodeReader) fails { Problem } {
+    let r = NodeReader { bytes: std.bytes.of_str(text) }
+    if r.bytes.view_of().starts_with(b"\xef\xbb\xbf") { r.at = 3 }
+    let node = read_value(mut r) catch { Problem { message, .. } => fail Problem { message: "$file, line ${line_of(r)}: $message" } }
+    skip_blank(mut r)
+    if r.at < r.bytes.len() { fail Problem { message: "$file, line ${line_of(r)}: there is more after the end" } }
+    (move node, move r)
+}
+
+priv fn line_of(r: NodeReader) -> u64 {
+    let line: u64 = 1
+    for i in 0..std.num.min<u64>(r.at, r.bytes.len()) { if r.bytes[i] == '\n' { line += 1 } }
+    line
+}
+
+priv fn next_byte(r: NodeReader) -> u8 { if r.at < r.bytes.len() { r.bytes[r.at] } else { 0 } }
+
+/// Blanks, comments and the commas and semicolons that may stand between things.
+priv fn skip_blank(mut r: NodeReader) {
+    while r.at < r.bytes.len() {
+        let b = r.bytes[r.at]
+        if b == '/' && r.at + 1 < r.bytes.len() && r.bytes[r.at + 1] == '/' {
+            while r.at < r.bytes.len() && r.bytes[r.at] != '\n' { r.at += 1 }
+        } else if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ',' || b == ';' {
+            r.at += 1
+        } else {
+            return
+        }
+    }
+}
+
+priv fn read_value(mut r: NodeReader) -> Node fails { Problem } {
+    if r.depth >= DEEPEST { fail Problem { message: "this is nested too deep" } }
+    r.depth += 1
+    skip_blank(mut r)
+    let b = next_byte(r)
+    let from = r.at
+    let node: Node = if r.at_quote() {
+        .Text(read_text(mut r)?)
+    } else if b == '[' {
+        r.at += 1
+        let items: Vec<Node> = []
+        while !read_end(mut r, ']')? { items.push(read_value(mut r)?) }
+        .List(move items)
+    } else {
+        let name = read_name(mut r)
+        if name.is_empty() { fail Problem { message: "a value is missing" } }
+        skip_blank(mut r)
+        if next_byte(r) == '{' {
+            r.at += 1
+            let fields: Vec<NodeField> = []
+            while !read_end(mut r, '}')? {
+                let at = r.at
+                let field = read_name(mut r)
+                skip_blank(mut r)
+                if field.is_empty() || next_byte(r) != ':' { fail Problem { message: "a field and its value are expected" } }
+                r.at += 1
+                skip_blank(mut r)
+                if r.depth == 1 && field == "grants" && next_byte(r) == '[' { r.grants = .Some((at, r.at + 1)) }
+                let lists = r.depth == 1 && field == "members" && next_byte(r) == '['
+                fields.push(NodeField { name: move field, value: read_value(mut r)? })
+                if lists { r.members = .Some(r.at - 1) }
+            }
+            r.end = r.at - 1
+            let record = Node.Record { name: name.clone(), fields: move fields }
+            if name == "Dep" || name == "Grant" { r.entries.push(Entry { name: move name, value: record.clone(), from, to: r.at }) }
+            record
+        } else if next_byte(r) == '(' {
+            r.at += 1
+            let fields: Vec<NodeField> = []
+            while !read_end(mut r, ')')? { fields.push(NodeField { name: "", value: read_value(mut r)? }) }
+            if variant_of(name) == "Some" && fields.len() == 1 { fields[0].value.clone() } else { .Record { name: move name, fields: move fields } }
+        } else {
+            .Word(move name)
+        }
+    }
+    r.depth -= 1
+    node
+}
+
+/// Whether a list or record ends here with `end`.
+priv fn read_end(mut r: NodeReader, end: u8) -> bool fails { Problem } {
+    skip_blank(mut r)
+    if r.at >= r.bytes.len() { fail Problem { message: "a bracket is not closed" } }
+    if r.bytes[r.at] != end { return false }
+    r.at += 1
+    true
+}
+
+priv fn read_name(mut r: NodeReader) -> str {
+    let from = r.at
+    while r.at < r.bytes.len() {
+        let b = r.bytes[r.at]
+        if !std.text.is_ascii_alnum(b) && b != '_' && b != '.' && b != '-' { break }
+        r.at += 1
+    }
+    std.text.from_utf8_lossy(r.bytes.view_of()[from..r.at])
+}
+
+/// The hashes between an `r` here and the quote after them, if this is a text without escapes.
+priv fn raw_hashes(r: NodeReader) -> Option<u64> {
+    if next_byte(r) != 'r' { return .None }
+    let at = r.at + 1
+    while at < r.bytes.len() && r.bytes[at] == '#' { at += 1 }
+    if at < r.bytes.len() && r.bytes[at] == '"' { .Some(at - r.at - 1) } else { .None }
+}
+
+priv fn NodeReader.at_quote(r: NodeReader) -> bool { next_byte(r) == '"' || raw_hashes(r) is .Some(_) }
+
+/// A text in any of Blood's ways to write one.
+priv fn read_text(mut r: NodeReader) -> str fails { Problem } {
+    if raw_hashes(r) is .Some(hashes) {
+        r.at += hashes + 2
+        return read_until(mut r, "\"${"#".repeat(hashes)}")?
+    }
+    if r.bytes.view_of()[r.at..].starts_with(b"\"\"\"") {
+        // The tool reads nothing that is written this way: finding its end is enough.
+        r.at += 3
+        return read_until(mut r, "\"\"\"")?
+    }
+    read_quoted(mut r)?
+}
+
+/// What stands before `end`, which is taken as well.
+priv fn read_until(mut r: NodeReader, end: str) -> str fails { Problem } {
+    let from = r.at
+    let mark = std.bytes.of_str(end)
+    while r.at < r.bytes.len() {
+        if r.bytes.view_of()[r.at..].starts_with(mark) {
+            let text = std.text.from_utf8_lossy(r.bytes.view_of()[from..r.at])
+            r.at += mark.len()
+            return text
+        }
+        r.at += 1
+    }
+    fail Problem { message: "a text is not closed" }
+}
+
+priv fn read_quoted(mut r: NodeReader) -> str fails { Problem } {
+    let out = std.bytes.Bytes.new()
+    r.at += 1
+    while r.at < r.bytes.len() {
+        let b = r.bytes[r.at]
+        r.at += 1
+        if b == '"' { return std.text.from_utf8_lossy(out.view_of()) }
+        if b == '\n' { break }
+        if b == '\\' && r.at < r.bytes.len() {
+            let e = r.bytes[r.at]
+            r.at += 1
+            match e {
+                'n' => out.push_byte('\n')
+                't' => out.push_byte('\t')
+                'r' => out.push_byte('\r')
+                '0' => out.push_byte(0)
+                'x' => { let _ = out.push_scalar(read_code(mut r, 2)) }
+                'u' => {
+                    if next_byte(r) == '{' { r.at += 1 }
+                    let _ = out.push_scalar(read_code(mut r, 6))
+                    if next_byte(r) == '}' { r.at += 1 }
+                }
+                _ => out.push_byte(e)
+            }
+        } else {
+            // Two dollars stand for one, and a single one is a dollar, too.
+            if b == '$' && next_byte(r) == '$' { r.at += 1 }
+            out.push_byte(b)
+        }
+    }
+    fail Problem { message: "a text is not closed" }
+}
+
+/// The number that stands here in at most `most` hexadecimal digits.
+priv fn read_code(mut r: NodeReader, most: u64) -> u32 {
+    let code: u32 = 0
+    for _ in 0..most {
+        let b = std.text.ascii_lower(next_byte(r))
+        let digit: u8 = if std.text.is_ascii_digit(b) { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { break }
+        code = code * 16 + digit.to_u32()
+        r.at += 1
+    }
+    code
+}
+
+/// The end of a variant's name: `Git` for `.Git` and `DepSource.Git`.
+priv fn variant_of(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+fn Node.field(n: Node, name: str) -> Option<Node> {
+    if n is .Record { fields, .. } {
+        for f in fields { if f.name == name { return .Some(f.value.clone()) } }
+    }
+    .None
+}
+
+fn Node.text(n: Node, name: str) -> str { if n.field(name) is .Some(.Text(t)) { t.clone() } else { "" } }
+fn Node.is_true(n: Node, name: str) -> bool { if n.field(name) is .Some(.Word(w)) { w == "true" } else { false } }
+fn Node.items(n: Node, name: str) -> Vec<Node> { if n.field(name) is .Some(.List(items)) { items.clone() } else { [] } }
+
+/// Reads a `package.blood`.
+pub fn read_manifest(text: str) -> Manifest fails { Problem } {
+    let node = read_node(text, "package.blood")?
+    let is_package = if node is .Record { name, .. } { name == "Package" } else { false }
+    if !is_package { fail Problem { message: "package.blood does not describe a `Package`" } }
+    let m = Manifest {
+        name: node.text("name"), version: node.text("version"), entry: node.text("entry"), toolchain: node.text("toolchain"),
+        calls_c: node.field("ffi") is .Some(_),
+    }
+    for c in node.items("caps") { if c is .Word(w) { m.caps.push(variant_of(w)) } }
+    if m.name.is_empty() { fail Problem { message: "package.blood gives the package no name" } }
+    for d in node.items("deps") { if read_dependency(d, false) is .Some(dep) { m.deps.push(dep.clone()) } }
+    for d in node.items("test_deps") { if read_dependency(d, true) is .Some(dep) { m.deps.push(dep.clone()) } }
+    m
+}
+
+priv fn read_dependency(n: Node, for_tests: bool) -> Option<Dependency> {
+    let name = n.text("name")
+    if name.is_empty() { return .None }
+    let source: Source = match n.field("source") {
+        .Some(.Word(w)) => if variant_of(w) == "Blood" { .Blood } else { .Member },
+        .Some(.Record { name: kind, fields }) => {
+            let s = Node.Record { name: kind.clone(), fields: fields.clone() }
+            if variant_of(kind) == "Path" {
+                .Path(if s.field("") is .Some(.Text(path)) { path.clone() } else { s.text("path") })
+            } else {
+                .Git(GitSource { url: s.text("url"), rev: s.text("rev"), tag: s.text("tag"), branch: s.text("branch"), path: s.text("path") })
+            }
+        },
+        _ => .Member,
+    }
+    let caps: Vec<str> = []
+    for c in n.items("caps") { if c is .Word(w) { caps.push(variant_of(w)) } }
+    .Some(Dependency { name: move name, source: move source, allow_ffi: n.is_true("allow_ffi"), caps, for_tests })
+}
+
+pub fn Manifest.dependency(m: Manifest, name: str) -> Option<Dependency> {
+    for d in m.deps { if d.name == name { return .Some(d.clone()) } }
+    .None
+}
+
+/// Whether anything comes from outside the workspace, so that Blood needs a `package.lock`.
+pub fn Manifest.has_external(m: Manifest) -> bool {
+    m.deps.any { d => d.source is .Blood | .Git(_) }
+}
+
+/// Whether something comes from a repository on this machine. Blood takes those only when told to.
+pub fn Manifest.has_local_git(m: Manifest) -> bool {
+    m.deps.any { d => if d.source is .Git(g) { g.url.starts_with("file://") } else { false } }
+}
+
+/// The file `text` with the dependency or grant `entry`, as Blood writes one, in place of the one for the same
+/// package. A grant for another package is added; a dependency has to be there.
+priv fn with_entry(text: str, entry: str) -> str fails { Problem } {
+    let (new, _) = read_places(entry, "the entry")?
+    let kind = if new is .Record { name, .. } { name.clone() } else { "" }
+    let (_, places) = read_places(text, "the file")?
+    for e in places.entries {
+        let same = e.name == kind && e.value.text("name") == new.text("name") && e.value.items("via") == new.items("via")
+        if same { return "${text[..e.from]}$entry${text[e.to..]}" }
+    }
+    if kind != "Grant" { fail Problem { message: "there is no dependency ${new.text("name")} to change" } }
+    if places.grants is .Some((_, at)) {
+        let rest = text[at..].trim_start()
+        let gap = if rest.starts_with("]") { "\n    " } else { "\n        " }
+        return "${text[..at]}\n        $entry$gap$rest"
+    }
+    let above = text[..places.end].clone()
+    "${above.trim_end()}\n    grants: [\n        $entry\n    ]\n${text[places.end..]}"
+}
+
+/// The file without the grants that start at the package `first` or end at `last`.
+priv fn without_grants(text: str, first: str, last: str) -> str fails { Problem } {
+    let (_, places) = read_places(text, "the file")?
+    let out = text.clone()
+    // From the end, so that the places before stay right.
+    for i in 0..places.entries.len() {
+        let e = places.entries[places.entries.len() - 1 - i]
+        let via = e.value.items("via")
+        if e.name != "Grant" || via.is_empty() { continue }
+        if via[0] != .Text(first.clone()) && via[via.len() - 1] != .Text(last.clone()) { continue }
+        let rest = out[e.to..].clone()
+        out = "${out[..e.from].trim_end()}${after(rest, ",") ?? rest.clone()}"
+    }
+    let (_, places) = read_places(out, "the file")?
+    if places.grants is .Some((from, at)) {
+        let rest = out[at..].trim_start()
+        if rest.starts_with("]") {
+            let above = out[..from].trim_end().clone()
+            let below = rest[1..].clone()
+            // One comma stays between the fields next to it.
+            if above.ends_with(",") || above.ends_with("{") { below = after(below, ",") ?? below.clone() }
+            out = "$above$below"
+        }
+    }
+    out
+}
+
+/// What a `workspace.blood` says.
+@derive(Eq)
+pub struct Workspace { pub members: Vec<str> = [], pub toolchain: str = "" }
+
+priv fn read_workspace(text: str) -> Workspace fails { Problem } {
+    let node = read_node(text, "workspace.blood")?
+    let w = Workspace { toolchain: node.text("toolchain") }
+    for m in node.items("members") { if m is .Text(t) { w.members.push(t.clone()) } }
+    w
+}
+
+/// Whether the folder `path`, relative to the workspace, is one of its members: `packages/*` covers one level
+/// and `packages/**` all of them.
+pub fn Workspace.covers(w: Workspace, path: str) -> bool {
+    for m in w.members {
+        let member = after(m.trim(), "./") ?? m.trim()
+        if member == path || (member == "." && path.is_empty()) { return true }
+        if before(member, "/**") is .Some(above) {
+            if path.starts_with("$above/") { return true }
+        } else if before(member, "/*") is .Some(above) {
+            if after(path, "$above/") is .Some(rest) && !rest.contains("/") { return true }
+        }
+    }
+    false
+}
+
+/// What follows `start`, if the text begins with it.
+priv fn after(text: str, start: str) -> Option<str> { (try text.strip_prefix(start)).ok() }
+
+/// What comes before `end`, if the text ends with it.
+priv fn before(text: str, end: str) -> Option<str> { (try text.strip_suffix(end)).ok() }
+
+/// A text as Blood writes it.
+priv fn quote_blood(text: str) -> str {
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "$$").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")}\""
+}
+
+/// The `workspace.blood` in `text` with another member.
+priv fn with_member(text: str, member: str) -> str fails { Problem } {
+    let (_, places) = read_places(text, "workspace.blood")?
+    let .Some(end) = places.members else { fail Problem { message: "workspace.blood has no list of `members`" } }
+    let above = text[..end].trim_end().clone()
+    let gap = if above.ends_with("[") || above.ends_with(",") { "" } else { "," }
+    // A comment at the end of the list would swallow what follows it on its line.
+    let last = above.split("\n")
+    let line = if last[last.len() - 1].contains("//") { "\n    " } else { " " }
+    "$above$gap${if above.ends_with("[") { "" } else { line }}${quote_blood(member)}${text[above.len()..]}"
+}
+
+/// The version of a package in a `package.lock`.
+priv fn locked_version(text: str, name: str) -> str {
+    let .Ok(node) = try read_node(text, "package.lock") else { return "" }
+    for d in node.items("deps") { if d.text("name") == name { return d.text("version") } }
+    ""
+}

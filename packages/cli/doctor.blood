@@ -1,0 +1,269 @@
+// Ported from nsh crates/nsh-cli/src/{main,runtime}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// `blood-native doctor`: says what this machine lacks for building apps, and the command that brings it.
+namespace blood_native
+
+/// What was found out about the machine.
+@derive(Eq, Show)
+priv struct Machine {
+    os: bundler.Os
+    /// What `blood --version` says, or empty without a compiler.
+    blood: str = ""
+    /// The C compiler that Blood will use: what `BLOOD_CC` names, or `clang`.
+    cc: str = "clang"
+    /// The first line of its `--version`, or empty when it cannot be run.
+    cc_says: str = ""
+    /// Clang under a name with a version, such as `clang-19`, where plain `clang` does not do.
+    other_cc: str = ""
+    git: bool = false
+    linux: Distribution = Distribution {}
+    /// Of the installed GTK headers, such as `4.14.5`, or empty.
+    gtk: str = ""
+    /// Header files that apps are built with and that are not where Blood looks for them.
+    missing: Vec<str> = []
+    /// GLib's own header is below /usr/lib64, where Blood does not take headers from.
+    lib64: bool = false
+    /// The session has a display to open windows on.
+    display: bool = false
+    /// The Mac has the command line tools of Xcode, or Windows the SDK.
+    sdk: bool = false
+}
+
+/// A Linux distribution, from `/etc/os-release`.
+@derive(Eq, Show)
+priv struct Distribution { name: str = "", ids: Vec<str> = [] }
+
+/// One line of the answer.
+@derive(Eq, Show)
+priv struct Advice {
+    state: Health
+    text: str
+    /// What to do about it, or empty.
+    fix: str = ""
+}
+
+@derive(Copy, Eq, Show)
+priv enum Health { Good, Poor, Missing }
+
+/// The version of GTK that the widgets are made for and tested with.
+const GTK_TESTED: (u64, u64) = (4, 14)
+/// The oldest Clang that Blood works with.
+const CLANG_OLDEST: u64 = 16
+
+/// Headers of each library, as the package `desktop` includes them, with the folders it looks in.
+const HEADERS: [(str, str); 6] = [
+    ("gtk/gtk.h", "/usr/include/gtk-4.0"),
+    ("glib.h", "/usr/include/glib-2.0"),
+    ("glibconfig.h", "/usr/lib/x86_64-linux-gnu/glib-2.0/include /usr/lib/aarch64-linux-gnu/glib-2.0/include /usr/lib/glib-2.0/include"),
+    ("pango/pango.h", "/usr/include/pango-1.0"),
+    ("cairo.h", "/usr/include/cairo"),
+    ("graphene-config.h", "/usr/lib/x86_64-linux-gnu/graphene-1.0/include /usr/lib/aarch64-linux-gnu/graphene-1.0/include /usr/lib/graphene-1.0/include"),
+]
+
+/// Prints what is there and what is not, and returns 1 when something is missing.
+pub fn doctor(v: Voice) -> u8 needs { Shell } {
+    let answer = diagnose(examine())
+    for a in answer {
+        match a.state {
+            .Good => v.done(a.text)
+            .Poor => v.warn(a.text)
+            .Missing => v.error(a.text)
+        }
+        for line in a.fix.lines() { if !line.is_empty() { v.detail(line) } }
+    }
+    let missing = answer.count { a => a.state == .Missing }
+    if missing > 0 { return 1 }
+    v.note("this machine can build apps")
+    0
+}
+
+/// Looks at the machine.
+priv fn examine() -> Machine needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let m = Machine { os: host_os() }
+    if (try find_blood()) is .Ok(path) { m.blood = first_line(path, ["--version"]) }
+    if std.sys.Env.var("BLOOD_CC") is .Some(cc) { if !cc.is_empty() { m.cc = cc.clone() } }
+    m.cc_says = first_line(m.cc, ["--version"])
+    if (clang_version(m.cc_says) ?? 0) < CLANG_OLDEST {
+        for n in 0..14 {
+            let name = "clang-${29 - n}"
+            if std.sys.which(name, .BinaryOnly) is .Some(_) { m.other_cc = move name; break }
+        }
+    }
+    m.git = std.sys.which("git", .BinaryOnly) is .Some(_)
+    match m.os {
+        .Linux => {
+            m.linux = read_distribution(std.sys.Fs.read_text("/etc/os-release") ?? "")
+            m.gtk = gtk_version(std.sys.Fs.read_text("/usr/include/gtk-4.0/gtk/gtkversion.h") ?? "")
+            for (header, folders) in HEADERS {
+                if !folders.split(" ").any({ f => exists("$f/$header") }) { m.missing.push(header.clone()) }
+            }
+            m.lib64 = exists("/usr/lib64/glib-2.0/include/glibconfig.h")
+            m.display = !lacks_display()
+        }
+        .Macos => m.sdk = !first_line("xcrun", ["--show-sdk-path"]).is_empty()
+        .Windows => m.sdk = exists("C:/Program Files (x86)/Windows Kits/10/Include")
+    }
+    m
+}
+
+/// The first line a program prints, or an empty text when it fails.
+priv fn first_line(program: str, args: Vec<str>) -> str needs { std.sys.Process } {
+    let .Ok(out) = try std.sys.Process.run_status(call(program, args)) else { return "" }
+    if !succeeded(out.status) { return "" }
+    let lines = out.stdout.lines()
+    if lines.is_empty() { "" } else { lines[0].clone() }
+}
+
+/// Judges what was found.
+priv fn diagnose(m: Machine) -> Vec<Advice> {
+    let out: Vec<Advice> = []
+    let version = blood_version(m.blood)
+    if m.blood.is_empty() {
+        out.push(Advice {
+            state: .Missing, text: "the Blood compiler is not installed, or not on the PATH",
+            fix: "https://github.com/anomalyco/blood#get-started says how to get it",
+        })
+    } else if version != TOOLCHAIN {
+        out.push(Advice {
+            state: .Poor, text: "Blood $version is installed; blood-native is made for $TOOLCHAIN",
+            fix: "apps that name another `toolchain` in package.blood get that one by themselves\nblood toolchain install $TOOLCHAIN",
+        })
+    } else {
+        out.push(Advice { state: .Good, text: "Blood $version" })
+    }
+    out.push(judge_clang(m))
+    match m.os {
+        .Linux => {
+            out.push(judge_gtk(m))
+            if !m.display {
+                out.push(Advice {
+                    state: .Poor, text: "this session has no display: apps build here but cannot open a window",
+                    fix: "xvfb-run -a blood-native run\ngives them one that nobody sees",
+                })
+            }
+        }
+        .Macos => out.push(if m.sdk { Advice { state: .Good, text: "the macOS SDK" } } else {
+            Advice { state: .Missing, text: "the macOS SDK with AppKit's headers is missing", fix: "xcode-select --install" }
+        })
+        .Windows => out.push(if m.sdk { Advice { state: .Good, text: "the Windows SDK" } } else {
+            Advice {
+                state: .Missing, text: "the Windows SDK is missing",
+                fix: "winget install Microsoft.VisualStudio.2022.BuildTools --override \"--add Microsoft.VisualStudio.Workload.VCTools --includeRecommended --passive\"",
+            }
+        })
+    }
+    out.push(if m.git { Advice { state: .Good, text: "git" } } else {
+        Advice { state: .Missing, text: "git is missing: Blood fetches packages with it", fix: match m.os {
+            .Linux => install_line(m.linux, .Git), .Macos => "xcode-select --install", .Windows => "winget install Git.Git",
+        } }
+    })
+    out
+}
+
+priv fn judge_clang(m: Machine) -> Advice {
+    let get = match m.os {
+        .Linux => install_line(m.linux, .Clang), .Macos => "xcode-select --install", .Windows => "winget install LLVM.LLVM",
+    }
+    let instead = if m.other_cc.is_empty() { get } else { "export BLOOD_CC=${m.other_cc}\nand put that line into your shell's profile" }
+    if m.cc_says.is_empty() {
+        let text = if m.cc == "clang" { "Clang is not on the PATH: Blood builds with it" } else { "BLOOD_CC names ${m.cc}, which cannot be run" }
+        return Advice { state: .Missing, text: move text, fix: move instead }
+    }
+    let .Some(n) = clang_version(m.cc_says) else {
+        return Advice { state: .Poor, text: "${m.cc} is not Clang, which Blood builds with: it says \"${m.cc_says}\"", fix: move instead }
+    }
+    // Apple counts its own versions, and its oldest that Blood runs on is new enough.
+    if n < CLANG_OLDEST && !m.cc_says.contains("Apple") {
+        return Advice { state: .Missing, text: "Clang $n is too old: Blood needs $CLANG_OLDEST or newer", fix: move instead }
+    }
+    Advice { state: .Good, text: if m.cc == "clang" { "Clang $n" } else { "Clang $n (${m.cc})" } }
+}
+
+priv fn judge_gtk(m: Machine) -> Advice {
+    if m.gtk.is_empty() || !m.missing.is_empty() {
+        if !m.gtk.is_empty() && m.lib64 {
+            // Fedora and openSUSE keep these two below /usr/lib64.
+            return Advice {
+                state: .Missing, text: "GTK ${m.gtk} is installed, with ${std.text.join(m.missing, " and ")} below /usr/lib64, which Blood does not search",
+                fix: "sudo ln -s /usr/lib64/glib-2.0 /usr/lib/glib-2.0\nsudo ln -s /usr/lib64/graphene-1.0 /usr/lib/graphene-1.0\nlink them to where it does",
+            }
+        }
+        let what = if m.gtk.is_empty() { "the headers of GTK 4 are missing" } else { "GTK ${m.gtk} is installed without ${std.text.join(m.missing, ", ")}" }
+        return Advice { state: .Missing, text: move what, fix: install_line(m.linux, .Gtk) }
+    }
+    let parts = m.gtk.split(".")
+    let major = std.text.parse_u64(parts[0]) ?? 0
+    let minor = if parts.len() > 1 { std.text.parse_u64(parts[1]) ?? 0 } else { 0 }
+    if (major, minor) < GTK_TESTED {
+        return Advice {
+            state: .Poor, text: "GTK ${m.gtk} is older than ${GTK_TESTED.0}.${GTK_TESTED.1}, which the widgets are tested with",
+            fix: "a newer release of the distribution has it",
+        }
+    }
+    Advice { state: .Good, text: "GTK ${m.gtk}" }
+}
+
+@derive(Copy)
+priv enum Need { Gtk, Clang, Git }
+
+/// The command that installs something on a distribution, as its own documentation names the packages.
+priv fn install_line(d: Distribution, need: Need) -> str {
+    for id in d.ids {
+        match id {
+            "debian" | "ubuntu" => return "sudo apt install ${match need { .Gtk => "libgtk-4-dev", .Clang => "clang", .Git => "git" }}"
+            "fedora" | "rhel" => return "sudo dnf install ${match need { .Gtk => "gtk4-devel", .Clang => "clang", .Git => "git" }}"
+            "arch" => return "sudo pacman -S ${match need { .Gtk => "gtk4", .Clang => "clang", .Git => "git" }}"
+            "suse" | "opensuse" => return "sudo zypper install ${match need { .Gtk => "gtk4-devel", .Clang => "clang", .Git => "git" }}"
+            "alpine" => return "sudo apk add ${match need { .Gtk => "gtk4.0-dev", .Clang => "clang", .Git => "git" }}"
+            "void" => return "sudo xbps-install -S ${match need { .Gtk => "gtk4-devel", .Clang => "clang", .Git => "git" }}"
+            "gentoo" => return "sudo emerge ${match need { .Gtk => "gui-libs/gtk:4", .Clang => "llvm-core/clang", .Git => "dev-vcs/git" }}"
+            _ => {}
+        }
+    }
+    let what = match need { .Gtk => "GTK 4 with its headers", .Clang => "Clang $CLANG_OLDEST or newer", .Git => "git" }
+    "install $what with the package manager of ${if d.name.is_empty() { "this system" } else { d.name.clone() }}"
+}
+
+/// Reads `/etc/os-release`: the distribution first, then those it is made from.
+priv fn read_distribution(text: str) -> Distribution {
+    let d = Distribution {}
+    let like: Vec<str> = []
+    for line in text.lines() {
+        let at = line.find("=") ?? continue
+        let quoted = line[at + 1..].clone()
+        let value = quoted.replace("\"", "").replace("'", "")
+        match line[..at] {
+            "PRETTY_NAME" => d.name = move value
+            "ID" => d.ids.insert(0, move value) ?? ()
+            "ID_LIKE" => like = value.split(" ")
+            _ => {}
+        }
+    }
+    for id in like { d.ids.push(id.clone()) }
+    d
+}
+
+/// `4.14.5` from GTK's `gtkversion.h`.
+priv fn gtk_version(header: str) -> str {
+    let parts: Vec<str> = []
+    for name in ["GTK_MAJOR_VERSION", "GTK_MINOR_VERSION", "GTK_MICRO_VERSION"] {
+        for line in header.lines() {
+            if after(line, "#define $name") is .Some(rest) { parts.push(rest.replace("(", "").replace(")", "").trim()); break }
+        }
+    }
+    if parts.len() == 3 { std.text.join(parts, ".") } else { "" }
+}
+
+/// `0.0.20` from `blood 0.0.20 (…)`.
+priv fn blood_version(said: str) -> str {
+    let parts = said.split(" ")
+    if parts.len() > 1 { parts[1].clone() } else { said.clone() }
+}
+
+/// The main version in what a C compiler says of itself, if it is Clang.
+priv fn clang_version(said: str) -> Option<u64> {
+    let mark = "clang version "
+    let at = said.find(mark) ?? return .None
+    let digits = ""
+    for b in std.bytes.of_str(said[at + mark.len()..]) { if b >= '0' && b <= '9' { digits.push_byte(b) } else { break } }
+    (try std.text.parse_u64(digits)).ok()
+}

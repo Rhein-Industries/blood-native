@@ -38,7 +38,7 @@ GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
 }
 
 /* The next view outwards. */
-static BnView *around(BnView *v) { return bn_owner(gtk_widget_get_parent(GTK_WIDGET(v))); }
+static BnView *around(BnView *v) { return bn_owner(v->awaits ? v->awaits : gtk_widget_get_parent(GTK_WIDGET(v))); }
 
 static void put(GtkAccessible *a, GtkAccessibleProperty p, const char *text) {
     if (text && *text) gtk_accessible_update_property(a, p, text, -1);

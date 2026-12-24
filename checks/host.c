@@ -869,6 +869,61 @@ static void speed(void) {
     check(*views() == 0, "a long list comes and goes");
 }
 
+/* How long it takes to put `rows` views into one that is on screen, and to take them out again, last first. */
+static double come_and_go(uint32_t rows) {
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
+    /* GTK tells screen readers of one that takes the focus, and of all in it from then on. */
+    begin(); wants(1, BN_FOCUSABLE); end();
+    drain(30);
+    begin();
+    for (uint32_t i = 0; i < rows; i++) create(10 + i, 1, i ? 9 + i : 0, BN_KIND_VIEW, 0);
+    double from = bn_now(), took;
+    end();
+    took = bn_now() - from;
+    drain(0);
+    begin();
+    for (uint32_t i = rows; i > 0; i--) remove_it(9 + i);
+    from = bn_now();
+    end();
+    took += bn_now() - from;
+    begin(); remove_it(1); end();
+    return took;
+}
+
+/* GTK looks for the place of each new view among the ones beside it, for screen readers. Only where there is a
+ * bus for them, as in `dbus-run-session`. */
+static void long_lists(void) {
+    come_and_go(1000);
+    double some = come_and_go(1000), many = come_and_go(10000);
+    fprintf(stderr, "      1000 rows come and go in %.1f ms, 10000 in %.1f ms\n", some, many);
+    check(many < some * 30 + 100, "ten times the rows take about ten times as long");
+}
+
+/* ---- frames that take too long ---- */
+
+static int slow_frames;
+static gboolean slow_frame(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
+    (void)w, (void)clock, (void)data;
+    g_usleep(40000);
+    return --slow_frames > 0 ? G_SOURCE_CONTINUE : G_SOURCE_REMOVE;
+}
+
+/* While something moves and a frame takes longer than the screen gives it, the next one is always due. */
+static void slow_to_draw(void) {
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
+    drain(30);
+    slow_frames = 50;
+    gtk_widget_add_tick_callback(GTK_WIDGET(bn_stage), slow_frame, NULL, NULL);
+    double longest = 0, from = bn_now();
+    while (slow_frames > 0 && bn_now() - from < 10000) {
+        double t = bn_now();
+        drain(0);
+        longest = MAX(longest, bn_now() - t);
+    }
+    check(slow_frames == 0 && longest < 1000, "an app that does not wait goes on while frames take too long");
+    begin(); remove_it(1); end();
+}
+
 /* ---- other threads ---- */
 
 enum { THREADS = 4, POSTS = 20000 };
@@ -1037,6 +1092,8 @@ int main(int argc, char **argv) {
         posts_of_threads();
         more_room();
         far_down();
+        long_lists();
+        slow_to_draw();
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
@@ -1053,6 +1110,7 @@ int main(int argc, char **argv) {
         more_room();
         far_down();
     } else if (!strcmp(mode, "speed")) {
+        long_lists();
         speed();
     } else if (!strcmp(mode, "extremes")) {
         extremes();

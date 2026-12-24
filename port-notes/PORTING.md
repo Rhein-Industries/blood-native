@@ -245,3 +245,16 @@ with them, and `rm -rf .blood` in your worktree as the very last step before you
 - `core` lands there too. From then on `git merge nsh-port` is what part four calls `git merge core`.
 - Public names stay as they are once they landed, unless they are wrong. If you change one, change all its uses.
 - `examples/gallery/main.blood` and `package.lock` are written by land.sh; do not merge them by hand.
+
+## Several machines, one trunk (since Dec 24, 13:30 UTC)
+- Four cloud machines build the port and land on the same `nsh-port` on GitHub. `$S/sync.sh` brings your local trunk up
+  to date; `$S/landed.sh w-<package>` says whether a branch has arrived. Anything not landed cannot be seen by others.
+- `$S/land.sh WORKTREE` lands your last commit. All branches that wait on your machine go together, in one permanent
+  folder (`$S/landing`, never work there) that remembers what was compiled and proved. If the group fails, the branch whose files
+  the errors name is tried alone. If another machine landed meanwhile, it starts again by itself. You can go on working
+  while it runs. Afterwards: `git merge nsh-port` before you go on in your worktree.
+- All tests in one run take more than 9 GB and get killed (exit 137). `$S/bb blood test` with nothing after it therefore runs
+  them in parts (`parts.sh`), one full run at a time per machine. Do not run all tests yourself before landing, `land.sh` does
+  exactly that. Test what you touched: `$S/bb blood test packages/x base`. "Killed" means memory, not your code.
+- Do not wait for a landing with long sleeps while anything useful is left to do.
+- Outside your folders others are at work, on other machines too. Keep changes there small and in commits of their own.

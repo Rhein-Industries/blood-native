@@ -82,6 +82,23 @@ pub struct Memory {
     priv quit_mode: QuitMode = .Platform
     priv backs: Vec<u64> = []
     priv wanted: Wanted = Wanted {}
+    /// What the fingers do: see `touch.blood`.
+    priv touches: Touches = Touches {}
+    /// How many times its size a node shows its content, if it is not one, and how it is scrolled right now.
+    priv zooms: Map<u64, f64>
+    priv scrolling: Map<u64, ScrollState>
+    /// The nodes whose `ScrollState` something was drawn from.
+    priv state_seen: Set<u64>
+    /// How far a node was pulled that was let go with the event on its way.
+    priv let_go: Option<(u64, layout.Point)> = .None
+    /// Where the carets of fields stand inside of them, and the field that an input method composes in.
+    priv carets: Map<u64, layout.Rect>
+    priv composing: u64 = 0
+    /// What is dragged over a node from outside the window.
+    priv offered: Option<(u64, Goods)> = .None
+    /// The keys that somebody wants first, and where, and the field that typing goes to by itself.
+    priv captures: Vec<Capture> = []
+    priv typed_into: Vec<(u64, u64)> = []
     /// Something moves by itself: draw again on the next frame.
     pub wants_frame: bool = false
     /// Draw again at this time, for delays.
@@ -98,6 +115,15 @@ pub struct Memory {
     clips: bool = false
     /// Neither it nor what it holds can be pointed at.
     out: bool = false
+    /// It is not there at all.
+    hidden: bool = false
+    /// What of it can be pointed at: the `POINTER_INSIDE` and its like that are set.
+    points: u32 = 0
+    /// How far beyond its edges it takes fingers.
+    slop: Sides = Sides {}
+    /// Where its content starts, inside of its borders.
+    corner: layout.Point = layout.Point {}
+    rank: i32 = 0
     modal: bool = false
     z: i32 = 0
 }
@@ -120,7 +146,7 @@ pub fn Memory.new() -> Memory {
     Memory {
         states: Map.new(), locals: Map.new(), beside: Map.new(), index: Map.new(), scrolls: Map.new(), extents: Map.new(),
         spots: Map.new(), starts: Map.new(), starts_now: Map.new(), adrift: Map.new(), followed: Set.new(), asked: [],
-        watched: Map.new(), endings: Map.new(),
+        watched: Map.new(), endings: Map.new(), zooms: Map.new(), scrolling: Map.new(), state_seen: Set.new(), carets: Map.new(),
     }
 }
 
@@ -131,6 +157,11 @@ fn Memory.begin(mut m: Memory) {
     m.quit_mode = .Platform
     m.backs.clear()
     m.wanted = Wanted {}
+    m.touches.wishes.clear()
+    m.touches.listeners.clear()
+    m.touches.shows.clear()
+    m.captures.clear()
+    m.typed_into.clear()
     m.texts.factor = m.env.text_scale
 }
 
@@ -205,13 +236,37 @@ fn Memory.bounds_at(m: Memory, i: u64) -> layout.Rect {
     let r = m.places[i].frame
     let up = m.places[i].up
     while up != NONE {
-        let p = m.places[up]
-        let off = m.scroll(p.id)
-        r.x += p.frame.x - off.x
-        r.y += p.frame.y - off.y
-        up = p.up
+        r = m.moved_by(up, r)
+        up = m.places[up].up
     }
     r
+}
+
+/// Where the box `r` inside of the node at `up` is in what holds that.
+fn Memory.moved_by(m: Memory, up: u64, r: layout.Rect) -> layout.Rect {
+    let p = m.places[up]
+    if p.kind != .Scroll { return layout.Rect { x: p.frame.x + r.x, y: p.frame.y + r.y, w: r.w, h: r.h } }
+    let off = m.scroll(p.id)
+    let by = m.zoom_of(p.id)
+    if by == 1.0 { return layout.Rect { x: p.frame.x + r.x - off.x, y: p.frame.y + r.y - off.y, w: r.w, h: r.h } }
+    layout.Rect {
+        x: p.frame.x + p.corner.x + (r.x - p.corner.x) * by - off.x, y: p.frame.y + p.corner.y + (r.y - p.corner.y) * by - off.y, w: r.w * by, h: r.h * by,
+    }
+}
+
+/// How many times its size a node shows its content, which the user may change: see `ScrollAxes.zoom_max`.
+pub fn Memory.zoom_of(m: Memory, id: u64) -> f64 { if m.zooms.is_empty() { 1.0 } else { m.zooms.lookup(id) ?? 1.0 } }
+
+/// How many times its size the node `id` is shown, by all that it is in.
+fn Memory.scale_of(m: Memory, id: u64) -> f64 {
+    if m.zooms.is_empty() { return 1.0 }
+    let by = 1.0
+    let at = match m.index.lookup(id) { .Some(i) if i < m.places.len() => m.places[i].up, _ => NONE }
+    while at != NONE {
+        by *= m.zoom_of(m.places[at].id)
+        at = m.places[at].up
+    }
+    by
 }
 
 /// Has the app drawn again when a node around the place `i` scrolls.
@@ -228,15 +283,24 @@ pub fn Memory.note(mut m: Memory, event: Event) {
     let s = m.state(event.id)
     match event.input {
         .Hover(on) => s.hovered = on
-        .Active(on) => s.pressed = on
+        .Active(on) => s.pressed = m.keep_pressed(event.id, on)
         .Focus { on, visible } => {
             if on { m.blur() }
+            let _ = m.carets.remove(event.id)
+            if m.composing == event.id { m.composing = 0 }
             s.focused = on
             s.focus_visible = on && visible
         }
         .DragOver(on) => s.drag_over = on
         .Drop { .. } => s.drag_over = false
         .Scroll(at) => { m.scrolls.insert(event.id, at); return }
+        .Zoomed(by) => {
+            let scrolls = m.index.lookup(event.id) is .Some(i) && i < m.places.len() && m.places[i].kind == .Scroll
+            if by == 1.0 || !(by > 0.0) || !by.is_finite() || !scrolls { let _ = m.zooms.remove(event.id) } else { m.zooms.insert(event.id, by) }
+            return
+        }
+        .Caret(r) => { m.carets.insert(event.id, r); return }
+        .Composing(text) => { m.composing = if text.is_empty() { 0 } else { event.id }; return }
         _ => return
     }
     if s == (State {}) { let _ = m.states.remove(event.id) } else { m.states.insert(event.id, s) }
@@ -254,6 +318,11 @@ fn Memory.settle(mut m: Memory, nodes: Vec<Node>) {
     for id in m.endings.keys_view() { if !m.index.contains(id) { gone.push(id) } }
     // What is no longer watched begins anew if it is again.
     for id in m.watched.keys_view() { if m.watched.lookup(id) != .Some(m.draws) { gone.push(id) } }
+    for id in m.zooms.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    for id in m.scrolling.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    for id in m.carets.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    if m.offered is .Some(o) && !m.index.contains(o.0) { m.offered = .None }
+    m.settle_touches()
     for id in gone { m.drop(id) }
     let ids = m.states.keys()
     for id in ids {
@@ -277,7 +346,13 @@ fn Memory.settle(mut m: Memory, nodes: Vec<Node>) {
 fn Memory.renew(mut m: Memory, id: u64) {
     let _ = m.starts.remove(id)
     let touched = m.states.remove(id).is_some()
-    let scrolled = m.scrolls.remove(id).is_some()
+    m.touches.since.retain { s => s.0 != id }
+    m.touches.seen.retain { s => s.0 != id }
+    let zoomed = m.zooms.remove(id).is_some()
+    let scrolled = m.scrolls.remove(id).is_some() || zoomed
+    if m.scrolling.remove(id).is_some() && m.state_seen.contains(id) { m.wants_frame = true }
+    let _ = m.carets.remove(id)
+    if m.composing == id { m.composing = 0 }
     if touched || (scrolled && m.followed.contains(id)) { m.wants_frame = true }
 }
 

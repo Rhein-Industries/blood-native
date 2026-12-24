@@ -15,6 +15,12 @@ namespace native
 
 priv fn holds(r: layout.Rect, at: layout.Point) -> bool { at.x >= r.x && at.y >= r.y && at.x < r.x + r.w && at.y < r.y + r.h }
 
+/// `holds` for a box that is `more` larger, shown `by` times its size.
+priv fn reaches(r: layout.Rect, more: Sides, by: f64, at: layout.Point) -> bool {
+    if more == (Sides {}) { return holds(r, at) }
+    holds(layout.Rect { x: r.x - more.left * by, y: r.y - more.top * by, w: r.w + (more.left + more.right) * by, h: r.h + (more.top + more.bottom) * by }, at)
+}
+
 /// Whether what is in the overlay at `top`, or in the page with 0, is behind the modal overlay at `modal`.
 priv fn Memory.is_shut_out(m: Memory, top: u64, modal: u64) -> bool { modal != 0 && top != modal && (top == 0 || !m.is_behind(modal, top)) }
 
@@ -23,12 +29,17 @@ priv fn Memory.is_shut_out(m: Memory, top: u64, modal: u64) -> bool { modal != 0
 pub fn Memory.is_reachable(m: Memory, id: u64) -> bool {
     let .Some(i) = m.index.lookup(id) else { return false }
     if i >= m.places.len() || m.places[i].id != id { return false }
+    if m.places[i].finds == .Some(.Inside) { return false }
     let top = i
     let at = i
+    // Something further in may say that it can be pointed at all the same.
+    let again = false
     while at != NONE {
-        if m.places[at].out { return false }
+        let p = m.places[at]
+        if p.finds == .Some(.All) { again = true }
+        if p.hidden || !again && (p.out || at != i && p.finds == .Some(.Itself)) { return false }
         top = at
-        at = m.places[at].up
+        at = p.up
     }
     !m.is_shut_out(top, m.modal)
 }
@@ -43,25 +54,38 @@ pub fn View.is_reachable<Msg>(v: View<Msg>, id: u64) -> bool { v.mem.is_reachabl
 pub fn Memory.hits_at(m: Memory, at: layout.Point) -> Vec<Hit> {
     let n = m.places.len()
     let rects: Vec<layout.Rect> = Vec.with_capacity(n)
-    // Whether the point can be on what a node holds, and which overlay (or the page) a node is in.
+    // Whether the point can be on what a node holds, and which overlay (or the page) a node is in. Something
+    // out of the pointer's reach may hold what is not.
     let open: Vec<bool> = Vec.with_capacity(n)
+    let shown: Vec<bool> = Vec.with_capacity(n)
     let root: Vec<u64> = Vec.with_capacity(n)
     let front = NONE
     for i in 0..n {
         let p = m.places[i]
         let r = p.frame
-        let reached = !p.out
+        let seen = !p.hidden
+        let reached = p.finds == .Some(.All) || !p.out
         let top = i
+        let by = 1.0
         if p.up != NONE {
-            let off = m.scroll(m.places[p.up].id)
-            r.x += rects[p.up].x - off.x
-            r.y += rects[p.up].y - off.y
-            reached = reached && open[p.up]
+            if m.zooms.is_empty() {
+                let off = m.scroll(m.places[p.up].id)
+                r.x += rects[p.up].x - off.x
+                r.y += rects[p.up].y - off.y
+            } else {
+                r = m.bounds_at(i)
+                by = m.scale_of(p.id)
+            }
+            seen = seen && shown[p.up]
+            reached = reached && (p.finds == .Some(.All) || open[p.up])
             top = root[p.up]
         }
-        let on = reached && holds(r, at)
+        reached = reached && seen
+        let inside = !p.clips || holds(r, at)
+        let on = reached && p.finds != .Some(.Inside) && reaches(r, p.slop, by, at)
         rects.push(r)
-        open.push(if p.clips { on } else { reached })
+        shown.push(seen && inside)
+        open.push(reached && inside && p.finds != .Some(.Itself))
         root.push(top)
         if !on || m.is_shut_out(top, m.modal) { continue }
         if front == NONE || m.is_behind(front, i) { front = i }
@@ -87,7 +111,8 @@ priv fn Memory.is_behind(m: Memory, a: u64, b: u64) -> bool {
         if m.places[x].up != NONE && (m.places[y].up == NONE || m.places[x].up > m.places[y].up) { x = m.places[x].up } else { y = m.places[y].up }
     }
     if x == y { return a <= b }
-    if m.places[x].up == NONE && (x == 0 || y == 0) { return x == 0 }
+    let (a_rank, b_rank) = (m.places[x].rank, m.places[y].rank)
+    if a_rank != b_rank { return a_rank < b_rank }
     if m.places[x].z == m.places[y].z { x < y } else { m.places[x].z < m.places[y].z }
 }
 
@@ -145,9 +170,13 @@ fn Scene.pass_on<S, Msg: Storable>(mut s: Scene, state: S, draw: (S, mut View<Ms
             let .Some(at) = s.find(event.id) else { continue }
             if !is_told(event.input) && s.is_shut(at) { continue }
             s.mem.note(event)
-            let path = s.way_from(event.id)
-            let Drawn { sent: more, .. } = s.hear(.Some(move event), move path, Plan {}, state, draw)
+            // A finger that is taken away begins its way further in than the one who takes every step of it.
+            let path = s.way_from(if event.input is .Pointer(p) { s.finger_from(p, event.id) } else { event.id })
+            let id = event.id
+            let keys: Option<Key> = match event.input { .Edit(what) => .Some(what.key(s.mem.env)), _ => .None }
+            let Drawn { sent: more, taker, .. } = s.hear(.Some(move event), move path, Plan {}, state, draw)
             sent.append_move(move more)
+            if taker == .Nobody && keys is .Some(k) { s.mem.passed.push(Event { id, input: .Key(k.clone()) }) }
         }
     }
     s.mem.passed.clear()

@@ -48,6 +48,10 @@ pub struct View<Msg> {
     /// A component looked at the pending key, so it may have changed what it remembers.
     priv looked: bool = false
     priv sent: Vec<Msg>
+    /// The finger that the event is about, until something stops it, and what just happened to a node, whoever
+    /// takes the event.
+    priv finger: Option<Pointer> = .None
+    priv happened: Option<Happened> = .None
     /// What to send once a node is gone.
     priv gone: Vec<Later<Msg>> = []
 }
@@ -61,8 +65,10 @@ pub fn View.new<Msg>(move mem: Memory, move event: Option<Event>, move path: Vec
     let had_event = event.is_some()
     let pressing = event is .Some(e) && e.input is .Press { .. } | .Active(true) | .Context(_)
     let pressed = match event { .Some(e) => if e.input is .Press { .. } { e.id } else { 0 }, .None => 0 }
+    let finger: Option<Pointer> = match event { .Some(e) => match e.input { .Pointer(p) => .Some(p), _ => .None }, .None => .None }
+    let happened: Option<Happened> = match event { .Some(e) => happened_in(e), .None => .None }
     let v = View<Msg> {
-        mem: move mem, nodes: Vec.with_capacity(many), index: Map.with_capacity(many), copies: Map.new(), open: [], inherited: [],
+        finger, happened, mem: move mem, nodes: Vec.with_capacity(many), index: Map.with_capacity(many), copies: Map.new(), open: [], inherited: [],
         layers: 0, palette, event: move event, had_event, is_picture: !had_event, pressing, pressed, path: move path, sent: [],
     }
     v.mem.begin()
@@ -334,9 +340,10 @@ pub fn View.ask<Msg>(mut v: View<Msg>, move c: Command) { v.mem.asked.push(move 
 
 /// Takes the pending event if it is addressed to the node `id` itself. Keys are left alone, as they
 /// go on to the containers around it: see `key_at`. So is Enter in a field: see `on_submit`. And so is what
-/// has a function of its own: `on_transition_end`, `access_action_at`, `back_at`, `called`.
+/// has a function of its own: `on_transition_end`, `access_action_at`, `back_at`, `called`, gestures such as
+/// `on_pan`, and what fields and scrolling nodes tell besides.
 pub fn View.take<Msg>(mut v: View<Msg>, id: u64) -> Option<Input> {
-    let mine = match v.event { .Some(e) => e.id == id && !(e.input is .Key(_) | .Submit | .Ended | .Action(_) | .Back(_) | .Call { .. } | .Life(_)), .None => false }
+    let mine = match v.event { .Some(e) => e.id == id && !has_own_way(e.input), .None => false }
     if !mine { return .None }
     let .Some(e) = std.mem.replace(mut v.event, .None) else { return .None }
     .Some(e.input)
@@ -378,6 +385,7 @@ pub fn View.key_here<Msg>(mut v: View<Msg>) -> Option<Key> { v.key_at(v.here()) 
 /// Ends the pending event's way: containers further out no longer see it.
 pub fn View.stop<Msg>(mut v: View<Msg>) {
     v.event = .None
+    v.finger = .None
     v.keyed = .None
     v.key_place = .None
 }
@@ -488,12 +496,33 @@ pub fn View.add<Msg>(
         // What was on its way to it when it was disabled comes too late.
         if v.event is .Some(e) && e.id == id && !is_told(e.input) { v.stop() }
     }
+    let typing = match filled { .Field(f) => typing_of(f), _ => Typing {} }
     v.index.insert(id, v.nodes.len())
     v.nodes.push(Node {
         id, parent: holder, owner: holder, up, kind, key: key.clone(), box: move shape, look: move look,
-        content: move filled, wants: all, access: move spoken, layer: v.layers,
+        content: move filled, wants: all, access: move spoken, layer: v.layers, typing,
     })
+    if is_pinned(v.nodes[v.nodes.len() - 1].box) { v.pin() }
     id
+}
+
+/// Puts the node that was just declared over the page, so that nothing around it scrolls or cuts it.
+priv fn View.pin<Msg>(mut v: View<Msg>) {
+    let at = v.nodes.len() - 1
+    v.nodes[at].look.z = std.num.max(v.nodes[at].look.z, v.depth())
+    v.nodes[at].rank = 1
+    for around in v.open { if v.nodes[around].rank == 2 { v.nodes[at].rank = 2 } }
+    v.nodes[at].parent = 0
+    v.nodes[at].anchor = .Some(Anchor { side: .Center })
+    v.nodes[at].wants |= PASSIVE
+    v.nodes[at].layer = v.layers + 1
+}
+
+/// The `z` of the overlay in front that is being filled, `0` without one.
+priv fn View.depth<Msg>(v: View<Msg>) -> i32 {
+    let floor: i32 = 0
+    for at in v.open { if v.nodes[at].anchor.is_some() && v.nodes[at].look.z > floor { floor = v.nodes[at].look.z } }
+    floor
 }
 
 /// Whether a container scrolls in the direction in which it lines up its children.
@@ -567,7 +596,8 @@ pub fn View.open<Msg>(
     let id = v.add(key, kind, move s, move content, wants, move access)
     v.open.push(v.nodes.len() - 1)
     v.inherited.push(move text)
-    v.scopes.push(Scope { palette: v.palette, texts: v.texts, handed: v.handed.len() })
+    v.scopes.push(Scope { palette: v.palette, texts: v.texts, handed: v.handed.len(), layers: v.layers })
+    if v.nodes[v.nodes.len() - 1].parent == 0 { v.layers += 1 }
     if v.shut == 0 && wants & DISABLED != 0 { v.shut = v.open.len() }
     id
 }
@@ -579,6 +609,7 @@ pub fn View.close<Msg>(mut v: View<Msg>) requires v.open.len() > 1 {
     if v.scopes.try_pop() is .Some(s) {
         v.palette = s.palette
         v.handed.truncate(s.handed)
+        v.layers = s.layers
         if v.texts != s.texts { v.use_text_scale(s.texts) }
     }
     if v.open.len() < v.shut { v.shut = 0 }
@@ -799,13 +830,13 @@ pub fn View.on_submit<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
 /// themselves the ones with a higher `z`, then the later ones, are in front.
 pub fn View.open_overlay<Msg>(mut v: View<Msg>, key: str, anchor: Anchor, move s: style.Style, wants: u32 = 0, move access: Access = Access {}) -> u64 {
     v.layers += 1
-    let floor: i32 = 0
-    for at in v.open { if v.nodes[at].anchor.is_some() && v.nodes[at].look.z > floor { floor = v.nodes[at].look.z } }
+    let floor = v.depth()
     // One without anything to focus takes the focus itself.
     let more = if wants & (MODAL | TAKES_FOCUS) != 0 { FOCUSABLE | WANTS_FOCUS } else { 0 }
     let id = v.open(key, move s, wants | more, move access)
     let at = v.nodes.len() - 1
     if v.nodes[at].look.z < floor { v.nodes[at].look.z = floor }
+    v.nodes[at].rank = 2
     v.nodes[at].parent = 0
     v.nodes[at].anchor = .Some(anchor)
     v.nodes[at].layer = v.layers

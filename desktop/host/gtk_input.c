@@ -94,6 +94,7 @@ void bn_focus_moved(void) {
     if (old && old->born != focused_born) old = NULL;
     type_into(v && v->wants & BN_WANTS_TEXT ? v : NULL);
     if (v == old) return;
+    bn_reader_leaves();
     focused = v ? v->id : 0;
     focused_born = v ? v->born : 0;
     if (space_on && old && old->id == space_on) set_active(old, FALSE);

@@ -1,0 +1,102 @@
+// Ported from nsh crates/nsh-base/src/editor/{display,line_break}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace code
+
+priv fn rows_of(text: str, room: f64 = 0.0, move folded: Vec<codeedit.FoldRange> = []) -> (Rows, editing.Rope) {
+    let rope = editing.Rope.new(text)
+    let r = Rows.new(Widths.new(10.0, 4))
+    r.room = room
+    r.hidden = move folded
+    r.lay_out(rope)
+    (move r, move rope)
+}
+
+test "without wrapping or folds a row is a line" {
+    let (r, text) = rows_of("one\n\tthree\nfour")
+    assert r.count() == 3 && r.width() == 90.0
+    assert r.row(text, 1) == Row { line: 1, part: 0, text: editing.Span { start: 4, end: 10 }, x: 0.0, last: true }
+    assert r.place(text, 5) == editing.RowPlace { row: 1, x: 40.0 }
+    assert r.offset_at(text, 1, 19.0) == 4 && r.offset_at(text, 1, 21.0) == 5
+    assert r.offset_at(text, 1, 1000.0) == 10 && r.offset_at(text, 1, -5.0) == 4
+    assert r.cluster_at(text, 1, 12.0) == .Some(editing.Span { start: 4, end: 5 }) && r.cluster_at(text, 1, 95.0) is .None
+}
+
+test "wide characters, marks and controls count as they are drawn" {
+    let w = Widths.new(10.0, 4)
+    assert w.between("a日b", 0, 5, 0.0) == 40.0
+    assert w.between("e\u{301}x", 0, 4, 0.0) == 20.0
+    assert drawn("\u{1}") == "\u{2401}" && drawn("a") == "a"
+    w.others.insert("日", 17.0)
+    assert w.between("a日b", 0, 5, 0.0) == 37.0
+    let unknown: Vec<str> = []
+    w.unknown("a日語日\t", mut unknown)
+    assert unknown == ["語"]
+}
+
+test "a font whose letters differ is laid out letter by letter" {
+    let w = Widths.new(10.0, 4)
+    w.ascii = [if i == 'i' - 0x20 { 3.0 } else { 10.0 } for i in 0..95]
+    assert w.between("ixi", 0, 3, 0.0) == 16.0
+}
+
+test "a line breaks after spaces, and its other rows are indented as it is" {
+    let (r, text) = rows_of("  aaa bbb ccc\nshort", 100.0)
+    // Rows of ten cells: `  aaa bbb `, then `  ccc`.
+    assert r.count() == 3 && r.cuts[0].0 == [10u32] && r.cuts[0].1 == 20.0
+    let second = r.row(text, 1)
+    assert second.part == 1 && second.x == 20.0 && second.last && text.slice(second.text) == "ccc"
+    assert r.place(text, 10) == editing.RowPlace { row: 1, x: 20.0 }
+    assert r.place(text, 9) == editing.RowPlace { row: 0, x: 90.0 }
+    assert r.line_of_row(2) == (1, 0) && r.row_of_line(1) == 2
+    // A row that goes on ends before its last character, which is a space here.
+    assert r.offset_at(text, 0, 500.0) == 9
+}
+
+test "a word longer than a row breaks inside, and East Asian text between characters" {
+    let (r, text) = rows_of("abcdefghijklmnop", 80.0)
+    assert r.count() == 2 && text.slice(r.row(text, 0).text) == "abcdefgh"
+    let (r, text) = rows_of("一二三四、五", 80.0)
+    // The comma stays with what is before it.
+    assert text.slice(r.row(text, 0).text) == "一二三" && text.slice(r.row(text, 1).text) == "四、五"
+}
+
+test "the lines of a fold have no rows" {
+    let (r, text) = rows_of("a\n b\n c\nd\n e\nf", 0.0, [codeedit.FoldRange { start: 0, end: 2 }, codeedit.FoldRange { start: 3, end: 4 }])
+    assert r.count() == 3
+    assert r.line_of_row(1) == (3, 0) && r.line_of_row(2) == (5, 0) && r.row_of_line(2) == 0
+    assert r.hidden_by(1) == .Some(codeedit.FoldRange { start: 0, end: 2 }) && r.hidden_by(0) is .None && r.hidden_by(3) is .None
+    assert r.fold_on(3) == .Some(codeedit.FoldRange { start: 3, end: 4 }) && r.fold_on(4) is .None
+    // What is hidden shows at the end of the line above.
+    assert r.place(text, text.line_start(2)) == editing.RowPlace { row: 0, x: 10.0 }
+}
+
+/// An edit has to leave the rows as laying out the new text does.
+priv fn check_edit(before: str, range: editing.Span, with: str, room: f64, move folded: Vec<codeedit.FoldRange>) {
+    let e = editing.Editor.new(before, editing.EditOptions {}, editing.CodeRules {})
+    let r = Rows.new(Widths.new(10.0, 4))
+    r.room = room
+    r.hidden = move folded
+    r.lay_out(e.buffer.text)
+    let _ = e.replace([editing.Replacement { range, text: with.clone() }])
+    let span = e.buffer.last_lines ?? editing.LineSpan { first: 0, old_count: 0, new_count: 0 }
+    let folds = codeedit.Folds.new(4)
+    let _ = folds.set_folded(r.hidden, editing.Rope.new(before).line_count())
+    folds.follow(span, e.buffer.text.line_count())
+    r.edited(e.buffer.text, span, folds.outer())
+    let fresh = Rows.new(Widths.new(10.0, 4))
+    fresh.room = room
+    fresh.hidden = r.hidden.clone()
+    fresh.lay_out(e.buffer.text)
+    assert r.count() == fresh.count() && r.width() == fresh.width()
+    for i in 0..r.count() { assert r.row(e.buffer.text, i) == fresh.row(e.buffer.text, i) }
+}
+
+test "an edit lays out only its lines and ends the same" {
+    let text = "alpha beta gamma\n  one\n  two\nthree\nfour five six seven\nend"
+    for room in [0.0f64, 80.0] {
+        check_edit(text, editing.Span { start: 6, end: 10 }, "x", room, [])
+        check_edit(text, editing.Span { start: 6, end: 6 }, "new line\nand another much longer one\n", room, [codeedit.FoldRange { start: 1, end: 2 }])
+        check_edit(text, editing.Span { start: 3, end: 40 }, "", room, [codeedit.FoldRange { start: 0, end: 2 }])
+        check_edit(text, editing.Span { start: 36, end: 50 }, "", room, [codeedit.FoldRange { start: 0, end: 2 }])
+        check_edit(text, editing.Span { start: 0, end: 60 }, "gone", room, [])
+    }
+}

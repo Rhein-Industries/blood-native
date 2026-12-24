@@ -52,6 +52,7 @@ struct _BnView {
     float extent_w, extent_h;
     gboolean scroll_x, scroll_y, bars;
     gboolean is_holder;
+    gboolean leaves_out; /* it or a view inside did not draw something that was too far away */
     guint glide;        /* the scrolling under way */
 
     gboolean hovered, active;
@@ -108,6 +109,7 @@ void bn_type_at(BnView *v, BnRect at);
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
 void bn_view_set_look(BnView *v, BnLook look);
 void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad);
+void bn_view_look_again(BnView *v);
 /* Shows the cursor named `over`, or if that is NULL the one of the look. */
 void bn_view_cursor(BnView *v, const char *over);
 BnView *bn_holder(BnView *v);

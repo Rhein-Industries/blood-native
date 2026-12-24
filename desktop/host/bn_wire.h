@@ -8,7 +8,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define BN_WIRE_VERSION 3
+/* Goes up only when something gets another meaning. What is new comes in operations of its own and
+ * at the end of others, and every operation says how long it is: read them with bn_next_op. */
+#define BN_WIRE_VERSION 4
 
 typedef struct { const uint8_t *p, *end; int bad; } BnIn;
 typedef struct { const char *p; uint32_t len; } BnStr;
@@ -21,8 +23,22 @@ enum {
     BN_OP_WANTS, BN_OP_ACCESS, BN_OP_EXTENT,
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
     BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
-    BN_OP_PASTE, BN_OP_TYPE_AT
+    BN_OP_PASTE, BN_OP_TYPE_AT,
+    BN_OP_SHOW,         /* u8: show the window, or put it away while the app runs on */
+    BN_OP_ANSWER,       /* u8 BN_WAIT or BN_STAY: to a question by BN_EV_CLOSE with a code */
+    BN_OP_BACK,         /* u8: somebody wants the system's back, or it does what the system does */
+    BN_OP_APPEARANCE,   /* u8: 0 the system's, 1 light, 2 dark, for all that the platform draws */
+    BN_OP_ANNOUNCE,     /* u8: at once, then the text a screen reader says */
+    BN_OP_READER_FOCUS, /* u64: the node a screen reader goes on from */
+    BN_OP_HAPTIC,       /* u8 BN_TAP_* */
+    BN_OP_STATUS_BAR,   /* u8: texts as the app's look asks, 1 light, 2 dark; u8 hidden; u8 animated */
+    BN_OP_ORIENTATIONS, /* u32 BN_PORTRAIT and so on, 0 for all that the app allows */
+    BN_OP_APP_SETTINGS  /* opens the page for this app in the system's settings */
 };
+enum { BN_WAIT, BN_STAY };
+enum { BN_TAP_SELECTION, BN_TAP_LIGHT, BN_TAP_MEDIUM, BN_TAP_HEAVY, BN_TAP_SOFT, BN_TAP_RIGID, BN_TAP_SUCCESS, BN_TAP_WARNING, BN_TAP_ERROR };
+/* The device's top is up, down, on the left, on the right. */
+enum { BN_PORTRAIT = 1, BN_PORTRAIT_UPSIDE_DOWN = 2, BN_LANDSCAPE_LEFT = 4, BN_LANDSCAPE_RIGHT = 8 };
 enum {
     BN_WANTS_PRESS = 1, BN_WANTS_HOVER = 2, BN_WANTS_ACTIVE = 4, BN_WANTS_FOCUS = 8, BN_WANTS_KEYS = 16,
     BN_WANTS_POINTER = 32, BN_WANTS_WHEEL = 64, BN_WANTS_CONTEXT = 128, BN_WANTS_DROP = 256,
@@ -31,9 +47,9 @@ enum {
     /* Overlays: see native/node.blood. */
     BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000,
     BN_WANTS_SELECT = 0x80000, BN_WANTS_LOAD = 0x100000, BN_WANTS_TEXT = 0x200000,
-    BN_WANTS_ESCAPE = 0x400000, /* for the core alone */
+    BN_WANTS_ESCAPE = 0x400000, BN_WANTS_END = 0x800000, /* these two for the core alone */
     /* What a finger does on a node with BN_WANTS_POINTER: see native/node.blood. */
-    BN_PAN_X = 0x800000, BN_PAN_Y = 0x1000000
+    BN_PAN_X = 0x1000000, BN_PAN_Y = 0x2000000
 };
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
@@ -47,7 +63,8 @@ enum {
     BN_ROLE_ROW_HEADER, BN_ROLE_GRID, BN_ROLE_TREE, BN_ROLE_TREE_ITEM, BN_ROLE_TOOLBAR,
     BN_ROLE_SEPARATOR, BN_ROLE_GROUP, BN_ROLE_REGION, BN_ROLE_NAVIGATION, BN_ROLE_SEARCH,
     BN_ROLE_FORM, BN_ROLE_DOCUMENT, BN_ROLE_CODE, BN_ROLE_FIGURE, BN_ROLE_METER,
-    BN_ROLE_SPIN_BUTTON
+    BN_ROLE_SPIN_BUTTON, BN_ROLE_IMAGE_BUTTON, BN_ROLE_KEYBOARD_KEY, BN_ROLE_STATIC_TEXT, BN_ROLE_SUMMARY,
+    BN_ROLE_SCROLL_BAR, BN_ROLE_TIMER, BN_ROLE_ROW_GROUP
 };
 enum {
     BN_CURSOR_AUTO, BN_CURSOR_DEFAULT, BN_CURSOR_POINTER, BN_CURSOR_TEXT, BN_CURSOR_MOVE,
@@ -97,12 +114,32 @@ static inline double bn_f64(BnIn *in) {
     memcpy(&v, bn_take(in, 8), 8);
     return v - v == 0 ? v : 0;
 }
+/* The end of a range, which is infinite if it is open. */
+static inline double bn_end(BnIn *in) {
+    double v;
+    memcpy(&v, bn_take(in, 8), 8);
+    return v != v ? 0 : v;
+}
 static inline BnStr bn_str(BnIn *in) {
     BnStr s = {"", bn_u32(in)};
     const uint8_t *p = s.len ? bn_take(in, s.len) : NULL;
     if (p && !in->bad) s.p = (const char *)p;
     else s.len = 0;
     return s;
+}
+
+/* The next operation: its code, and in `op` its bytes, from which alone it is read. A host does nothing
+ * for a code it does not know, and leaves what is left in `op`. BN_OP_END comes behind the last one, and
+ * also, with `bad` set, if the buffer cannot be read on. */
+static inline uint8_t bn_next_op(BnIn *in, BnIn *op) {
+    uint8_t code = bn_u8(in);
+    uint32_t n = code == BN_OP_END ? 0 : bn_u32(in);
+    const uint8_t *p = n ? bn_take(in, n) : in->p;
+    if (in->bad) { code = BN_OP_END; n = 0; p = in->p; }
+    op->p = p;
+    op->end = p + n;
+    op->bad = 0;
+    return code;
 }
 
 typedef struct { float x, y, w, h; } BnRect;
@@ -280,7 +317,21 @@ typedef struct {
     uint8_t ranged;                         /* the three numbers mean something */
     double now, min, max;                   /* an end that is open is infinite */
     uint64_t described_by, controls, active; /* nodes, 0 for none; one may be made later in the same buffer */
+    uint8_t skipped;                        /* left out itself, while what is inside it is read */
+    uint8_t one;                            /* read as one: its label says it all, and what is in it is hidden */
+    uint8_t live;                           /* 1: read when its text changes, 2: at once */
+    uint8_t current;                        /* 1 yes, 2 page, 3 step, 4 location, 5 date, 6 time */
+    uint8_t popup;                          /* a press opens 1 a menu, 2 a listbox, 3 a tree, 4 a grid, 5 a dialog */
+    BnStr description, test_id;
+    uint16_t n_actions;                     /* read each with bn_action from a copy of `actions` */
+    BnIn actions;
 } BnAccess;
+typedef struct { BnStr name, label; } BnAction;
+static inline BnAction bn_action(BnIn *in) {
+    BnAction a;
+    a.name = bn_str(in); a.label = bn_str(in);
+    return a;
+}
 static inline BnAccess bn_access(BnIn *in) {
     BnAccess a;
     memset(&a, 0, sizeof a);
@@ -294,8 +345,20 @@ static inline BnAccess bn_access(BnIn *in) {
     if (f & 256) a.level = bn_u32(in);
     if (f & 512) { a.position = bn_u32(in); a.count = bn_u32(in); }
     a.ranged = (f & 1024) != 0;
-    if (a.ranged) { a.now = bn_f64(in); a.min = bn_f64(in); a.max = bn_f64(in); }
+    if (a.ranged) { a.now = bn_f64(in); a.min = bn_end(in); a.max = bn_end(in); }
     if (f & 2048) { a.described_by = bn_u64(in); a.controls = bn_u64(in); a.active = bn_u64(in); }
+    a.skipped = (f & 0x1000) != 0; a.one = (f & 0x2000) != 0;
+    if (f & 0x4000) a.live = bn_u8(in);
+    if (f & 0x8000) a.current = bn_u8(in);
+    if (f & 0x10000) a.popup = bn_u8(in);
+    if (f & 0x20000) a.description = bn_str(in);
+    if (f & 0x40000) {
+        a.n_actions = bn_u16(in);
+        a.actions = *in;
+        for (int i = 0; i < a.n_actions && !in->bad; i++) bn_action(in);
+        if (in->bad) a.n_actions = 0;
+    }
+    if (f & 0x80000) a.test_id = bn_str(in);
     return a;
 }
 
@@ -334,14 +397,45 @@ enum {
     BN_EV_DRAG_OVER, BN_EV_DROP_FILES, BN_EV_DROP_TEXT, BN_EV_DISMISS, BN_EV_ENV, BN_EV_FRAME, BN_EV_CLOSE,
     BN_EV_KEY_TEXT, /* `text` was typed into a node with BN_WANTS_TEXT */
     BN_EV_LINK,     /* a press on the part of a text with the address in `text` */
-    /* The user's languages, as text such as "de-AT". What the user set apart from the language stands
-     * behind it as BCP 47 writes it: "de-AT-u-fw-sun-hc-h12". Behind a \x1f each, the name of the time
-     * zone, "Europe/Vienna" or nothing, and the other languages in order. All but the first may be left out. */
+    /* The user's language, as text such as "de-AT". */
     BN_EV_LOCALE,
     BN_EV_COMPOSE,  /* what an input method composes in a node with BN_WANTS_TEXT; a b are the part it works on, in bytes */
     BN_EV_PASTE,    /* the clipboard's text, after BN_OP_PASTE or the platform's own way to paste */
-    BN_EV_LOADED    /* a: the picture of a node with BN_WANTS_LOAD can be shown, or 0 if it cannot be read */
+    BN_EV_LOADED,   /* a: the picture of a node with BN_WANTS_LOAD can be shown, or 0 if it cannot be read */
+    BN_EV_FACTS,    /* `text` is a name, its value, a name and so on, with \x1f between them: see below */
+    BN_EV_BACK,     /* the system's back. code: BN_BACK_*, a: how far it is, 0 to 1, b: from the 1 left or 2 right edge */
+    BN_EV_REOPEN,   /* the user opened the app again while it runs */
+    BN_EV_ACTION    /* the action called `text` of a node, chosen by the user of a screen reader */
 };
+/* A gesture starts, moves, and is cancelled or committed. A button only commits. */
+enum { BN_BACK_START, BN_BACK_MOVE, BN_BACK_CANCEL, BN_BACK_COMMIT };
+/* The code of BN_EV_CLOSE: the user closed the window, quits the app, logs out or shuts down, or
+ * another program ends it. The app may turn it down: see BN_OP_ANSWER. */
+enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
+/* BN_EV_FACTS says what surrounds the app besides the window. Send all that the host knows once,
+ * before or behind the first BN_EV_ENV, and later what changed. A name that is never sent leaves the app
+ * with what `Env` in native/surroundings.blood starts with; one that the core does not know is skipped.
+ *   text_scale     what the user set for texts: 1.3. The core makes them larger, so draw the sizes given
+ *   accent         the color chosen for what stands out, as 8 hexadecimal digits, or nothing
+ *   screen_reader  0 or 1, as all that is a yes or no
+ *   background     nothing of the app can be seen
+ *   woke           the computer woke up; the value says nothing
+ *   network        of: none wifi cellular wired other, expensive constrained cellular-off, with spaces
+ *   device         desktop, phone, tablet, tv, terminal
+ *   version        of the system: 15.2.1
+ *   width_class    compact, regular or nothing, where the system says so itself; the same for height_class
+ *   can            what the platform can do, with spaces: hide restart haptics app-settings announce
+ *                  windows tray back
+ *   clock          milliseconds since 1970 in UTC, a space, and how many minutes the user is ahead of UTC.
+ *                  At the start, after sleep, and when the user changes the clock or travels
+ *   languages      what the user reads, the best first: de-AT,en
+ *   time_zone      Europe/Vienna
+ *   hours          12 or 24, if the user set it; nothing if the language says
+ *   first_weekday  mon, tue ... in the same way
+ *   units          metric, us, uk
+ *   temperature    celsius, fahrenheit
+ *   reserved       areas inside the window that the device keeps, with ; between them: "fold 0 400 800 20"
+ *                  or "covered" with x, y, width and height in points */
 /* BN_EV_KEY: `text` is the key as the web names it, what it types, its place on the keyboard
  * ("KeyA", as KeyboardEvent.code) and what it types without modifiers, with \x1f between them. The
  * last two may be left out. a: it went down, b: again, because it is held.
@@ -360,7 +454,22 @@ enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL 
 enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_WEB, BN_OS_TERMINAL };
 #define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
 
-/* What a host has to do for version 3, besides reading the new layout of BN_OP_ACCESS:
+/* What a host has to do for version 4, besides reading operations with bn_next_op:
+ *
+ * - Send BN_EV_FACTS: whatever of it the platform knows.
+ * - A user who quits the app, a logout and SIGTERM come as BN_EV_CLOSE with their code. The loop then
+ *   ends, or BN_OP_ANSWER follows: hold the system off for BN_WAIT as long as it allows, tell it no
+ *   for BN_STAY. On Linux and Windows the core takes Ctrl+Q for quitting if nothing else does.
+ * - With `can hide`, carry out BN_OP_SHOW, and send BN_EV_REOPEN when the user opens the app again.
+ * - With `can back`, send BN_EV_BACK, but only after BN_OP_BACK said that somebody wants it.
+ * - Carry out the other commands from BN_OP_APPEARANCE on, where the platform has such a thing.
+ * - Of BN_OP_ACCESS: skipped, live, current, popup, description, actions and test_id. One with an
+ *   action called activate, longpress, increment, decrement, expand, collapse, escape or magicTap
+ *   answers the system's own gesture for that. Send BN_EV_ACTION.
+ * - Lengths are in points of the window, in both directions. An app that zooms its interface has all of
+ *   them multiplied by the core before they get here.
+ *
+ * And what came with version 3:
  *
  * - BN_WANTS_TEXT: while such a node has the focus the system's input methods work in it. Send what
  *   they and the keyboard type as BN_EV_KEY_TEXT, what is composed as BN_EV_COMPOSE (an empty text at

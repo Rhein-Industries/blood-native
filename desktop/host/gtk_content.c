@@ -10,6 +10,7 @@ static void on_scrolled(GtkAdjustment *a, gpointer data) {
     GtkScrolledWindow *s = GTK_SCROLLED_WINDOW(v->inner);
     /* Other children show now. */
     gtk_widget_queue_draw(GTK_WIDGET(v->holder));
+    bn_view_look_again(v->holder);
     if (v->wants & BN_WANTS_SCROLL) {
         bn_push((BnEvent){.kind = BN_EV_SCROLL, .id = v->id, .a = gtk_adjustment_get_value(gtk_scrolled_window_get_hadjustment(s)), .b = gtk_adjustment_get_value(gtk_scrolled_window_get_vadjustment(s))});
     }

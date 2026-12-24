@@ -1,0 +1,232 @@
+// Ported from nsh crates/nsh-core/src/core/overlay.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-base/src/tooltip.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tooltips. One [[Hints]] for the whole window follows the pointer and the focus over the views that
+/// have a tooltip and says which one shows; each [[Tooltip]] keeps its own state and may refuse.
+namespace placement
+
+/// How long the pointer rests on a view before its tooltip shows.
+pub const HINT_DELAY: f64 = 500.0
+/// How long after the pointer left a view whose tooltip it showed the next one shows at once.
+pub const HINT_GRACE: f64 = 300.0
+/// The longest a delay can be, about 24.8 days. A longer one never ends.
+pub const LONGEST_DELAY: f64 = 2147483647.0
+
+/// `ms` as a wait: none for a negative one and NaN, `None` for one that never ends.
+pub fn delay(ms: f64) -> Option<f64> {
+    if ms.is_nan() || ms <= 0.0 { return .Some(0.0) }
+    if ms > LONGEST_DELAY { .None } else { .Some(ms) }
+}
+
+/// The moment after one popup of a group in which the next needs no delay. nsh groups tooltips only,
+/// which [[Hints]] does by itself; share one among hover cards to group those (see
+/// [[HoverCard.enter_trigger]]).
+@derive(Copy) pub struct Grace { priv from: Option<f64> = .None }
+
+pub fn Grace.start(mut g: Grace, now: f64) { g.from = .Some(now) }
+pub fn Grace.stop(mut g: Grace) { g.from = .None }
+pub fn Grace.is_on(g: Grace, now: f64) -> bool { if g.from is .Some(at) { now - at < HINT_GRACE } else { false } }
+
+/// A view that has a tooltip. `delay` is in milliseconds; one that never ends (`std.f64.INFINITY`)
+/// leaves it to the app to show it.
+@derive(Copy) pub struct Hint { pub id: u64, pub delay: f64 = HINT_DELAY }
+
+/// What a tooltip shows for.
+@derive(Copy, Eq, Show) pub enum HintReason {
+    /// The pointer rested on its view, or left or pressed it.
+    Pointer
+    /// The pointer came from a view whose tooltip it showed: it shows without its entrance.
+    Instant
+    /// The keyboard moved the focus to its view, or away from it.
+    Focus
+}
+
+/// The tooltip of view `id` is to show or to hide.
+@derive(Copy, Eq, Show) pub struct HintChange { pub id: u64, pub shown: bool, pub reason: HintReason }
+
+/// Which tooltip of a window shows. Feed it the pointer, presses and the focus, and [[Hints.tick]] it at
+/// [[Hints.wake]]; pass each change to the [[Tooltip]] it names.
+pub struct Hints {
+    /// Where the pointer was when the tooltip showed, or is while it waits: what to place the tooltip
+    /// of a link in a text against.
+    pub at: layout.Point = layout.Point {}
+    /// The innermost view with a tooltip under the pointer.
+    priv over: Option<Hint> = .None
+    priv due: Option<f64> = .None
+    /// The one the pointer shows, and whether it is really on screen.
+    priv by_pointer: Option<u64> = .None
+    priv seen: bool = false
+    /// The one around the focus, and whether that shows it.
+    priv focused: Option<u64> = .None
+    priv by_focus: bool = false
+    priv grace: Grace = Grace {}
+}
+
+/// Whether the tooltip of `id` is to be shown.
+pub fn Hints.shows(h: Hints, id: u64) -> bool {
+    h.by_pointer == Option.Some(id) || (h.by_focus && h.focused == Option.Some(id))
+}
+
+/// The pointer is at `at`, over the views with tooltips in `under`, the innermost first. Only that one
+/// counts. Call it for every move, with none when the pointer left the window.
+pub fn Hints.hover(mut h: Hints, under: Vec<Hint>, at: layout.Point, now: f64) -> Vec<HintChange> {
+    let next: Option<Hint> = if under.is_empty() { .None } else { .Some(under[0]) }
+    let same = match h.over {
+        .None => next.is_none()
+        .Some(o) => next is .Some(n) && n.id == o.id
+    }
+    if h.by_pointer.is_none() || !same { h.at = at }
+    if same { return [] }
+    h.over = next
+    if h.by_pointer.is_some() && h.seen { h.grace.start(now) }
+    let out = h.leave()
+    let .Some(n) = next else { return out }
+    let .Some(wait) = delay(n.delay) else { return out }
+    if wait == 0.0 || h.grace.is_on(now) {
+        h.show(n.id, if h.grace.is_on(now) { .Instant } else { .Pointer }, mut out)
+    } else {
+        h.due = .Some(now + wait)
+    }
+    out
+}
+
+/// The pointer shows the tooltip of `id`, unless the focus does already.
+priv fn Hints.show(mut h: Hints, id: u64, reason: HintReason, mut out: Vec<HintChange>) {
+    if !h.shows(id) { out.push(HintChange { id, shown: true, reason }) }
+    h.by_pointer = .Some(id)
+    h.seen = true
+}
+
+/// The pointer waits for nothing and shows nothing more.
+priv fn Hints.leave(mut h: Hints) -> Vec<HintChange> {
+    h.due = .None
+    let .Some(id) = h.by_pointer else { return [] }
+    h.by_pointer = .None
+    if h.shows(id) { return [] }
+    [HintChange { id, shown: false, reason: .Pointer }]
+}
+
+/// Time passed: shows the tooltip the pointer has rested for.
+pub fn Hints.tick(mut h: Hints, now: f64) -> Vec<HintChange> {
+    let out: Vec<HintChange> = []
+    if h.due is .Some(at) && now >= at {
+        h.due = .None
+        if h.over is .Some(o) { h.show(o.id, .Pointer, mut out) }
+    }
+    out
+}
+
+/// When to call [[Hints.tick]]. `None`: no tooltip waits.
+pub fn Hints.wake(h: Hints) -> Option<f64> { h.due }
+
+/// A press or a context menu, anywhere: what the pointer shows or waits for hides until the pointer
+/// comes to a view anew. `on` names the views with tooltips it hit; one the focus shows hides only
+/// when it is among them.
+pub fn Hints.press(mut h: Hints, on: Vec<u64>) -> Vec<HintChange> {
+    if h.by_pointer.is_some() || h.due.is_some() { h.grace.stop() }
+    let out = h.leave()
+    if h.by_focus && h.focused is .Some(id) && on.contains(id) {
+        h.grace.stop()
+        h.by_focus = false
+        out.push(HintChange { id, shown: false, reason: .Pointer })
+    }
+    out
+}
+
+/// The focus moved into the view with a tooltip `on`: the nearest one around it, but none beyond the
+/// popup it is in. The tooltip shows at once when a key moved it, until the focus leaves, but not on
+/// macOS and iOS. A move inside the view changes nothing.
+pub fn Hints.focus(mut h: Hints, on: Option<u64>, host: Host) -> Vec<HintChange> {
+    if on == h.focused { return [] }
+    let out: Vec<HintChange> = []
+    if h.by_focus && h.focused is .Some(id) {
+        h.by_focus = false
+        if !h.shows(id) { out.push(HintChange { id, shown: false, reason: .Focus }) }
+    }
+    h.focused = on
+    if on is .Some(id) && host.keyboard && !host.apple {
+        if !h.shows(id) { out.push(HintChange { id, shown: true, reason: .Focus }) }
+        h.by_focus = true
+    }
+    out
+}
+
+/// The tooltip of `id` did not show although it was asked to (it is disabled, or the app refused): the
+/// next one gets no grace from it.
+pub fn Hints.refused(mut h: Hints, id: u64) { if h.by_pointer == Option.Some(id) { h.seen = false } }
+
+/// The view `id` scrolled away from under the pointer, which its tooltip was placed at (a link in a
+/// text): it hides until the pointer comes to a view anew.
+pub fn Hints.scrolled(mut h: Hints, id: u64) -> Vec<HintChange> {
+    if h.over is .Some(o) && o.id == id { h.leave() } else { [] }
+}
+
+/// The view `id` is gone, and its tooltip with it. The next [[Hints.hover]] waits again for the view
+/// that is then under the pointer.
+pub fn Hints.gone(mut h: Hints, id: u64) -> Vec<HintChange> {
+    let was = h.shows(id)
+    if h.over is .Some(o) && o.id == id {
+        h.over = .None
+        h.due = .None
+        h.by_pointer = .None
+    }
+    if h.focused == Option.Some(id) {
+        h.focused = .None
+        h.by_focus = false
+    }
+    if was { [HintChange { id, shown: false, reason: .Pointer }] } else { [] }
+}
+
+/// Where a tooltip goes unless it says otherwise.
+pub const TOOLTIP_PLACE: Options = Options { side: .Top, offset: 4.0, margin: .Some(4.0) }
+
+/// A tooltip. It takes no presses and no keys.
+pub struct Tooltip {
+    pub open: OpenState = OpenState {}
+    pub life: Presence = Presence {}
+    pub place: Options = TOOLTIP_PLACE
+    /// How long the pointer rests on its view first. One that never ends leaves the focus out too.
+    pub delay: f64 = HINT_DELAY
+    pub motion: Motion = Motion {}
+    priv disabled: bool = false
+    priv at_once: bool = false
+}
+
+/// The view that has it, for [[Hints.hover]].
+pub fn Tooltip.hint(t: Tooltip, id: u64) -> Hint { Hint { id, delay: t.delay } }
+
+/// Its place on a [[Stack]].
+pub fn Tooltip.layer(id: u64, parent: Option<u64> = .None) -> Layer {
+    Layer { id, parent, on_press: .Ignore, on_escape: .Ignore, backdrop: false }
+}
+
+/// [[Hints]] asks it to show or hide. `.Some`: the app hears of that. Call [[Hints.refused]] when it is
+/// not shown after all.
+pub fn Tooltip.ask(mut t: Tooltip, c: HintChange) -> Option<Change> {
+    t.at_once = false
+    if t.disabled || (c.shown && delay(t.delay).is_none()) { return .None }
+    t.at_once = c.shown && c.reason == .Instant
+    t.open.ask(c.shown, if c.reason == .Focus { .Focus } else { .Hover })
+}
+
+/// Turns it off: it hides and stays hidden, and does not come back by itself when it is on again,
+/// unless the app has it open.
+pub fn Tooltip.set_disabled(mut t: Tooltip, disabled: bool) {
+    t.disabled = disabled
+    if disabled {
+        t.open.reset()
+        t.at_once = false
+    }
+}
+
+pub fn Tooltip.is_open(t: Tooltip) -> bool { t.open.is_open() && !t.disabled }
+
+/// Follows its state: call it after every event and at the `wake` of `life`.
+pub fn Tooltip.follow(mut t: Tooltip, now: f64, host: Host) -> Option<Life> {
+    let open = t.is_open()
+    let m = t.motion.on(host)
+    if open && t.at_once {
+        t.at_once = false
+        m.enters = false
+    }
+    t.life.follow(open, m, now)
+}

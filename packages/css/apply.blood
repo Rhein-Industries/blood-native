@@ -1,0 +1,295 @@
+// Ported from nsh crates/nsh-core/src/style.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace css
+
+/// What a declaration may depend on that is not in its own list.
+pub struct Around {
+    /// The color of the text around the box, for `currentColor`.
+    pub color: style.Color = style.Color { rgba: 0x000000ff }
+    /// The size of the text around the box, for `em` and percentages.
+    pub font_size: f64 = REM
+    /// The size of the box. Without it, a value that depends on it is reported and not set.
+    pub size: Option<layout.Size> = .None
+    /// The names of the lines of the grid that the box is in, as `lay_out` gives them.
+    pub col_names: Vec<Vec<str>> = []
+    pub row_names: Vec<Vec<str>> = []
+    /// The lengths behind `env()`, in points. The safe area's and the keyboard's insets are 0 if they
+    /// are not listed.
+    pub env: Vec<(str, f64)> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum Trouble {
+    /// Not of the form `name: value`.
+    Syntax
+    UnknownProperty
+    InvalidValue
+    /// Valid, but `style.Style` has no place for it.
+    Unsupported
+    /// Valid, but it takes `Around.size`.
+    NeedsSize
+}
+
+/// A declaration that was not set.
+@derive(Eq, Show)
+pub struct Problem { pub name: str, pub value: str, pub trouble: Trouble }
+
+/// Sets a declaration list, such as `padding: 4px 8px; background: tomato`, on a style. What cannot be
+/// set is left as it was, and reported.
+///
+/// Later declarations win over earlier ones. Names may also be written as `paddingLeft`. `em` and
+/// `currentColor` go by the size and the color that the list itself sets, wherever it does.
+///
+/// Different from CSS: a box is a column until `display: flex` or `flex-direction` says otherwise,
+/// borders and outlines are solid unless `none` hides them, and left stands for the start of a line.
+pub fn apply(mut s: style.Style, decls: str, around: Around = Around {}) -> Vec<Problem> {
+    let problems: Vec<Problem> = []
+    let list = declarations(decls, around, mut problems)
+    let d = draft(s, around, list)
+    // Tracks that repeat to fill a box take the room that padding and borders leave.
+    for late in [false, true] {
+        for x in list {
+            if x.name.starts_with("grid-template-") != late { continue }
+            d.trouble = .InvalidValue
+            if !(set(mut s, mut d, around, x.name, x.value) is .Some(true)) {
+                problems.push(Problem { name: x.name.clone(), value: x.value.clone(), trouble: d.trouble })
+            }
+        }
+    }
+    finish(mut s, d)
+    problems
+}
+
+priv struct Declaration { name: str, value: str }
+
+/// The declarations in a list, with the values of `env()` filled in.
+priv fn declarations(s: str, around: Around, mut problems: Vec<Problem>) -> Vec<Declaration> {
+    let out: Vec<Declaration> = []
+    for part in unquoted_split(uncommented(s), ';') {
+        if part.len() == 0 { continue }
+        let sides = unquoted_split(part, ':')
+        let name = plain_name(sides[0])
+        if sides.len() < 2 || name.len() == 0 {
+            problems.push(Problem { name: part.clone(), value: "", trouble: .Syntax })
+            continue
+        }
+        // Only the first colon counts.
+        let value = part[sides[0].len()..part.len()].trim()
+        value = value[1..value.len()].trim()
+        if value.len() == 0 {
+            problems.push(Problem { name, value, trouble: .Syntax })
+        } else if with_env(value, around.env) is .Some(filled) {
+            out.push(Declaration { name, value: filled })
+        } else {
+            problems.push(Problem { name, value, trouble: .InvalidValue })
+        }
+    }
+    out
+}
+
+/// The text without its comments.
+priv fn uncommented(s: str) -> str {
+    let out = ""
+    let quote: u8 = 0
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if quote == 0 && b == '/' && i + 1 < s.len() && s.byte(i + 1) == '*' {
+            out.push(s[from..i])
+            out.push(" ")
+            // Past the opening, because `/*/` does not also end the comment.
+            i += 3
+            while i < s.len() && !(s.byte(i) == '/' && s.byte(i - 1) == '*') { i += 1 }
+            i += 1
+            from = std.num.min(i, s.len())
+            continue
+        }
+        if quote == b { quote = 0 } else if quote == 0 && (b == '"' || b == '\'') { quote = b }
+        i += 1
+    }
+    out.push(s[from..s.len()])
+    out
+}
+
+/// Splits at `sep` outside of quotes and parentheses, and trims the parts.
+priv fn unquoted_split(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let quote: u8 = 0
+    let depth: i64 = 0
+    let start: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if quote != 0 {
+            if b == quote { quote = 0 }
+        } else if b == '"' || b == '\'' {
+            quote = b
+        } else if b == '(' {
+            depth += 1
+        } else if b == ')' {
+            depth -= 1
+        } else if b == sep && depth <= 0 {
+            out.push(s[start..i].trim())
+            start = i + 1
+        }
+    }
+    out.push(s[start..s.len()].trim())
+    out
+}
+
+/// Replaces `env(name)` and `env(name, fallback)`. `.None` if there is neither a value nor a fallback.
+priv fn with_env(s: str, env: Vec<(str, f64)>) -> Option<str> {
+    let at = index_of(std.text.ascii_lower_str(s), "env(") ?? s.len()
+    if at == s.len() || (at > 0 && std.text.is_ascii_alnum(s.byte(at - 1))) { return .Some(s.clone()) }
+    let rest = s[at..s.len()].clone()
+    let end = closing(rest)?
+    let args = rest[4..end - 1].clone()
+    let comma = index_of(args, ",") ?? args.len()
+    let name = std.text.ascii_lower_str(args[0..comma].trim())
+    let found: Option<str> = .None
+    for (key, x) in env { if key == name { found = .Some("${x}px") } }
+    if found is .None && (name == "keyboard-inset-height" || name.starts_with("safe-area-inset-")) { found = .Some("0px") }
+    if found is .None && comma < args.len() { found = .Some(args[comma + 1..args.len()].trim()) }
+    let after = with_env(rest[end..rest.len()].clone(), env)?
+    .Some("${s[0..at]}${found?}$after")
+}
+
+/// What is known while a list is being set.
+priv struct Draft {
+    /// Why the last value was refused.
+    trouble: Trouble = .InvalidValue
+    /// The box's own text.
+    color: style.Color
+    font_size: f64
+    has_dir: bool = false
+    /// Borders from the top clockwise: how wide they are when they show, and whether they do.
+    widths: [f64; 4]
+    shown: [bool; 4]
+    /// The sides that the list gives a width or a style, and those that it gives a color.
+    lined: [bool; 4] = [false, false, false, false]
+    colored: [bool; 4] = [false, false, false, false]
+    outline_width: f64
+    outline_shown: bool
+    outline_lined: bool = false
+    outline_colored: bool = false
+    turns: Turns = Turns {}
+    /// The transform that the style had before.
+    before: style.Transform
+}
+
+/// The properties that make up a transform. `.None` is for those that the list does not set.
+priv struct Turns {
+    translate: Option<Vec<Step>> = .None
+    rotate: Option<Vec<Step>> = .None
+    scale: Option<Vec<Step>> = .None
+    transform: Option<Vec<Step>> = .None
+    origin: Option<Spot> = .None
+}
+
+priv fn draft(s: style.Style, around: Around, list: Vec<Declaration>) -> Draft {
+    let b = s.box.border
+    let shown = !(s.look.border_style is .None)
+    let d = Draft {
+        color: if s.text.color.is_clear() { around.color } else { s.text.color }
+        font_size: if s.text.size == 0.0 { around.font_size } else { s.text.size }
+        widths: [points_of(b.top), points_of(b.right), points_of(b.bottom), points_of(b.left)]
+        shown: [shown, shown, shown, shown]
+        outline_width: s.look.outline.width
+        outline_shown: !(s.look.outline.style is .None)
+        before: s.look.transform.clone()
+    }
+    for x in list {
+        match x.name {
+            "color" => if is_current_color(x.value) {
+                d.color = around.color
+            } else if color(with_current_color(x.value, around.color)) is .Some(c) && !c.is_clear() {
+                d.color = c
+            }
+            "font-size" => if font_size(x.value, around.font_size) is .Some(n) && n > 0.0 { d.font_size = n }
+            "font" => if font(x.value, around.font_size) is .Some(f) { d.font_size = f.size }
+            _ => {}
+        }
+    }
+    move d
+}
+
+priv fn points_of(x: layout.Length) -> f64 { if x is .Px(n) { n } else { 0.0 } }
+
+/// Sets one property. `.Some(true)` if it did; what is wrong is in `d.trouble` otherwise.
+priv fn set(mut s: style.Style, mut d: Draft, around: Around, name: str, v: str) -> Option<bool> {
+    if set_box(mut s.box, mut d, around, name, v)? {
+        if name.starts_with("overflow") { s.look.clip = s.box.overflow_x != .Visible || s.box.overflow_y != .Visible }
+        return .Some(true)
+    }
+    if set_line(mut s, mut d, around, name, v)? { return .Some(true) }
+    if set_look(mut s, mut d, around, name, v)? { return .Some(true) }
+    if set_text(mut s.text, mut d, around, name, v)? { return .Some(true) }
+    refuse(mut d, if is_known(name) { .Unsupported } else { .UnknownProperty })
+}
+
+priv fn refuse(mut d: Draft, why: Trouble) -> Option<bool> {
+    d.trouble = why
+    .None
+}
+
+/// Whether a property that nothing here sets is one that CSS or Native Shell has.
+priv fn is_known(name: str) -> bool {
+    if name.starts_with("--") || name.starts_with("animation") || name.starts_with("mask") || name.starts_with("scroll-") {
+        return true
+    }
+    for x in KNOWN { if x == name { return true } }
+    false
+}
+
+priv const KNOWN: [str; 47] = [
+    "accent-color", "backdrop-filter", "backface-visibility", "background-position", "background-repeat", "background-size",
+    "border-curve", "caret-color", "clip-path", "content", "direction", "fill", "font-feature-settings", "font-smoothing",
+    "font-stretch", "font-variant", "font-variant-numeric", "font-variation-settings", "glass-effect", "glass-tint-color",
+    "grid-area", "grid-template", "image-rendering", "isolation", "line-clamp", "mix-blend-mode", "number-of-lines", "object-fit",
+    "object-position", "perspective", "placeholder-color", "selection-color", "stroke", "stroke-dasharray", "stroke-width",
+    "text-align-vertical", "text-decoration-color", "text-decoration-style", "text-decoration-thickness", "text-indent",
+    "text-overflow", "text-shadow", "text-underline-offset", "tint-color", "user-select", "vertical-align", "white-space",
+]
+
+/// Lines that the list draws in no color have the text's.
+priv fn finish(mut s: style.Style, d: Draft) {
+    let look = s.look.clone()
+    if d.lined[0] && !d.colored[0] && look.border_top.is_clear() { s.look.border_top = d.color }
+    if d.lined[1] && !d.colored[1] && look.border_right.is_clear() { s.look.border_right = d.color }
+    if d.lined[2] && !d.colored[2] && look.border_bottom.is_clear() { s.look.border_bottom = d.color }
+    if d.lined[3] && !d.colored[3] && look.border_left.is_clear() { s.look.border_left = d.color }
+    if d.outline_lined && !d.outline_colored && look.outline.color.is_clear() { s.look.outline.color = d.color }
+}
+
+// Sides.
+
+/// The end of `name` after `start` and a hyphen; empty if the name is just `start`.
+priv fn after_word(name: str, start: str) -> Option<str> {
+    if !name.starts_with(start) { return .None }
+    if name.len() == start.len() { return .Some("") }
+    if name.byte(start.len()) != '-' { return .None }
+    .Some(name[start.len() + 1..name.len()].clone())
+}
+
+/// The sides that a property's name says, from the top clockwise.
+priv fn sides_named(s: str) -> Option<[bool; 4]> {
+    match s {
+        "" => .Some([true, true, true, true])
+        "top" | "block-start" => .Some([true, false, false, false])
+        "right" | "end" | "inline-end" => .Some([false, true, false, false])
+        "bottom" | "block-end" => .Some([false, false, true, false])
+        "left" | "start" | "inline-start" => .Some([false, false, false, true])
+        "horizontal" | "inline" => .Some([false, true, false, true])
+        "vertical" | "block" => .Some([true, false, true, false])
+        _ => .None
+    }
+}
+
+/// The values for all four sides, from as many as those sides take: four, two for a pair, or one.
+priv fn spread_sides<T: std.Clone>(v: Vec<T>, on: [bool; 4]) -> Option<Vec<T>> {
+    let count: u64 = 0
+    for x in on { if x { count += 1 } }
+    if count == 4 { return sides(v) }
+    if v.len() == 0 || v.len() > count { return .None }
+    let last = v[v.len() - 1].clone()
+    .Some([v[0].clone(), last.clone(), last, v[0].clone()])
+}

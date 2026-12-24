@@ -1,0 +1,234 @@
+// Ported from nsh crates/nsh-core/src/overlay.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where popups go, how they stack and what closes them. Everything here is plain state and
+/// geometry in points, in the coordinates of the window (or dialog) the popup is shown in. Times
+/// are milliseconds on a clock of the caller's choice, passed in as `now`.
+namespace placement
+
+/// The side of its anchor a popup goes on.
+@derive(Copy, Eq, Show) pub enum Side { Top, Bottom, Left, Right }
+
+pub fn Side.opposite(s: Side) -> Side {
+    match s { .Top => .Bottom, .Bottom => .Top, .Left => .Right, .Right => .Left }
+}
+
+/// Left or right of the anchor.
+pub fn Side.is_horizontal(s: Side) -> bool { s is .Left | .Right }
+
+pub fn Side.name(s: Side) -> str {
+    match s { .Top => "top", .Bottom => "bottom", .Left => "left", .Right => "right" }
+}
+
+/// How a popup lines up with its anchor along the side it is on. Above and below, `Start` and `End`
+/// follow the reading direction; on the left and right `Start` is the top.
+@derive(Copy, Eq, Show) pub enum Align { Start, Center, End }
+
+/// Distances from the four edges of a box, in points.
+@derive(Copy, Eq) pub struct Insets {
+    pub top: f64 = 0.0
+    pub right: f64 = 0.0
+    pub bottom: f64 = 0.0
+    pub left: f64 = 0.0
+}
+
+pub fn Insets.all(x: f64) -> Insets { Insets { top: x, right: x, bottom: x, left: x } }
+
+/// How far popups stay from the edges of the window's safe area unless they set a `margin`.
+pub const SNAP_MARGIN: f64 = 8.0
+
+/// How a popup is placed against its anchor.
+@derive(Copy, Eq) pub struct Options {
+    /// The side it prefers. It goes on the opposite one when only that one has room.
+    pub side: Side = .Bottom
+    pub align: Align = .Center
+    /// The gap between the anchor and the popup.
+    pub offset: f64 = 0.0
+    /// Moves the popup along its side, away from the edge it lines up with (a centered one toward
+    /// the end).
+    pub align_offset: f64 = 0.0
+    /// The distance kept from the edges of the safe area, for [[Options.area]]. `None` is the app's,
+    /// or `SNAP_MARGIN`.
+    pub margin: Option<f64> = .None
+    /// May go on the opposite side when it does not fit on `side`.
+    pub flip: bool = true
+    /// Is pushed back inside the area where it would stick out.
+    pub shift: bool = true
+    /// The text around it reads from right to left: mirrors `Start` and `End` above and below.
+    pub rtl: bool = false
+}
+
+/// Where a popup went.
+@derive(Copy) pub struct Placed {
+    pub frame: layout.Rect = layout.Rect {}
+    /// The side it went on, which may not be the one asked for.
+    pub side: Side = .Bottom
+    /// The room on that side: what a list inside may grow to before it scrolls.
+    pub available: layout.Size = layout.Size {}
+}
+
+priv fn same_rect(a: layout.Rect, b: layout.Rect) -> bool { a.x == b.x && a.y == b.y && a.w == b.w && a.h == b.h }
+priv fn same_size(a: layout.Size, b: layout.Size) -> bool { a.w == b.w && a.h == b.h }
+
+pub fn Placed.equals(a: Placed, b: Placed) -> bool {
+    same_rect(a.frame, b.frame) && a.side == b.side && same_size(a.available, b.available)
+}
+
+/// `x` moved so that `len` points from it stay between `lo` and `hi`; from `lo` when they cannot.
+priv fn keep(x: f64, lo: f64, hi: f64, len: f64) -> f64 { x.min(hi - len).max(lo) }
+
+/// The room beside `anchor` on `side`, inside `area`. Negative when the anchor is past the edge.
+priv fn room_on(side: Side, anchor: layout.Rect, area: layout.Rect, gap: f64) -> f64 {
+    match side {
+        .Top => anchor.y - gap - area.y
+        .Bottom => area.y + area.h - (anchor.y + anchor.h) - gap
+        .Left => anchor.x - gap - area.x
+        .Right => area.x + area.w - (anchor.x + anchor.w) - gap
+    }
+}
+
+/// The side a popup of `size` goes on: the one asked for when it has room, else the opposite one
+/// when that has, else the one with more room.
+priv fn pick_side(anchor: layout.Rect, size: layout.Size, area: layout.Rect, o: Options) -> Side {
+    if !o.flip { return o.side }
+    let need = if o.side.is_horizontal() { size.w } else { size.h }
+    let other = o.side.opposite()
+    let here = room_on(o.side, anchor, area, o.offset)
+    let there = room_on(other, anchor, area, o.offset)
+    if here < need && (there >= need || there > here) { other } else { o.side }
+}
+
+/// Where `len` points start along an edge from `lo` to `hi`.
+priv fn line_up(align: Align, lo: f64, hi: f64, len: f64, by: f64, mirrored: bool) -> f64 {
+    let at_start = lo + by
+    let at_end = hi - len - by
+    match align {
+        .Start => if mirrored { at_end } else { at_start }
+        .End => if mirrored { at_start } else { at_end }
+        .Center => (lo + hi - len) / 2.0 + if mirrored { -by } else { by }
+    }
+}
+
+/// Places a popup of `size` against `anchor`, inside `area` as far as it fits (see [[area_in]]):
+/// `place(trigger, size, area, side: .Top, offset: 4.0)`.
+pub fn place(anchor: layout.Rect, size: layout.Size, area: layout.Rect, o: Options = Options {}) -> Placed {
+    let side = pick_side(anchor, size, area, o)
+    let across = line_up(o.align, anchor.x, anchor.x + anchor.w, size.w, o.align_offset, o.rtl)
+    let down = line_up(o.align, anchor.y, anchor.y + anchor.h, size.h, o.align_offset, false)
+    let at = match side {
+        .Top => layout.Point { x: across, y: anchor.y - o.offset - size.h }
+        .Bottom => layout.Point { x: across, y: anchor.y + anchor.h + o.offset }
+        .Left => layout.Point { x: anchor.x - o.offset - size.w, y: down }
+        .Right => layout.Point { x: anchor.x + anchor.w + o.offset, y: down }
+    }
+    if o.shift {
+        at.x = keep(at.x, area.x, area.x + area.w, size.w)
+        at.y = keep(at.y, area.y, area.y + area.h, size.h)
+    }
+    let room = room_on(side, anchor, area, o.offset).max(0.0)
+    let available = if side.is_horizontal() {
+        layout.Size { w: room, h: area.h.max(0.0) }
+    } else {
+        layout.Size { w: area.w.max(0.0), h: room }
+    }
+    Placed { frame: layout.Rect { x: at.x, y: at.y, w: size.w, h: size.h }, side, available }
+}
+
+/// Places a popup that scrolls when it has too little room (a menu, a select's list). `natural` is
+/// its size without that limit: the side is picked at that size, then the frame is cut to the room
+/// there. Lay the popup out in the frame it returns.
+pub fn place_fitted(anchor: layout.Rect, natural: layout.Size, area: layout.Rect, o: Options = Options {}) -> Placed {
+    let picked = place(anchor, natural, area, o)
+    let size = if picked.side.is_horizontal() {
+        layout.Size { w: natural.w.min(picked.available.w), h: natural.h }
+    } else {
+        layout.Size { w: natural.w, h: natural.h.min(picked.available.h) }
+    }
+    place(anchor, size, area, Options { side: picked.side, flip: false, ..o })
+}
+
+/// Lays a popup over its anchor instead of beside it, as a select's list opens with the chosen row
+/// over the trigger: it starts where the anchor does, with the middle of `row` on the anchor's.
+/// `row` is the row's frame inside the popup. Take it when the popup opens and keep it while the
+/// popup keeps its size, or scrolling the list would move the popup.
+pub fn cover(anchor: layout.Rect, size: layout.Size, row: layout.Rect, area: layout.Rect, side: Side = .Bottom) -> Placed {
+    let x = keep(anchor.x, area.x, area.x + area.w, size.w)
+    let y = keep(anchor.y + (anchor.h - row.h) / 2.0 - row.y, area.y, area.y + area.h, size.h)
+    Placed { frame: layout.Rect { x, y, w: size.w, h: size.h }, side, available: layout.Size { w: area.w, h: area.h } }
+}
+
+/// `r` less `by` on every side. Never smaller than nothing.
+pub fn inset(r: layout.Rect, by: Insets) -> layout.Rect {
+    layout.Rect {
+        x: r.x + by.left
+        y: r.y + by.top
+        w: (r.w - by.left - by.right).max(0.0)
+        h: (r.h - by.top - by.bottom).max(0.0)
+    }
+}
+
+/// What popups in a window keep clear of.
+@derive(Copy, Eq) pub struct Margins {
+    /// The window's safe area.
+    pub safe: Insets = Insets {}
+    /// The height of the on-screen keyboard, the safe area under it included.
+    pub keyboard: f64 = 0.0
+    /// `Options.margin`, or the app's own default.
+    pub margin: f64 = SNAP_MARGIN
+}
+
+/// The room popups keep to in a window of `size`: `area_in(window, safe: insets)`. Where popups may
+/// leave the window (they are windows of their own), use the screen's work area instead:
+/// `inset(screen, Insets.all(margin))`.
+pub fn area_in(size: layout.Size, m: Margins = Margins {}) -> layout.Rect {
+    inset(layout.Rect { x: 0.0, y: 0.0, w: size.w, h: size.h }, Insets {
+        top: m.safe.top + m.margin
+        right: m.safe.right + m.margin
+        bottom: m.safe.bottom.max(m.keyboard) + m.margin
+        left: m.safe.left + m.margin
+    })
+}
+
+/// The same with the margin the popup sets, if it does: what to [[place]] it in.
+pub fn Options.area(o: Options, size: layout.Size, m: Margins = Margins {}) -> layout.Rect {
+    area_in(size, Margins { margin: o.margin ?? m.margin, ..m })
+}
+
+/// `x` on the pixel grid of a display with `ratio` pixels to a point. A popup between two pixels
+/// (centered on a trigger of odd width, opened at the pointer) would be drawn blurred.
+pub fn to_pixel(x: f64, ratio: f64) -> f64 {
+    // To a 64th of a pixel first, so that an edge on half a pixel always goes the same way.
+    let snapped = (x * ratio * 64.0).round() / 64.0
+    (snapped + 0.5).floor() / ratio
+}
+
+/// The same placement with its origin on whole pixels.
+pub fn Placed.on_pixels(p: Placed, ratio: f64) -> Placed {
+    let out = p
+    out.frame.x = to_pixel(p.frame.x, ratio)
+    out.frame.y = to_pixel(p.frame.y, ratio)
+    out
+}
+
+/// How large a dropdown (a select's list, a date picker's calendar) may be.
+@derive(Copy) pub struct Limits { pub min_w: f64, pub max_w: f64, pub max_h: f64 }
+
+/// The limits of a dropdown: at least as wide as its trigger, never past the room it has. `placed` is
+/// where it went last; before that, the window bounds it. On the left or right of its trigger it may
+/// go over the trigger rather than be narrower than it needs.
+pub fn dropdown_limits(trigger_w: f64, window: layout.Size, placed: Option<Placed>) -> Limits {
+    let room = window
+    if placed is .Some(p) {
+        room = p.available
+        if p.side.is_horizontal() { room.w = window.w }
+    }
+    Limits { min_w: trigger_w.min(room.w), max_w: room.w, max_h: room.h }
+}
+
+/// How far a panel at the bottom of the window (a sheet, a menu shown as one) moves up for the
+/// on-screen keyboard. The panel keeps the safe area as padding below its content, so only what the
+/// keyboard covers beyond that counts.
+pub fn keyboard_lift(keyboard: f64, safe: Insets) -> f64 { (keyboard - safe.bottom).max(0.0) }
+
+/// The tallest such a panel gets: below the status bar and above the keyboard.
+pub fn bottom_panel_height(window: layout.Size, safe: Insets, keyboard: f64) -> f64 {
+    window.h - safe.top - keyboard_lift(keyboard, safe)
+}

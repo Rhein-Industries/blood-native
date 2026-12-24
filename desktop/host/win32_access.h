@@ -24,6 +24,7 @@ typedef struct {
     BOOL (WINAPI *listening)(void);
     HRESULT (WINAPI *disconnect)(IRawElementProviderSimple *p); /* NULL before Windows 8 */
     HRESULT (WINAPI *unsupported)(IUnknown **out);
+    HRESULT (WINAPI *notify)(IRawElementProviderSimple *p, int kind, int how, BSTR text, BSTR of); /* NULL before Windows 10 version 1709 */
 } BnUia;
 extern BnUia bn_uia;
 

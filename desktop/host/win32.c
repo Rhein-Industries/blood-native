@@ -13,7 +13,7 @@
 
 BnHost bn_host;
 
-enum { MSG_WAKE = WM_APP + 0x61, TIMER_MODAL = 0x6261, TIMER_BLINK, TIMER_RETRY };
+enum { MSG_WAKE = WM_APP + 0x61, TIMER_MODAL = 0x6261, TIMER_BLINK, TIMER_RETRY, TIMER_HELD };
 enum { BUCKETS = 4096 };
 /* Deeper trees than this are refused, as in the other hosts: they are drawn and searched by recursion. */
 enum { MOST_DEEP = 1000, STACK = 16 << 20 };
@@ -201,6 +201,7 @@ void bn_read(uint8_t *out, size_t cap) {
 static BOOL ticking, frame_wanted, shown;
 static BOOL filled; /* there is something to show */
 static BOOL grown;  /* the window is to be shown as large as the screen */
+static BOOL kept_back; /* it is not to be shown before somebody says so */
 static double last_tick, frame_ms = 1000.0 / 60;
 static BOOL drawn_since_tick;
 
@@ -227,11 +228,13 @@ void bn_want_frame(void) {
     ticking = TRUE;
 }
 
+static BOOL out_of_sight(void) { return IsIconic(bn_host.window) || !IsWindowVisible(bn_host.window); }
+
 /* When the next tick is due. Showing a picture waits for the screen, so after one the next step
  * follows at once; without one, or where showing does not wait, the clock paces. */
 static double tick_at(void) {
     double wait = drawn_since_tick ? frame_ms * 0.6 : frame_ms;
-    if (IsIconic(bn_host.window)) wait = 100;
+    if (out_of_sight()) wait = 100;
     return last_tick + wait;
 }
 
@@ -276,7 +279,7 @@ static void paint_now(void) {
         return;
     }
     /* A window that is put away shows nothing, and is painted whole when it comes back. */
-    if (IsIconic(bn_host.window)) { bn_host.dirty = FALSE; return; }
+    if (IsIconic(bn_host.window) || kept_back) { bn_host.dirty = FALSE; return; }
     painting = TRUE;
     bn_host.dirty = FALSE;
     /* The graphics card can go away for a while, as when its driver is updated. */
@@ -308,7 +311,7 @@ void bn_yield(void) {
 static WINDOWPLACEMENT framed;
 
 static void show_window(void) {
-    if (shown || !filled || !bn_host.window) return;
+    if (shown || kept_back || !filled || !bn_host.window) return;
     shown = TRUE;
     if (grown && bn_is_fullscreen()) { grown = FALSE; framed.showCmd = SW_SHOWMAXIMIZED; }
     /* The first picture is there before the window is. */
@@ -332,6 +335,8 @@ static void step(BOOL polling) {
     }
     tick();
     if (polling) { polled = TRUE; return; }
+    /* Windows does not ask a window for its picture that nobody can see. */
+    if (bn_host.dirty && bn_host.window && !IsWindowVisible(bn_host.window)) bn_host.dirty = FALSE;
     if (ready() || bn_host.dirty) return;
     double now = bn_now(), until = deadline;
     if (ticking && bn_host.window && (until < 0 || tick_at() < until)) until = tick_at();
@@ -409,37 +414,19 @@ static void read_settings(void) {
     BOOL moves = TRUE;
     DWORD layout = 0;
     bn_host.contrast = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof c, &c, 0) && c.dwFlags & HCF_HIGHCONTRASTON;
-    bn_host.dark = !bn_host.contrast && setting(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
+    bn_host.system_dark = !bn_host.contrast && setting(L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme", 1) == 0;
     if (bn_host.contrast) {
         COLORREF w = GetSysColor(COLOR_WINDOW);
-        bn_host.dark = GetRValue(w) + GetGValue(w) + GetBValue(w) < 384;
+        bn_host.system_dark = GetRValue(w) + GetGValue(w) + GetBValue(w) < 384;
     }
+    /* With high contrast the colors are the user's, whatever the app wants. */
+    bn_host.dark = bn_host.appearance && !bn_host.contrast ? bn_host.appearance == 2 : bn_host.system_dark;
     bn_host.still = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &moves, 0) && !moves;
     bn_host.rtl = GetLocaleInfoW(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), LOCALE_IREADINGLAYOUT | LOCALE_RETURN_NUMBER, (WCHAR *)&layout, sizeof layout / sizeof(WCHAR)) && layout == 1;
     if (bn_host.window) {
         BOOL dark = bn_host.dark;
         if (FAILED(DwmSetWindowAttribute(bn_host.window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, &dark, sizeof dark))) DwmSetWindowAttribute(bn_host.window, 19, &dark, sizeof dark);
     }
-}
-
-/* The user's language as Windows names it, such as "de-AT". It is the one that Windows speaks to the
- * user, with the region of dates and numbers if that has the same language. */
-static void push_locale(BOOL always) {
-    static WCHAR known[LOCALE_NAME_MAX_LENGTH];
-    WCHAR formats[LOCALE_NAME_MAX_LENGTH] = L"", spoken[1024] = L"", *is = formats;
-    ULONG n = 0, len = ARRAYSIZE(spoken);
-    if (!GetUserDefaultLocaleName(formats, ARRAYSIZE(formats))) formats[0] = 0;
-    if (GetUserPreferredUILanguages(MUI_LANGUAGE_NAME, &n, spoken, &len) && n && *spoken) {
-        size_t k = wcscspn(spoken, L"-");
-        if (_wcsnicmp(formats, spoken, k) != 0 || (formats[k] && formats[k] != L'-')) is = spoken;
-    }
-    if (wcslen(is) >= ARRAYSIZE(known) || !*is) is = wcscpy(formats, L"en");
-    if (!always && wcscmp(is, known) == 0) return;
-    wcscpy(known, is);
-    char *tag = bn_narrow(is, -1);
-    BnEvent e = {.kind = BN_EV_LOCALE, .text = tag};
-    bn_push(e);
-    free(tag);
 }
 
 static int font_changes;
@@ -455,7 +442,7 @@ static void push_env(void) {
     static uint32_t state; /* how it lies when it is not put away */
     if (!bn_host.window) return;
     BnEvent e = {.kind = BN_EV_ENV, .a = bn_host.width / (double)bn_host.scale, .b = bn_host.height / (double)bn_host.scale, .c = bn_host.scale, .d = font_changes, .code = BN_OS_WINDOWS};
-    e.mods = (bn_host.dark ? BN_ENV_DARK : 0u) | (bn_host.still ? BN_ENV_LESS_MOTION : 0u) | (bn_host.contrast ? BN_ENV_CONTRAST : 0u) | (bn_host.rtl ? BN_ENV_RTL : 0u) |
+    e.mods = (bn_host.system_dark ? BN_ENV_DARK : 0u) | (bn_host.still ? BN_ENV_LESS_MOTION : 0u) | (bn_host.contrast ? BN_ENV_CONTRAST : 0u) | (bn_host.rtl ? BN_ENV_RTL : 0u) |
         (bn_host.active ? BN_ENV_ACTIVE : 0u) | (by_touch() ? BN_ENV_TOUCH : 0u) | BN_ENV_CORE_KEYS;
     BOOL small = IsIconic(bn_host.window);
     if (!small) state = bn_is_fullscreen() ? BN_ENV_FULLSCREEN : IsZoomed(bn_host.window) ? BN_ENV_MAXIMIZED : 0u;
@@ -484,7 +471,7 @@ static void settings_changed(BOOL fonts) {
     bn_host.applying--;
     bn_host.dirty = FALSE;
     bn_dirty();
-    push_locale(FALSE);
+    bn_facts_settings(FALSE);
     push_env();
 }
 
@@ -550,6 +537,57 @@ static void resized(HWND w) {
 }
 
 static BOOL away; /* the window was put away */
+static BOOL laying; /* the app moves it */
+
+/* ---- the end of the session ----
+ *
+ * Windows asks each window whether the user may log out, and tells it when that happens. The app hears the
+ * question as BN_EV_CLOSE and answers before the message does: from here the fiber goes back to it. Windows
+ * itself waits five seconds. */
+
+enum { MOST_HELD = 110000, LAST_WORDS = 4500 };
+static int answer = -1; /* what the app said: BN_WAIT, BN_STAY, or nothing yet */
+
+/* Whatever the app still did about it is over, or took too long. */
+static void let_go(HWND w) {
+    KillTimer(w, TIMER_HELD);
+    ShutdownBlockReasonDestroy(w);
+}
+
+/* Lets the app go on until it says something else than `than` or ends, for `ms` at most. */
+static void hear_app(HWND w, int than, DWORD ms) {
+    ULONGLONG until = GetTickCount64() + ms;
+    while (bn_host.window == w && (answer < 0 || answer == than) && GetTickCount64() < until) {
+        if (!pump_fiber || GetCurrentFiber() != pump_fiber) return;
+        if (ready()) SwitchToFiber(main_fiber); else Sleep(5);
+    }
+}
+
+static BOOL may_end(HWND w, LPARAM how) {
+    /* An installer wants to replace the program, or there is no time: neither can be held up. */
+    BOOL must = (how & (ENDSESSION_CLOSEAPP | ENDSESSION_CRITICAL)) != 0;
+    BnEvent e = {.kind = BN_EV_CLOSE, .code = how & ENDSESSION_CLOSEAPP ? BN_CLOSE_TERMINATE : BN_CLOSE_LOGOUT};
+    answer = -1;
+    bn_push(e);
+    hear_app(w, -1, must ? 1000 : LAST_WORDS);
+    if (must || bn_host.window != w) return TRUE;
+    if (answer != BN_STAY) {
+        /* The user reads this beside the name of the app, and can wait or end it all the same. */
+        ShutdownBlockReasonCreate(w, L"This app is still saving.");
+        SetTimer(w, TIMER_HELD, MOST_HELD, NULL);
+    }
+    return FALSE;
+}
+
+/* `now`: when this returns the program may be over. Otherwise somebody else said no. */
+static void end_session(HWND w, BOOL now) {
+    if (!now) { bn_session_ends(FALSE); return; }
+    BnEvent e = {.kind = BN_EV_CLOSE, .code = BN_CLOSE_TERMINATE};
+    bn_session_ends(TRUE);
+    answer = -1;
+    bn_push(e);
+    hear_app(w, BN_WAIT, LAST_WORDS);
+}
 
 static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT out = 0;
@@ -557,10 +595,20 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     if (!bn_host.window || w != bn_host.window) return DefWindowProcW(w, msg, wp, lp);
     switch (msg) {
     case WM_CLOSE: {
-        BnEvent e = {.kind = BN_EV_CLOSE};
+        BnEvent e = {.kind = BN_EV_CLOSE, .code = BN_CLOSE_WINDOW};
         bn_push(e); /* the app closes the window with bn_close */
         break;
     }
+    case WM_QUERYENDSESSION: out = may_end(w, lp); break;
+    case WM_ENDSESSION: end_session(w, wp != 0); break;
+    case WM_WINDOWPOSCHANGED:
+        out = DefWindowProcW(w, msg, wp, lp);
+        if (((const WINDOWPOS *)lp)->flags & (SWP_SHOWWINDOW | SWP_HIDEWINDOW)) bn_life_changed();
+        break;
+    case BN_MSG_NETWORK: case WM_TIMECHANGE: case WM_WTSSESSION_CHANGE: case WM_POWERBROADCAST:
+        if (!bn_facts_message(msg, wp, lp)) return DefWindowProcW(w, msg, wp, lp);
+        out = 1;
+        break;
     case WM_ERASEBKGND: out = 1; break;
     case WM_PAINT: {
         PAINTSTRUCT ps;
@@ -577,6 +625,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_SIZE:
         resized(w);
+        bn_life_changed();
         if (wp == SIZE_MINIMIZED) { away = TRUE; push_env(); rest(); break; }
         if (away) bn_dirty();
         away = FALSE;
@@ -589,7 +638,8 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         const RECT *r = (const RECT *)lp;
         bn_host.dpi = max(HIWORD(wp), 48);
         set_icon(w);
-        SetWindowPos(w, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        /* Where the app itself put it, it has the size for this screen already. */
+        if (!laying) SetWindowPos(w, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         resized(w);
         break;
     }
@@ -605,6 +655,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (wp == TIMER_MODAL) tick();
         else if (wp == TIMER_BLINK) { if (!bn_host.focus || !bn_edit_blink(bn_host.focus)) KillTimer(w, TIMER_BLINK); }
         else if (wp == TIMER_RETRY) { KillTimer(w, TIMER_RETRY); bn_dirty(); }
+        else if (wp == TIMER_HELD) let_go(w);
         else return DefWindowProcW(w, msg, wp, lp);
         break;
     case WM_ACTIVATE:
@@ -753,7 +804,9 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     bn_control_start();
     bn_edit_focus(NULL, FALSE);
     read_settings();
-    push_locale(TRUE);
+    kept_back = bn_starts_hidden() != 0;
+    bn_facts_start(w);
+    if (kept_back) bn_life_changed();
     resized(w);
     push_env();
     bn_drop_start(w);
@@ -769,8 +822,10 @@ void bn_close(void) {
     bn_view_free(bn_host.stage);
     bn_gfx_stop();
     bn_text_stop();
+    let_go(w);
+    bn_facts_stop();
     memset(&bn_host, 0, sizeof bn_host);
-    ticking = frame_wanted = modal = filled = grown = FALSE;
+    ticking = frame_wanted = modal = filled = grown = kept_back = laying = FALSE;
     sent.kind = 0;
     DestroyWindow(w);
     /* Windows' own messages about the end, so that the next window starts afresh. */
@@ -910,6 +965,77 @@ static void restore(void) {
     if (IsZoomed(w)) ShowWindow(w, SW_SHOWNORMAL);
 }
 
+/* ---- how it lies, for the package `system` too ---- */
+
+HWND bn_window(void) { return bn_host.window; }
+
+void bn_show_window(BOOL on) {
+    HWND w = bn_host.window;
+    if (!w) return;
+    if (!on) {
+        WINDOWPLACEMENT p = {.length = sizeof p};
+        if (kept_back) return;
+        if (shown) grown = bn_is_fullscreen() ? framed.showCmd == SW_SHOWMAXIMIZED : IsZoomed(w) || (IsIconic(w) && GetWindowPlacement(w, &p) && p.flags & WPF_RESTORETOMAXIMIZED);
+        kept_back = TRUE;
+        shown = FALSE;
+        ShowWindow(w, SW_HIDE);
+        rest();
+        return;
+    }
+    if (kept_back || !shown) {
+        kept_back = FALSE;
+        show_window(); /* or once there is something to show */
+    } else if (IsIconic(w)) ShowWindow(w, SW_RESTORE);
+    if (shown) SetForegroundWindow(w);
+}
+
+void bn_reopened(void) {
+    BnEvent e = {.kind = BN_EV_REOPEN};
+    bn_push(e);
+}
+
+/* WINDOWPLACEMENT counts from the corner of the screen's part that the taskbar leaves. */
+static void to_work(RECT *r, int by) {
+    MONITORINFO m = {.cbSize = sizeof m};
+    if (GetMonitorInfoW(MonitorFromRect(r, MONITOR_DEFAULTTONEAREST), &m)) OffsetRect(r, by * (m.rcWork.left - m.rcMonitor.left), by * (m.rcWork.top - m.rcMonitor.top));
+}
+
+int bn_lies(RECT *usual) {
+    HWND w = bn_host.window;
+    WINDOWPLACEMENT p = {.length = sizeof p};
+    BOOL full = bn_is_fullscreen(), small = IsIconic(w);
+    if (full) p = framed; else GetWindowPlacement(w, &p);
+    BOOL large = !full && (shown ? IsZoomed(w) || (small && p.flags & WPF_RESTORETOMAXIMIZED) : grown);
+    if (!full && !small && !IsZoomed(w)) GetWindowRect(w, usual);
+    else { *usual = p.rcNormalPosition; to_work(usual, 1); }
+    return full ? 2 : large;
+}
+
+void bn_lay(int mode, const RECT *usual) {
+    HWND w = bn_host.window;
+    BOOL seen = IsWindowVisible(w);
+    laying = TRUE;
+    if (bn_is_fullscreen() && (mode != 2 || usual)) {
+        framed.showCmd = mode == 1 && seen ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL;
+        bn_fullscreen(FALSE);
+    }
+    if (usual && !IsZoomed(w) && !IsIconic(w)) {
+        SetWindowPos(w, NULL, usual->left, usual->top, usual->right - usual->left, usual->bottom - usual->top, SWP_NOZORDER | SWP_NOACTIVATE);
+    } else if (usual) {
+        WINDOWPLACEMENT p = {.length = sizeof p};
+        GetWindowPlacement(w, &p);
+        p.rcNormalPosition = *usual;
+        to_work(&p.rcNormalPosition, -1);
+        if (!seen) p.showCmd = SW_HIDE;
+        SetWindowPlacement(w, &p);
+    }
+    if (!seen) grown = mode == 1;
+    else if (mode == 1 && !IsZoomed(w)) ShowWindow(w, SW_MAXIMIZE);
+    else if (mode == 0 && (IsZoomed(w) || IsIconic(w))) ShowWindow(w, SW_SHOWNORMAL);
+    if (mode == 2) bn_fullscreen(TRUE);
+    laying = FALSE;
+}
+
 /* Carries out one operation, of which `in` has the bytes. */
 static void carry_out(uint8_t op, BnIn *in) {
     BnView *v = NULL;
@@ -949,13 +1075,25 @@ static void carry_out(uint8_t op, BnIn *in) {
     case BN_OP_COPY: { BnStr s = bn_str(in); if (in->bad) break; WCHAR *t = bn_wide(s.p, s.len); bn_copy(t, -1); free(t); break; }
     case BN_OP_OPEN_URL: { BnStr s = bn_str(in); if (!in->bad) open_url(s); break; }
     case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad && w > 0 && h > 0) { if (IsZoomed(bn_host.window)) ShowWindow(bn_host.window, SW_RESTORE); size_window(bn_host.window, w, h); } break; }
-    case BN_OP_MINIMIZE: shown = TRUE; ShowWindow(bn_host.window, SW_MINIMIZE); break;
+    case BN_OP_MINIMIZE: shown = TRUE; kept_back = FALSE; ShowWindow(bn_host.window, SW_MINIMIZE); break;
     case BN_OP_MAXIMIZE:
         if (!shown) grown = !grown;
         else if (!bn_is_fullscreen()) ShowWindow(bn_host.window, IsZoomed(bn_host.window) ? SW_RESTORE : SW_MAXIMIZE);
         break;
     case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(in); if (!in->bad) bn_fullscreen(on != 0); break; }
     case BN_OP_RESTORE: restore(); break;
+    case BN_OP_SHOW: { uint8_t on = bn_u8(in); if (!in->bad) bn_show_window(on != 0); break; }
+    case BN_OP_ANSWER: answer = bn_u8(in); if (answer == BN_STAY) let_go(bn_host.window); break;
+    case BN_OP_APPEARANCE: {
+        uint8_t want = bn_u8(in);
+        if (in->bad || want == bn_host.appearance) break;
+        bn_host.appearance = want;
+        settings_changed(FALSE);
+        break;
+    }
+    case BN_OP_ANNOUNCE: { BOOL at_once = bn_u8(in) != 0; BnStr s = bn_str(in); if (!in->bad) bn_access_announce(s, at_once); break; }
+    case BN_OP_READER_FOCUS: { BnView *to = bn_find(bn_u64(in)); if (to) bn_access_go_on_from(to); break; }
+    case BN_OP_APP_SETTINGS: ShellExecuteW(NULL, L"open", bn_settings_page(), NULL, NULL, SW_SHOWNORMAL); break;
     case BN_OP_PASTE: if (v && !in->bad) bn_paste(v); break;
     case BN_OP_TYPE_AT: {
         BnRect r;

@@ -20,17 +20,22 @@ namespace native
     Cancel
 }
 
+/// More than all hands around a table. If more are down than this, the ends of the first ones were lost.
+priv const MOST_FINGERS: u64 = 64
+
 /// The way that a drag goes.
 @derive(Copy, Eq, Show) pub enum PanWay { Any, Horizontal, Vertical, Left, Right, Up, Down }
 
 /// When a drag counts as one.
 @derive(Copy) pub struct PanOptions {
     pub way: PanWay = .Any
-    /// How far a finger has to go that way. With `0.0` the drag begins as it goes down.
+    /// How far a finger has to go that way. With `0.0` a drag that may go any way begins as it goes down, and another one with
+    /// the first step that way.
     pub after: f64 = 10.0
     /// How far it may stray to the side before that. One that goes farther means something else.
     pub across: f64 = 10.0
-    /// The finger has to go down within `strip` points of this edge of the node.
+    /// The finger has to go down within `strip` points of this edge of the node, and goes away from it if `way` does not
+    /// say another way: a drawer is pulled out with `edge: .Some(.Left)` alone.
     pub edge: Option<Side> = .None
     pub strip: f64 = 20.0
     /// How many fingers it takes at least.
@@ -88,12 +93,17 @@ namespace native
     pub clicks: u32 = 1
     /// The `Pointer.id` of what pressed, if something did and the host says so.
     pub by: Option<u32> = .None
+    /// Numbered as in `Pointer`: anything but `0` comes only from `View.on_aux_click`.
+    pub button: u32 = 0
 }
 
 /// A finger that rests moves no farther than this.
 priv const REST: f64 = 10.0
 /// The time over which speed is told, and how many places are kept for it, in milliseconds.
 priv const SPEED_TIME: f64 = 100.0
+/// A pinch makes nothing smaller or larger than so many times, whatever a wheel says.
+priv const PINCH_LEAST: f64 = 0.001
+priv const PINCH_MOST: f64 = 1000.0
 /// One step of a wheel changes the size by this factor, and so many points of a touchpad are a step.
 priv const WHEEL_ZOOM: f64 = 1.1
 priv const WHEEL_STEP: f64 = 48.0
@@ -105,7 +115,7 @@ priv const PRESS_LATE: f64 = 300.0
 priv const PRESS_SEEN: f64 = 64.0
 
 /// What a node does with fingers.
-@derive(Copy) priv enum Wish { Pan(PanOptions), Pinch, Long(f64) }
+@derive(Copy) priv enum Wish { Pan(PanOptions), Pinch, Long(f64), Aux }
 @derive(Copy) priv struct Wished { id: u64, wish: Wish }
 /// The node `id` hears of fingers themselves, and with `hover` of the mouse without a button, too.
 @derive(Copy) priv struct Listener { id: u64, hover: bool }
@@ -127,6 +137,8 @@ priv struct Finger {
     keeps: bool = false
     /// No press comes of it.
     spent: bool = false
+    /// It went too far for a click.
+    strays: bool = false
     /// The host knows that it may scroll with it.
     free: bool = false
     /// The node that a long press on it is for, and when it is one.
@@ -201,9 +213,15 @@ priv fn length(a: layout.Point) -> f64 { (a.x * a.x + a.y * a.y).sqrt() }
 
 @derive(Copy, Eq) priv enum Verdict { Wait, Go, Fail }
 
+/// The way that a drag goes, also of one that says only where it begins.
+fn PanOptions.heads(o: PanOptions) -> PanWay {
+    if o.way != .Any { return o.way }
+    match o.edge { .Some(.Left) => .Right, .Some(.Right) => .Left, .Some(.Top) => .Down, .Some(.Bottom) => .Up, _ => .Any }
+}
+
 /// Whether a finger that went as far as `d` drags in the way of `o`.
 priv fn PanOptions.judge(o: PanOptions, d: layout.Point) -> Verdict {
-    let (along, across) = match o.way {
+    let (along, across) = match o.heads() {
         .Any => return if length(d) > o.after { .Go } else { .Wait }
         .Horizontal => (d.x.abs(), d.y.abs())
         .Vertical => (d.y.abs(), d.x.abs())
@@ -373,7 +391,7 @@ priv fn Scene.scrolls_inside(s: Scene, scrollers: Vec<u64>, id: u64, way: PanWay
         if s.is_inside(at, id) && s.find(at) is .Some(i) && s.nodes[i].content is .Scroll(axes) && axes.by_user && !s.is_shut(i) {
             let n = s.nodes[i]
             let now = s.mem.scroll(at)
-            let most = n.within_reach(layout.Point { x: std.f64.INFINITY, y: std.f64.INFINITY })
+            let most = n.within_zoom(layout.Point { x: std.f64.INFINITY, y: std.f64.INFINITY }, s.mem.zoom_of(at))
             let moves = match way {
                 .Left => axes.x && now.x < most.x - 0.5
                 .Right => axes.x && now.x > 0.5
@@ -403,7 +421,8 @@ fn Scene.follow_finger(mut s: Scene, mut event: Event) -> Option<u64> needs { Ga
         // A mouse has several buttons, a finger that goes down again has lost its end.
         let more = known is .Some(i) && p.kind == .Mouse && s.mem.touches.fingers[i].now.button != p.button
         if !more {
-            if known is .Some(i) { s.finger_up(i, Pointer { phase: .Cancel, ..s.mem.touches.fingers[i].now }) }
+            let lost: Option<u64> = if known.is_some() { known } else if s.mem.touches.fingers.len() >= MOST_FINGERS { .Some(0) } else { .None }
+            if lost is .Some(i) { s.finger_up(i, Pointer { phase: .Cancel, ..s.mem.touches.fingers[i].now }) }
             s.finger_down(event.id, p)
         }
     }
@@ -497,6 +516,7 @@ priv fn Scene.finger_down(mut s: Scene, id: u64, p: Pointer) {
                         }
                     }
                     .Pinch => { s.begin_track(on, true, p); waits = true }
+                    .Aux => {}
                     .Long(ms) => if alone && s.mem.touches.fingers[at].long.is_none() { s.mem.touches.fingers[at].long = .Some((on, s.mem.env.now + ms)) }
                 }
             }
@@ -551,7 +571,10 @@ priv fn Scene.finger_moves(mut s: Scene, at: u64, p: Pointer) {
     let was = s.mem.touches.fingers[at].now
     let step = minus(p.window, was.window)
     s.mem.touches.fingers[at].now = Pointer { phase: .Move, button: was.button, clicks: was.clicks, kind: was.kind, ..p }
-    if length(minus(p.window, s.mem.touches.fingers[at].from)) > REST { s.mem.touches.fingers[at].long = .None }
+    if length(minus(p.window, s.mem.touches.fingers[at].from)) > REST {
+        s.mem.touches.fingers[at].long = .None
+        s.mem.touches.fingers[at].strays = true
+    }
     if step.x == 0.0 && step.y == 0.0 { return }
     s.advance(at, step)
 }
@@ -589,7 +612,7 @@ priv fn Scene.advance(mut s: Scene, at: u64, step: layout.Point) {
             match s.mem.touches.tracks[i].stage {
                 .Waits => {
                     if s.mem.touches.tracks[i].fingers.len() < o.fingers.to_u64() { waits = true; continue }
-                    let (verdict, from) = if o.after <= 0.0 && o.way == .Any { (Verdict.Go, to) } else { o.judge_way(before, to) }
+                    let (verdict, from) = if o.after <= 0.0 && o.heads() == .Any { (Verdict.Go, to) } else { o.judge_way(before, to) }
                     match verdict {
                         .Fail => s.mem.touches.tracks[i].stage = .Failed
                         .Wait => waits = true
@@ -601,7 +624,7 @@ priv fn Scene.advance(mut s: Scene, at: u64, step: layout.Point) {
                 }
                 .Scrolls => {
                     let way = way_along(d)
-                    if way != .Any && o.way.allows(way) && !s.scrolls_inside(scrollers, id, way) { s.pan_begins(i, at, layout.Point {}, way) }
+                    if way != .Any && o.heads().allows(way) && !s.scrolls_inside(scrollers, id, way) { s.pan_begins(i, at, layout.Point {}, way) }
                 }
                 .Goes => {
                     s.mem.touches.tracks[i].by = plus(s.mem.touches.tracks[i].by, d)
@@ -651,17 +674,20 @@ priv fn Scene.hand_back(mut s: Scene, i: u64) {
     s.mem.touches.tracks[i].stage = .Scrolls
     for k in 0..s.mem.touches.fingers.len() {
         if !s.mem.touches.tracks[i].has(s.mem.touches.fingers[k].now.id) { continue }
-        s.mem.touches.fingers[k].holder = 0
+        s.mem.release(k)
         s.mem.touches.fingers[k].free = false
         s.mem.free(k)
     }
 }
 
+/// A scale that something can be drawn with.
+priv fn pinched(x: f64) -> f64 { if x.is_nan() { 1.0 } else { x.clamp(PINCH_LEAST, PINCH_MOST) } }
+
 priv fn Scene.pinch_moves(mut s: Scene, i: u64) {
     let (span, angle) = s.mem.touches.spread(s.mem.touches.tracks[i])
     let t: view Track = s.mem.touches.tracks[i]
     let was = t.scale
-    let scale = t.base * span / t.span
+    let scale = pinched(t.base * span / t.span)
     let turned = angle - t.angle
     if turned > 180.0 { turned -= 360.0 }
     if turned < -180.0 { turned += 360.0 }
@@ -680,6 +706,12 @@ priv fn Scene.finger_up(mut s: Scene, at: u64, p: Pointer) {
     let id = gone.now.id
     s.mem.touches.note_shown(gone.path)
     let phase: GesturePhase = if p.phase == .Cancel { .Cancel } else { .End }
+    if gone.holder != 0 && !s.mem.has_finger(gone.holder) { s.mem.unpress(gone.holder) }
+    // What was not pressed after all need not be seen, neither now nor when the host says that it is up.
+    if phase == .Cancel {
+        for on in gone.path { if s.mem.touches.seen.any({ x => x.0 == on }) { s.mem.unpress(on) } }
+        for d in mut s.mem.touches.since { if gone.path.contains(d.0) { d.1 = -PRESS_SEEN } }
+    }
     let i: u64 = 0
     while i < s.mem.touches.tracks.len() {
         if !s.mem.touches.tracks[i].has(id) { i += 1; continue }
@@ -696,7 +728,23 @@ priv fn Scene.finger_up(mut s: Scene, at: u64, p: Pointer) {
         i += 1
     }
     gone.lifted = s.mem.env.now
+    if gone.now.button != 0 && phase == .End && !gone.spent && !gone.strays && s.aux_goal(gone, p.window) is .Some(on) {
+        let at = s.mem.inside(on, p.window)
+        s.mem.passed.push(Event { id: on, input: .AuxClick(Pressed { at, window: p.window, mods: p.mods, clicks: gone.now.clicks, by: .Some(id), button: gone.now.button }) })
+    }
     s.mem.touches.last = .Some(move gone)
+}
+
+/// The innermost node that a click with another button than the main one is for, pressed with `f` and let go at `at`. The
+/// secondary button belongs to a menu if there is one.
+priv fn Scene.aux_goal(s: Scene, f: Finger, at: layout.Point) -> Option<u64> {
+    let under: Vec<u64> = [h.id for h in s.mem.hits_at(at)]
+    for id in f.path {
+        let .Some(i) = s.find(id) else { continue }
+        if f.now.button == 2 && s.nodes[i].wants & WANTS_CONTEXT != 0 { return .None }
+        if s.mem.touches.wishes.any({ w => w.id == id && w.wish is .Aux }) && !s.is_shut(i) && (id == ROOT || under.contains(id)) { return .Some(id) }
+    }
+    .None
 }
 
 /// Tells the host that it may scroll with the finger, once.
@@ -732,24 +780,43 @@ fn Memory.hold(mut m: Memory, at: u64, id: u64, keeps: bool) {
     let i: u64 = 0
     while i < m.touches.tracks.len() {
         if m.touches.tracks[i].id == id || !m.touches.tracks[i].has(finger) { i += 1; continue }
-        if m.touches.tracks[i].stage == .Goes { m.tell_track(i, .Cancel, layout.Point {}) }
+        if m.touches.tracks[i].stage == .Goes { m.tell_track(i, .Cancel, layout.Point { x: if m.touches.tracks[i].pinch { 1.0 } else { 0.0 } }) }
         let _ = take_at(mut m.touches.tracks, i)
     }
-    // It presses nothing any more.
+    if holder != 0 { m.unpress(holder) }
+    // It presses nothing any more, but whoever has it looks pressed until it is lifted.
     for from in path {
-        if m.state(from).pressed { m.unpress(from) }
+        if from != id && m.state(from).pressed { m.unpress(from) }
         if m.is_down(from) {
             m.touches.since.retain { s => s.0 != from }
             m.passed.push(Event { id: from, input: .Active(false) })
         }
     }
+    m.states.insert(id, State { pressed: true, ..m.state(id) })
+}
+
+/// Whether a finger belongs to the node `id` alone.
+fn Memory.has_finger(m: Memory, id: u64) -> bool { m.touches.fingers.any({ f => f.holder == id }) }
+
+/// The finger at `at` belongs to nobody any more.
+fn Memory.release(mut m: Memory, at: u64) {
+    let holder = std.mem.replace(mut m.touches.fingers[at].holder, 0)
+    m.touches.fingers[at].keeps = false
+    if holder != 0 && !m.has_finger(holder) { m.unpress(holder) }
 }
 
 /// Whether the node has to do with fingers in a way that one can belong to it.
-priv fn Touches.is_wanted(t: Touches, id: u64) -> bool { t.listeners.any({ l => l.id == id }) || t.wishes.any({ w => w.id == id && !(w.wish is .Long(_)) }) }
+priv fn Touches.is_wanted(t: Touches, id: u64) -> bool { t.listeners.any({ l => l.id == id }) || t.wishes.any({ w => w.id == id && w.wish is .Pan(_) | .Pinch }) }
 
 /// Whether the host said last that the node is held down.
 fn Memory.is_down(m: Memory, id: u64) -> bool { m.touches.since.any({ s => s.0 == id }) }
+
+/// What the user points at the node `id` with, as far as that is known: by a finger that is down on it, by what the host
+/// told last, or else by what the device usually has. `.None` leaves it at what it was.
+fn Memory.hand_on(m: Memory, id: u64) -> LastInput {
+    for f in m.touches.fingers { if f.path.contains(id) { return f.now.kind.hand() } }
+    if m.around.tells_hand { .None } else if m.env.touch { .Touch } else { .Pointer }
+}
 
 /// Whether a finger on the node `id` does something else than press it.
 fn Memory.is_spent(m: Memory, id: u64) -> bool { m.touches.fingers.any({ f => f.spent && f.path.contains(id) }) }
@@ -811,7 +878,7 @@ fn Memory.ripen(mut m: Memory) -> bool {
 }
 
 /// Notes that a node looks pressed, or no longer. A finger that was only there for an instant is seen a little
-/// longer. Returns whether the node still looks so.
+/// longer, and so is the tap on a touchpad that is a click. Returns whether the node still looks so.
 fn Memory.keep_pressed(mut m: Memory, id: u64, on: bool) -> bool {
     let now = m.env.now
     let since: Option<f64> = .None
@@ -822,27 +889,57 @@ fn Memory.keep_pressed(mut m: Memory, id: u64, on: bool) -> bool {
         m.touches.since.push((id, now))
         return true
     }
-    let touch = m.env.last_input == .Touch && !m.env.reduced_motion
-    if touch && since is .Some(t) && now < t + PRESS_SEEN {
+    let shows = m.env.last_input != .Keyboard && !m.env.reduced_motion
+    if shows && since is .Some(t) && now < t + PRESS_SEEN {
         m.touches.seen.push((id, t + PRESS_SEEN))
         return true
     }
     false
 }
 
-/// Drops what belongs to nodes that are gone or have nothing to do with a gesture any more.
-fn Memory.settle_touches(mut m: Memory) {
+/// Whether the node of `t` still wants it.
+priv fn Touches.wants(all: Touches, t: Track) -> bool { all.wishes.any({ w => w.id == t.id && (if t.pinch { w.wish is .Pinch } else { w.wish is .Pan(_) }) }) }
+
+/// Leaves the fingers to the host again that belong to a node which wants none any more.
+priv fn Memory.release_unwanted(mut m: Memory) {
     for i in 0..m.touches.fingers.len() {
         let holder = m.touches.fingers[i].holder
-        if holder != 0 && !m.touches.is_wanted(holder) { m.touches.fingers[i].holder = 0 }
+        if holder == 0 || m.touches.is_wanted(holder) { continue }
+        m.release(i)
+        m.touches.fingers[i].free = false
+        m.free(i)
+    }
+}
+
+/// Ends the gestures that the last pass turned off while they were on their way, on nodes that are still there.
+fn Memory.turn_off(mut m: Memory, index: Map<u64, u64>) {
+    let i: u64 = 0
+    while i < m.touches.tracks.len() {
+        let t: view Track = m.touches.tracks[i]
+        let pinch = t.pinch
+        if t.stage != .Goes || !index.contains(t.id) || m.touches.wants(t) { i += 1; continue }
+        m.tell_track(i, .Cancel, layout.Point { x: if pinch { 1.0 } else { 0.0 } })
+        let _ = take_at(mut m.touches.tracks, i)
+        m.release_unwanted()
+    }
+}
+
+/// Drops what belongs to nodes that are gone or have nothing to do with a gesture any more.
+fn Memory.settle_touches(mut m: Memory) {
+    m.release_unwanted()
+    for i in 0..m.touches.fingers.len() {
         if m.touches.fingers[i].long is .Some(l) && !m.index.contains(l.0) { m.touches.fingers[i].long = .None }
     }
-    let known = std.mem.take(mut m.touches.tracks)
-    for t in move known {
-        let wanted = m.touches.wishes.any({ w => w.id == t.id && (w.wish is .Pinch) == t.pinch && !(w.wish is .Long(_)) })
-        if wanted && m.index.contains(t.id) { m.touches.tracks.push(t); continue }
-        // Something may have been drawn from it.
-        if t.stage == .Goes { m.wants_frame = true }
+    let i: u64 = 0
+    while i < m.touches.tracks.len() {
+        let t: view Track = m.touches.tracks[i]
+        let there = m.index.contains(t.id)
+        if there && m.touches.wants(t) { i += 1; continue }
+        let goes = t.stage == .Goes
+        // Something may have been drawn from it. One that this update has just turned off hears of it with the next.
+        if goes { m.wants_frame = true }
+        if goes && there { i += 1; continue }
+        let _ = take_at(mut m.touches.tracks, i)
     }
     let since = std.mem.take(mut m.touches.since)
     for s in since { if m.index.contains(s.0) { m.touches.since.push(s) } }
@@ -898,7 +995,7 @@ fn Scene.zoom_by_wheel(mut s: Scene, event: Event) -> bool {
         if s.find(id) is .Some(i) && s.is_shut(i) { continue }
         let now = s.mem.env.now
         let steps = if w.precise { w.dy / WHEEL_STEP } else { w.dy }
-        let by = std.f64.pow(WHEEL_ZOOM, -steps)
+        let factor = std.f64.pow(WHEEL_ZOOM, -steps.clamp(-200.0, 200.0))
         let at: Option<u64> = .None
         for i in 0..s.mem.touches.tracks.len() { if s.mem.touches.tracks[i].id == id && s.mem.touches.tracks[i].rests.is_some() { at = .Some(i) } }
         let begins = at.is_none()
@@ -910,30 +1007,44 @@ fn Scene.zoom_by_wheel(mut s: Scene, event: Event) -> bool {
         s.mem.touches.tracks[i].rests = .Some(now + WHEEL_REST)
         s.mem.touches.tracks[i].window = w.window
         if begins { s.mem.tell_track(i, .Start, layout.Point { x: 1.0 }) }
-        s.mem.touches.tracks[i].scale *= by
+        let was = s.mem.touches.tracks[i].scale
+        let scale = pinched(was * factor)
+        s.mem.touches.tracks[i].scale = scale
         s.mem.touches.tracks[i].sample(now)
-        s.mem.tell_track(i, .Move, layout.Point { x: by })
+        s.mem.tell_track(i, .Move, layout.Point { x: scale / was })
         return true
     }
     false
 }
 
-/// Fills in the place and the speed of a pinch on a touchpad, which a host tells of.
-fn Scene.follow_pad(mut s: Scene, mut event: Event) {
-    let .Pinch(p) = event.input else { return }
+/// Fills in the place and the speed of a pinch on a touchpad, which a host tells of. Returns `false` for the end of one
+/// that has not begun. One that begins without a word begins with its first step.
+fn Scene.follow_pad(mut s: Scene, mut event: Event) -> bool {
+    let .Pinch(p) = event.input else { return true }
     let id = event.id
     let now = s.mem.env.now
     let at: Option<u64> = .None
     for i in 0..s.mem.touches.tracks.len() { if s.mem.touches.tracks[i].id == id && s.mem.touches.tracks[i].pinch && s.mem.touches.tracks[i].fingers.is_empty() { at = .Some(i) } }
-    if at.is_none() { s.mem.touches.tracks.push(Track { id, pinch: true, stage: .Goes }) }
+    let phase = p.phase
+    if at is .Some(i) && phase == .Start {
+        // The end of the one before was lost.
+        let _ = take_at(mut s.mem.touches.tracks, i)
+        at = .None
+    }
+    if at.is_none() {
+        if phase == .End || phase == .Cancel { return false }
+        phase = .Start
+        s.mem.touches.tracks.push(Track { id, pinch: true, stage: .Goes })
+    }
     let i = at ?? s.mem.touches.tracks.len() - 1
     let b = s.mem.bounds_of(id) ?? layout.Rect {}
     let was = s.mem.touches.tracks[i].scale
     s.mem.touches.tracks[i].window = if p.window == (layout.Point {}) { layout.Point { x: b.x + p.at.x, y: b.y + p.at.y } } else { p.window }
-    s.mem.touches.tracks[i].scale = p.scale.max(0.01)
+    s.mem.touches.tracks[i].scale = pinched(p.scale)
     s.mem.touches.tracks[i].turn = p.turn
-    if p.phase != .End { s.mem.touches.tracks[i].sample(now) }
-    let told = s.mem.track_event(i, p.phase, layout.Point { x: s.mem.touches.tracks[i].scale / was })
+    if phase != .End { s.mem.touches.tracks[i].sample(now) }
+    let told = s.mem.track_event(i, phase, layout.Point { x: s.mem.touches.tracks[i].scale / was })
     event.input = move told.input
-    if p.phase == .End || p.phase == .Cancel { let _ = take_at(mut s.mem.touches.tracks, i) }
+    if phase == .End || phase == .Cancel { let _ = take_at(mut s.mem.touches.tracks, i) }
+    true
 }

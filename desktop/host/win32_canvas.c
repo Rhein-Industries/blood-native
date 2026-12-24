@@ -231,22 +231,62 @@ static BnGeometry *finish(BnGeometry *g, BnSink *s) {
  * may take long where a path crosses itself often. */
 enum { HOLLOW = 1 };
 
-/* The path as a shape in user space. */
-static BnGeometry *shape_of(const Canvas *c, BnMatrix back, BOOL even_odd, BOOL line) {
+/* What all points of the path lie in, those that only bend it too. */
+static BnBox path_box(const Canvas *c) {
+    BnBox b = {1e9f, 1e9f, -1e9f, -1e9f};
+    for (int i = 0; i < c->n_path; i++) {
+        const Step *p = &c->path[i];
+        for (int k = p->what == 'c' ? 3 : p->what == 'm' || p->what == 'l' ? 1 : 0; k--;) {
+            BnBox at = {min(b.left, p->p[k].x), min(b.top, p->p[k].y), max(b.right, p->p[k].x), max(b.bottom, p->p[k].y)};
+            b = at;
+        }
+    }
+    return b;
+}
+
+/* A curve as straight lines, short ones only where it can be seen. */
+static void bend(BnSink *s, BnMatrix back, BnBox seen, const BnPoint p[4], int deep) {
+    BnBox hull = {min(min(p[0].x, p[1].x), min(p[2].x, p[3].x)), min(min(p[0].y, p[1].y), min(p[2].y, p[3].y)),
+        max(max(p[0].x, p[1].x), max(p[2].x, p[3].x)), max(max(p[0].y, p[1].y), max(p[2].y, p[3].y))};
+    double x = p[3].x - p[0].x, y = p[3].y - p[0].y, off = 0;
+    for (int i = 1; i < 3; i++) off = max(off, fabs((p[i].x - p[0].x) * y - (p[i].y - p[0].y) * x));
+    BOOL beside = hull.right < seen.left || hull.left > seen.right || hull.bottom < seen.top || hull.top > seen.bottom;
+    if (!deep || beside || off <= 0.05 * hypot(x, y)) { s->v->AddLine(s, through(back, p[3])); return; }
+    BnPoint q[3], r[2], m;
+    for (int i = 0; i < 3; i++) { q[i].x = (p[i].x + p[i + 1].x) / 2; q[i].y = (p[i].y + p[i + 1].y) / 2; }
+    for (int i = 0; i < 2; i++) { r[i].x = (q[i].x + q[i + 1].x) / 2; r[i].y = (q[i].y + q[i + 1].y) / 2; }
+    m.x = (r[0].x + r[1].x) / 2;
+    m.y = (r[0].y + r[1].y) / 2;
+    BnPoint first[4] = {p[0], q[0], r[0], m}, second[4] = {m, r[1], q[2], p[3]};
+    bend(s, back, seen, first, deep - 1);
+    bend(s, back, seen, second, deep - 1);
+}
+
+/* The path as a shape in user space. `reach` is how far beside the drawing it can still be seen. */
+static BnGeometry *shape_of(const Canvas *c, BnMatrix back, BOOL even_odd, BOOL line, float reach) {
     BnSink *s;
     BnGeometry *g = bn_path(&s);
     if (!g) return NULL;
     s->v->SetFillMode(s, even_odd ? BN_FILL_EVEN_ODD : BN_FILL_WINDING);
     BOOL open = FALSE;
+    /* Curves that go far beyond the drawing are too much for some versions of Direct2D. */
+    BnBox all = path_box(c), seen = {-reach, -reach, c->w + reach, c->h + reach};
+    float room = 8 * (c->w + c->h + reach);
+    BOOL far_off = !line && (all.left < -room || all.top < -room || all.right > room || all.bottom > room);
+    BnPoint last = {0, 0}, start = {0, 0};
     for (int i = 0; i < c->n_path; i++) {
         const Step *p = &c->path[i];
         if (p->what == 'm') {
+            start = p->p[0];
             if (open) s->v->EndFigure(s, 0);
             /* Nothing follows, or another start does. */
             open = i + 1 < c->n_path && c->path[i + 1].what != 'm';
             if (open) s->v->BeginFigure(s, through(back, p->p[0]), line ? HOLLOW : 0);
         } else if (p->what == 'l') {
             s->v->AddLine(s, through(back, p->p[0]));
+        } else if (p->what == 'c' && far_off) {
+            BnPoint of[4] = {last, p->p[0], p->p[1], p->p[2]};
+            bend(s, back, seen, of, 14);
         } else if (p->what == 'c') {
             BnBezier b = {through(back, p->p[0]), through(back, p->p[1]), through(back, p->p[2])};
             s->v->AddBezier(s, &b);
@@ -254,6 +294,7 @@ static BnGeometry *shape_of(const Canvas *c, BnMatrix back, BOOL even_odd, BOOL 
             s->v->EndFigure(s, 1);
             open = FALSE;
         }
+        last = p->what == 'm' || p->what == 'l' ? p->p[0] : p->what == 'c' ? p->p[2] : start;
     }
     if (open) s->v->EndFigure(s, 0);
     return finish(g, s);
@@ -347,7 +388,7 @@ static BnGeometry *dashed(const Canvas *c, BnMatrix back, float size, float reac
     double all = 0;
     for (int i = 0; i < now->n_dash; i++) all += now->dash[i];
     /* So short that nobody can tell it from a line. */
-    if (all * size < 0.05) return shape_of(c, back, FALSE, TRUE);
+    if (all * size < 0.05) return shape_of(c, back, FALSE, TRUE, 0);
     BnBox seen = {-reach, -reach, c->w + reach, c->h + reach};
     BnSink *s;
     BnGeometry *g = bn_path(&s);
@@ -699,19 +740,6 @@ static BnBox grown(BnBox b, float by) {
 
 static float zoom(BnMatrix m) { return sqrtf(max(m.a * m.a + m.b * m.b, m.c * m.c + m.d * m.d)); }
 
-/* What all points of the path lie in, those that only bend it too. */
-static BnBox path_box(const Canvas *c) {
-    BnBox b = {1e9f, 1e9f, -1e9f, -1e9f};
-    for (int i = 0; i < c->n_path; i++) {
-        const Step *p = &c->path[i];
-        for (int k = p->what == 'c' ? 3 : p->what == 'm' || p->what == 'l' ? 1 : 0; k--;) {
-            BnBox at = {min(b.left, p->p[k].x), min(b.top, p->p[k].y), max(b.right, p->p[k].x), max(b.bottom, p->p[k].y)};
-            b = at;
-        }
-    }
-    return b;
-}
-
 /* The path filled or as a line. It stays as it is. */
 static void draw_path(Canvas *c, BOOL line, BOOL even_odd) {
     Mark k;
@@ -724,7 +752,7 @@ static void draw_path(Canvas *c, BOOL line, BOOL even_odd) {
     if (line && c->now.width <= 0) return;
     float wide = line ? c->now.width / 2 * zoom(k.m) * (c->now.join == 0 ? max(c->now.miter, 1.5f) : 1.5f) : 0;
     float shade = c->now.shadow & 0xff ? max(fabsf(c->now.shadow_x), fabsf(c->now.shadow_y)) + 1.5f * max(c->now.shadow_blur, 0) : 0;
-    k.shape = line && c->now.n_dash ? dashed(c, back, zoom(k.m) * bn_gfx.scale, wide + shade + 2) : shape_of(c, back, even_odd, line);
+    k.shape = line && c->now.n_dash ? dashed(c, back, zoom(k.m) * bn_gfx.scale, wide + shade + 2) : shape_of(c, back, even_odd, line, shade + 2);
     if (!k.shape) return;
     if (line) {
         k.style = line_style(&c->now);
@@ -808,7 +836,7 @@ static void drop_mask(Canvas *c) {
 }
 
 static void clip(Canvas *c, BOOL even_odd) {
-    BnGeometry *g = shape_of(c, unit, even_odd, FALSE);
+    BnGeometry *g = shape_of(c, unit, even_odd, FALSE, 2);
     if (!c->exact) {
         if (c->n_clips == c->room_clips) {
             c->room_clips = c->room_clips ? 2 * c->room_clips : 8;

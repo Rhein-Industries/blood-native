@@ -13,6 +13,66 @@ static const char *views(void) {
     return text;
 }
 
+/* A box with everything around it that a box can have. */
+static void rich_box(double x, double y, double w, double h) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 540, 640); ground(1, 0xffffffff);
+    create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, x, y, w, h);
+    op(BN_OP_LOOK, 2);
+    put32(1 | 4 | 8 | 16 | 32);
+    put32(0x3366ccff);
+    for (int i = 0; i < 4; i++) putf(30);
+    put8(0); for (int i = 0; i < 4; i++) putf(5);
+    for (int i = 0; i < 4; i++) put32(0xcc3300ff);
+    put16(2);
+    putf(4); putf(6); putf(10); putf(3); put32(0x00000080); put8(0);
+    putf(-3); putf(-3); putf(8); putf(0); put32(0xffff00ff); put8(1);
+    put8(0); putf(3); putf(4); put32(0x008800ff);
+    end();
+}
+
+/* Of a box that is far larger than the window only what is near is drawn, and nobody sees that. */
+static void huge_boxes(void) {
+    rich_box(40, 40, 80, 80);
+    BnPixmap small = shot(80, 80, 80, 80);
+    rich_box(-49880, -49880, 50000, 50000);
+    BnPixmap huge = shot(80, 80, 80, 80);
+    int most = 0, inked = 0;
+    for (int i = 0; i < small.w * small.h; i++) for (int k = 0; k < 24; k += 8) {
+        int d = abs((int)(small.bits[i] >> k & 255) - (int)(huge.bits[i] >> k & 255));
+        most = max(most, d);
+        inked += (small.bits[i] >> k & 255) != 255;
+    }
+    check("the corner of a huge box looks like that of a small one", most <= 4 && inked > 5000, "%d apart, %d with ink", most, inked);
+    free(small.bits);
+    free(huge.bits);
+    remove_all();
+}
+
+/* How much of the window the letters of a scaled text cover. */
+static int ink_at(float zoom) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 540, 640); ground(1, 0xffffffff);
+    create(2, 1, 0, BN_KIND_TEXT, 0); frame(2, 0, 0, 60, 30); label(2, "Rb", NULL);
+    op(BN_OP_LOOK, 2);
+    put32(256);
+    putf(0); putf(0); putf(zoom); putf(zoom); putf(0); putf(0); putf(0); putf(0); putf(0);
+    end();
+    BnPixmap p = shot(0, 0, 540, 640);
+    int n = 0;
+    for (int i = 0; i < p.w * p.h; i++) n += (p.bits[i] & 255) < 128;
+    free(p.bits);
+    remove_all();
+    return (int)(n / (bn_host.scale * bn_host.scale));
+}
+
+/* Letters of more than 300 pixels are drawn another way than smaller ones. */
+static void huge_letters(void) {
+    float limit = 300 / (14 * bn_host.scale);
+    int below = ink_at(limit * 0.995f), above = ink_at(limit * 1.005f);
+    check("huge letters are as black as large ones", below > 10000 && abs(above - below) < below / 25, "%d points and %d", below, above);
+}
+
 static void events_of_the_gone(void) {
     const uint32_t all = BN_WANTS_PRESS | BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_HOVER | BN_WANTS_ACTIVE;
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, all); end();
@@ -291,9 +351,10 @@ static void typing(void) {
     check("and a shortcut", strstr(said(MAIN), "key #11=b| +2") && !strstr(said_text, "typed"), "%s", said_text);
 
     /* The keyboard's own driver, with German keys. */
-    if (xdotool(L"key dead_acute e keydown 108 key q keyup 108")) {
+    if (xdotool(L"key dead_acute e keydown 108 key q keyup 108 key y")) {
+        /* Wine goes on with AltGr until another key says that it is up. */
         const char *s = said_for(1500, ONLY(BN_EV_KEY_TEXT));
-        check("a dead key and AltGr", strcmp(s, "typed #11=\xc3\xa9; typed #11=@") == 0, "%s", s);
+        check("a dead key and AltGr", strcmp(s, "typed #11=\xc3\xa9; typed #11=@; typed #11=y") == 0, "%s", s);
     } else {
         puts("      without xdotool for a dead key and AltGr");
     }
@@ -387,9 +448,26 @@ static void loading(const char *good) {
     begin(); picture(1, path); end();
     same("a file that is not whole cannot be shown", said(ONLY(BN_EV_LOADED)), "loaded #1=0");
     CopyFileW(from, own, FALSE);
-    begin(); picture(1, ""); picture(1, path); end();
-    check("once it is, it can", strstr(said(ONLY(BN_EV_LOADED)), "loaded #1=1") != NULL, "%s", said_text);
+    begin(); picture(1, path); end();
+    same("once it is, it can", said(ONLY(BN_EV_LOADED)), "loaded #1=1");
     DeleteFileW(own);
+    int w = 0, h = 0;
+    char address[MAX_PATH * 3 + 8];
+    snprintf(address, sizeof address, "file:///%s", good);
+    for (char *c = address; *c; c++) if (*c == '\\') *c = '/';
+    BnStr s = {address, (uint32_t)strlen(address)};
+    check("the address of a file is as good as its path", bn_picture_size(s, &w, &h) && w == 40 && h == 30, "%d x %d", w, h);
+    begin();
+    picture(1, "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==");
+    create(3, 0, 1, BN_KIND_VIEW, 0); frame(3, 0, 0, 540, 640); ground(3, 0xffffffff);
+    op(BN_OP_MOVE, 1); put64(3);
+    end();
+    same("a picture inside of its address", said(ONLY(BN_EV_LOADED)), "loaded #1=1");
+    BnPixmap p = shot(20, 20, 4, 4);
+    check("which shows", p.bits && (p.bits[0] & 0xffffff) == 0xff0000, "%08x", p.bits ? p.bits[0] : 0);
+    free(p.bits);
+    begin(); picture(1, "data:image/png,%89PNG%0D%0A%1A%0A"); end();
+    same("and one that holds only a piece of it", said(ONLY(BN_EV_LOADED)), "loaded #1=0");
     remove_all();
 }
 
@@ -489,6 +567,8 @@ void page_rules(void) {
     SetForegroundWindow(bn_host.window);
     hand_to(538, 638);
     said(ANY);
+    huge_boxes();
+    huge_letters();
     events_of_the_gone();
     disabled();
     focus_and_keys();

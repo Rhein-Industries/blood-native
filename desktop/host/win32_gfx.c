@@ -3,6 +3,7 @@
  *
  * Drawing for the Win32 host: the Direct2D device, groups, shadows, gradients and pictures. */
 #include "win32_host.h"
+#include <shlwapi.h>
 #include <d3d11.h>
 #include <dxgi1_3.h>
 #include <math.h>
@@ -1036,24 +1037,63 @@ BnBrush *bn_gradient(const BnGradient *g, float w, float h) {
     return b;
 }
 
-/* ---- pictures from files ---- */
+/* ---- pictures ---- */
 
 struct BnPicture {
     BnPicture *next;
     WCHAR *path;
     int users, w, h;
     UINT32 number, age, used;
+    WIN32_FILE_ATTRIBUTE_DATA file; /* its time and size: one that has changed is another picture */
     BnBitmap *bitmap;
     BOOL bad;
 };
 static BnPicture *pictures;
 static UINT32 picture_count;
 
+static int digit_of(WCHAR c) {
+    return c >= 'A' && c <= 'Z' ? c - 'A' : c >= 'a' && c <= 'z' ? c - 'a' + 26 : c >= '0' && c <= '9' ? c - '0' + 52 : c == '+' || c == '-' ? 62 : c == '/' || c == '_' ? 63 : -1;
+}
+static int half_byte(WCHAR c) { return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1; }
+
+/* What a "data:" address holds, as a stream of its own. */
+static IStream *read_address(const WCHAR *uri) {
+    const WCHAR *p = wcschr(uri, L',');
+    if (!p) return NULL;
+    BOOL coded = p - uri >= 7 && _wcsnicmp(p - 7, L";base64", 7) == 0;
+    BYTE *bytes = bn_alloc(wcslen(p));
+    UINT n = 0, bits = 0, held = 0;
+    for (p++; *p; p++) {
+        int hi = *p == '%' ? half_byte(p[1]) : -1, lo = hi >= 0 ? half_byte(p[2]) : -1;
+        WCHAR c = *p;
+        if (lo >= 0) { c = (WCHAR)(hi << 4 | lo); p += 2; }
+        int d = digit_of(c);
+        if (!coded) { bytes[n++] = (BYTE)c; continue; }
+        if (d < 0) continue; /* padding and breaks */
+        bits = bits << 6 | (UINT)d;
+        held += 6;
+        if (held >= 8) { held -= 8; bytes[n++] = (BYTE)(bits >> held); }
+    }
+    IStream *s = n ? SHCreateMemStream(bytes, n) : NULL;
+    free(bytes);
+    return s;
+}
+
+static BOOL is_data(const WCHAR *path) { return _wcsnicmp(path, L"data:", 5) == 0; }
+
 static IWICBitmapFrameDecode *open_frame(const WCHAR *path) {
     IWICBitmapDecoder *d = NULL;
     IWICBitmapFrameDecode *f = NULL;
     if (!wic && FAILED(CoCreateInstance(&CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, &IID_IWICImagingFactory, (void **)&wic))) return NULL;
-    if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(wic, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &d))) return NULL;
+    if (is_data(path)) {
+        IStream *s = read_address(path);
+        if (!s) return NULL;
+        if (FAILED(IWICImagingFactory_CreateDecoderFromStream(wic, s, NULL, WICDecodeMetadataCacheOnDemand, &d))) d = NULL;
+        IStream_Release(s);
+    } else if (FAILED(IWICImagingFactory_CreateDecoderFromFilename(wic, path, NULL, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &d))) {
+        d = NULL;
+    }
+    if (!d) return NULL;
     if (FAILED(IWICBitmapDecoder_GetFrame(d, 0, &f))) f = NULL;
     IWICBitmapDecoder_Release(d);
     return f;
@@ -1090,9 +1130,17 @@ static BOOL decode(const WCHAR *path, UINT most, BnPixmap *out) {
 
 BnPicture *bn_picture(BnStr uri) {
     WCHAR *path = bn_wide(uri.p, uri.len);
+    if (_wcsnicmp(path, L"file:", 5) == 0) {
+        WCHAR *plain = bn_alloc((wcslen(path) + MAX_PATH) * sizeof *plain);
+        DWORD room = (DWORD)wcslen(path) + MAX_PATH;
+        if (SUCCEEDED(PathCreateFromUrlW(path, plain, &room, 0))) { WCHAR *address = path; path = plain; plain = address; }
+        free(plain);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA file;
+    if (is_data(path) || !GetFileAttributesExW(path, GetFileExInfoStandard, &file)) memset(&file, 0, sizeof file);
     for (BnPicture *p = pictures; p; p = p->next) {
-        /* One that could not be read may be there by now. */
-        if (wcscmp(p->path, path) == 0 && (!p->bad || p->users > 0)) {
+        BOOL same = CompareFileTime(&p->file.ftLastWriteTime, &file.ftLastWriteTime) == 0 && p->file.nFileSizeLow == file.nFileSizeLow && p->file.nFileSizeHigh == file.nFileSizeHigh;
+        if (same && wcscmp(p->path, path) == 0) {
             free(path);
             p->users++;
             return p;
@@ -1100,6 +1148,7 @@ BnPicture *bn_picture(BnStr uri) {
     }
     BnPicture *p = bn_alloc(sizeof *p);
     p->path = path;
+    p->file = file;
     p->number = ++picture_count;
     p->users = 1;
     p->used = frame;

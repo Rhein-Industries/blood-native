@@ -1,0 +1,149 @@
+// Ported in part from nsh crates/nsh-core/src/{text,core/text_events}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Links within a text: how one looks under the pointer and with the focus, and the keys that lead from one to
+/// the next. Links that stand next to each other and lead to the same address are one, whatever their styles.
+namespace native
+
+/// How the links of a text look while the user is at them. What a style leaves open stays as it is. For a text
+/// whose links are underlined under the pointer:
+/// `native.Text { spans, links: .Some(native.LinkLooks { hovered: style.TextStyle { decoration: .Underline } }) }`
+@derive(Eq) pub struct LinkLooks {
+    pub hovered: style.TextStyle = style.TextStyle {}
+    /// While the pointer is held down on it, on top of `hovered`.
+    pub pressed: style.TextStyle = style.TextStyle {}
+    /// While the keyboard is on it. By default it is underlined, on a tint of the accent color.
+    pub focused: Option<style.TextStyle> = .None
+}
+
+/// The links that the user is at, each by the id of its text and its first span.
+@derive(Copy) struct AtLinks {
+    over: Option<(u64, u64)> = .None
+    held: bool = false
+    kept: Option<(u64, u64)> = .None
+    /// The focus is on its way there from behind.
+    back: bool = false
+}
+
+/// The first span of the link that the span `at` belongs to, if it is one.
+priv fn Text.link_at(t: Text, at: u64) -> Option<u64> {
+    if at >= t.spans.len() || t.spans[at].link.is_empty() { return .None }
+    let from = at
+    while from > 0 && t.spans[from - 1].link == t.spans[at].link { from -= 1 }
+    .Some(from)
+}
+
+/// The first spans of all links.
+priv fn Text.all_links(t: Text) -> Vec<u64> { [i for i in 0..t.spans.len() if t.link_at(i) == .Some(i)] }
+
+/// What a text with links asks for. In a browser they are links of the page, which look after themselves.
+fn View.wants_of_links<Msg>(v: View<Msg>, t: Text) -> u32 {
+    let wants = WANTS_PRESS
+    if t.links.is_some() && t.link_shows() { wants |= WANTS_HOVER | WANTS_TOUCH }
+    if v.mem.env.core_keys && v.mem.env.os != .Web { wants |= FOCUSABLE | TAB_STOP | WANTS_FOCUS | WANTS_KEYS }
+    wants
+}
+
+/// Whether its links change under the pointer.
+priv fn Text.link_shows(t: Text) -> bool {
+    let .Some(l) = t.links else { return false }
+    l.view().hovered != (style.TextStyle {}) || l.view().pressed != (style.TextStyle {})
+}
+
+/// Gives the links of the text, which is about to be declared as `key`, the look they have right now.
+fn View.light_links<Msg>(v: View<Msg>, key: str, mut t: Text) {
+    let id = v.next_id(key)
+    let at = v.mem.links
+    let kept: Option<u64> = match at.kept { .Some(k) => if k.0 == id && v.mem.state(id).focus_visible { .Some(k.1) } else { .None }, .None => .None }
+    let over: Option<u64> = match at.over { .Some(k) => if k.0 == id { .Some(k.1) } else { .None }, .None => .None }
+    if kept.is_none() && over.is_none() { return }
+    let accent = if v.mem.env.accent.is_clear() { v.palette.accent } else { v.mem.env.accent }
+    for i in 0..t.spans.len() {
+        let Option.Some(first) = t.link_at(i) else { continue }
+        let looks: Vec<style.TextStyle> = []
+        if t.links is .Some(l) {
+            if over == .Some(first) { looks.push(l.view().hovered.clone()) }
+            if over == .Some(first) && at.held { looks.push(l.view().pressed.clone()) }
+        }
+        if kept == .Some(first) {
+            let own = style.TextStyle { decoration: .Underline, bg: accent.opacity(0.25) }
+            if t.links is .Some(l) && l.view().focused is .Some(x) { own = x.clone() }
+            looks.push(move own)
+        }
+        for look in looks {
+            let was = t.spans[i].style.clone()
+            let ink = was.color
+            t.spans[i].style = (move was).with(look).settle(ink)
+        }
+    }
+}
+
+/// Opens the link that was pressed, by the pointer or from the keyboard, in the text with the id `id`.
+fn View.follow_links<Msg>(mut v: View<Msg>, id: u64) {
+    if v.take_that(id, { i => i is .Link(_) }) is .Some(.Link(url)) { v.ask(.OpenUrl(url.clone())) }
+    let .Some(k) = v.key_for(id) else { return }
+    if !k.down || k.repeat || k.mods != 0 || !(k.key == "Enter" || k.key == " ") { return }
+    let .Some(kept) = v.mem.links.kept else { return }
+    if kept.0 != id || !v.mem.state(id).focused { return }
+    let url: Option<str> = match v.nodes[v.index.lookup(id) ?? 0].content { .Text(t) => if t.link_at(kept.1) == .Some(kept.1) { .Some(t.spans[kept.1].link.clone()) } else { .None }, _ => .None }
+    if move url is .Some(to) {
+        v.ask(.OpenUrl(to))
+        v.stop()
+    }
+}
+
+/// Notes which link the pointer is over, as told by an event for the node `id` or one on `path`. Asks to be drawn
+/// again if that is another one than before.
+fn Scene.follow_links(mut s: Scene, id: u64, p: Pointer) needs { Gauge } {
+    let at = s.mem.links
+    let now = at
+    now.over = .None
+    if p.phase != .Cancel && s.find(id) is .Some(i) && s.nodes[i].content is .Text(t) && s.nodes[i].wants & WANTS_TOUCH != 0 && t.link_shows() {
+        let n = s.nodes[i]
+        let x = n.border.left + n.pad.left
+        let y = n.border.top + n.pad.top
+        let ruler = Ruler.new(t, n.frame.w - x - n.border.right - n.pad.right, n.stamp, s.mem.env.zoom, s.sizes)
+        let on = s.mem.inside(id, p.window)
+        if ruler.point(layout.Point { x: on.x - x, y: on.y - y }).letter is .Some(byte) && t.span_at(byte) is .Some(place) && t.link_at(place.0) is .Some(first) {
+            now.over = .Some((id, first))
+        }
+    }
+    now.held = now.over.is_some() && match p.phase { .Down => p.button == 0, .Move => at.held && at.over == now.over, _ => false }
+    s.show_links(now)
+}
+
+/// The pointer left the text with the id `id`.
+fn Scene.leave_links(mut s: Scene, id: u64) {
+    let at = s.mem.links
+    if at.over is .Some(k) && k.0 == id { s.show_links(AtLinks { over: .None, held: false, ..at }) }
+}
+
+priv fn Scene.show_links(mut s: Scene, now: AtLinks) {
+    let was = s.mem.links
+    if now.over != was.over || now.held != was.held || now.kept != was.kept { s.mem.wants_frame = true }
+    s.mem.links = now
+}
+
+/// The focus came to the node `id`: the keyboard starts at its first link, or at the last if it came from behind.
+fn Scene.enter_links(mut s: Scene, id: u64) {
+    let now = AtLinks { kept: .None, back: false, ..s.mem.links }
+    if s.find(id) is .Some(i) && s.nodes[i].content is .Text(t) {
+        let all = t.all_links()
+        if !all.is_empty() { now.kept = .Some((id, if s.mem.links.back { all[all.len() - 1] } else { all[0] })) }
+    }
+    s.show_links(now)
+}
+
+/// Goes on to the next link of the text with the focus, or to the one before. Returns whether there was one.
+fn Scene.next_link(mut s: Scene, back: bool) -> bool {
+    let .Some(kept) = s.mem.links.kept else { return false }
+    if s.mem.focused() != .Some(kept.0) { return false }
+    let next: Option<u64> = .None
+    if s.find(kept.0) is .Some(i) && s.nodes[i].content is .Text(t) {
+        for at in t.all_links() {
+            if back && at < kept.1 { next = .Some(at) }
+            if !back && at > kept.1 && next.is_none() { next = .Some(at) }
+        }
+    }
+    let .Some(to) = next else { return false }
+    s.show_links(AtLinks { kept: .Some((kept.0, to)), ..s.mem.links })
+    true
+}

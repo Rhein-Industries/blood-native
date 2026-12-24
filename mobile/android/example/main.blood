@@ -1,10 +1,16 @@
-/// Things to do, in a list that is still there after Android has ended the app and brought it back.
+/// Things to do, in a list that is kept in the app's folder. What is being typed is still there, too, after
+/// Android has ended the app and brought it back.
 /// `build.gradle` makes `libexample.so` of this file, and `AndroidManifest.xml` names it.
 namespace android_example
 
 pub struct Task { pub what: str, pub done: bool = false }
 
-pub struct State { pub tasks: Vec<Task> = [], pub draft: str = "" }
+pub struct State {
+    pub tasks: Vec<Task> = []
+    pub draft: str = ""
+    /// Where the tasks are kept, once the app runs in an activity.
+    pub kept: Option<appdata.KeptStorage> = .None
+}
 
 pub enum Msg { Draft(str), Add, Done(u64, bool), Sweep }
 
@@ -63,20 +69,57 @@ pub fn unpack(text: str) -> State {
     move s
 }
 
+/// The list as it was kept in the folder that the system has for this app, and `draft`.
+priv fn open_list(move draft: str) -> State needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let s = State {}
+    if appdata.AppDirs.of("todo", .Android) is .Some(dirs) {
+        let kept = appdata.StorageFile.open(dirs.data)
+        if kept.trouble is .Some(t) { std.sys.Stdio.eprintln("the list cannot be kept: $t") }
+        s = unpack(kept.storage.get("list") ?? "")
+        // Seen with `adb logcat -s blood`.
+        std.sys.Stdio.eprintln("${s.tasks.len()} things to do, from ${dirs.data}")
+        s.kept = .Some(move kept)
+    }
+    s.draft = move draft
+    move s
+}
+
+/// Writes the list if it has changed. `on` cannot do that, as it only changes the state.
+priv fn keep_list(mut s: State) needs { std.sys.Fs, std.sys.Stdio } {
+    let list = pack(State { tasks: s.tasks.clone() })
+    if std.mem.replace(mut s.kept, .None) is .Some(k) {
+        if (k.storage.get("list") ?? "") != list {
+            try { k.storage.set("list", list)?; k.file.save(mut k.storage)? } catch {
+                appdata.StorageFull.OverQuota { .. } | appdata.StorageFull.Refused { .. } => std.sys.Stdio.eprintln("the list is too long to be kept")
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("the list could not be written, and is tried again with the next change")
+            }
+        }
+        s.kept = .Some(move k)
+    }
+}
+
 // What Java calls. An app of your own needs these five as they are here, and its `package.blood` has
-// to allow their names.
+// to allow their names. Between `provide` and the end it may use files and the like.
 
 @export("JNI_OnLoad")
 pub fn load(vm: u64, _reserved: u64) -> i32 needs { android.Host } { android.load(vm) }
 
 @export("bn_app_start")
-pub fn start(saved: [u8]) -> u64 { android.start<State, Msg>(unpack(std.text.from_utf8_lossy(saved))) }
+pub fn start(saved: [u8]) -> u64 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } { android.start<State, Msg>(open_list(std.text.from_utf8_lossy(saved))) }
+}
 
 @export("bn_app_step")
-pub fn step(app: u64, event: [u8], now: f64) -> f64 needs { android.Host } { android.step<State, Msg>(app, event, now, draw, on) }
+pub fn step(app: u64, event: [u8], now: f64) -> f64 {
+    provide { android.Host, std.sys.SystemFs, std.sys.SystemStdio } {
+        let wait = android.step<State, Msg>(app, event, now, draw, on)
+        android.tend<State, Msg, ()>(app) { mut s => keep_list(mut s) }
+        wait
+    }
+}
 
 @export("bn_app_save")
-pub fn save(app: u64) needs { android.Host } { android.save<State, Msg>(app) { s => pack(s) } }
+pub fn save(app: u64) needs { android.Host } { android.save<State, Msg>(app) { s => s.draft.clone() } }
 
 @export("bn_app_stop")
 pub fn stop(app: u64) { android.stop<State, Msg>(app) }

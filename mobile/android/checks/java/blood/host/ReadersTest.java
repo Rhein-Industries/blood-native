@@ -1,6 +1,7 @@
 package blood.host;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
@@ -130,5 +131,52 @@ public class ReadersTest {
         assertEquals("change 1", told());
         Stage.pass(1000);
         assertEquals("", told());
+    }
+
+    /** What version 3 of the wire format says besides, in its order. */
+    private static Script said(long id, int role, int facts, int pressed, String label) {
+        return new Script().u8(Wire.ACCESS).u64(id).u8(role).u32(facts).u8(0).u8(0).u8(0).u8(pressed).str(label).str("").str("");
+    }
+
+    @Test @SuppressWarnings("deprecation") public void aValueAmongItsEndsIsToldAndMovedWithKeys() {
+        s.view.apply(said(BOX, Access.SPIN_BUTTON, 16 | 1024, 0, "Guests").f64(3).f64(1).f64(8).end());
+        AccessibilityNodeInfo i = node(BOX).createAccessibilityNodeInfo();
+        assertEquals(3, i.getRangeInfo().getCurrent(), 0);
+        assertEquals(1, i.getRangeInfo().getMin(), 0);
+        assertEquals(8, i.getRangeInfo().getMax(), 0);
+        assertTrue(i.isContentInvalid());
+        assertTrue(i.getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD));
+        // An open end is no number that a reader could count with.
+        s.view.apply(said(BOX, Access.SPIN_BUTTON, 1024, 0, "Guests").f64(3).f64(1).f64(Double.POSITIVE_INFINITY).end());
+        assertNull(node(BOX).createAccessibilityNodeInfo().getRangeInfo());
+        // One that only shows is not moved.
+        s.view.apply(said(WHEEL, Access.METER, 1024, 0, "Disk").f64(3).f64(0).f64(8).end());
+        assertFalse(node(WHEEL).createAccessibilityNodeInfo().getActionList().contains(AccessibilityNodeInfo.AccessibilityAction.ACTION_SCROLL_FORWARD));
+    }
+
+    @Test public void aButtonThatStaysDownIsOnOrOff() {
+        s.view.apply(said(BOX, Access.BUTTON, 0, 2, "Bold").end());
+        AccessibilityNodeInfo i = node(BOX).createAccessibilityNodeInfo();
+        assertTrue(i.isCheckable() && i.isChecked());
+        s.view.apply(said(BOX, Access.BUTTON, 0, 0, "Bold").end());
+        assertFalse(node(BOX).createAccessibilityNodeInfo().isCheckable());
+    }
+
+    @Test @SuppressWarnings("deprecation") public void thePlaceInAListIsToldAndWhatDescribesANode() {
+        s.view.apply(said(1, 12, 0, 0, "Files").end());
+        s.view.apply(said(BOX, 13, 512 | 2048, 0, "Letter").u32(70).u32(100000).u64(WHEEL).u64(0).u64(0).end());
+        AccessibilityNodeInfo i = node(BOX).createAccessibilityNodeInfo();
+        assertEquals(69, i.getCollectionItemInfo().getRowIndex());
+        assertEquals(100000, node(1).createAccessibilityNodeInfo().getCollectionInfo().getRowCount());
+        assertEquals("Wheel", i.getHintText().toString());
+    }
+
+    @Test public void whatTheKeysAreAboutIsRead() {
+        reader.getSentAccessibilityEvents();
+        s.view.apply(said(BOX, 16, 2048, 0, "Fruit").u64(0).u64(0).u64(WHEEL).end());
+        Stage.pass(100);
+        boolean told = false;
+        for (AccessibilityEvent e : reader.getSentAccessibilityEvents()) told |= e.getEventType() == AccessibilityEvent.TYPE_VIEW_SELECTED && "Wheel".contentEquals(String.valueOf(e.getContentDescription()));
+        assertTrue(told);
     }
 }

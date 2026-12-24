@@ -1,0 +1,101 @@
+# Apps on Android
+
+A `native` app runs on Android from the same `draw` and `on` as on a desktop. The app is a library that
+an Android view calls; the view makes Android's own widgets of what the app declares. `example/` is a
+whole app: a list of things to do.
+
+**The floor is Android 9 (API 28) on arm64.** Blood compiles for no other Android: its one target there is
+`aarch64-unknown-linux-android28`. 32-bit devices cannot run it, and neither can emulators on computers with
+an Intel or AMD processor; those on Macs with Apple's chips are arm64.
+
+**Nobody has run this on a device yet.** See "What was tried" below.
+
+## An app
+
+Take the five exports at the end of `example/main.blood` over as they are, with your own `State`, `Msg`,
+`draw` and `on`. The app's `package.blood` has to allow their names:
+
+    deps: [Dep { name: "native" }, Dep { name: "android", allow_ffi: true }]
+    ffi: Ffi { symbols: ["bn_*", "JNI_OnLoad"] }
+
+The Java half is a Gradle module, `blood-host`. An app needs no Java of its own: its manifest names
+`blood.host.AppActivity` and the library, as in `example/AndroidManifest.xml`. With the Android SDK, and
+the NDK in `ANDROID_NDK_HOME`:
+
+    gradle :example:assembleDebug
+
+An app that is there already puts a `blood.host.AppView` into any of its layouts:
+
+```java
+AppView view = new AppView(context, NativeProgram.load(context, "example", null));
+```
+
+## Files
+
+Android gives each app a folder for its data and one that it empties when it runs short of room. The host
+puts both into the environment before the app starts, so `appdata` finds them:
+
+    let dirs = appdata.AppDirs.of("todo", .Android)
+    if dirs is .Some(d) { let kept = appdata.StorageFile.open(d.data) }
+
+`XDG_DATA_HOME` and `HOME` name the first, `XDG_CACHE_HOME` and `TMPDIR` the second.
+`NativeProgram.setFolders` puts others in their place.
+
+`on` only changes the state. What has to be written is written after `step`, with `android.tend`:
+`example/main.blood` keeps its list that way. `android.save` is for something else: for what the user is in
+the middle of when Android ends the app to get memory, and brings it back later.
+
+## What the app prints, and bugs
+
+    adb logcat -s blood
+
+shows what the app prints: the standard output as information, the standard error as warnings.
+
+A trap, such as an index that is too large, ends the app but not the process. Its message goes into the log
+and to the listener of the view (`AppView.setTrapListener`), and the last picture stays. `AppView.show` starts
+another program in its place. The state is lost, except for what was kept before. `AppActivity` shows the
+message and a button that starts the app anew; override `onTrap` for a page of your own.
+
+## The whole screen
+
+An app gets the part of the screen that no bar, camera or keyboard covers, on a background in the color of
+its page. To draw on all of it from the first picture on:
+
+    android.start<State, Msg>(State {}, behind_bars: true)
+
+`android.behind_bars(mut cx, true)` goes over to it later, for a page with a map or a picture. Then
+`v.env().insets` says how much is covered on each side, and by the keyboard. In the manifest the same is
+`<meta-data android:name="blood.host.behind_bars" android:value="true" />`.
+
+## Fingers
+
+A finger that has gone some way (Android's own distance for that) goes to the first node, from the inside
+out, that can do something with that way: scroll, or take the pointer. A list on a sheet scrolls until it is
+at its top, and then the finger moves the sheet; when the finger comes back, so does the list. A node with
+`native.WANTS_POINTER` says with `native.PAN_X` and `native.PAN_Y` which ways it leaves to what scrolls
+around it: a row to be swiped in a list says `PAN_Y`. One that says nothing, and has nothing in it that
+scrolls, gets the finger at once: a slider, or a page to draw on.
+
+## Languages and the time
+
+`v.locale()` is the user's language, with what they set apart from it: `de-AT-u-hc-h12` for somebody in
+Austria who wants 12 hours. `i18n.Settings.parse` and the date components of `base` read all of that.
+`v.languages()` has the other languages, and `v.time_zone()` the zone, such as `Europe/Vienna`. The app is
+drawn anew when any of it changes. `TZ` names the zone that was set when the app started.
+
+## Words between Java and the app
+
+For what the host has no word for, such as a sensor. The app sends with `cx.post("weather", bytes)` and hears with
+`v.post("weather")`; Java has `setPostListener("weather", …)` and `tell("weather", bytes)` on the view, the last
+from any thread.
+
+## What was tried
+
+`checks/run.sh` runs the host against the code of Android 9 and Android 16 on a desktop computer, through
+Robolectric, with real apps behind it: fingers on the scroll area, the sheet, the menus and the rich editor of
+`base`, input methods, keys, files, traps, screen readers. The library for arm64 is compiled and linked with the
+NDK.
+
+What such a run cannot show: the look of real fonts and shadows on a graphics chip, how fast it is on a phone,
+real keyboards on the screen, TalkBack's voice, and the way into the log, whose code was only tried on the
+pipes of a desktop computer.

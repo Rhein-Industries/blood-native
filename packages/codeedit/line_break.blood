@@ -1,0 +1,260 @@
+// Ported from nsh crates/nsh-base/src/editor/line_break.rs and display.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Where wrapped text may break. Between two ASCII chars that is after blanks
+// only, so that code wraps between its words and an operator or a path stays
+// whole; next to any other char it is where Unicode's line breaking (UAX #14)
+// allows. nsh takes that from a library and looks backwards; here the rules
+// are below, and a row is read once, forwards.
+namespace codeedit
+
+/// How far before a row the text may decide on its breaks.
+const BREAK_CONTEXT: u64 = 64
+
+/// The line breaking classes of UAX #14, by its names for them.
+@derive(Copy, Eq, Show)
+priv enum BreakClass {
+    AL, B2, BA, BB, BK, CB, CL, CM, CP, CR, EB, EM, EX, GL, HL, HY, ID, IN, IS, JL, JT, JV, LF, NL, NS, NU, OP, PO, PR,
+    QU, RI, SP, SY, WJ, ZW, ZWJ, H2, H3,
+}
+
+/// The classes in the order `BREAK_RANGES` counts them.
+priv const BREAK_CLASSES: [BreakClass; 36] = [
+    .AL, .B2, .BA, .BB, .BK, .CB, .CL, .CM, .CP, .CR, .EB, .EM, .EX, .GL, .HL, .HY, .ID, .IN, .IS, .JL, .JT, .JV, .LF,
+    .NL, .NS, .NU, .OP, .PO, .PR, .QU, .RI, .SP, .SY, .WJ, .ZW, .ZWJ,
+]
+
+priv fn break_class(c: u32) -> BreakClass {
+    // Hangul syllables: 28 of each start and vowel, the first without an end.
+    if 0xAC00 <= c && c <= 0xD7A3 {
+        return if (c - 0xAC00) % 28 == 0 { .H2 } else { .H3 }
+    }
+    let ranges: [u32] = BREAK_RANGES
+    let after = ranges.partition_point { range => range / 64 <= c }
+    BREAK_CLASSES[(ranges[after - 1] % 64).to_u64()]
+}
+
+/// Whether the bracket `c` is as wide as an ideograph, or the narrow form of
+/// one that is.
+priv fn is_wide_bracket(c: u32) -> bool {
+    std.text.char_width(std.text.Char(c)) == 2 || 0xFF61 <= c && c <= 0xFFDC
+}
+
+/// What the rules need of the text read so far.
+@derive(Copy)
+priv struct BreakState {
+    /// Whether anything was read.
+    started: bool = false,
+    /// The last char's class; a mark has that of the char it is on.
+    last: BreakClass = .AL,
+    /// The class before the spaces that `last` ends.
+    base: BreakClass = .AL,
+    /// The last char is a zero width joiner.
+    joined: bool = false,
+    /// The last is one half of a flag, without the other.
+    half_flag: bool = false,
+    /// The last is a hyphen after a Hebrew letter.
+    hebrew_hyphen: bool = false,
+    /// The last is a wide bracket.
+    wide: bool = false,
+}
+
+/// Reads `c`: whether a line may break before it.
+priv fn may_break(mut s: BreakState, c: u32) -> bool {
+    let class = break_class(c)
+    let mark = class == .CM || class == .ZWJ
+    let starts = !s.started || s.last is (.BK | .CR | .LF | .NL | .SP | .ZW)
+    if mark && !starts {
+        s.joined = class == .ZWJ
+        return false
+    }
+    // A mark on nothing is a letter.
+    let next: BreakClass = if mark { .AL } else { class }
+    let wide = (next == .OP || next == .CP) && is_wide_bracket(c)
+    let breaks = s.started && breaks_between(s, next, wide)
+    s = BreakState {
+        started: true,
+        last: next,
+        base: if next != .SP { next } else if s.last == .SP { s.base } else { s.last },
+        joined: class == .ZWJ,
+        half_flag: next == .RI && !(s.last == .RI && s.half_flag),
+        hebrew_hyphen: (next == .HY || next == .BA) && s.last == .HL,
+        wide,
+    }
+    breaks
+}
+
+/// The rules of UAX #14 from LB4 on, for a char of class `next` after `s`.
+priv fn breaks_between(s: BreakState, next: BreakClass, wide: bool) -> bool {
+    let last = s.last
+    if last is (.BK | .LF | .NL) {
+        return true
+    }
+    if last == .CR {
+        return next != .LF
+    }
+    if next is (.BK | .CR | .LF | .NL | .SP | .ZW) {
+        return false
+    }
+    if last == .ZW || last == .SP && s.base == .ZW {
+        return true
+    }
+    if s.joined || next == .WJ || last == .WJ || last == .GL {
+        return false
+    }
+    if next == .GL && !(last is (.SP | .BA | .HY)) {
+        return false
+    }
+    if next is (.CL | .CP | .EX | .IS | .SY) {
+        return false
+    }
+    // What holds over spaces.
+    let base = if last == .SP { s.base } else { last }
+    let held = base == .OP || base == .QU && next == .OP || base is (.CL | .CP) && next == .NS
+        || base == .B2 && next == .B2
+    if held {
+        return false
+    }
+    if last == .SP {
+        return true
+    }
+    if next == .QU || last == .QU {
+        return false
+    }
+    if next == .CB || last == .CB {
+        return true
+    }
+    if next is (.BA | .HY | .NS | .IN) || last == .BB || s.hebrew_hyphen || last == .SY && next == .HL {
+        return false
+    }
+    let letter = last is (.AL | .HL)
+    let to_letter = next is (.AL | .HL)
+    let to_hangul = next is (.JL | .JV | .JT | .H2 | .H3)
+    let to_ideograph = next is (.ID | .EB | .EM)
+    match last {
+        .AL | .HL => if letter && (to_letter || next is (.NU | .PR | .PO) || next == .OP && !wide) { return false },
+        .NU => if to_letter || next is (.NU | .PR | .PO) || next == .OP && !wide { return false },
+        .PR => if to_letter || to_ideograph || to_hangul || next is (.OP | .NU) { return false },
+        .PO => if to_letter || next is (.OP | .NU) { return false },
+        .CL => if next is (.PR | .PO) { return false },
+        .CP => if next is (.PR | .PO) || !s.wide && (to_letter || next == .NU) { return false },
+        .HY | .SY => if next == .NU { return false },
+        .IS => if next == .NU || to_letter { return false },
+        .ID => if next == .PO { return false },
+        .EB => if next is (.PO | .EM) { return false },
+        .EM => if next == .PO { return false },
+        .JL => if next is (.JL | .JV | .H2 | .H3 | .PO) { return false },
+        .JV | .H2 => if next is (.JV | .JT | .PO) { return false },
+        .JT | .H3 => if next is (.JT | .PO) { return false },
+        .RI => if next == .RI && s.half_flag { return false },
+        _ => (),
+    }
+    true
+}
+
+/// Whether `c` is ASCII and blank.
+priv fn is_ascii_blank(c: u32) -> bool { c == ' ' || 9 <= c && c <= 13 }
+
+/// Whether `c` is blank, of any script.
+priv fn is_blank_char(c: u32) -> bool {
+    if c < 128 { is_ascii_blank(c) } else { std.text.is_whitespace(std.text.Char(c)) }
+}
+
+/// The last place after `floor` and before `bound` (at it, too, if
+/// `inclusive`) where the row that starts at `row_start` of `text` may
+/// break. What is before `context` has no say in it: a label ends there.
+/// Never inside a cluster.
+priv fn text_break(
+    text: str, row_start: u64, context: u64, floor: u64, bound: u64, inclusive: bool,
+) -> Option<u64> {
+    let from = std.num.max(if row_start > BREAK_CONTEXT { row_start - BREAK_CONTEXT } else { 0 }, context)
+    let at = text.floor_char_boundary(from)
+    let end = std.num.min(if inclusive { bound + 1 } else { bound }, text.len())
+    let state = BreakState {}
+    // Clusters are counted from where the row's text starts.
+    let cluster = std.num.max(row_start, context)
+    let before: u32 = 0
+    let found: Option<u64> = .None
+    while at < end {
+        let read = std.text.decode_char(text, at)
+        let c: u32 = std.text.scalar_at(text, at)
+        let allowed = may_break(mut state, c)
+        while cluster < at {
+            cluster = std.text.next_grapheme(text, cluster)
+        }
+        if at > floor && at > from {
+            // After a run of blanks, not inside it: it hangs past the edge
+            // rather than starting the next row.
+            let breaks = if before < 128 && c < 128 {
+                is_ascii_blank(before) && !is_ascii_blank(c)
+            } else {
+                allowed && cluster == at
+            }
+            if breaks {
+                found = .Some(at)
+            }
+        }
+        before = c
+        at += read.len
+    }
+    found
+}
+
+/// Whether the chars on both sides of `at` are ideographs, kana or emoji:
+/// between those a line always breaks, and they are never one cluster.
+priv fn between_ideographs(text: str, at: u64) -> bool {
+    if at == 0 || at >= text.len() || text.byte(at) < 128 {
+        return false
+    }
+    break_class(std.text.scalar_at(text, at)) == .ID
+        && break_class(std.text.scalar_at(text, std.text.char_start_before(text, at))) == .ID
+}
+
+/// Whether a row may break before the label shown for `label`, a range of
+/// `text`: as before a picture (U+FFFC), unless there is ASCII on both
+/// sides, where only a blank before it lets it.
+priv fn breaks_before_label(text: str, label: editing.Span) -> bool {
+    if label.start == 0 || label.is_empty() {
+        return false
+    }
+    let at = std.text.char_start_before(text, label.start)
+    let c = std.text.scalar_at(text, at)
+    if c < 128 && std.text.scalar_at(text, label.start) < 128 {
+        return is_ascii_blank(c)
+    }
+    // A mark counts as what it is on.
+    let class = break_class(c)
+    while class == .CM {
+        if at == 0 {
+            return true
+        }
+        at = std.text.char_start_before(text, at)
+        class = break_class(std.text.scalar_at(text, at))
+    }
+    if class == .SP {
+        // An open bracket holds what follows over spaces.
+        while class == .SP {
+            if at == 0 {
+                return true
+            }
+            at = std.text.char_start_before(text, at)
+            class = break_class(std.text.scalar_at(text, at))
+        }
+        return class != .OP
+    }
+    !(class is (.OP | .QU | .GL | .WJ | .ZWJ | .BB))
+}
+
+/// Whether a row may break after the label shown for `label`: as after a
+/// picture, unless there is ASCII on both sides (a label is no blank).
+priv fn breaks_after_label(text: str, label: editing.Span) -> bool {
+    if label.is_empty() || label.end >= text.len() {
+        return false
+    }
+    let next = std.text.scalar_at(text, label.end)
+    if next < 128 && std.text.scalar_at(text, std.text.char_start_before(text, label.end)) < 128 {
+        return false
+    }
+    !(break_class(next) is (
+        .CL | .CP | .EX | .IS | .SY | .SP | .BA | .HY | .NS | .GL | .WJ | .ZW | .CM | .ZWJ | .QU | .IN
+    ))
+}

@@ -1,0 +1,347 @@
+// Ported from nsh crates/nsh-core/src/tailwind/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The variants before a utility: when it holds, and which of several that hold wins.
+namespace tailwind
+
+/// What the state of a group around the box has to be.
+@derive(Eq) priv struct GroupNeed { name: str, states: u32 = 0, data: Vec<str> = [] }
+/// How wide a container around the box has to be: at least `min`, and less than `max`.
+@derive(Eq) priv struct ContainerNeed { name: str, min: f64 = 0.0, max: Option<f64> = .None }
+@derive(Copy, Eq) priv enum Pseudo { None, Placeholder, Selection }
+
+/// What has to be so for a rule to hold, all at once.
+@derive(Eq)
+priv struct Condition {
+    dark: Option<bool> = .None
+    min_width: Option<f64> = .None
+    max_width: Option<f64> = .None
+    landscape: Option<bool> = .None
+    platform: Option<Platform> = .None
+    pointer: Option<Pointer> = .None
+    rtl: Option<bool> = .None
+    reduce_motion: Option<bool> = .None
+    terminal: bool = false
+    states: u32 = 0
+    not_states: u32 = 0
+    position: u32 = 0
+    data: Vec<str> = []
+    group: Option<GroupNeed> = .None
+    container: Option<ContainerNeed> = .None
+    /// The rule is for this part of a field, of which only the color can be set.
+    pseudo: Pseudo = .None
+}
+
+/// A variant's place in Tailwind's order. Widths go by their unit and then by their number, groups by the
+/// variant after `group-` and then by the group's name.
+@derive(Eq) priv struct Key { order: u32, unit: u64 = 0, value: i64 = 0, name: str = "" }
+
+priv fn Key.compare(a: Key, b: Key) -> std.Ordering {
+    if a.order != b.order { return a.order.cmp(b.order) }
+    if a.unit != b.unit { return a.unit.cmp(b.unit) }
+    if a.value != b.value { return a.value.cmp(b.value) }
+    a.name.cmp(b.name)
+}
+
+/// Puts a variant among the others of a rule, the highest first and each once.
+priv fn add_key(mut rank: Vec<Key>, move key: Key) {
+    let i: u64 = 0
+    while i < rank.len() && rank[i].compare(key) == .Greater { i += 1 }
+    if i < rank.len() && rank[i] == key { return }
+    let rest = rank.slice(i, rank.len())
+    rank.truncate(i)
+    rank.push(move key)
+    rank.append_move(rest)
+}
+
+/// The highest variant decides, then the next one, and of rules that are the same up to there the one
+/// with more variants comes later.
+priv fn compare_ranks(a: Vec<Key>, b: Vec<Key>) -> std.Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        let o = a[i].compare(b[i])
+        if o != .Equal { return o }
+    }
+    a.len().cmp(b.len())
+}
+
+/// The states that have a variant, with their places in the order.
+priv const STATE_VARIANTS: [(str, u32, u32); 15] = [
+    ("checked", CHECKED, 30), ("indeterminate", INDETERMINATE, 31), ("selected", SELECTED, 32), ("focus-within", FOCUS_WITHIN, 33)
+    ("hover", HOVERED, 34), ("focus", FOCUSED, 35), ("focus-visible", FOCUS_VISIBLE, 36), ("active", PRESSED, 37)
+    ("disabled", DISABLED, 39), ("aria-busy", BUSY, 40), ("aria-checked", CHECKED, 41), ("aria-expanded", EXPANDED, 42)
+    ("aria-invalid", INVALID, 43), ("aria-pressed", TOGGLED, 44), ("aria-selected", SELECTED, 45)
+]
+priv const POSITION_VARIANTS: [(str, u32, u32); 5] = [("first", FIRST, 20), ("last", LAST, 21), ("only", ONLY, 22), ("odd", ODD, 23), ("even", EVEN, 24)]
+/// `data-*` comes after the states, by name.
+priv const DATA_ORDER: u32 = 46
+
+/// Reads one variant into what it asks for, and says where it stands. `.None` if there is none like it, or
+/// if it cannot hold together with those before it.
+priv fn variant(t: Theme, v: str, mut c: Condition) -> Option<Key> {
+    for (name, state, order) in STATE_VARIANTS {
+        if v != name { continue }
+        c.states |= state
+        return .Some(Key { order })
+    }
+    for (name, position, order) in POSITION_VARIANTS {
+        if v != name { continue }
+        c.position |= position
+        return .Some(Key { order })
+    }
+    let order: u32 = match v {
+        "selection" => {
+            c.pseudo = .Selection
+            10
+        }
+        "placeholder" => {
+            c.pseudo = .Placeholder
+            11
+        }
+        "enabled" => {
+            c.not_states |= DISABLED
+            38
+        }
+        "motion-safe" => {
+            c.reduce_motion = .Some(false)
+            47
+        }
+        "motion-reduce" => {
+            c.reduce_motion = .Some(true)
+            48
+        }
+        "portrait" => {
+            c.landscape = .Some(false)
+            60
+        }
+        "landscape" => {
+            c.landscape = .Some(true)
+            61
+        }
+        "ltr" => {
+            c.rtl = .Some(false)
+            62
+        }
+        "rtl" => {
+            c.rtl = .Some(true)
+            63
+        }
+        "dark" => {
+            c.dark = .Some(true)
+            64
+        }
+        "pointer-coarse" => {
+            c.pointer = .Some(.Coarse)
+            65
+        }
+        "pointer-fine" => {
+            c.pointer = .Some(.Fine)
+            66
+        }
+        "ios" => {
+            c.platform = .Some(.Ios)
+            70
+        }
+        "android" => {
+            c.platform = .Some(.Android)
+            71
+        }
+        "web" => {
+            c.platform = .Some(.Web)
+            72
+        }
+        "terminal" => {
+            c.terminal = true
+            73
+        }
+        _ => { return long_variant(t, v, mut c) }
+    }
+    .Some(Key { order })
+}
+
+/// A variant with a name or a number in it.
+priv fn long_variant(t: Theme, v: str, mut c: Condition) -> Option<Key> {
+    if data_name(v) is .Some(name) {
+        if !c.data.contains(name) { c.data.push(name.clone()) }
+        return .Some(Key { order: DATA_ORDER, name })
+    }
+    if after(v, "group-") is .Some(rest) { return group_variant(rest, mut c) }
+    if after(v, "@") is .Some(query) { return container_variant(t, query, mut c) }
+    let (most, name) = if after(v, "max-") is .Some(n) { (true, n.to_owned()) } else { (false, (after(v, "min-") ?? v).to_owned()) }
+    let w = if bracketed_width(t, name) is .Some(w) { w } else { breakpoint(t, name)? }
+    // The widest `max-*` comes first, and the narrowest of the others.
+    if most {
+        c.max_width = .Some((c.max_width ?? w.points).min(w.points))
+        return .Some(Key { order: 50, unit: w.unit, value: -w.thousandths })
+    }
+    c.min_width = .Some((c.min_width ?? w.points).max(w.points))
+    .Some(Key { order: 51, unit: w.unit, value: w.thousandths })
+}
+
+/// The name in `data-*`. Values, as in `data-[state=open]`, are not read.
+priv fn data_name(v: str) -> Option<str> {
+    let name = after(v, "data-")?
+    if name.len() == 0 { return .None }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !is_digit(b) && !(b >= 'a' && b <= 'z') && b != '-' { return .None }
+    }
+    .Some(name.to_owned())
+}
+
+/// `group-hover` and `group-hover/name`, without `group-`. A rule can ask for one group only.
+priv fn group_variant(v: str, mut c: Condition) -> Option<Key> {
+    let (what, tail) = halves(v)
+    let name = tail ?? ""
+    let need = if c.group is .Some(g) { g.clone() } else { GroupNeed { name: name.clone() } }
+    if need.name != name { return .None }
+    if data_name(what) is .Some(data) {
+        if !need.data.contains(data) { need.data.push(data) }
+        c.group = .Some(need)
+        return .Some(Key { order: 1, value: DATA_ORDER.to_i64(), name })
+    }
+    for (state, bit, order) in STATE_VARIANTS {
+        if what != state { continue }
+        need.states |= bit
+        c.group = .Some(need)
+        return .Some(Key { order: 1, value: order.to_i64(), name })
+    }
+    .None
+}
+
+/// A width that a variant asks for.
+@derive(Copy) priv struct Width { points: f64, unit: u64, thousandths: i64 }
+
+priv fn width(points: f64, unit: u64, value: f64) -> Width { Width { points, unit, thousandths: (value * 1000.0).round().to_i64() } }
+
+/// Tailwind orders the units by name.
+priv const WIDTH_UNITS: [str; 4] = ["", "pt", "px", "rem"]
+priv const IN_PX: u64 = 2
+priv const IN_REM: u64 = 3
+
+/// `[600px]`, `[40rem]`.
+priv fn bracketed_width(t: Theme, name: str) -> Option<Width> {
+    let s = before(after(name, "[")?, "]")?.trim()
+    let end: u64 = 0
+    while end < s.len() && (is_digit(s.byte(end)) || s.byte(end) == '.') { end += 1 }
+    let value = css.number(s[0..end])?
+    for i in 0..WIDTH_UNITS.len() {
+        if !std.text.eq_ignore_ascii_case(s[end..], WIDTH_UNITS[i]) { continue }
+        let points = if i == IN_REM { finite(value * t.scales.rem)? } else { css.length(s)? }
+        return .Some(width(points, i, value))
+    }
+    .None
+}
+
+/// Tailwind's own breakpoints, which it gives in `rem`.
+priv const REM_BREAKPOINTS: [(str, f64); 5] = [("sm", 640.0), ("md", 768.0), ("lg", 1024.0), ("xl", 1280.0), ("2xl", 1536.0)]
+
+priv fn breakpoint(t: Theme, name: str) -> Option<Width> {
+    for b in t.scales.breakpoints {
+        if b.name != name { continue }
+        for (own, points) in REM_BREAKPOINTS { if own == name && points == b.width { return .Some(width(points, IN_REM, points / t.scales.rem)) } }
+        return .Some(width(b.width, IN_PX, b.width))
+    }
+    .None
+}
+
+/// `@md`, `@max-md`, `@[480px]`, each also with `/name`, without the `@`. A rule can ask for one container
+/// only.
+priv fn container_variant(t: Theme, v: str, mut c: Condition) -> Option<Key> {
+    let query = v.clone()
+    let name = ""
+    // The name follows the last `/` outside of brackets.
+    let i = v.len()
+    while i > 0 && v.byte(i - 1) != '/' && v.byte(i - 1) != ']' { i -= 1 }
+    if i > 0 && v.byte(i - 1) == '/' {
+        query = v[0..i - 1].clone()
+        name = v[i..].clone()
+    }
+    if name.contains("[") || query.ends_with("/") { return .None }
+    let need = if c.container is .Some(n) { n.clone() } else { ContainerNeed { name: name.clone() } }
+    if need.name != name { return .None }
+    let (most, size) = if after(query, "max-") is .Some(n) { (true, n.to_owned()) } else { (false, (after(query, "min-") ?? query).to_owned()) }
+    let w = if bracketed_width(t, size) is .Some(w) {
+        w
+    } else {
+        let points = t.scales.containers.get_cloned(size)?
+        width(points, IN_REM, points / t.scales.rem)
+    }
+    if most { need.max = .Some((need.max ?? w.points).min(w.points)) } else { need.min = need.min.max(w.points) }
+    c.container = .Some(need)
+    .Some(if most {
+        Key { order: 52, unit: w.unit, value: -w.thousandths, name }
+    } else {
+        Key { order: 53, unit: w.unit, value: w.thousandths, name }
+    })
+}
+
+/// Whether the rule holds.
+priv fn rule_holds(c: Condition, cx: Context) -> bool {
+    if (c.dark ?? cx.dark) != cx.dark || (c.platform ?? cx.platform) != cx.platform || (c.pointer ?? cx.pointer) != cx.pointer { return false }
+    if (c.rtl ?? cx.rtl) != cx.rtl || (c.reduce_motion ?? cx.reduce_motion) != cx.reduce_motion || (c.terminal && !cx.terminal) { return false }
+    let wide = cx.window.w > cx.window.h
+    if cx.window.w < (c.min_width ?? cx.window.w) || (c.landscape ?? wide) != wide { return false }
+    if c.max_width is .Some(w) && cx.window.w >= w { return false }
+    if (cx.states & c.states) != c.states || (cx.states & c.not_states) != 0 || (cx.position & c.position) != c.position { return false }
+    for d in c.data { if !cx.data.contains(d) { return false } }
+    if c.group is .Some(need) && !group_holds(need, cx.groups) { return false }
+    if c.container is .Some(need) && !container_holds(need, cx.containers) { return false }
+    true
+}
+
+/// The nearest group of that name decides.
+priv fn group_holds(need: GroupNeed, groups: Vec<Group>) -> bool {
+    for g in groups {
+        if g.name != need.name { continue }
+        return (g.states & need.states) == need.states && need.data.all({ d => g.data.contains(d) })
+    }
+    false
+}
+
+/// The nearest container of that name decides, or without a name the nearest of all.
+priv fn container_holds(need: ContainerNeed, containers: Vec<Container>) -> bool {
+    for x in containers {
+        if need.name != "" && x.name != need.name { continue }
+        return x.width >= need.min && (need.max is .None || x.width < (need.max ?? 0.0))
+    }
+    false
+}
+
+/// Whether the rule holds only while a user presses, points at or focuses the box or a group around it.
+priv fn is_interactive(c: Condition) -> bool {
+    (c.states & INTERACTION) != 0 || (if c.group is .Some(g) { (g.states & INTERACTION) != 0 } else { false })
+}
+
+priv fn condition_deps(c: Condition) -> u32 {
+    let d: u32 = 0
+    if c.dark.is_some() { d |= ON_DARK }
+    if c.min_width.is_some() || c.max_width.is_some() || c.landscape.is_some() { d |= ON_WIDTH }
+    if c.landscape.is_some() { d |= ON_HEIGHT }
+    if c.rtl.is_some() { d |= ON_DIRECTION }
+    if c.reduce_motion.is_some() { d |= ON_MOTION }
+    if c.pointer.is_some() || c.terminal { d |= ON_DEVICE }
+    if c.platform.is_some() { d |= ON_PLATFORM }
+    if (c.states | c.not_states) != 0 { d |= ON_STATE }
+    if c.position != 0 { d |= ON_POSITION }
+    if c.data.len() > 0 { d |= ON_DATA }
+    if c.group.is_some() { d |= ON_GROUP }
+    if c.container.is_some() { d |= ON_CONTAINER }
+    d
+}
+
+/// A class at the `:` outside of brackets: its variants and its utility.
+priv fn split_variants(class: str) -> (Vec<str>, str) {
+    let variants: Vec<str> = []
+    let depth: i64 = 0
+    let from: u64 = 0
+    for i in 0..class.len() {
+        match class.byte(i) {
+            '[' | '(' => { depth += 1 }
+            ']' | ')' => { depth -= 1 }
+            ':' if depth == 0 => {
+                variants.push(class[from..i].clone())
+                from = i + 1
+            }
+            _ => {}
+        }
+    }
+    (variants, class[from..].clone())
+}

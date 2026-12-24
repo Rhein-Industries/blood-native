@@ -25,6 +25,14 @@ uint32_t in_u32(In *in) {
     return x;
 }
 
+double in_f64(In *in) {
+    uint64_t bits = in_u32(in);
+    bits |= (uint64_t)in_u32(in) << 32;
+    double x;
+    memcpy(&x, &bits, 8);
+    return x;
+}
+
 static const uint8_t *in_part(In *in, size_t *len) {
     *len = in_u32(in);
     if (*len > (size_t)(in->end - in->at)) *len = (size_t)(in->end - in->at);
@@ -155,6 +163,11 @@ char *keys_label(uint8_t mods, const char *key) {
     g_autofree char *upper = strlen(key) == 1 ? g_ascii_strup(key, -1) : g_strdup(key_name(key));
     return g_strconcat(mods & 1 ? "Ctrl+" : "", mods & 2 ? "Alt+" : "", mods & 4 ? "Shift+" : "", mods & 8 ? "Super+" : "",
                        upper, NULL);
+}
+
+char *plain_label(const char *text) {
+    g_auto(GStrv) parts = g_strsplit(text, "_", -1);
+    return g_strjoinv("__", parts);
 }
 
 /* --- Starting --- */
@@ -351,7 +364,8 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
     case BN_ASK_PASTE_FILES: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE:
         clipboard_ask(kind, tag, &in);
         break;
-    case BN_ASK_NOTIFY: case BN_ASK_WITHDRAW: case BN_ASK_WITHDRAW_ALL: case BN_ASK_BADGE: notices_ask(kind, tag, &in); break;
+    case BN_ASK_NOTIFY: case BN_ASK_WITHDRAW: case BN_ASK_WITHDRAW_ALL: case BN_ASK_MAY_NOTIFY: notices_ask(kind, tag, &in); break;
+    case BN_ASK_BADGE: case BN_ASK_PROGRESS: case BN_ASK_ATTENTION: launcher_ask(kind, tag, &in); break;
     case BN_ASK_TRAY: case BN_ASK_NO_TRAY: case BN_ASK_MENU_BAR: menus_ask(kind, tag, &in); break;
     case BN_ASK_SHORTCUT: case BN_ASK_NO_SHORTCUT: shortcuts_ask(kind, tag, &in); break;
     case BN_ASK_KEEP_AWAKE: case BN_ASK_LET_SLEEP: awake_ask(kind, tag, &in); break;

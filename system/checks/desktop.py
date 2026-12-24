@@ -4,9 +4,11 @@ The services are small stand-ins on a bus of their own, so nothing here depends 
 on. Run it with run.sh, which starts the bus and a screen.
 """
 
+import ctypes
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import threading
@@ -60,10 +62,13 @@ class Service:
         for interface in node.interfaces:
             bus.register_object(path, interface, self.on_call, self.on_get, None)
         self.owner = 0
+        self.slow = 0
 
     def on_call(self, _bus, sender, _path, _interface, method, args, call):
         self.calls.append((method, args.unpack()))
         answer = self.answers.get(method)
+        if self.slow:
+            settle(self.slow)
         got = answer(*args.unpack()) if callable(answer) else answer
         if isinstance(got, Exception):
             call.return_dbus_error("org.example.Error.Refused", str(got))
@@ -111,9 +116,11 @@ notices = Service(
     + method("GetCapabilities", [], ["as"])
     + method("Notify", ["s", "u", "s", "s", "s", "as", "a{sv}", "i"], ["u"])
     + method("CloseNotification", ["u"])
+    + method("GetServerInformation", [], ["s", "s", "s", "s"])
     + "</interface>",
     {
         "GetCapabilities": GLib.Variant("(as)", (["actions", "body-markup"],)),
+        "GetServerInformation": GLib.Variant("(ssss)", ("Stand-in", "", "", "1.2")),
         "Notify": lambda *a: GLib.Variant("(u)", (a[1] or next(numbers),)),
     },
 )
@@ -158,6 +165,7 @@ class Portal(Service):
 
     def __init__(self):
         self.refuses = False
+        self.hangs = False
         self.sessions = []
         super().__init__(
             "org.freedesktop.portal.Desktop",
@@ -177,6 +185,8 @@ class Portal(Service):
         got = args.unpack()
         self.calls.append((name, got))
         if name == "Register":
+            settle(150)
+            self.calls.append(("Registered", ()))
             return call.return_value(None)
         options = got[-1]
         # Requests are named by whoever asks, sessions too.
@@ -195,6 +205,8 @@ class Portal(Service):
             closing = Gio.DBusNodeInfo.new_for_xml('<node><interface name="org.freedesktop.portal.Session"><method name="Close"/></interface></node>')
             bus.register_object(session, closing.interfaces[0], self.on_close, None, None)
             results["session_handle"] = GLib.Variant("s", session)
+        elif self.hangs:
+            return None
         elif self.refuses:
             code = 1
         else:
@@ -210,12 +222,49 @@ class Portal(Service):
 portal = Portal()
 
 
+class Look:
+    """The theme that the desktop says to use, in the way X11 has for it, and who has the keyboard."""
+
+    def __init__(self):
+        self.x = ctypes.CDLL("libX11.so.6")
+        self.x.XOpenDisplay.restype = ctypes.c_void_p
+        self.display = ctypes.c_void_p(self.x.XOpenDisplay(None))
+        self.serial = 0
+        self.x.XDefaultRootWindow.restype = self.x.XCreateSimpleWindow.restype = self.x.XInternAtom.restype = ctypes.c_ulong
+        root = ctypes.c_ulong(self.x.XDefaultRootWindow(self.display))
+        self.window = ctypes.c_ulong(self.x.XCreateSimpleWindow(self.display, root, 0, 0, 1, 1, 0, 0, 0))
+        self.set("Adwaita")
+        self.x.XSetSelectionOwner(self.display, self.atom("_XSETTINGS_S0"), self.window, 0)
+        self.x.XSync(self.display, 0)
+
+    def atom(self, name):
+        return ctypes.c_ulong(self.x.XInternAtom(self.display, name.encode(), 0))
+
+    def away(self):
+        """Takes the keyboard from every window."""
+        self.x.XSetInputFocus(self.display, 0, 0, 0)
+        self.x.XSync(self.display, 0)
+
+    def set(self, theme):
+        self.serial += 1
+        name, value = b"Net/ThemeName", theme.encode()
+        pad = lambda text: text + bytes(-len(text) % 4)
+        one = struct.pack("<BBH", 1, 0, len(name)) + pad(name) + struct.pack("<II", self.serial, len(value)) + pad(value)
+        data = struct.pack("<BBHII", 0, 0, 0, self.serial, 1) + one
+        name = self.atom("_XSETTINGS_SETTINGS")
+        self.x.XChangeProperty(self.display, self.window, name, name, 8, 0, data, len(data))
+        self.x.XSync(self.display, 0)
+
+
+look = Look()
+
+
 class App:
     """The app, and what it heard."""
 
-    def __init__(self, *args):
+    def __init__(self, *args, program=APP):
         self.lines, self.read = [], 0
-        self.process = subprocess.Popen([APP, *args], stderr=subprocess.PIPE, text=True, cwd=HOME)
+        self.process = subprocess.Popen([program, *args], stderr=subprocess.PIPE, text=True, cwd=HOME)
         threading.Thread(target=self.listen, daemon=True).start()
 
     def listen(self):
@@ -240,6 +289,14 @@ class App:
         """Asks, and returns the answer with this tag."""
         self.ask(*args)
         return self.hears(rf'^(?!NoticePressed|MenuChosen)\w+ \{{ tag: {tag}\b') or "nothing"
+
+    def answers(self, tag, count, *args):
+        """Asks for something that asks the desktop `count` times, and returns all answers with this tag."""
+        self.ask(*args)
+        got = lambda: [line for line in self.lines[self.read :] if re.search(rf"^\w+ \{{ tag: {tag}\b", line)]
+        until(lambda: len(got()) >= count)
+        settle(300)
+        return got()
 
 
 def key(*names):
@@ -278,7 +335,11 @@ def call(name, path, interface, wanted, args=None, wait=3000):
 data, config = f"{HOME}/.local/share", f"{HOME}/.config"
 open(f"{HOME}/a b.note", "w").write("note")
 open(f"{HOME}/plain.txt", "w").write("text")
-app = App("checks://first", "a b.note", "plain.txt")
+# A copy, for an update to replace.
+installed = f"{HOME}/program/checks & more"
+os.makedirs(f"{HOME}/program")
+shutil.copy(APP, installed)
+app = App("checks://first", "a b.note", "plain.txt", program=installed)
 check("links and files of the first start are heard", app.hears("^Link { 0: checks://first }") and app.hears("^Open { 0: .*/a b.note }"), app.lines)
 check("there is one window", until(lambda: len(windows()) == 1), windows())
 entry = open(f"{data}/applications/{ID}.desktop").read()
@@ -300,8 +361,10 @@ if info:
 
 # --- Notifications ---
 
+check("an app hears that notifications do not show", app.answer("may", "may-notify", "may") == "MayNotify { tag: may, permission: NotificationPermission.Unavailable }", app.lines[-1:])
 check("no notifications without a service", "shows no notifications" in app.answer("mail", "notify", "mail", "New mail"), app.lines[-1:])
 notices.start()
+check("and that they do", app.answer("may", "may-notify", "may") == "MayNotify { tag: may, permission: NotificationPermission.Granted }", app.lines[-1:])
 check("a notification is shown", app.answer("mail", "notify", "mail", "New <mail>", "From <Ann> & Bob", "Read", "Default") == 'Done { tag: mail }', app.lines[-1:])
 name, replaces, icon, title, body, actions, hints, wait = notices.last("Notify")
 check("with its title and an escaped text", (name, title, body) == ("Checks & more", "New <mail>", "From &lt;Ann&gt; &amp; Bob"), (name, title, body))
@@ -331,6 +394,32 @@ bus.signal_subscribe(None, "com.canonical.Unity.LauncherEntry", "Update", None, 
 app.answer("badge", "badge", "12")
 until(lambda: badges)
 check("the icon gets a number", badges and badges[0] == (f"application://{ID}.desktop", {"count": 12, "count-visible": True}), badges)
+
+def on_icon(*args):
+    """What a dock hears of the app's icon when the app asks for `args`."""
+    badges.clear()
+    app.answer("icon", *args)
+    until(lambda: badges)
+    return badges and badges[-1][1]
+
+
+check("it shows progress", on_icon("progress", "icon", "0.4") == {"progress": 0.4, "progress-visible": True}, badges)
+check("of an unknown share too", on_icon("progress", "icon", "unknown") == {"progress": 0, "progress-visible": True}, badges)
+check("and no more than all of it", on_icon("progress", "icon", "7") == {"progress": 1, "progress-visible": True}, badges)
+check("until there is none", on_icon("progress", "icon", "off") == {"progress": 0, "progress-visible": False}, badges)
+subprocess.run(["xdotool", "windowfocus", "--sync", windows()[0]])
+settle(300)
+check("a window with the keyboard does not call", on_icon("attention", "icon") == {"urgent": False}, badges)
+# Starting the app again gives its window the keyboard, so this comes another way.
+app.answer("call", "notify", "call", "A call")
+look.away()
+settle(300)
+badges.clear()
+notices.signal("ActionInvoked", GLib.Variant("(us)", (next(numbers) - 1, "default")))
+check("another does", until(lambda: badges) and badges == [(f"application://{ID}.desktop", {"urgent": True})], badges)
+badges.clear()
+subprocess.run(["xdotool", "windowfocus", "--sync", windows()[0]])
+check("until the person comes", until(lambda: badges) and badges[-1][1] == {"urgent": False}, badges)
 
 # --- The tray icon ---
 
@@ -398,6 +487,26 @@ p = GdkPixbuf.Pixbuf.new(0, True, 8, 64, 64); p.fill(0x2060ff80); p.savev({pictu
 app.answer("tray", "tray", "tray", picture, "", "clicks")
 pixels = shown("IconPixmap")
 check("a picture goes out as pixels", [p[0] for p in pixels] == [16, 22, 24, 32, 48] and bytes(pixels[0][2][:4]) == b"\x80\x20\x60\xff", [p[:2] for p in pixels])
+changed.clear()
+app.answer("tray", "tray", "tray", picture, "9", "clicks")
+until(lambda: changed)
+check("and is not sent again when it stays", [name for name, _ in changed] == ["XAyatanaNewLabel"], changed)
+wide = f"{HOME}/wide.svg"
+open(wide, "w").write('<svg xmlns="http://www.w3.org/2000/svg" width="32" height="8"><rect width="32" height="8" fill="#c00000"/></svg>')
+app.answer("tray", "tray", "tray", wide, "")
+
+
+def pixel(x, y):
+    side, _, data = shown("IconPixmap")[3]
+    return bytes(data[(y * side + x) * 4 :][:4]).hex()
+
+
+check("a shape is black on a light panel, in the middle of a square", (shown("IconPixmap")[3][:2], pixel(16, 16), pixel(16, 4)) == ((32, 32), "ff000000", "00000000"), (pixel(16, 16), pixel(16, 4)))
+changed.clear()
+look.set("Adwaita-dark")
+check("and turns white on a dark one", until(lambda: "NewIcon" in [name for name, _ in changed]) and pixel(16, 16) == "ffffffff", (changed, pixel(16, 16)))
+look.set("Adwaita")
+app.answer("tray", "tray", "tray", picture, "", "clicks")
 app.read = len(app.lines)
 call(item, "/StatusNotifierItem", ITEM, "ProvideXdgActivationToken", GLib.Variant("(s)", ("t",)))
 call(item, "/StatusNotifierItem", ITEM, "Activate", GLib.Variant("(ii)", (0, 0)))
@@ -405,14 +514,48 @@ check("an icon that takes clicks tells the app", app.hears(r'^TrayClicked \{ tag
 app.answer("tray", "no-tray", "tray")
 there = bus.call_sync("org.freedesktop.DBus", "/", "org.freedesktop.DBus", "NameHasOwner", GLib.Variant("(s)", (item,)), None, 0, 3000).unpack()[0]
 check("taking it away takes it off the bus", not there)
+got = app.answers("two", 2, "at-once", "two", "tray")
+check("two requests at once get two answers", got == ["Done { tag: two }"] * 2, got)
+item = watcher.last("RegisterStatusNotifierItem")[0]
+check("and the last one counts", shown("IconName") == "mail-read", shown("IconName"))
+app.answer("two", "no-tray", "two")
+got = app.answers("off", 2, "at-once", "off", "tray-off")
+check("so do an icon and its end", sorted(got) == ["Done { tag: off }", "Failed { tag: off, why: the app took the icon away }"], got)
+app.answer("tray", "tray", "tray", "mail-unread", "", "opening")
+item = watcher.last("RegisterStatusNotifierItem")[0]
+_, root = layout()
+submenu = next(child[0] for child in root[2] if child[1].get("label") == "Status")
+told = {}
+for number in (0, submenu):
+    bus.call(item, "/MenuBar", MENU, "AboutToShow", GLib.Variant("(i)", (number,)), None, 0, 3000, None, lambda b, r, n: told.update({n: b.call_finish(r).unpack()[0]}), number)
+until(lambda: len(told) == 2)
+check("a submenu that opens does not answer for the whole menu", told.get(0), told)
+began = time.monotonic()
+app.answer("tray", "huge-tray", "tray", "4000")
+_, root = layout()
+took = time.monotonic() - began
+check("a menu of 4000 items goes out in time", len(root[2]) == 4000 and took < 4, (len(root[2]), took))
+click(root[2][3999][0])
+check("and its last one can be chosen", app.hears("^MenuChosen { tag: tray, id: 3999,"), app.lines[-1:])
+app.answer("tray", "no-tray", "tray")
 
 # --- The menu bar ---
 
 check("no menu bar where the desktop has none", "no menu bar" in app.answer("bar", "menu-bar", "bar"), app.lines[-1:])
 registrar.start()
 check("else the desktop shows the menus", "Done" in app.answer("bar", "menu-bar", "bar") and int(windows()[0]) == registrar.last("RegisterWindow")[0], registrar.calls)
-app.answer("bar", "no-menu-bar", "bar")
-check("until the app takes them away", until(lambda: registrar.last("UnregisterWindow")), registrar.calls)
+count = registrar.count("RegisterWindow")
+registrar.stop()
+registrar.start()
+check("a panel that starts again gets them again", until(lambda: registrar.count("RegisterWindow") > count), registrar.calls)
+check("until the app takes them away", "Done" in app.answer("bar", "no-menu-bar", "bar") and until(lambda: registrar.last("UnregisterWindow")), registrar.calls)
+registrar.slow = 300
+got = app.answers("bars", 2, "at-once", "bars", "bar")
+check("two menu bars at once get two answers", got == ["Done { tag: bars }"] * 2, got)
+registrar.stop()
+app.answer("bars", "no-menu-bar", "bars")
+got = app.answers("bars", 2, "at-once", "bars", "bar")
+check("also where there is none", len(got) == 2 and all("no menu bar" in one for one in got), got)
 
 # --- Keeping awake ---
 
@@ -429,6 +572,12 @@ except BlockingIOError:
     check("the lock is held", True)
 app.answer("film", "sleep", "film")
 check("letting go gives both back", until(lambda: saver.last("UnInhibit") == (77,)) and os.read(login.lock, 1) == b"", saver.calls)
+got = app.answers("two", 2, "at-once", "two", "awake")
+check("asked for twice it is held once, with two answers", got == ["Done { tag: two }"] * 2 and saver.count("Inhibit") - saver.count("UnInhibit") == 1, (got, saver.calls))
+app.answer("two", "sleep", "two")
+got = app.answers("two", 2, "at-once", "two", "awake-off")
+check("and let go at once", sorted(got) == ["Done { tag: two }", "Failed { tag: two, why: the app no longer wants it }"], got)
+check("nothing is still held", until(lambda: saver.count("Inhibit") == saver.count("UnInhibit")), saver.calls)
 check("no shortcuts without a portal", "gives no app shortcuts" in app.answer("find", "shortcut", "find", "ctrl+shift+k", "Find"), app.lines[-1:])
 portal.start()
 check("the portal comes first", "Done" in app.answer("film", "awake", "film", "screen", "computer") and portal.last("Inhibit")[1] == 12, portal.calls)
@@ -440,6 +589,8 @@ check("and hears the end", until(lambda: portal.last("Close")), portal.calls)
 line = app.answer("find", "shortcut", "find", "ctrl+shift+k", "Find a note")
 check("the portal binds a shortcut", line == 'ShortcutReady { tag: find, keys: Press CTRL+SHIFT+k }', line)
 check("and is told what for, and by whom", portal.last("BindShortcuts")[1][0][1]["description"] == "Find a note" and (portal.last("Register") or [""])[0] == ID, portal.calls)
+names = [name for name, _ in portal.calls]
+check("which it heard first", names.index("Registered") < names.index("CreateSession"), names)
 app.read = len(app.lines)
 first = portal.sessions[-1]
 portal.signal("Activated", GLib.Variant("(osta{sv})", ("/another/session", "find", 0, {})))
@@ -456,12 +607,25 @@ app.read = len(app.lines)
 portal.signal("Activated", GLib.Variant("(osta{sv})", (portal.sessions[1], "find", 0, {})))
 check("the ones before go on", app.hears("^ShortcutPressed"), app.lines[-1:])
 portal.refuses = False
+got = app.answers("both", 2, "at-once", "both", "shortcut")
+check("two sets of keys at once get two answers", got == ["ShortcutReady { tag: both, keys: Press ALT+l }"] * 2, got)
+app.answer("both", "no-shortcut", "both")
 app.answer("new", "no-shortcut", "new")
 check("one is given back", until(lambda: len(portal.last("BindShortcuts")[1]) == 1), portal.last("BindShortcuts"))
 portal.stop()
 count = portal.count("BindShortcuts")
 portal.start()
 check("a portal that starts again gets them again", until(lambda: portal.count("BindShortcuts") > count), portal.calls[-3:])
+settle(300)
+portal.hangs = True
+count = portal.count("BindShortcuts")
+app.ask("shortcut", "late", "f8", "")
+until(lambda: portal.count("BindShortcuts") > count)
+portal.stop()
+check("one that stops before it answers says so", app.hears("^Failed { tag: late, why: the desktop's portal stopped }"), app.lines[-1:])
+portal.hangs = False
+portal.start()
+check("and the next request works", app.answer("late", "shortcut", "late", "f8", "") == "ShortcutReady { tag: late, keys: Press F8 }", app.lines[-1:])
 
 # --- Files, links and the clipboard ---
 
@@ -484,7 +648,12 @@ settle(500)
 check("a file opens in its app", "Done" in app.answer("open", "open-path", "open", f"{HOME}/plain.txt") and was_opened("plain.txt"), app.lines[-1:])
 check("a page opens in the browser", "Done" in app.answer("url", "url", "url", "https://example.com/a?b=c") and was_opened("https://example.com/a?b=c"), app.lines[-1:])
 check("a file that is gone does not", "there is no" in app.answer("open", "open-path", "open", f"{HOME}/gone"), app.lines[-1:])
-check("nor what is no URL", "is not a URL" in app.answer("url", "url", "url", "example"), app.lines[-1:])
+check("nor what is no URL", "Failed" in app.answer("url", "url", "url", "example"), app.lines[-1:])
+os.remove(opened)
+for bad in (f"file://{HOME}/plain.txt", "FILE:///bin/true", "javascript:alert(1)", "https://", "https://a b", ""):
+    check(f"nor `{bad.replace(HOME, '')}`", "Failed" in app.answer("url", "url", "url", bad), app.lines[-1:])
+settle(300)
+check("and no app got any of them", not os.path.exists(opened), os.path.exists(opened) and open(opened).read())
 check("nor a scheme that nobody opens", "Failed" in app.answer("url", "url", "url", "nobody:x"), app.lines[-1:])
 check("the folder opens where no file manager can point", "Done" in app.answer("show", "reveal", "show", f"{HOME}/plain.txt") and was_opened(HOME), app.lines[-1:])
 files.start()
@@ -512,6 +681,11 @@ check("files are copied", "Done" in app.answer("c", "copy-files", "c", f"{HOME}/
 line = app.answer("p", "paste-files", "p")
 check("and pasted", f"{HOME}/a b.note" in line and "plain.txt" in line, line)
 check("but not from a path that is not whole", "not an absolute path" in app.answer("c", "copy-files", "c", "x"), app.lines[-1:])
+got = app.answers("long", 3, "long", "long", "40000")
+shalom = "\u05e9\u05dc\u05d5\u05dd <b>&amp; \U0001f600" * 40000
+check("a very long text in two directions arrives whole", len(got) == 3 and any(shalom in one for one in got) and notices.last("Notify")[3] == shalom, [one[:80] for one in got])
+app.ask("autostart", "", "ask")
+check("a request without a tag is answered too", app.hears("^Autostart { tag: , on: false }"), app.lines[-1:])
 
 # --- Recent files and starting at login ---
 
@@ -524,7 +698,11 @@ line = app.answer("r", "recent", "r", "forget", f"{HOME}/plain.txt")
 check("one is forgotten", "a b.note" in line and "plain.txt" not in line, line)
 check("then all", "files: []" in app.answer("r", "recent", "r", "clear"), app.lines[-1:])
 login_entry = f"{config}/autostart/{ID}.desktop"
+os.remove(installed)
+shutil.copy(APP, installed)
 check("the app starts at login if asked", "on: true" in app.answer("l", "autostart", "l", "on") and os.path.exists(login_entry), app.lines[-1:])
+text = open(login_entry).read()
+check("the program is the one that an update put there", f"TryExec={installed}\n" in text, text)
 check("and says so", "on: true" in app.answer("l", "autostart", "l", "ask"), app.lines[-1:])
 check("and stops", "on: false" in app.answer("l", "autostart", "l", "off") and not os.path.exists(login_entry), app.lines[-1:])
 
@@ -542,6 +720,8 @@ check("a message box opens", box, windows())
 settle(500)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    # No letter of a label is a key: the app wrote an underscore and means one.
+    key("alt+c")
     key("Return")
 check("Enter takes the preferred button", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 2 } \}'), app.lines[-1:])
 app.ask("alert", "q", "Close the note?")
@@ -551,6 +731,20 @@ if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Escape")
 check("Escape takes the one that cancels", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 0 } \}'), app.lines[-1:])
+app.ask("odd-alert", "q", "One")
+box = dialog()
+settle(300)
+if box:
+    subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    key("Escape")
+check("a button that is not there is never the answer", app.hears(r'^Chosen \{ tag: q, button: Option.None \}'), app.lines[-1:])
+app.ask("odd-alert", "q")
+box = dialog()
+settle(300)
+if box:
+    subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    key("Tab", "space")
+check("a box without buttons can be closed", app.hears(r'^Chosen \{ tag: q, button: Option.None \}'), app.lines[-1:])
 app.ask("pick", "f", "file", HOME)
 box = dialog()
 settle(800)
@@ -563,6 +757,8 @@ box = dialog()
 settle(800)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
+    key("alt+i")
+    check("a letter of its button does not press it", len(windows()) == 2)
     key("Return")
 check("a save dialog gives the suggested name", app.hears(rf'^Files \{{ tag: s, paths: \[{HOME}/new.txt\]'), app.lines[-1:])
 
@@ -576,6 +772,8 @@ app.ask("resize")
 kept = f"{data}/{ID}/window.json"
 check("its new size is kept", until(lambda: os.path.exists(kept) and '"width":500' in open(kept).read()), os.path.exists(kept) and open(kept).read())
 app.answer("late", "notify", "late", "One more")
+app.ask("alert", "q", "Close the note?")
+dialog()
 app.ask("quit")
 check("the app ends", until(lambda: app.process.poll() is not None) and app.process.returncode == 0, app.process.returncode)
 app = App()
@@ -584,8 +782,9 @@ settle(500)
 size = subprocess.run(["xdotool", "getwindowgeometry", windows()[0]], capture_output=True, text=True).stdout
 check("the next window has the size of the last", "500x420" in size, size)
 check("and is the first one again", app.process.poll() is None)
-app.ask("quit")
+app.ask("at-once", "r", "recent-quit", f"{HOME}/plain.txt")
 until(lambda: app.process.poll() is not None)
+check("a file that was opened last before the end is a recent one", f"file://{HOME}/plain.txt" in open(recent).read(), open(recent).read())
 
 check("nothing went wrong inside", not trouble, trouble)
 print(f"{passed} passed, {failed} failed")

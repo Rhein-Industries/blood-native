@@ -37,7 +37,7 @@ typedef struct {
 static char *html_text(const char *bytes, gsize len) {
     const guint8 *b = (const guint8 *)bytes;
     if (len >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff)))
-        return g_convert(bytes, (gssize)len, "UTF-8", "UTF-16", NULL, NULL, NULL);
+        return g_convert(bytes, (gssize)(len - len % 2), "UTF-8", "UTF-16", NULL, NULL, NULL);
     if (len >= 3 && b[0] == 0xef && b[1] == 0xbb && b[2] == 0xbf) bytes += 3, len -= 3;
     while (len > 0 && !bytes[len - 1]) len--;
     return g_utf8_make_valid(bytes, (gssize)len);

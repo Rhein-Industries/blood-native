@@ -12,6 +12,7 @@ typedef struct {
     char *tag, *why;
     gboolean computer, screen;
     gboolean there; /* everything that was asked for is */
+    guint asked;    /* requests that wait for that */
     gboolean gone;  /* the app let it go before it was there */
     char *request; /* the portal's */
     guint32 cookie; /* the screen saver's, if `saver` */
@@ -39,16 +40,16 @@ static void let_go(Hold *h) {
 static void held(Hold *h) {
     h->there = TRUE;
     if (h->gone) let_go(h);
-    else done(h->tag);
+    else for (; h->asked; h->asked--) done(h->tag);
 }
 
 /* A part of it is not, so none is. */
 static void not_held(Hold *h, const char *what, GError *error) {
     if (!h->gone) {
-        if (is_absent(error)) failed(h->tag, "%s", what);
-        else {
-            g_dbus_error_strip_remote_error(error);
-            failed(h->tag, "%s: %s", what, error->message);
+        g_dbus_error_strip_remote_error(error);
+        for (; h->asked; h->asked--) {
+            if (is_absent(error)) failed(h->tag, "%s", what);
+            else failed(h->tag, "%s: %s", what, error->message);
         }
         g_hash_table_steal(holds, h->tag);
     }
@@ -125,31 +126,36 @@ static void on_portal(GObject *source, GAsyncResult *result, gpointer data) {
                            NULL, on_saver, h);
 }
 
-/* Takes away what `tag` holds. One that is still on its way is let go when it arrives. */
-static void drop(const char *tag) {
+/* Takes away what `tag` holds. One that is still on its way is let go when it arrives. Returns how many
+ * requests wait for that one. */
+static guint drop(const char *tag) {
     Hold *h = holds ? g_hash_table_lookup(holds, tag) : NULL;
-    if (!h) return;
+    if (!h) return 0;
+    guint asked = h->asked;
     g_hash_table_steal(holds, tag);
     if (h->there) let_go(h);
     else h->gone = TRUE;
+    return asked;
 }
 
 void awake_ask(uint8_t kind, const char *tag, In *in) {
-    drop(tag);
+    guint asked = drop(tag);
     if (kind == BN_ASK_LET_SLEEP) {
+        for (; asked; asked--) failed(tag, "the app no longer wants it");
         done(tag);
         return;
     }
+    asked++;
     g_autofree char *why = in_text(in);
     gboolean computer = in_u8(in), screen = in_u8(in);
     if (!computer && !screen) {
-        done(tag);
+        for (; asked; asked--) done(tag);
         return;
     }
-    GError *error = NULL;
+    g_autoptr(GError) error = NULL;
     GDBusConnection *bus = session_bus(&error);
     if (!bus) {
-        failed_with(tag, error);
+        for (; asked; asked--) failed(tag, "%s", error->message);
         return;
     }
     if (!holds) holds = g_hash_table_new(g_str_hash, g_str_equal);
@@ -159,6 +165,7 @@ void awake_ask(uint8_t kind, const char *tag, In *in) {
     h->computer = computer;
     h->screen = screen;
     h->lock = -1;
+    h->asked = asked;
     g_hash_table_insert(holds, h->tag, h);
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));

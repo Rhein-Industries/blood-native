@@ -10,6 +10,7 @@ typedef struct {
 } In;
 uint8_t in_u8(In *in);
 uint32_t in_u32(In *in);
+double in_f64(In *in);
 /* The caller frees them. */
 char *in_text(In *in);
 char **in_texts(In *in);
@@ -55,6 +56,8 @@ char *portal_token(void);
 /* Keys as people write them, `Ctrl+Shift+K`, and the name of a key as GDK and the shortcuts
  * specification know it. The caller frees them. */
 char *keys_label(uint8_t mods, const char *key);
+/* A label for a button or a menu, where one `_` would mark the letter that chooses it. */
+char *plain_label(const char *text);
 const char *key_name(const char *key);
 
 void files_ask(uint8_t kind, const char *tag, In *in);
@@ -64,6 +67,7 @@ void clipboard_ask(uint8_t kind, const char *tag, In *in);
 void clipboard_stop(void);
 void notices_ask(uint8_t kind, const char *tag, In *in);
 void notices_stop(void);
+void launcher_ask(uint8_t kind, const char *tag, In *in);
 void menus_ask(uint8_t kind, const char *tag, In *in);
 void menus_settled(void);
 void menus_stop(void);

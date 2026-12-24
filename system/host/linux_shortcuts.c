@@ -11,7 +11,8 @@
 typedef struct {
     char *tag, *key, *what;
     uint8_t mods;
-    gboolean asked; /* the app waits for the answer */
+    guint asked;   /* requests that wait for the answer */
+    gboolean sent; /* the session on its way has it, so its answer counts */
 } Shortcut;
 
 /* What happens with a new session until its shortcuts are bound. */
@@ -25,7 +26,10 @@ static GPtrArray *shortcuts;
 static char *bound;      /* the session whose presses count */
 static Binding *binding; /* the one on its way */
 static guint soon;
-static gboolean again; /* something changed since the one on its way began */
+static gboolean again;    /* something changed since the one on its way began */
+static guint registering; /* the portal has yet to hear who the app is */
+static gboolean held;     /* a change waits for that */
+static gboolean is_there; /* the portal runs */
 
 static void free_shortcut(gpointer data) {
     Shortcut *s = data;
@@ -42,12 +46,17 @@ static void close_session(char *path) {
     g_free(path);
 }
 
-/* Tells every request that waits that it did not work, and forgets its shortcut. */
+static void refuse_one(Shortcut *s, const char *why) {
+    for (; s->asked; s->asked--) failed(s->tag, "%s", why);
+}
+
+/* Tells the requests that the session on its way was for that it did not work, and forgets their
+ * shortcuts. Those that came later get a session of their own. */
 static void refuse(const char *why) {
     for (guint i = shortcuts->len; i > 0; i--) {
         Shortcut *s = shortcuts->pdata[i - 1];
-        if (!s->asked) continue;
-        failed(s->tag, "%s", why);
+        if (!s->asked || !s->sent) continue;
+        refuse_one(s, why);
         g_ptr_array_remove_index(shortcuts, i - 1);
     }
 }
@@ -110,7 +119,7 @@ static void on_bound(GDBusConnection *from, const char *sender, const char *path
     g_autoptr(GVariant) given = g_variant_lookup_value(results, "shortcuts", G_VARIANT_TYPE("a(sa{sv})"));
     for (guint i = shortcuts->len; i > 0; i--) {
         Shortcut *s = shortcuts->pdata[i - 1];
-        if (!s->asked) continue;
+        if (!s->asked || !s->sent) continue;
         g_autofree char *keys = NULL;
         gboolean found = !given;
         GVariantIter all;
@@ -125,18 +134,19 @@ static void on_bound(GDBusConnection *from, const char *sender, const char *path
             g_variant_unref(more);
         }
         if (!found) {
-            failed(s->tag, "the desktop did not give the shortcut");
+            refuse_one(s, "the desktop did not give the shortcut");
             g_ptr_array_remove_index(shortcuts, i - 1);
             continue;
         }
-        s->asked = FALSE;
         if (!keys || !*keys) {
             g_free(keys);
             keys = keys_label(s->mods, s->key);
         }
-        Out *o = event(BN_TELL_SHORTCUT_READY, s->tag);
-        out_text(o, keys);
-        tell(o);
+        for (; s->asked; s->asked--) {
+            Out *o = event(BN_TELL_SHORTCUT_READY, s->tag);
+            out_text(o, keys);
+            tell(o);
+        }
     }
     binding_end();
 }
@@ -154,8 +164,11 @@ static void on_session(GDBusConnection *from, const char *sender, const char *pa
     }
     GVariantBuilder all;
     g_variant_builder_init(&all, G_VARIANT_TYPE("a(sa{sv})"));
+    /* All there are now, also what came since the session was asked for. */
+    if (!soon) again = FALSE;
     for (guint i = 0; i < shortcuts->len; i++) {
         Shortcut *s = shortcuts->pdata[i];
+        s->sent = TRUE;
         g_autofree char *trigger = g_strconcat(s->mods & 1 ? "CTRL+" : "", s->mods & 2 ? "ALT+" : "", s->mods & 4 ? "SHIFT+" : "",
                                                s->mods & 8 ? "LOGO+" : "", key_name(s->key), NULL);
         GVariantBuilder one;
@@ -189,24 +202,41 @@ static void on_pressed(GDBusConnection *from, const char *sender, const char *pa
     }
 }
 
-/* An app outside a sandbox has to say who it is before anything else. Older portals do not know this and
- * go by other signs, and one that heard it already says so; neither matters. */
+static void on_app_known(GObject *source, GAsyncResult *result, gpointer data) {
+    (void)source, (void)data;
+    g_autoptr(GVariant) answer = g_dbus_connection_call_finish(bus, result, NULL);
+    registering--;
+    if (registering || !(held || (!bound && !binding && shortcuts->len))) return;
+    held = FALSE;
+    bind_soon();
+}
+
+/* An app outside a sandbox has to say who it is before anything else, and be heard. Older portals do not
+ * know this and go by other signs, and one that heard it already says so; neither matters. */
 static void register_app(void) {
+    registering++;
     GVariantBuilder options;
     g_variant_builder_init(&options, G_VARIANT_TYPE("a{sv}"));
     g_dbus_connection_call(bus, PORTAL, PORTAL_PATH, "org.freedesktop.host.portal.Registry", "Register",
-                           g_variant_new("(sa{sv})", app_id, &options), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, NULL, NULL);
+                           g_variant_new("(sa{sv})", app_id, &options), NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_app_known, NULL);
 }
 
 /* The portal was restarted, and its sessions are gone with the old one. */
 static void on_portal_gone(GDBusConnection *from, const char *name, gpointer data) {
     (void)from, (void)name, (void)data;
     g_clear_pointer(&bound, g_free);
+    /* Its answer will not come. The first time this only says that the portal was not started yet. */
+    if (is_there && binding) {
+        g_clear_pointer(&binding->session, g_free);
+        binding_failed("the desktop's portal stopped");
+    }
+    is_there = FALSE;
 }
+
 static void on_portal_there(GDBusConnection *from, const char *name, const char *owner, gpointer data) {
     (void)from, (void)name, (void)owner, (void)data;
+    is_there = TRUE;
     register_app();
-    if (!bound && !binding && shortcuts->len) bind_soon();
 }
 
 /* A connection of its own, because GTK may have used the shared one before `register_app`. */
@@ -218,7 +248,9 @@ static gboolean connect_to_portal(GError **error) {
         address, G_DBUS_CONNECTION_FLAGS_AUTHENTICATION_CLIENT | G_DBUS_CONNECTION_FLAGS_MESSAGE_BUS_CONNECTION, NULL, NULL, error);
     if (!bus) return FALSE;
     register_app();
-    g_dbus_connection_signal_subscribe(bus, PORTAL, SHORTCUTS, "Activated", PORTAL_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_pressed,
+    /* From any sender: with some versions of GLib and the portal the signal is lost if it is asked for by the
+     * portal's name. `on_pressed` takes only those of our session, whose path nobody else knows. */
+    g_dbus_connection_signal_subscribe(bus, NULL, SHORTCUTS, "Activated", PORTAL_PATH, NULL, G_DBUS_SIGNAL_FLAGS_NONE, on_pressed,
                                        NULL, NULL);
     g_bus_watch_name_on_connection(bus, PORTAL, G_BUS_NAME_WATCHER_FLAGS_NONE, on_portal_there, on_portal_gone, NULL, NULL);
     return TRUE;
@@ -227,6 +259,10 @@ static gboolean connect_to_portal(GError **error) {
 static gboolean bind_now(gpointer data) {
     (void)data;
     soon = 0;
+    if (registering && shortcuts->len) {
+        held = TRUE;
+        return G_SOURCE_REMOVE;
+    }
     if (binding) {
         again = TRUE;
         return G_SOURCE_REMOVE;
@@ -237,6 +273,7 @@ static gboolean bind_now(gpointer data) {
         return G_SOURCE_REMOVE;
     }
     binding = g_new0(Binding, 1);
+    for (guint i = 0; i < shortcuts->len; i++) ((Shortcut *)shortcuts->pdata[i])->sent = TRUE;
     GVariant *options = listen(on_session, "session_handle_token");
     g_dbus_connection_call(bus, PORTAL, PORTAL_PATH, SHORTCUTS, "CreateSession", g_variant_new("(@a{sv})", options), NULL,
                            G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_called, NULL);
@@ -255,8 +292,7 @@ void shortcuts_ask(uint8_t kind, const char *tag, In *in) {
     gboolean had = at < shortcuts->len;
     if (kind == BN_ASK_NO_SHORTCUT) {
         if (had) {
-            Shortcut *s = shortcuts->pdata[at];
-            if (s->asked) failed(tag, "the app no longer wants it");
+            refuse_one(shortcuts->pdata[at], "the app no longer wants it");
             g_ptr_array_remove_index(shortcuts, at);
             bind_soon();
         }
@@ -268,13 +304,18 @@ void shortcuts_ask(uint8_t kind, const char *tag, In *in) {
         failed_with(tag, error);
         return;
     }
-    if (had) g_ptr_array_remove_index(shortcuts, at);
+    /* A request that still waits gets the answer for the new keys. */
+    guint asked = 1;
+    if (had) {
+        asked += ((Shortcut *)shortcuts->pdata[at])->asked;
+        g_ptr_array_remove_index(shortcuts, at);
+    }
     Shortcut *s = g_new0(Shortcut, 1);
     s->tag = g_strdup(tag);
     s->mods = in_u8(in);
     s->key = in_text(in);
     s->what = in_text(in);
-    s->asked = TRUE;
+    s->asked = asked;
     g_ptr_array_add(shortcuts, s);
     bind_soon();
 }

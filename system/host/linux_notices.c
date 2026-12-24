@@ -1,5 +1,5 @@
 /* Ported from nsh crates/nsh-platform-linux/src/notifications.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
- * Notifications through org.freedesktop.Notifications, and the number on the app's icon. */
+ * Notifications through org.freedesktop.Notifications. */
 #include "linux.h"
 
 #define NAME "org.freedesktop.Notifications"
@@ -205,27 +205,30 @@ static void go_on(void) {
     finish();
 }
 
-static void set_badge(const char *tag, guint32 count) {
-    GError *error = NULL;
-    GDBusConnection *bus = session_bus(&error);
-    if (!bus) {
-        failed_with(tag, error);
-        return;
-    }
-    g_autofree char *path = g_strdup_printf("/com/canonical/unity/launcherentry/%u", g_str_hash(app_id));
-    g_autofree char *app = g_strdup_printf("application://%s.desktop", app_id);
-    GVariantBuilder what;
-    g_variant_builder_init(&what, G_VARIANT_TYPE("a{sv}"));
-    g_variant_builder_add(&what, "{sv}", "count", g_variant_new_int64(count));
-    g_variant_builder_add(&what, "{sv}", "count-visible", g_variant_new_boolean(count > 0));
-    if (g_dbus_connection_emit_signal(bus, NULL, path, "com.canonical.Unity.LauncherEntry", "Update",
-                                      g_variant_new("(sa{sv})", app, &what), &error)) done(tag);
-    else failed_with(tag, error);
+/* No desktop asks the person: an app outside a sandbox may, where there is somebody to show them. */
+static void tell_whether(const char *tag, gboolean may) {
+    Out *o = event(BN_TELL_MAY_NOTIFY, tag);
+    out_text(o, may ? "granted" : "unavailable");
+    tell(o);
+}
+
+static void on_service(GObject *bus, GAsyncResult *result, gpointer data) {
+    g_autofree char *tag = data;
+    g_autoptr(GVariant) answer = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, NULL);
+    tell_whether(tag, answer != NULL);
+}
+
+static void ask_whether(const char *tag) {
+    GDBusConnection *bus = session_bus(NULL);
+    if (!bus) tell_whether(tag, FALSE);
+    else
+        g_dbus_connection_call(bus, NAME, PATH, NAME, "GetServerInformation", NULL, NULL, G_DBUS_CALL_FLAGS_NONE, WAIT, NULL, on_service,
+                               g_strdup(tag));
 }
 
 void notices_ask(uint8_t kind, const char *tag, In *in) {
-    if (kind == BN_ASK_BADGE) {
-        set_badge(tag, in_u32(in));
+    if (kind == BN_ASK_MAY_NOTIFY) {
+        ask_whether(tag);
         return;
     }
     Request *r = g_new0(Request, 1);

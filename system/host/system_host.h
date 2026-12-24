@@ -8,7 +8,9 @@
  *
  * Bytes are little-endian. A text is its length as u32 and its bytes in UTF-8; "texts" is a count as
  * u32 and so many texts; a flag is a u8 of 0 or 1. Every request and event starts with its kind as u8
- * and its tag as text. The same layout is written and read in system/wire.blood. */
+ * and its tag as text. The same layout is written and read in system/wire.blood.
+ *
+ * Every request gets one answer, also when a later one with the same tag took its place. */
 #ifndef BN_SYSTEM_HOST_H
 #define BN_SYSTEM_HOST_H
 #include <stddef.h>
@@ -53,7 +55,7 @@ enum {
     BN_ASK_OPEN_PATH = 3, /* text path */
     BN_ASK_REVEAL = 4,    /* text path */
     BN_ASK_TRASH = 5,     /* text path */
-    BN_ASK_OPEN_URL = 6,  /* text URL */
+    BN_ASK_OPEN_URL = 6,  /* text URL, one that is safe to open: Blood refuses `file:` and the like */
     BN_ASK_ALERT = 7,     /* text title, text, texts buttons, u32 cancel button, u32 preferred one -> CHOSEN */
     BN_ASK_COPY = 8,      /* text, flag, and if it is 1 text HTML */
     BN_ASK_COPY_IMAGE = 9, /* u32 length, the bytes of an image file */
@@ -79,6 +81,10 @@ enum {
     BN_ASK_LET_SLEEP = 26,
     BN_ASK_RECENT = 27, /* u8: 0 nothing, 1 add, with text path and MIME type, 2 forget, with text path, 3 clear -> RECENT */
     BN_ASK_WINDOW = 28, /* flag: to the front, or hidden */
+    BN_ASK_MAY_NOTIFY = 29, /* flag "ask the person, unless they were asked before" -> MAY_NOTIFY */
+    /* On the app's icon: u8 0 none, 1 running, 2 paused, 3 failed; flag "share known"; f64 share from 0 to 1. */
+    BN_ASK_PROGRESS = 30,
+    BN_ASK_ATTENTION = 31, /* flag. Ends by itself once the window has the keyboard. */
 };
 
 /* A menu is a count and so many entries, each after the submenu it is in:
@@ -109,6 +115,7 @@ enum {
     BN_TELL_SHORTCUT_PRESSED = 16,
     BN_TELL_LAUNCHED = 17, /* texts arguments, flag, and if it is 1 text the folder it was started in */
     /* 18 and 19 are made in Blood out of 17. */
+    BN_TELL_MAY_NOTIFY = 20, /* text: default (not asked yet), granted, denied or unavailable */
     BN_TELL_PLACED = 30, /* f64 width, height, mode, as in bn_sys_window: after the window changed */
 };
 #endif

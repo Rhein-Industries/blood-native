@@ -59,7 +59,8 @@ static void ask_dialog(uint8_t kind, const char *tag, In *in) {
     g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
     g_autofree char *title = in_text(in), *button = in_text(in), *folder = in_text(in), *name = in_text(in);
     if (*title) gtk_file_dialog_set_title(dialog, title);
-    if (*button) gtk_file_dialog_set_accept_label(dialog, button);
+    g_autofree char *accept = plain_label(button);
+    if (*accept) gtk_file_dialog_set_accept_label(dialog, accept);
     g_autoptr(GFile) start = file_or_null(folder);
     if (start) gtk_file_dialog_set_initial_folder(dialog, start);
     if (*name) gtk_file_dialog_set_initial_name(dialog, name);
@@ -178,10 +179,17 @@ void alert_ask(const char *tag, In *in) {
     g_autofree char *title = in_text(in), *text = in_text(in);
     g_auto(GStrv) buttons = in_texts(in);
     uint32_t cancel = in_u32(in), preferred = in_u32(in);
+    for (int i = 0; buttons[i]; i++) {
+        char *written = buttons[i];
+        buttons[i] = plain_label(written);
+        g_free(written);
+    }
     g_autoptr(GtkAlertDialog) dialog = g_object_new(GTK_TYPE_ALERT_DIALOG, "message", title, "detail", text, "modal", TRUE, NULL);
     if (buttons[0]) gtk_alert_dialog_set_buttons(dialog, (const char *const *)buttons);
-    if (cancel != BN_SYS_NONE) gtk_alert_dialog_set_cancel_button(dialog, (int)cancel);
-    if (preferred != BN_SYS_NONE) gtk_alert_dialog_set_default_button(dialog, (int)preferred);
+    /* A number of no button stands for none. GTK would give it back as if somebody had pressed it. */
+    guint count = g_strv_length(buttons);
+    if (cancel < count) gtk_alert_dialog_set_cancel_button(dialog, (int)cancel);
+    if (preferred < count) gtk_alert_dialog_set_default_button(dialog, (int)preferred);
     gtk_alert_dialog_choose(dialog, app_window(), NULL, on_chosen, g_strdup(tag));
 }
 
@@ -216,11 +224,6 @@ static void tell_recent(const char *tag) {
     g_list_free_full(all, (GDestroyNotify)gtk_recent_info_unref);
 }
 
-static gboolean tell_recent_later(gpointer data) {
-    tell_recent(data);
-    return G_SOURCE_REMOVE;
-}
-
 void recent_ask(const char *tag, In *in) {
     GtkRecentManager *manager = gtk_recent_manager_get_default();
     uint8_t change = in_u8(in);
@@ -243,7 +246,7 @@ void recent_ask(const char *tag, In *in) {
             if (gtk_recent_info_has_application(l->data, app_name)) gtk_recent_manager_remove_item(manager, gtk_recent_info_get_uri(l->data), NULL);
         g_list_free_full(all, (GDestroyNotify)gtk_recent_info_unref);
     }
-    /* GTK takes a change into the list when it is idle. */
-    if (change) g_timeout_add_full(G_PRIORITY_LOW, 50, tell_recent_later, g_strdup(tag), g_free);
-    else tell_recent(tag);
+    /* GTK writes a change down a while later, which an app that ends now would not see. This writes it. */
+    if (change) g_signal_emit_by_name(manager, "changed");
+    tell_recent(tag);
 }

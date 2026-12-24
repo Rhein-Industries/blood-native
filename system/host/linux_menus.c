@@ -150,9 +150,7 @@ static GVariant *properties_of(const Entry *e) {
         g_variant_builder_add(&p, "{sv}", "type", g_variant_new_string("separator"));
         return g_variant_builder_end(&p);
     }
-    /* One `_` marks the letter that chooses the entry. */
-    g_auto(GStrv) parts = g_strsplit(e->label, "_", -1);
-    g_variant_builder_add(&p, "{sv}", "label", g_variant_new_take_string(g_strjoinv("__", parts)));
+    g_variant_builder_add(&p, "{sv}", "label", g_variant_new_take_string(plain_label(e->label)));
     if (e->disabled || e->kind == HEADING) g_variant_builder_add(&p, "{sv}", "enabled", g_variant_new_boolean(FALSE));
     if (e->check) {
         g_variant_builder_add(&p, "{sv}", "toggle-type", g_variant_new_string(e->radio ? "radio" : "checkmark"));
@@ -195,6 +193,20 @@ static void on_choice(Menu *m, int number, const char *what) {
     out_text(o, e->id);
     out_text(o, e->role);
     tell(o);
+}
+
+/* Says to a panel that is about to open a menu whether it has to ask for it again. */
+static void answer_opening(Menu *m, GDBusMethodInvocation *call) {
+    gboolean changed = m->told != m->revision;
+    if (!strcmp(g_dbus_method_invocation_get_method_name(call), "AboutToShow")) {
+        g_dbus_method_invocation_return_value(call, g_variant_new("(b)", changed));
+        return;
+    }
+    GVariantBuilder updated, unknown;
+    g_variant_builder_init(&updated, G_VARIANT_TYPE("ai"));
+    g_variant_builder_init(&unknown, G_VARIANT_TYPE("ai"));
+    if (changed) g_variant_builder_add(&updated, "i", 0);
+    g_dbus_method_invocation_return_value(call, g_variant_new("(aiai)", &updated, &unknown));
 }
 
 static void on_menu_call(GDBusConnection *bus, const char *sender, const char *path, const char *name, const char *method,
@@ -255,6 +267,7 @@ static void on_menu_call(GDBusConnection *bus, const char *sender, const char *p
         }
         g_dbus_method_invocation_return_value(call, g_variant_new("(ai)", &unknown));
     } else {
+        /* A panel may ask while the app is still at work on another menu, or on this one. */
         gboolean one = !strcmp(method, "AboutToShow"), root = FALSE;
         if (one) {
             int number;
@@ -266,9 +279,12 @@ static void on_menu_call(GDBusConnection *bus, const char *sender, const char *p
             int number;
             while (g_variant_iter_next(numbers, "i", &number)) root = root || number == 0;
         }
+        if (!root || !m->tells_opening) {
+            answer_opening(m, call);
+            return;
+        }
         g_ptr_array_add(m->openings, call);
-        if (root && m->tells_opening) tell(event(BN_TELL_TRAY_OPENS, m->tag)); /* `menus_settled` answers */
-        else menus_settled();
+        if (m->openings->len == 1) tell(event(BN_TELL_TRAY_OPENS, m->tag)); /* `menus_settled` answers */
     }
 }
 
@@ -300,19 +316,7 @@ static Menu *menu_new(const char *tag, GDBusConnection *bus, GError **error) {
 }
 
 static void answer_openings(Menu *m) {
-    gboolean changed = m->told != m->revision;
-    for (guint i = 0; i < m->openings->len; i++) {
-        GDBusMethodInvocation *call = m->openings->pdata[i];
-        if (!strcmp(g_dbus_method_invocation_get_method_name(call), "AboutToShow")) {
-            g_dbus_method_invocation_return_value(call, g_variant_new("(b)", changed));
-            continue;
-        }
-        GVariantBuilder updated, unknown;
-        g_variant_builder_init(&updated, G_VARIANT_TYPE("ai"));
-        g_variant_builder_init(&unknown, G_VARIANT_TYPE("ai"));
-        if (changed) g_variant_builder_add(&updated, "i", 0);
-        g_dbus_method_invocation_return_value(call, g_variant_new("(aiai)", &updated, &unknown));
-    }
+    for (guint i = 0; i < m->openings->len; i++) answer_opening(m, m->openings->pdata[i]);
     g_ptr_array_set_size(m->openings, 0);
 }
 
@@ -352,38 +356,65 @@ typedef struct {
     char *icon, *tooltip, *title;
     GVariant *pixels;
     gboolean takes_clicks;
-    gboolean has_name, shown, answered;
+    gboolean known, shown; /* whether a panel answered yet, and has it */
+    guint asked;           /* requests that wait for that */
 } Tray;
 
 static GHashTable *trays; /* by their tags */
 
-/* The icon at the sizes panels use, as they want it: alpha, red, green, blue, each a byte. */
+/* An SVG is a shape in the color of the panel's text, as on macOS and Windows. Panels do not say their
+ * color, so it goes by whether the desktop is dark. */
+static gboolean is_shape(const char *path) {
+    size_t len = strlen(path);
+    return len > 4 && !g_ascii_strcasecmp(path + len - 4, ".svg");
+}
+
+static gboolean is_dark(void) {
+    gboolean dark = FALSE;
+    g_autofree char *theme = NULL;
+    g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &dark, "gtk-theme-name", &theme, NULL);
+    g_autofree char *lower = theme ? g_ascii_strdown(theme, -1) : NULL;
+    return dark || (lower && strstr(lower, "dark"));
+}
+
+/* `whole` within a square of `side`, or the file itself for an SVG, which is drawn for each size. */
+static GdkPixbuf *fitted(const char *path, GdkPixbuf *whole, int side, GError **error) {
+    if (!whole) return gdk_pixbuf_new_from_file_at_scale(path, side, side, TRUE, error);
+    double wide = gdk_pixbuf_get_width(whole), high = gdk_pixbuf_get_height(whole), scale = side / MAX(wide, high);
+    return gdk_pixbuf_scale_simple(whole, MAX(1, (int)(wide * scale + 0.5)), MAX(1, (int)(high * scale + 0.5)), GDK_INTERP_BILINEAR);
+}
+
+/* The icon at the sizes panels use, as they want it: squares of alpha, red, green, blue, each a byte. */
 static GVariant *load_pixels(const char *path, GError **error) {
     static const int sides[] = {16, 22, 24, 32, 48};
-    /* An icon that is only a shape is painted in the color of text, as icon themes do. */
-    gboolean is_shape = g_str_has_suffix(path, "-symbolic.svg"), dark = FALSE;
-    g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &dark, NULL);
+    gboolean shape = is_shape(path);
+    guint8 paint = is_dark() ? 0xff : 0;
+    g_autoptr(GdkPixbuf) whole = NULL;
+    if (!shape && !(whole = gdk_pixbuf_new_from_file(path, error))) return NULL;
     GVariantBuilder all;
     g_variant_builder_init(&all, G_VARIANT_TYPE("a(iiay)"));
     for (size_t i = 0; i < G_N_ELEMENTS(sides); i++) {
-        g_autoptr(GdkPixbuf) read = gdk_pixbuf_new_from_file_at_scale(path, sides[i], sides[i], TRUE, error);
+        int side = sides[i];
+        g_autoptr(GdkPixbuf) read = fitted(path, whole, side, error);
         if (!read) {
             g_variant_builder_clear(&all);
             return NULL;
         }
         g_autoptr(GdkPixbuf) image = gdk_pixbuf_add_alpha(read, FALSE, 0, 0, 0);
-        int wide = gdk_pixbuf_get_width(image), high = gdk_pixbuf_get_height(image), stride = gdk_pixbuf_get_rowstride(image);
+        int wide = MIN(side, gdk_pixbuf_get_width(image)), high = MIN(side, gdk_pixbuf_get_height(image)), stride = gdk_pixbuf_get_rowstride(image);
+        int left = (side - wide) / 2, top = (side - high) / 2;
         const guint8 *from = gdk_pixbuf_read_pixels(image);
-        guint8 *to = g_malloc((gsize)wide * (gsize)high * 4);
+        gsize len = (gsize)side * (gsize)side * 4;
+        guint8 *to = g_malloc0(len);
         for (int y = 0; y < high; y++)
             for (int x = 0; x < wide; x++) {
                 const guint8 *p = from + y * stride + x * 4;
-                guint8 *q = to + (y * wide + x) * 4;
+                guint8 *q = to + ((top + y) * side + left + x) * 4;
                 q[0] = p[3];
-                for (int c = 0; c < 3; c++) q[c + 1] = is_shape ? (dark ? 0xff : 0x2e) : p[c];
+                for (int c = 0; c < 3; c++) q[c + 1] = shape ? paint : p[c];
             }
-        g_autoptr(GBytes) bytes = g_bytes_new_take(to, (gsize)wide * (gsize)high * 4);
-        g_variant_builder_add(&all, "(ii@ay)", wide, high, g_variant_new_from_bytes(G_VARIANT_TYPE_BYTESTRING, bytes, TRUE));
+        g_autoptr(GBytes) bytes = g_bytes_new_take(to, len);
+        g_variant_builder_add(&all, "(ii@ay)", side, side, g_variant_new_from_bytes(G_VARIANT_TYPE_BYTESTRING, bytes, TRUE));
     }
     return g_variant_ref_sink(g_variant_builder_end(&all));
 }
@@ -433,11 +464,13 @@ static void on_item_call(GDBusConnection *bus, const char *sender, const char *p
     g_dbus_method_invocation_return_value(call, NULL);
 }
 
+/* Every request gets an answer, also one that came while another waited. */
 static void tray_answer(Tray *t, const char *why) {
-    if (t->answered) return;
-    t->answered = TRUE;
-    if (why) failed(t->tag, "%s", why);
-    else done(t->tag);
+    t->known = TRUE;
+    for (; t->asked; t->asked--) {
+        if (why) failed(t->tag, "%s", why);
+        else done(t->tag);
+    }
 }
 
 #define NO_PANEL "no panel shows tray icons now; the icon appears when one does"
@@ -474,6 +507,7 @@ static void on_watcher(GDBusConnection *bus, const char *name, const char *owner
     g_dbus_connection_call(bus, WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisterStatusNotifierItem", g_variant_new("(s)", t->name),
                            NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL, on_registered, g_strdup(t->name));
 }
+
 static void on_no_watcher(GDBusConnection *bus, const char *name, gpointer data) {
     (void)bus, (void)name;
     Tray *t = data;
@@ -490,6 +524,7 @@ static void on_name(GDBusConnection *bus, const char *name, gpointer data) {
 
 static void tray_free(gpointer data) {
     Tray *t = data;
+    tray_answer(t, "the app took the icon away");
     if (t->watch) g_bus_unwatch_name(t->watch);
     if (t->owner) g_bus_unown_name(t->owner);
     if (t->object) g_dbus_connection_unregister_object(t->bus, t->object);
@@ -533,6 +568,29 @@ static void tray_signal(Tray *t, const char *name, GVariant *args) {
     g_dbus_connection_emit_signal(t->bus, NULL, ITEM_PATH, ITEM, name, args, NULL);
 }
 
+/* Takes the new pixels, which it owns from then on. Returns whether they are others. */
+static gboolean tray_paint(Tray *t, GVariant *pixels) {
+    gboolean changed = !t->pixels != !pixels || (pixels && !g_variant_equal(pixels, t->pixels));
+    g_clear_pointer(&t->pixels, g_variant_unref);
+    t->pixels = pixels;
+    return changed;
+}
+
+/* The desktop turned dark or light. */
+static void on_look(GtkSettings *settings, GParamSpec *what, gpointer data) {
+    (void)settings, (void)what, (void)data;
+    GHashTableIter all;
+    gpointer value;
+    g_hash_table_iter_init(&all, trays);
+    while (g_hash_table_iter_next(&all, NULL, &value)) {
+        Tray *t = value;
+        if (!t->pixels || !is_shape(t->icon)) continue;
+        GVariant *pixels = load_pixels(t->icon, NULL);
+        /* The file may be gone by now. The old picture is better than none. */
+        if (pixels && tray_paint(t, pixels)) tray_signal(t, "NewIcon", NULL);
+    }
+}
+
 static gboolean replace(char **old, char *new) {
     gboolean changed = strcmp(*old, new) != 0;
     g_free(*old);
@@ -549,7 +607,11 @@ static void tray_ask(const char *tag, In *in) {
         failed_with(tag, error);
         return;
     }
-    if (!trays) trays = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, tray_free);
+    if (!trays) {
+        trays = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, tray_free);
+        g_signal_connect(gtk_settings_get_default(), "notify::gtk-application-prefer-dark-theme", G_CALLBACK(on_look), NULL);
+        g_signal_connect(gtk_settings_get_default(), "notify::gtk-theme-name", G_CALLBACK(on_look), NULL);
+    }
     Tray *t = g_hash_table_lookup(trays, tag);
     gboolean is_new = !t;
     if (is_new && !(t = tray_new(tag, &error))) {
@@ -557,12 +619,13 @@ static void tray_ask(const char *tag, In *in) {
         return;
     }
     if (is_new) g_hash_table_insert(trays, t->tag, t);
+    t->asked++;
     gboolean had_menu = t->menu->entries->len > 0;
     t->menu->tells_opening = tells_opening;
     menu_set(t->menu, read_entries(in));
-    gboolean new_icon = replace(&t->icon, g_steal_pointer(&icon)) || pixels || t->pixels;
-    g_clear_pointer(&t->pixels, g_variant_unref);
-    t->pixels = g_steal_pointer(&pixels);
+    /* A name only counts without a picture. An update with the picture there was changes nothing. */
+    gboolean has_picture = pixels != NULL;
+    gboolean new_name = replace(&t->icon, g_steal_pointer(&icon)), new_icon = tray_paint(t, g_steal_pointer(&pixels)) || (new_name && !has_picture);
     gboolean new_tooltip = replace(&t->tooltip, g_steal_pointer(&tooltip)), new_title = replace(&t->title, g_steal_pointer(&title));
     gboolean new_clicks = t->takes_clicks != takes_clicks;
     t->takes_clicks = takes_clicks;
@@ -584,41 +647,62 @@ static void tray_ask(const char *tag, In *in) {
                                       g_variant_new("(sa{sv}as)", ITEM, &changed, NULL), NULL);
     }
     /* While the first request waits for its answer, this one gets the same. */
-    if (!t->answered) return;
-    t->answered = FALSE;
-    tray_answer(t, t->shown ? NULL : NO_PANEL);
+    if (t->known) tray_answer(t, t->shown ? NULL : NO_PANEL);
 }
 
 /* --- The menu bar --- */
 
 static Menu *bar;
 static guint32 bar_window;
+static guint bar_run;        /* counts the bars, to tell the answer for one that is gone */
+static guint bar_watch;      /* for a panel that starts again */
+static gboolean bar_there;   /* the desktop has it */
+static GPtrArray *bar_asked; /* the tags of requests that wait to know that */
 
 static void bar_call(const char *method, GVariant *args, GAsyncReadyCallback then) {
     g_dbus_connection_call(bar->bus, REGISTRAR, REGISTRAR_PATH, REGISTRAR, method, args, NULL, G_DBUS_CALL_FLAGS_NONE, -1, NULL,
-                           then, then ? g_strdup(bar->tag) : NULL);
+                           then, GUINT_TO_POINTER(bar_run));
+}
+
+static void bar_answer(const char *why) {
+    for (guint i = 0; i < bar_asked->len; i++) {
+        if (why) failed(bar_asked->pdata[i], "%s", why);
+        else done(bar_asked->pdata[i]);
+    }
+    g_ptr_array_set_size(bar_asked, 0);
 }
 
 static void bar_free(void) {
     if (!bar) return;
+    bar_answer("the app took the menus away");
+    if (bar_watch) g_bus_unwatch_name(bar_watch);
+    bar_watch = 0;
+    bar_there = FALSE;
     bar_call("UnregisterWindow", g_variant_new("(u)", bar_window), NULL);
     g_clear_pointer(&bar, menu_free);
 }
 
+static void bar_register(GAsyncReadyCallback then) { bar_call("RegisterWindow", g_variant_new("(uo)", bar_window, MENU_PATH), then); }
+
+static void on_registrar(GDBusConnection *bus, const char *name, const char *owner, gpointer data) {
+    (void)bus, (void)name, (void)owner, (void)data;
+    /* The first time it is told of the one that knows the window already. */
+    if (bar_there) bar_register(NULL);
+    bar_there = TRUE;
+}
+
 static void on_bar(GObject *bus, GAsyncResult *result, gpointer data) {
-    g_autofree char *tag = data;
-    GError *error = NULL;
+    g_autoptr(GError) error = NULL;
     g_autoptr(GVariant) answer = g_dbus_connection_call_finish(G_DBUS_CONNECTION(bus), result, &error);
+    /* For menus the app took away meanwhile. */
+    if (!bar || GPOINTER_TO_UINT(data) != bar_run) return;
     if (answer) {
-        done(tag);
+        bar_answer(NULL);
+        bar_watch = g_bus_watch_name_on_connection(bar->bus, REGISTRAR, G_BUS_NAME_WATCHER_FLAGS_NONE, on_registrar, NULL, NULL, NULL);
         return;
     }
-    if (is_absent(error)) {
-        failed(tag, "this desktop has no menu bar for apps");
-        g_error_free(error);
-    } else {
-        failed_with(tag, error);
-    }
+    g_dbus_error_strip_remote_error(error);
+    bar_answer(is_absent(error) ? "this desktop has no menu bar for apps" : error->message);
     bar_free();
 }
 
@@ -642,10 +726,12 @@ static void bar_ask(const char *tag, In *in) {
         done(tag);
         return;
     }
+    if (!bar_asked) bar_asked = g_ptr_array_new_with_free_func(g_free);
     if (bar) {
         replace(&bar->tag, g_strdup(tag));
         menu_set(bar, entries);
-        done(tag);
+        if (bar_watch) done(tag);
+        else g_ptr_array_add(bar_asked, g_strdup(tag));
         return;
     }
     GError *error = NULL;
@@ -662,7 +748,9 @@ static void bar_ask(const char *tag, In *in) {
         return;
     }
     menu_set(bar, entries);
-    bar_call("RegisterWindow", g_variant_new("(uo)", bar_window, MENU_PATH), on_bar);
+    bar_run++;
+    g_ptr_array_add(bar_asked, g_strdup(tag));
+    bar_register(on_bar);
 }
 
 void menus_ask(uint8_t kind, const char *tag, In *in) {

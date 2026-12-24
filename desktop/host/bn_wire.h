@@ -37,6 +37,10 @@ enum {
     BN_OP_STATUS_BAR,   /* u8: texts as the app's look asks, 1 light, 2 dark; u8 hidden; u8 animated */
     BN_OP_ORIENTATIONS, /* u32 BN_PORTRAIT and so on, 0 for all that the app allows */
     BN_OP_APP_SETTINGS, /* opens the page for this app in the system's settings */
+    /* The last selection, which X11 and Wayland keep beside the clipboard: only sent to BN_OS_LINUX. */
+    BN_OP_COPY_SELECTED,  /* the text */
+    BN_OP_PASTE_SELECTED, /* u64 the node that gets it as BN_EV_PASTE */
+    BN_OP_RESTORE,        /* neither minimized nor maximized nor full screen */
     BN_OP_FINGER,       /* u32 finger, u64 node: it belongs to the node, or with 0 the host may scroll with it */
     BN_OP_TAKE_DROP,    /* u8: what is dragged over the window may be let go where it is */
     BN_OP_INSERT,       /* u64 node, text: typed where its caret stands, over what is selected, one step to undo */
@@ -65,10 +69,14 @@ enum {
     BN_WANTS_SELECT = 0x80000, BN_WANTS_LOAD = 0x100000, BN_WANTS_TEXT = 0x200000,
     BN_WANTS_ESCAPE = 0x400000, BN_WANTS_END = 0x800000, BN_WANTS_TOUCH = 0x1000000, /* these three for the core alone */
     BN_WANTS_PINCH = 0x2000000,        /* pinches on a touchpad, and the wheel while Ctrl is held */
-    BN_WANTS_SCROLL_STATE = 0x4000000, /* BN_EV_SCROLLING */
-    /* What of it can be pointed at: all but itself; nothing in it; all of it, whatever is around it. */
-    BN_POINTER_INSIDE = 0x10000000, BN_POINTER_ITSELF = 0x20000000, BN_POINTER_AGAIN = 0x40000000
+    BN_WANTS_SCROLL_STATE = 0x4000000  /* BN_EV_SCROLLING */
 };
+/* A press on such a node sizes the window by this edge, or by the corner between two of them. */
+#define BN_RESIZE_TOP 0x10000000u
+#define BN_RESIZE_RIGHT 0x20000000u
+#define BN_RESIZE_BOTTOM 0x40000000u
+#define BN_RESIZE_LEFT 0x80000000u
+#define BN_RESIZE_ANY 0xf0000000u
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
     BN_ROLE_NONE, BN_ROLE_BUTTON, BN_ROLE_LINK, BN_ROLE_CHECKBOX, BN_ROLE_SWITCH, BN_ROLE_RADIO,
@@ -345,16 +353,19 @@ static inline BnScroll bn_scroll(BnIn *in) {
 
 /* What fingers do on a node. */
 enum { BN_WAY_LEFT = 1, BN_WAY_RIGHT = 2, BN_WAY_UP = 4, BN_WAY_DOWN = 8 };
+/* What of it can be pointed at: as usual; all but itself; nothing in it; all of it, whatever is around it. */
+enum { BN_FINDS_AUTO, BN_FINDS_INSIDE, BN_FINDS_ITSELF, BN_FINDS_ALL };
 typedef struct {
     BnSides slop;    /* it takes presses and fingers so far beyond its edges */
     uint8_t ways;    /* BN_WAY_*: a finger that goes there may be a drag of the app's */
     uint8_t for_good; /* every finger that goes down on it is the node's alone */
     float long_ms;   /* holding it so long is a long press, 0 if it is none */
+    uint8_t finds;   /* BN_FINDS_* */
 } BnTouch;
 static inline BnTouch bn_touch(BnIn *in) {
     BnTouch t;
     t.slop.top = bn_f32(in); t.slop.right = bn_f32(in); t.slop.bottom = bn_f32(in); t.slop.left = bn_f32(in);
-    t.ways = bn_u8(in); t.for_good = bn_u8(in); t.long_ms = bn_f32(in);
+    t.ways = bn_u8(in); t.for_good = bn_u8(in); t.long_ms = bn_f32(in); t.finds = bn_u8(in);
     return t;
 }
 
@@ -477,7 +488,7 @@ static inline BnAccess bn_access(BnIn *in) {
     return a;
 }
 
-/* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. */
+/* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. The first can go past that on the way. */
 static inline float bn_ease(const float e[4], float t) {
     if (t <= 0) return 0;
     if (t >= 1) return 1;
@@ -487,8 +498,9 @@ static inline float bn_ease(const float e[4], float t) {
         if (x < t) lo = u; else hi = u;
         u = (lo + hi) / 2;
     }
-    float v = 1 - u;
-    return 3 * v * v * u * e[1] + 3 * v * u * u * e[3] + u * u * u;
+    float v = 1 - u, y = 3 * v * v * u * e[1] + 3 * v * u * u * e[3] + u * u * u;
+    /* A curve may go past its ends, but not to where numbers lose their meaning. */
+    return y < -20 ? -20 : y > 20 ? 20 : y;
 }
 
 static inline uint32_t bn_mix_color(uint32_t a, uint32_t b, float t) {
@@ -597,7 +609,7 @@ enum { BN_PROBE_COMPOSE = 100 };
  * system draws no title bar. With BN_ENV_CORE_KEYS the host sends every Tab as a key and moves neither
  * the focus nor what scrolls by itself: the core does. */
 enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL = 8, BN_ENV_ACTIVE = 16, BN_ENV_TOUCH = 32, BN_ENV_APPLE = 64, BN_ENV_CORE_KEYS = 128,
-    BN_ENV_MAXIMIZED = 256, BN_ENV_FULLSCREEN = 512, BN_ENV_BARE = 1024 };
+    BN_ENV_MAXIMIZED = 256, BN_ENV_FULLSCREEN = 512, BN_ENV_BARE = 1024, BN_ENV_MINIMIZED = 2048 };
 enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_WEB };
 #define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
 
@@ -615,7 +627,7 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   With a node all else that the finger did is over: no press, no scrolling, no menu; send BN_EV_ACTIVE and
  *   BN_EV_SCROLLING for what ended, and go on with BN_EV_POINTER. Both can come more than once for a finger.
  * - `slop`: the node takes fingers and presses there, too, unless something in front does.
- * - BN_POINTER_INSIDE and its like when looking for what is under the pointer.
+ * - `finds` when looking for what is under the pointer.
  * - BN_WANTS_PINCH: BN_EV_PINCH for the gesture of a touchpad, and the wheel with Ctrl held as BN_EV_WHEEL.
  * - The menu of a node (BN_EV_CONTEXT) by holding a finger down: not where a node inside of it has `long_ms`.
  * - BN_WANTS_SCROLL_STATE: BN_EV_SCROLLING when that changes, while something is pulled past its edge with each
@@ -667,6 +679,14 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - Of what BN_OP_ACCESS says, whatever the system has a word for. An empty `value` takes back the one
  *   before. When assistive technology asks a node with `ranged` for more or less, send ArrowUp or
  *   ArrowDown to it as a key that goes down.
+ * - Where there are windows: BN_WINDOW_DRAG is a title bar, with all that the system does there on a double
+ *   click or the secondary button, but what can be pressed in it is pressed. BN_RESIZE_* sizes the
+ *   window, under the system's cursor for that edge. BN_OP_RESTORE undoes minimized, maximized and full
+ *   screen at once. If a loop of the system runs while the window is sized, bn_turn lets the app answer
+ *   before the frame is painted.
+ * - A press of the main button on an empty place takes the focus out of a field, see leave_field in
+ *   gtk_input.c. For Escape desktop/run.blood sees to it.
+ * - A link that is dropped comes as BN_EV_DROP_TEXT with its address.
  * - Start and end of a text go by the system's language (BN_ENV_RTL). The core has turned them round
  *   already where a part of the window is written the other way. */
 

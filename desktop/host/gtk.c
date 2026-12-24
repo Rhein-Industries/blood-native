@@ -165,15 +165,30 @@ static void push_locale(void) {
     g_free(tag);
 }
 
+gboolean bn_moves(void) {
+    gboolean moves = TRUE;
+    g_object_get(gtk_settings_get_default(), "gtk-enable-animations", &moves, NULL);
+    return moves && !bn_system_less_motion();
+}
+
+/* What goes on by itself stops when the user wants less of it, and begins again. */
+static void follow_motion(void) {
+    static int was = -1;
+    if (was == bn_moves()) return;
+    was = bn_moves();
+    GHashTableIter i;
+    gpointer v;
+    g_hash_table_iter_init(&i, views);
+    while (g_hash_table_iter_next(&i, NULL, &v)) bn_view_replay(v);
+}
+
 void bn_push_env(void) {
     if (!bn_window) return;
-    GtkSettings *s = gtk_widget_get_settings(bn_window);
-    gboolean moves = TRUE;
-    g_object_get(s, "gtk-enable-animations", &moves, NULL);
+    follow_motion();
     uint32_t flags = BN_ENV_CORE_KEYS;
     /* What the desktop has, also where the app has GTK draw the other. */
     if (bn_system_dark()) flags |= BN_ENV_DARK;
-    if (!moves || bn_system_less_motion()) flags |= BN_ENV_LESS_MOTION;
+    if (!bn_moves()) flags |= BN_ENV_LESS_MOTION;
     if (bn_system_contrast()) flags |= BN_ENV_CONTRAST;
     if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
     if (gtk_window_is_active(GTK_WINDOW(bn_window))) flags |= BN_ENV_ACTIVE;
@@ -417,9 +432,7 @@ void bn_scroll_to(BnView *v, double x, double y, gboolean smooth) {
     if (v->glide) gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->glide);
     v->glide = 0;
     GdkFrameClock *clock = gtk_widget_get_frame_clock(GTK_WIDGET(v));
-    gboolean moves = TRUE;
-    g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-enable-animations", &moves, NULL);
-    if (!smooth || !moves || !clock || !gtk_widget_get_mapped(GTK_WIDGET(v))) { place_scroll(v, x, y); return; }
+    if (!smooth || !bn_moves() || !clock || !gtk_widget_get_mapped(GTK_WIDGET(v))) { place_scroll(v, x, y); return; }
     Glide *g = g_new0(Glide, 1);
     double at_x = gtk_adjustment_get_value(across(v)), at_y = gtk_adjustment_get_value(down(v));
     *g = (Glide){at_x, at_y, x, y, at_x, at_y, gdk_frame_clock_get_frame_time(clock)};

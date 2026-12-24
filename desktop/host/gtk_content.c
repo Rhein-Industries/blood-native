@@ -383,9 +383,7 @@ static void set_control(BnView *v, BnIn *in) {
         break;
     }
     case BN_PROGRESS: {
-        gboolean moves = TRUE;
-        g_object_get(gtk_widget_get_settings(w), "gtk-enable-animations", &moves, NULL);
-        gboolean on = c.value < 0 && moves;
+        gboolean on = c.value < 0 && bn_moves();
         if (c.value >= 0) gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(w), MIN(c.value, 1));
         else gtk_progress_bar_pulse(GTK_PROGRESS_BAR(w));
         gtk_progress_bar_set_pulse_step(GTK_PROGRESS_BAR(w), 0.02);

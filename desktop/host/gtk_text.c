@@ -1,3 +1,4 @@
+// Ported in part from nsh crates/nsh-platform-linux/src/text.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* Text and pictures for the GTK host: fonts, attributes, layouts, sizes, and the style sheet of
  * text fields. */
 #include "gtk_host.h"

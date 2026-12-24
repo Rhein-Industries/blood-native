@@ -1,3 +1,4 @@
+// Ported in part from nsh crates/nsh-platform-linux/src/{view,decor}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* The widget behind every node: drawing its look, placing what it holds, and easing from one look
  * to the next. */
 #include "gtk_host.h"
@@ -679,11 +680,8 @@ static gboolean step(GtkWidget *w, GdkFrameClock *clock, gpointer data) {
 }
 
 static gboolean can_ease(BnView *v) {
-    gboolean on = !bn_is_new(v);
-    if (!on) return FALSE;
-    g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-enable-animations", &on, NULL);
     /* A view that has not been shown yet has nothing to start from. */
-    return on && gtk_widget_get_mapped(GTK_WIDGET(v)) && gtk_widget_get_frame_clock(GTK_WIDGET(v)) && v->frame.w > 0;
+    return !bn_is_new(v) && bn_moves() && gtk_widget_get_mapped(GTK_WIDGET(v)) && gtk_widget_get_frame_clock(GTK_WIDGET(v)) && v->frame.w > 0;
 }
 
 /* Starts from what is on screen, so an interrupted change turns around where it is. */
@@ -739,12 +737,16 @@ static gboolean plays_alike(const BnRare *a, const BnRare *b) {
 
 /* Goes on where it is if nothing about it changed. */
 static void start_play(BnView *v, gboolean alike) {
-    gboolean moves = TRUE;
     if (alike) return;
     stop_play(v);
     if (!v->look.rare || !v->look.rare->animation) return;
-    g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-enable-animations", &moves, NULL);
-    if (moves) v->play = gtk_widget_add_tick_callback(GTK_WIDGET(v), play_on, NULL, NULL);
+    if (bn_moves()) v->play = gtk_widget_add_tick_callback(GTK_WIDGET(v), play_on, NULL, NULL);
+}
+
+void bn_view_replay(BnView *v) {
+    if (!v->look.rare || !v->look.rare->animation) return;
+    start_play(v, FALSE);
+    refresh(v);
 }
 
 static const char *const cursor_names[] = {

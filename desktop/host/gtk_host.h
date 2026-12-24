@@ -147,6 +147,9 @@ void bn_session_answer(uint8_t what);
 /* The window has the keyboard again. */
 void bn_session_active(void);
 
+/* Whether things may move, by all that the user can set. */
+gboolean bn_moves(void);
+
 /* gtk_input.c */
 void bn_view_wants(BnView *v, uint32_t wants);
 /* `v` is about to go: nothing that GTK has still under way reaches it from here on. */
@@ -252,6 +255,8 @@ BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
 void bn_view_set_look(BnView *v, BnLook look);
 void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick);
 void bn_view_look_again(BnView *v);
+/* Begins again with what goes on by itself, or ends it, after bn_moves changed. */
+void bn_view_replay(BnView *v);
 /* Whether the pointer finds the view, by its look, by what it wants and by what is around it. */
 void bn_view_aim(BnView *v);
 /* Tells the views around one that is about to go what they need not count any more. */

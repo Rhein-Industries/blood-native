@@ -316,6 +316,15 @@ static void rare_motion(void) {
     double from = bn_now();
     while (bn_find(4)->play && bn_now() - from < 3000) drain(20);
     check(!bn_find(4)->play && gtk_widget_get_opacity(GTK_WIDGET(bn_find(4))) == 1, "and one that pulses twice comes to rest");
+    /* The user wants less motion, and then more again. */
+    GtkSettings *s = gtk_settings_get_default();
+    g_object_set(s, "gtk-enable-animations", FALSE, NULL);
+    drain(60);
+    shoot_now();
+    gboolean still = !bn_find(3)->play && near_to(dot_at(101, 1), 0xff0000);
+    g_object_set(s, "gtk-enable-animations", TRUE, NULL);
+    drain(20);
+    check(still && bn_find(3)->play && !bn_find(5), "what goes on by itself stops when the user wants less motion, and begins again");
     begin(); remove_it(1); end();
     drain(0);
 

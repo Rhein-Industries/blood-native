@@ -278,7 +278,7 @@ static void snapshot(GtkWidget *w, GtkSnapshot *snap) {
         /* The size was rounded to pixels after measuring; the lines must still break alike. */
         if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(inside.size.width + 0.6));
         gtk_snapshot_save(snap);
-        gtk_snapshot_translate(snap, &inside.origin);
+        gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT(inside.origin.x + bn_text_shift(v->layout, inside.size.width), inside.origin.y));
         gtk_snapshot_append_layout(snap, v->layout, &ink);
         gtk_snapshot_restore(snap);
     }

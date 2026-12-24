@@ -263,15 +263,13 @@ def check_links(pages, files):
 
 
 def reach(url):
-    """Why a link to another site is dead, or None."""
+    """Why a link to another site is dead, None if it is not, or `untold` if the site turns programs away."""
     for method in ("HEAD", "GET"):
         try:
             ask = urllib.request.Request(url.partition("#")[0], method=method, headers={"User-Agent": "Mozilla/5.0 (link check)"})
             with urllib.request.urlopen(ask, timeout=20): return None
         except urllib.error.HTTPError as e:
-            # Some sites turn programs away: that says nothing about the page.
-            why = None if e.code in (403, 429) else f"answers {e.code}"
-            if why is None: return None
+            why = "untold" if e.code in (403, 429) else f"answers {e.code}"
         except Exception as e: why = str(e)
     return why
 
@@ -303,12 +301,18 @@ def main():
     write_packages(known, ask.check)
     made = write_samples(ours, known, ask.check)
     web, links = check_links(pages, tracked())
+    asked = " not asked"
     if ask.web:
+        untold = 0
         with concurrent.futures.ThreadPoolExecutor(8) as pool:
             for (url, (page, n)), why in zip(web.items(), pool.map(reach, web)):
-                if why: problem(page, n, f"{url} {why}")
+                if why == "untold":
+                    untold += 1
+                    print(f"cannot tell: {url} turns programs away")
+                elif why: problem(page, n, f"{url} {why}")
+        asked = f", {untold} of them not told" if untold else ""
     if ask.app: make_app(ROOT / "docs/first-app.md")
-    print("\n".join(problems) or f"ok: samples of {made} pages, {links} links in {len(pages)} pages, {len(web)} other sites{'' if ask.web else ' not asked'}")
+    print("\n".join(problems) or f"ok: samples of {made} pages, {links} links in {len(pages)} pages, {len(web)} other sites{asked}")
     return 1 if problems else 0
 
 

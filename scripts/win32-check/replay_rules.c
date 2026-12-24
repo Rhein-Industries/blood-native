@@ -390,6 +390,30 @@ static void typing(void) {
     said(ANY);
     begin(); op(BN_OP_FOCUS, 12); end();
     same("what is left when the focus goes is written down first", said(MAIN), "compose #11=[0,0]; typed #11=\xe3\x81\xab");
+    begin(); wants(11, keys | BN_WANTS_TEXT | BN_WANTS_POINTER); op(BN_OP_FOCUS, 11); end();
+    ImmReleaseContext(bn_host.window, ime);
+    ime = ImmGetContext(bn_host.window);
+    ImmSetCompositionStringW(ime, SCS_SETSTR, L"\x306b", 2, NULL, 0);
+    said(ANY);
+    click_at(110, 60);
+    check("a press writes it down before it moves the caret", strstr(said(MAIN), "compose #11=[0,0]; typed #11=\xe3\x81\xab; pointer #11=0:") != NULL, "%s", said_text);
+    begin(); wants(11, keys | BN_WANTS_TEXT); op(BN_OP_FOCUS, 12); end();
+    said(ANY);
+    ImmReleaseContext(bn_host.window, ime);
+    ime = ImmGetContext(bn_host.window);
+    /* In a field, too. */
+    begin(); create(13, 0, 12, BN_KIND_INPUT, 0); frame(13, 10, 240, 200, 30); field(13, FALSE, "abc"); wants(13, BN_FOCUSABLE); op(BN_OP_FOCUS, 13); op(BN_OP_SELECT, 13); put64(0); put64(0); end();
+    ImmReleaseContext(bn_host.window, ime);
+    ime = ImmGetContext(bn_host.window);
+    SendMessageW(bn_host.window, WM_IME_STARTCOMPOSITION, 0, 0); /* Wine leaves it out */
+    ImmSetCompositionStringW(ime, SCS_SETSTR, L"\x306b", 2, NULL, 0);
+    said(ANY);
+    click_at(200, 255);
+    check("a press in a field does so, too", strstr(said(MAIN), "text #13=\xe3\x81\xab" "abc") != NULL, "%s", said_text);
+    type('X');
+    check("and one goes on where it was", strstr(said(MAIN), "text #13=\xe3\x81\xab" "abcx") != NULL, "%s", said_text);
+    begin(); op(BN_OP_FOCUS, 12); end();
+    said(ANY);
     ImmReleaseContext(bn_host.window, ime);
     ime = ImmGetContext(bn_host.window);
     check("they do not work in a view that wants only keys", ime == NULL, "they do");

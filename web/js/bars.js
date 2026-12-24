@@ -19,8 +19,9 @@ const LEAST = 28
 const REST = 900
 
 export class Bars {
-  /** Draws the bars of `scroller` in the view around it. */
-  constructor(scroller) {
+  /** Draws the bars of `scroller` in the view around it, where a point is `scale()` pixels of the page. */
+  constructor(scroller, scale) {
+    this.scale = scale
     this.scroller = scroller
     this.own = takesRoom()
     this.bars = []
@@ -59,7 +60,7 @@ export class Bars {
       const from = down ? e.clientY : e.clientX
       const was = down ? this.scroller.scrollTop : this.scroller.scrollLeft
       const move = (m) => {
-        const to = was + ((down ? m.clientY : m.clientX) - from) * bar.ratio
+        const to = was + ((down ? m.clientY : m.clientX) - from) / this.scale() * bar.ratio
         this.scroller.scrollTo({ [down ? 'top' : 'left']: to, behavior: 'instant' })
       }
       const end = () => {

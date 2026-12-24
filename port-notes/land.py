@@ -136,8 +136,38 @@ class Order:
     dropped if it says nothing for 3 minutes or works for 25. Without the helper branch everybody lands as before."""
     BRANCH, FILE = 'nsh-port-unfinished', 'port-notes/landing-order.json'
     me = os.environ.get('LAND_NAME') or NAMES.get((re.search(r'session_\w+', TRAILER) or [''])[0], 'X')
+    # Machines that may push to the trunk only read the list. Machine A keeps turns for them there, see turns.py: such a
+    # turn lasts 15 minutes or until they landed, and they begin in its first 3.
+    writes = os.environ.get('LAND_WRITES', 'A').split()
     mine = False
     broken = False
+
+    def look(o):
+        """The list, without changing it. Empty if it cannot be read."""
+        ref = f'refs/remotes/origin/{o.BRANCH}'
+        git('fetch', '-q', 'origin', f'+refs/heads/{o.BRANCH}:{ref}')
+        try:
+            l = json.loads(out('show', f'{ref}:{o.FILE}') or '[]')
+        except ValueError:
+            return []
+        return l if l and time.time() - (l[0].get('go') or time.time()) < 1500 else []
+
+    def wait(o):
+        """The turn of a machine that only reads. After 45 minutes it lands without one."""
+        seen, start, told = set(), time.time(), False
+        while pick():
+            l = o.look()
+            now = time.time()
+            if not l or (l[0]['who'] == o.me and now - l[0].get('go', now) < 180) or now - start > 2700:
+                o.mine = True
+                return True
+            if not told:
+                note(o.me, 'waiting for its turn, now: ' + ', '.join(e['who'] for e in l))
+                told = True
+            time.sleep(12)
+            if fetch() is None:
+                turn_down(seen)
+        return False
 
     def change(o, how):
         """Applies `how` to the list. Returns the list as it is now, or None if that is impossible."""
@@ -185,13 +215,16 @@ class Order:
                 if e['who'] == o.me:
                     e['go'] = now
             return l
-        if o.mine and not o.broken:
+        if o.mine and not o.broken and o.me in o.writes:
             o.change(how)
 
     def take(o):
         """Waits until it is this machine's turn. False if nothing is left to land here."""
         if o.mine or o.broken:
             return True
+        if o.me not in o.writes:
+            fetch() is None and turn_down(set())
+            return o.wait()
         told, seen = False, set()
         while True:
             if fetch() is None:
@@ -219,7 +252,7 @@ class Order:
             time.sleep(12)
 
     def leave(o):
-        if not o.broken:
+        if not o.broken and o.me in o.writes:
             o.change(lambda l, now: [e for e in l if e['who'] != o.me])
         o.mine = False
 

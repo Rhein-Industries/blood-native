@@ -39,9 +39,9 @@ pub fn menu_button<Msg>(
     let MenuButtonOptions { variant, size, enabled, icon: before, arrow, side, align, title, icons: known, stays_open, presentation, label, style: own, panel: panel_style } = move o
     let env = v.env()
     let c = v.colors()
-    let id = v.id_of(key)
+    let id = v.next_id(key)
     let m = menu_kept(mut v, id)
-    let at = v.state(key)
+    let at = v.mem.state(id)
     // Its menu holds the button down.
     at.hovered = at.hovered || m.is_open()
     let square = text.is_empty() && !(arrow && before.is_some())
@@ -94,23 +94,35 @@ pub fn menu<Msg>(
     let MenuOptions { enabled, side, align, gap, match_width, title, icons: known, stays_open, presentation, open, label, style: own, panel: panel_style } = move o
     let env = v.env()
     let c = v.colors()
-    let id = v.id_of(key)
+    let id = v.next_id(key)
     let m = menu_kept(mut v, id)
-    if open is .Some(on) && on != m.is_open() {
-        if on { let _ = m.open(menu_shown(v, items), menus.Opening { from_focus: true }) } else { m.close() }
+    let decided: Option<MenuBefore> = .None
+    let old: Option<menus.Menu> = .None
+    if open is .Some(on) && enabled {
+        if v.model(menu_held(id)) is .Some(.Menu(x)) {
+            if m.is_open() == on { decided = .Some(menu_before(x)) } else { m = move x }
+        }
+        if on && !m.is_open() { let _ = m.open(menu_shown(v, items), menus.Opening { from_focus: true }) }
+        if !on { m.close() }
+        old = .Some(m.clone())
     }
-    let look = dimmed(ring(style.new().cursor(.Pointer).rounded(small_radius(c)), v.state(key), c), enabled).with(own)
+    let look = dimmed(ring(style.new().cursor(.Pointer).rounded(small_radius(c)), v.mem.state(id), c), enabled).with(own)
     menu_trigger(mut v, key, move look, m.is_open(), enabled, label)
     trigger(mut v)
     let wide = if match_width { (v.bounds_of(id) ?? layout.Rect {}).w } else { 0.0 }
     let panels = MenuPanels {
         to: id, side, align, gap, stays_open, sheet: menu_is_sheet(presentation, env), title, label, min_width: wide, icons: known, style: panel_style,
     }
-    let events = menu_run(mut v, mut m, items, id, enabled, panels)
+    let events = menu_run(mut v, mut m, items, id, enabled, panels, old.is_some(), move decided)
     v.close()
+    if move old is .Some(x) && x.is_open() != m.is_open() { v.keep(menu_held(id), .Model(.Menu(move x))) }
     v.keep(id, .Model(.Menu(move m)))
     for e in events { v.send(send(e)) }
 }
+
+/// Where a menu that the app opens and closes keeps what it was before the user opened or closed it.
+/// The next draw shows what the app made of that: where it changed nothing, the menu is as it was.
+priv fn menu_held(owner: u64) -> u64 { native.child_id(owner, "menu.held", 0) }
 
 priv fn menu_kept<Msg>(mut v: native.View<Msg>, id: u64) -> menus.Menu {
     match v.model(id) { .Some(.Menu(m)) => move m, _ => menus.Menu.new() }
@@ -123,8 +135,13 @@ priv fn menu_trigger<Msg>(mut v: native.View<Msg>, key: str, move look: style.St
     let _ = v.open(key, move look, wants, native.Access { role: .Button, label: label.clone(), expanded: if open { .Yes } else { .No }, disabled: !enabled })
 }
 
-/// Runs the menu of the trigger `owner`, whose node is open, and returns what it did.
-priv fn menu_run<Msg>(mut v: native.View<Msg>, mut m: menus.Menu, items: [menus.Item], owner: u64, enabled: bool, panels: MenuPanels) -> Vec<menus.Event> {
+/// Runs the menu of the trigger `owner`, whose node is open, and returns what it did. With `asks` the app
+/// has yet to agree to what opens the menu; `decided` is what the menu was before something that it
+/// agreed to.
+priv fn menu_run<Msg>(
+    mut v: native.View<Msg>, mut m: menus.Menu, items: [menus.Item], owner: u64, enabled: bool, panels: MenuPanels, asks: bool = false,
+    move decided: Option<MenuBefore> = .None,
+) -> Vec<menus.Event> {
     if !enabled { m.close() }
     let pressed = v.take(owner) is .Some(.Press { .. }) && enabled
     // A closed menu that nobody touches costs nothing.
@@ -132,18 +149,21 @@ priv fn menu_run<Msg>(mut v: native.View<Msg>, mut m: menus.Menu, items: [menus.
     let env = v.env()
     let now = millis(env)
     let list = menu_shown(v, items)
+    let root = v.next_id("menu")
+    let agreed = decided.is_some()
+    let before = (move decided) ?? menu_before(m)
     m.options.sheet = panels.sheet
+    m.options.rtl = env.rtl
     m.options.stays_on_press_outside = panels.stays_open
-    let before = menu_before(m)
     m.update(list)
     let events = m.tick(list, now)
     if pressed { events.append_move(m.trigger_press(list, true)) }
-    let acts = menu_panels(mut v, mut m, list, owner, panels)
+    let acts = menu_panels(mut v, mut m, list, root, panels)
     // A press on the trigger of a menu that stays open comes as a press, too, and closes it.
     if panels.stays_open { acts.retain { a => !(a is .Away { on, .. } && (on == owner || v.mem.state(owner).hovered)) } }
     events.append_move(menu_act(mut m, list, acts, mut before, now))
     menu_keys(mut v, mut m, list, owner, mut events)
-    menu_follow(mut v, m, before, owner, panels.sheet)
+    if !asks || agreed || before.levels > 0 { menu_follow(mut v, m, before, root) }
     menu_settle(mut v, move events, owner)
 }
 
@@ -151,10 +171,10 @@ priv fn menu_run<Msg>(mut v: native.View<Msg>, mut m: menus.Menu, items: [menus.
 priv fn menu_keys<Msg>(mut v: native.View<Msg>, mut m: menus.Menu, items: Vec<menus.Item>, owner: u64, mut events: Vec<menus.Event>) {
     let env = v.env()
     let .Some(k) = v.key_at(owner) else { return }
-    let .Some(pressed) = menu_key(k, env) else { return }
+    let .Some(pressed) = menu_key(k) else { return }
     // In a sheet Tab stays inside, going from item to item.
     if m.options.sheet && m.is_open() && pressed.key is .Tab { pressed = menus.plain(if pressed.shift { .Up } else { .Down }) }
-    let reply = if m.is_open() { m.key(items, pressed, millis(env)) } else { m.trigger_key(items, pressed) }
+    let reply = if m.is_open() { m.key(items, pressed, millis(env), k.repeat) } else { m.trigger_key(items, pressed, k.repeat) }
     if reply.used { v.stop() }
     events.append_move(move reply.events)
 }

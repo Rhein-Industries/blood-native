@@ -6,13 +6,13 @@
 | `desktop/` | Runs an app in a window. The hosts in C are in `desktop/host/`. |
 | `base/` | Components |
 | `console/` | Runs an app in a terminal |
-| `web/` | Runs an app in a web page. The host in JavaScript is in `web/js/`, `web/html/` writes an app as HTML, and `web/site/` has its address and what search engines see. |
 | `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
 | `web/` | Runs an app in a browser, as a page of HTML elements |
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `work/` | Jobs on other threads, files, programs, values that load |
+| `net/` | Requests, WebSockets and TCP. The hosts in C are in `net/host/`, checks with servers in `net/checks/`. |
 | `packages/` | Models and other packages without platform code, listed below |
-| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/notebook` for the browser, and `examples/gallery` with a page for each component |
+| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/notebook` for the browser, `examples/webreader`, and `examples/gallery` with a page for each component |
 | `checks/` | A program that drives real widgets, checks of the GTK host in C, and measurements of speed and memory |
 | `docs/` | These pages. `docs/samples/` is written from them by a script. |
 | `scripts/` | Checks and generators |

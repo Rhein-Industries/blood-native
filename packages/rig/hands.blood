@@ -64,9 +64,33 @@ priv fn Rig.wanting<S, Msg>(r: Rig<S, Msg>, at: layout.Point, flags: u32) -> u64
 priv fn Rig.wants<S, Msg>(r: Rig<S, Msg>, id: u64, flag: u32) -> bool { r.app.scene.find(id) is .Some(i) && r.app.scene.nodes[i].wants & flag != 0 }
 
 /// Where in the node `id` the point `at` of the window is.
-priv fn Rig.within<S, Msg>(r: Rig<S, Msg>, id: u64, at: layout.Point) -> layout.Point {
-    let b = r.app.scene.mem.bounds_of(id) ?? layout.Rect {}
-    layout.Point { x: at.x - b.x, y: at.y - b.y }
+priv fn Rig.within<S, Msg>(r: Rig<S, Msg>, id: u64, at: layout.Point) -> layout.Point { r.app.scene.mem.inside(id, at) }
+
+priv fn times(p: layout.Point, by: f64) -> layout.Point { layout.Point { x: p.x * by, y: p.y * by } }
+
+/// Tells the node `id` of something at places in points of the app, such as those of `Rig.frame`. A platform has its own
+/// where the interface is zoomed.
+priv fn Rig.show<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, move input: native.Input) needs { native.Gauge } {
+    let zoom = r.app.scene.mem.env.zoom
+    r.send(id, match move input {
+        .Context(at) => .Context(times(at, zoom))
+        .Press { mods, clicks, at, window, by } => .Press { mods, clicks, at: times(at, zoom), window: times(window, zoom), by }
+        .Pointer(p) => .Pointer(native.Pointer { at: times(p.at, zoom), window: times(p.window, zoom), ..p })
+        .Wheel(w) => .Wheel(native.Wheel { dx: if w.precise { w.dx * zoom } else { w.dx }, dy: if w.precise { w.dy * zoom } else { w.dy }, at: times(w.at, zoom), window: times(w.window, zoom), ..w })
+        .Scroll(at) => .Scroll(times(at, zoom))
+        .Offer { what, at } => .Offer { what: move what, at: times(at, zoom) }
+        .Drop { what, at, all } => .Drop { what: move what, at: times(at, zoom), all: move all }
+        other => move other
+    })
+}
+
+/// Says that it is a finger or the mouse now, on a device that usually has the other.
+priv fn Rig.point_with<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, touch: bool) needs { native.Gauge } {
+    let env = r.app.scene.mem.env
+    let hand: native.LastInput = if touch { .Touch } else { .Pointer }
+    if !r.tells_hand && touch == env.touch || r.tells_hand && env.last_input == hand { return }
+    r.tells_hand = true
+    r.tell([.LastInput(hand)])
 }
 
 priv fn Rig.hand<S, Msg>(r: Rig<S, Msg>, id: u32) -> Option<u64> {
@@ -84,7 +108,7 @@ priv fn Rig.tell_hand<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, i: u64, ph
     let p = native.Pointer {
         phase, at: r.within(to, at), window: at, button: g.button, mods: g.mods, clicks: g.clicks, id: g.id, kind: g.kind, held, pressure: g.pressure, tilt: g.tilt,
     }
-    r.send(to, .Pointer(p))
+    r.show(to, .Pointer(p))
 }
 
 /// The user puts a finger down at `at`, or presses a button of the mouse there: `r.down(at, kind: .Mouse, id: 0)`.
@@ -95,6 +119,7 @@ pub fn Rig.down<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Point
     let press = if main { r.wanting(at, native.WANTS_PRESS | native.WANTS_ACTIVE) } else { 0 }
     let id = grip.id
     let touch = grip.kind == .Touch
+    r.point_with(touch)
     r.hands.push(Hand { grip, from: at, at, told, press, free: told == 0 })
     r.tell_hand(r.hands.len() - 1, .Down)
     if r.hand(id) is .Some(i) && r.hands[i].press != 0 && r.wants(press, native.WANTS_ACTIVE) { r.send(press, .Active(true)) }
@@ -152,21 +177,27 @@ priv fn Rig.may_scroll<S, Msg>(r: Rig<S, Msg>, id: u64) -> bool {
     r.app.scene.find(id) is .Some(i) && r.app.scene.nodes[i].content is .Scroll(axes) && axes.by_user && r.app.scene.nodes[i].wants & native.DISABLED == 0
 }
 
-/// `to`, as far as the scrolling node `id` can go there.
-priv fn Rig.kept_in<S, Msg>(r: Rig<S, Msg>, id: u64, to: layout.Point) -> layout.Point {
+/// `to`, as far as the scrolling node `id` can go there, with its content at `zoom` or as it is.
+priv fn Rig.kept_in<S, Msg>(r: Rig<S, Msg>, id: u64, to: layout.Point, zoom: Option<f64> = .None) -> layout.Point {
     let .Some(i) = r.app.scene.find(id) else { return to }
     let .Scroll(axes) = r.app.scene.nodes[i].content else { return to }
-    let n = r.app.scene.nodes[i]
-    let zoom = r.app.scene.mem.zoom_of(id)
-    let most_x = (n.extent.w * zoom - n.frame.w).max(0.0)
-    let most_y = (n.extent.h * zoom - n.frame.h).max(0.0)
-    layout.Point { x: if axes.x { to.x.clamp(0.0, most_x) } else { 0.0 }, y: if axes.y { to.y.clamp(0.0, most_y) } else { 0.0 } }
+    let there = r.app.scene.nodes[i].within_zoom(to, zoom ?? r.app.scene.mem.zoom_of(id))
+    layout.Point { x: if axes.x { there.x } else { 0.0 }, y: if axes.y { there.y } else { 0.0 } }
 }
 
 priv fn Rig.scroll_by<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, d: layout.Point) needs { native.Gauge } {
     let now = r.app.scene.mem.scroll(id)
     let to = r.kept_in(id, layout.Point { x: now.x + d.x, y: now.y + d.y })
-    if to != now { r.send(id, .Scroll(to)) }
+    if to != now { r.show(id, .Scroll(to)) }
+}
+
+/// The app scrolls the node `id` at once, and shows its content `zoom` times its size.
+fn Rig.go_to<S, Msg>(r: Rig<S, Msg>, id: u64, zoom: Option<f64>, to: layout.Point, mut waiting: Vec<native.Signal>) {
+    if r.app.scene.find(id).is_none() { return }
+    let mem: view native.Memory = r.app.scene.mem
+    if zoom is .Some(by) && by != mem.zoom_of(id) { waiting.push(.Input(native.Event { id, input: .Zoomed(by) })) }
+    let there = r.kept_in(id, to, zoom)
+    if there != mem.scroll(id) { waiting.push(.Input(native.Event { id, input: .Scroll(times(there, mem.env.zoom)) })) }
 }
 
 /// The user lifts the finger `id`, or lets go of the button of the mouse. Something may be pressed by that.
@@ -183,7 +214,7 @@ pub fn Rig.up<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u32 = 1) needs
     r.hands.retain { h => h.grip.id != id }
     if scrolls != 0 && r.wants(scrolls, native.WANTS_SCROLL_STATE) { r.send(scrolls, .Scrolling(native.ScrollState {})) }
     let on = press != 0 && r.wanting(at, native.WANTS_PRESS | native.WANTS_ACTIVE) == press
-    if on && r.wants(press, native.WANTS_PRESS) { r.send(press, .Press { mods, clicks, at: r.within(press, at), window: at, by: .Some(id) }) }
+    if on && r.wants(press, native.WANTS_PRESS) { r.show(press, .Press { mods, clicks, at: r.within(press, at), window: at, by: .Some(id) }) }
     if tapped && dx.abs() <= SLACK && dy.abs() <= SLACK { r.focus_field(at) }
 }
 
@@ -231,7 +262,7 @@ pub fn Rig.click<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Poin
     r.up(0)
     if button != 2 { return }
     let to = r.wanting(at, native.WANTS_CONTEXT)
-    if to != 0 { r.send(to, .Context(r.within(to, at))) }
+    if to != 0 { r.show(to, .Context(r.within(to, at))) }
 }
 
 /// The user holds a finger down at `at` for `ms` milliseconds and lifts it.
@@ -279,7 +310,7 @@ pub fn Rig.point<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Poin
     for id in was { if !over.contains(id) && r.wants(id, native.WANTS_HOVER) { r.send(id, .Hover(false)) } }
     for id in over { if !was.contains(id) { r.send(id, .Hover(true)) } }
     let to = r.wanting(at, native.WANTS_POINTER | native.WANTS_TOUCH)
-    if to != 0 { r.send(to, .Pointer(native.Pointer { phase: .Hover, at: r.within(to, at), window: at })) }
+    if to != 0 { r.show(to, .Pointer(native.Pointer { phase: .Hover, at: r.within(to, at), window: at })) }
 }
 
 /// How the wheel is turned besides up or down.
@@ -299,7 +330,7 @@ pub fn Rig.turn_wheel<S: App<Msg>, Msg: Storable>(
     let zooms = mods & native.CTRL != 0
     let to = r.wanting(at, if zooms { native.WANTS_PINCH | native.WANTS_WHEEL } else { native.WANTS_WHEEL })
     if to != 0 {
-        r.send(to, .Wheel(native.Wheel { dx, dy, mods, precise, at: r.within(to, at), window: at }))
+        r.show(to, .Wheel(native.Wheel { dx, dy, mods, precise, at: r.within(to, at), window: at }))
         return
     }
     if zooms { return }
@@ -317,7 +348,7 @@ pub fn Rig.drag_over<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.
         if was != 0 { r.send(was, .DragOver(false)) }
         if to != 0 { r.send(to, .DragOver(true)) }
     }
-    if to != 0 { r.send(to, .Offer { what: move goods, at: r.within(to, at) }) }
+    if to != 0 { r.show(to, .Offer { what: move goods, at: r.within(to, at) }) }
 }
 
 /// The user drags something from another program to `at` and lets go of it there. Nothing comes of it where the app does not
@@ -329,7 +360,7 @@ pub fn Rig.drop<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Point
     if !r.takes { r.send(to, .DragOver(false)); return }
     let paths: Vec<str> = [f.path.clone() for f in goods.files if !f.path.is_empty()]
     let what: native.Drop = if paths.is_empty() { .Text(goods.text.clone()) } else { .Files(move paths) }
-    r.send(to, .Drop { what: move what, at: r.within(to, at), all: move goods })
+    r.show(to, .Drop { what: move what, at: r.within(to, at), all: move goods })
 }
 
 /// The user pastes into the field with the focus. The app hears of it first if it asks for that, and the text goes in
@@ -343,10 +374,16 @@ pub fn Rig.paste<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, move goods: nat
     if tells & native.HOLDS_PASTE == 0 && !text.is_empty() { r.insert(id, text) }
 }
 
-/// What a field shows with `text` after it. The made-up caret is always at the end.
+/// What a field shows with `text` after it, as far as it takes that: one line has no breaks, and some hold only so many
+/// characters. The made-up caret is always at the end.
 priv fn Rig.with_more<S, Msg>(r: Rig<S, Msg>, id: u64, text: str) -> Option<str> {
     let .Some(i) = r.app.scene.find(id) else { return .None }
-    match r.app.scene.nodes[i].content { .Field(f) if !f.read_only => .Some("${f.text}$text"), _ => .None }
+    let .Field(f) = r.app.scene.nodes[i].content else { return .None }
+    if f.read_only { return .None }
+    let fits = editing.pasted(text, f.multiline)
+    if f.max_len == 0 { return .Some("${f.text}$fits") }
+    let room = f.max_len.to_u64().saturating_sub(std.text.char_count(f.text))
+    .Some("${f.text}${editing.clip_chars(fits, room)}")
 }
 
 priv fn Rig.insert<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, text: str) needs { native.Gauge } {

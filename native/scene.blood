@@ -136,26 +136,39 @@ priv fn fixed_text(t: Text, limit: f64) -> layout.LeafSize {
     let lines: u64 = 1
     let x: f64 = 0.0
     let word: f64 = 0.0
+    // A line is as high as the highest hole in it.
+    let above: f64 = 0.0
+    let tall = line
     for s in t.spans {
+        let wide = if s.room.w > 0.0 { s.room.w } else { glyph }
+        if s.room.h > tall { tall = s.room.h }
         for i in 0..s.text.len() {
             let c = s.text.byte(i)
             // Count characters, not the bytes that continue one.
             if c >= 0x80 && c < 0xc0 { continue }
             if c == '\n' {
                 lines += 1
+                above += tall
+                tall = line
                 x = 0.0
                 word = 0.0
                 continue
             }
-            x += glyph
+            x += wide
             if c == ' ' { word = 0.0; continue }
-            word += glyph
-            if t.wrap && x > limit && x > word { lines += 1; x = word }
+            word += wide
+            if t.wrap && x > limit && x > word {
+                lines += 1
+                above += tall
+                tall = if s.room.h > line { s.room.h } else { line }
+                x = word
+            }
             if x > widest { widest = x }
         }
     }
-    if t.lines > 0 && lines > t.lines.to_u64() { lines = t.lines.to_u64() }
-    layout.LeafSize { w: widest, h: line * lines.to_f64(), baseline: size }
+    let high = above + tall
+    if t.lines > 0 && lines > t.lines.to_u64() { high = line * t.lines.to_f64() }
+    layout.LeafSize { w: widest, h: high, baseline: size }
 }
 
 pub struct Scene {
@@ -296,7 +309,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             id: n.id, up: if alone { NONE } else { n.up }, kind: n.kind, clips: n.look.clip || n.kind == .Scroll,
             out: n.look.hidden || n.look.inert || n.wants & NO_POINTER != 0, hidden: n.look.hidden,
             finds: n.touch.finds, slop: n.touch.slop, rank: n.rank,
-            modal: n.wants & MODAL != 0, z: n.look.z,
+            modal: n.wants & MODAL != 0, z: n.depth(),
         })
     }
     s.mem.index = move index
@@ -393,6 +406,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             }
         }
     }
+    s.mem.note_sticks(nodes)
     if !fitted.is_empty() { swap_fitted(mut nodes, mut fitted) }
     let told = std.mem.take(mut s.mem.told)
     for t in told { if t is .Bounds { id, .. } && s.mem.index.lookup(id) is .Some(i) { s.mem.follow_around(i) } }
@@ -869,10 +883,10 @@ priv fn Scene.scrolled(s: Scene, i: u64, k: Key) -> Option<layout.Point> {
         "PageDown" => to.y += page_h * KEY_PAGE
         " " => to.y += if k.mods == SHIFT { -page_h * KEY_PAGE } else { page_h * KEY_PAGE }
         "Home" => to.y = 0.0
-        "End" => to.y = n.extent.h
+        "End" => to.y = std.f64.INFINITY
         _ => return .None
     }
-    let there = n.within_reach(to)
+    let there = n.within_zoom(to, s.mem.zoom_of(n.id))
     to = layout.Point { x: if axes.x { there.x } else { at.x }, y: if axes.y { there.y } else { at.y } }
     if to == at { .None } else { .Some(to) }
 }
@@ -999,10 +1013,12 @@ pub fn Scene.send<S, Msg: Storable>(
     // Late news of a scroll view that became something else. A field scrolls by itself.
     if event.input is .Scroll(_) && !(s.nodes[at].kind is .Scroll | .Input) { return Update {} }
     // A host tells of the text the user sees, which the app may have turned down since.
-    if event.input is .Select { from, to } && s.nodes[at].content is .Field(f) {
-        let a = f.text.floor_char_boundary(std.num.min(from, f.text.len()))
-        let b = f.text.floor_char_boundary(std.num.min(to, f.text.len()))
-        event.input = .Select { from: std.num.min(a, b), to: std.num.max(a, b) }
+    if event.input is .Select { from, to } {
+        let part = match s.nodes[at].content {
+            .Field(f) => part_of(f.text, from, to)
+            _ => match s.nodes[at].access.text { .Some(t) => part_of(t.text, from, to), .None => (from, to) }
+        }
+        event.input = .Select { from: part.0, to: part.1 }
     }
     // An overlay inside of another one is not outside of it, whoever holds its view.
     if event.input is .Dismiss { on: pressed, .. } && pressed != 0 && s.is_inside(pressed, event.id) { return Update {} }
@@ -1010,7 +1026,7 @@ pub fn Scene.send<S, Msg: Storable>(
     s.mem.note(event)
     s.mirror(at, event.input)
     if event.input is .Focus { .. } { s.trace_focus() }
-    let hand = touched(event.input, s.mem.env)
+    let hand = touched(event.input, s.mem.hand_on(event.id))
     let other_hand = hand != .None && hand != s.mem.env.last_input
     if other_hand {
         s.mem.around.last_input = hand
@@ -1091,7 +1107,8 @@ pub fn Scene.send<S, Msg: Storable>(
     if taker == .Nobody && !turned && key is .Some(k) {
         if s.jumps_to(k) is .Some(field) {
             u.commands.push(.Focus(field))
-            u.commands.push(.Insert { id: field, text: k.text.clone() })
+            // A dead key types with the next one.
+            if !k.text.is_empty() { u.commands.push(.Insert { id: field, text: k.text.clone() }) }
             u.used = true
             return u
         }
@@ -1124,7 +1141,7 @@ priv fn Scene.is_meant(mut s: Scene, mut event: Event) -> bool {
             }
             event.input = .Wheel(w)
         }
-        .Pinch(_) => s.follow_pad(mut event)
+        .Pinch(_) => return s.follow_pad(mut event)
         .Key(given) => {
             let k = given.clone()
             if k.time == 0.0 { k.time = s.mem.env.now }
@@ -1160,7 +1177,10 @@ priv fn Scene.press_key<S, Msg: Storable>(
     let back = key.goes_back(s.mem.env, plan.typing)
     let taker = s.pass_through(.Some(move event), move path, move plan, mut state, draw, on, mut cx)
     s.after_key(move ahead, taker, id)
-    taker != .Nobody || back && s.turn_back(key, id)
+    let used = taker != .Nobody || back && s.turn_back(key, id)
+    // It was a key, so it is no click.
+    if used { for f in mut s.mem.touches.fingers { if f.now.button > 2 { f.spent = true } } }
+    used
 }
 
 /// Draws without an event, because the time for it came or the surroundings changed. What components
@@ -1219,6 +1239,7 @@ fn Scene.deliver_with<S, Msg: Storable>(
         let stopped = std.mem.take(mut cx.stopped)
         start_timers(mut later, stopped, move started)
         let one = s.declare(state, draw, mut later)
+        s.mem.turn_off(one.index)
         next = std.mem.take(mut one.sent)
         if round >= ROUNDS || (next.is_empty() && !s.has_more(cx)) { drawn = .Some(move one) }
     }

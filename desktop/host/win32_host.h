@@ -14,20 +14,6 @@
 #include "native_host.h"
 #include "win32_com.h"
 
-/* What a bn_wire.h from before the names below calls otherwise, or not at all. With one that has them
- * the core itself moves the focus on Tab and scrolls by keys. */
-#ifdef BN_MOST
-enum { BN_CORE_HAS_KEYS = 1 };
-#else
-enum { BN_CORE_HAS_KEYS = 0, BN_ENV_CORE_KEYS = 0, BN_WANTS_SELECT = 0x80000, BN_EV_LINK = 23, BN_PROBE_COMPOSE = 100 };
-#endif
-#if BN_WIRE_VERSION < 3
-enum {
-    BN_OP_PASTE = 0xfe, BN_OP_TYPE_AT = 0xff, BN_WANTS_LOAD = 0x100000, BN_WANTS_TEXT = 0x200000, BN_EV_COMPOSE = 25, BN_EV_PASTE, BN_EV_LOADED,
-    BN_ENV_MAXIMIZED = 0, BN_ENV_FULLSCREEN = 0, BN_ROLE_METER = 48, BN_ROLE_SPIN_BUTTON
-};
-#endif
-
 typedef struct BnView BnView;
 typedef struct BnPara BnPara;
 typedef struct BnEdit BnEdit;

@@ -399,7 +399,6 @@ void page_roles(void) {
     same("closing it when it is closed", said(MAIN), "");
 }
 
-#if BN_WIRE_VERSION >= 3
 static BOOL is_true(IRawElementProviderFragment *f, int id) { VARIANT v = asked(f, id); return V_VT(&v) == VT_BOOL && V_BOOL(&v); }
 static int whole(IRawElementProviderFragment *f, int id) { VARIANT v = asked(f, id); return V_VT(&v) == VT_I4 ? (int)V_I4(&v) : -1; }
 /* The first element of an array, by its name. */
@@ -509,4 +508,3 @@ void said_more(void) {
     same("nor does it name what is gone", first_of(numbered(16), UIA_ControllerForPropertyId), "nothing");
     remove_all();
 }
-#endif

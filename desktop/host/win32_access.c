@@ -988,7 +988,6 @@ void bn_access_set(BnView *v, BnAccess a) {
     v->disabled = a.disabled;
     v->hidden = a.hidden;
     v->level = a.level;
-#if BN_WIRE_VERSION >= 3
     v->pressed = a.pressed;
     v->read_only = a.read_only;
     v->required = a.required;
@@ -1004,7 +1003,6 @@ void bn_access_set(BnView *v, BnAccess a) {
     v->described_by = a.described_by;
     v->controls = a.controls;
     v->active_part = a.active;
-#endif
     set_words(&v->label, a.label);
     set_words(&v->hint, a.hint);
     set_words(&v->value, a.value);

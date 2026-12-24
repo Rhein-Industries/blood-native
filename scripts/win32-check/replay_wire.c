@@ -85,7 +85,6 @@ void control(uint64_t id, uint32_t kind, double value, const char *text) {
     put8(kind); putd(value); putd(0); putd(1); puts_(text);
     close_part(at);
 }
-#if BN_WIRE_VERSION >= 3
 static void put_str(BnStr s) { put32(s.len); for (uint32_t i = 0; i < s.len; i++) put8((uint8_t)s.p[i]); }
 void access_of(uint64_t id, const BnAccess *a) {
     op(BN_OP_ACCESS, id);
@@ -98,19 +97,12 @@ void access_of(uint64_t id, const BnAccess *a) {
     if (a->ranged) { putd(a->now); putd(a->min); putd(a->max); }
     put64(a->described_by); put64(a->controls); put64(a->active);
 }
-#endif
 void name(uint64_t id, const char *text) {
-#if BN_WIRE_VERSION >= 3
     BnAccess a;
     memset(&a, 0, sizeof a);
     a.label.p = text;
     a.label.len = (uint32_t)strlen(text);
     access_of(id, &a);
-#else
-    op(BN_OP_ACCESS, id);
-    for (int i = 0; i < 6; i++) put8(0);
-    put32(0); puts_(text); puts_(""); puts_("");
-#endif
 }
 void remove_all(void) {
     begin();

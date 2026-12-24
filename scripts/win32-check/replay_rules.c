@@ -471,7 +471,6 @@ static void loading(const char *good) {
     remove_all();
 }
 
-#if BN_WIRE_VERSION >= 3
 /* The place of a key and what it types alone, which `said` does not split from the rest. */
 static void places(void) {
     begin(); create(11, 0, 0, BN_KIND_VIEW, 0); wants(11, BN_FOCUSABLE | BN_WANTS_KEYS); op(BN_OP_FOCUS, 11); end();
@@ -495,7 +494,6 @@ static void places(void) {
     said(ANY);
     remove_all();
 }
-#endif
 
 /* One line for everything a screen reader comes to. */
 static void readers(void) {
@@ -584,10 +582,8 @@ void page_rules(void) {
     char picture_file[MAX_PATH * 3];
     if (GetEnvironmentVariableA("PAGES_PICTURE", picture_file, sizeof picture_file)) loading(picture_file);
     else puts("      without a picture to load");
-#if BN_WIRE_VERSION >= 3
     places();
     said_more();
-#endif
     readers();
     refused();
     ends();

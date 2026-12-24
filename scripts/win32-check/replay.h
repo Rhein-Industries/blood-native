@@ -82,9 +82,7 @@ void label(uint64_t id, const char *text, const char *link); /* with a link, "Re
 void field(uint64_t id, BOOL many, const char *text);
 void control(uint64_t id, uint32_t kind, double value, const char *text);
 void name(uint64_t id, const char *text);
-#if BN_WIRE_VERSION >= 3
 void access_of(uint64_t id, const BnAccess *a);
-#endif
 void remove_all(void);
 
 /* replay_rules.c, replay_attack.c */

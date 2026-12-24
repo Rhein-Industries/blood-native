@@ -23,11 +23,10 @@ static BOOL one_in(uint32_t n) { return roll(n) == 0; }
 
 static BOOL quick; /* leaves out what takes long to draw */
 
-/* Mostly sizes that occur, now and then ones that do not. A bn_wire.h without BN_MOST hands on what is
- * no number, and the numbers that no screen can hold, just as they are. */
+/* Mostly sizes that occur, now and then ones that do not. */
 static double number(void) {
     static const float odd[] = {0, -1, 0.5f, 1e6f, -1e6f, 1e-30f, 1e30f, -1e30f, NAN, INFINITY, -INFINITY};
-    return !quick && one_in(20) ? odd[roll(BN_CORE_HAS_KEYS ? ARRAYSIZE(odd) : 6)] : roll(30000) / 100.0;
+    return !quick && one_in(20) ? odd[roll(ARRAYSIZE(odd))] : roll(30000) / 100.0;
 }
 static const char *words(void) {
     static const char *const all[] = {"", "x", "Hello", "several words that need more than one line", "Gr\xc3\xbc\xc3\x9f\x65", "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d", "a\nb\nc",
@@ -117,7 +116,6 @@ static void content(uint32_t kind) {
     close_part(at);
 }
 static void random_access(void) {
-#if BN_WIRE_VERSION >= 3
     uint32_t told = any_number() & 0xfff;
     put8(roll(52)); put32(told);
     for (int i = 0; i < 4; i++) put8(roll(5));
@@ -126,10 +124,6 @@ static void random_access(void) {
     if (told & 512) { put32(roll(9)); put32(roll(9)); }
     if (told & 1024) for (int i = 0; i < 3; i++) putd(number());
     if (told & 2048) for (int i = 0; i < 3; i++) put64(roll(80));
-#else
-    for (int i = 0; i < 6; i++) put8(i ? roll(4) : roll(50));
-    put32(roll(7)); puts_(words()); puts_(words()); puts_(words());
-#endif
 }
 
 enum { NODES = 60 };
@@ -511,19 +505,27 @@ void page_attack(void) {
 
 /* ---- leaks ---- */
 
-typedef struct { SIZE_T heap, private_bytes; DWORD gdi, user, handles; } Use;
+typedef struct { SIZE_T heap, own, private_bytes; DWORD gdi, user, handles; } Use;
+
+/* Wine's Direct2D 9 keeps some memory of every path that it closes and of every figure that it draws,
+ * though both are let go: a loop of nothing but its own calls grows as well. What is drawn can
+ * therefore only be held to the host's own allocations there, which are in a heap of their own. */
+static BOOL on_wine(void) { return GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL; }
 
 /* What is allocated in all heaps, without the gaps that they keep. */
 static Use in_use(void) {
     Use u;
-    HANDLE heaps[64], me = GetCurrentProcess();
+    HANDLE heaps[64], me = GetCurrentProcess(), own = (HANDLE)_get_heap_handle();
     memset(&u, 0, sizeof u);
     DWORD n = GetProcessHeaps(ARRAYSIZE(heaps), heaps);
     for (DWORD i = 0; i < min(n, ARRAYSIZE(heaps)); i++) {
         PROCESS_HEAP_ENTRY e;
         memset(&e, 0, sizeof e);
         HeapLock(heaps[i]);
-        while (HeapWalk(heaps[i], &e)) if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) u.heap += e.cbData;
+        while (HeapWalk(heaps[i], &e)) if (e.wFlags & PROCESS_HEAP_ENTRY_BUSY) {
+            u.heap += e.cbData;
+            if (heaps[i] == own) u.own += e.cbData;
+        }
         HeapUnlock(heaps[i]);
     }
     PROCESS_MEMORY_COUNTERS m;
@@ -533,6 +535,16 @@ static Use in_use(void) {
     u.user = GetGuiResources(me, GR_USEROBJECTS);
     GetProcessHandleCount(me, &u.handles);
     return u;
+}
+
+/* Nothing may have been added from `a` to `b`. */
+static void same_use(const char *what, const Use *a, const Use *b, BOOL drawn) {
+    BOOL whole = !drawn || !on_wine();
+    char line[160];
+    snprintf(line, sizeof line, "%s", what);
+    check(line, b->own < a->own + 65536 && (!whole || b->heap < a->heap + a->heap / 50 + 32768) && b->gdi <= a->gdi + 2 && b->user <= a->user + 2 && b->handles <= a->handles + 4,
+        "%d KiB, %d KiB of them our own, %d GDI and %d USER objects and %d handles more", (int)(b->heap / 1024) - (int)(a->heap / 1024), (int)(b->own / 1024) - (int)(a->own / 1024), (int)(b->gdi - a->gdi), (int)(b->user - a->user), (int)(b->handles - a->handles));
+    if (!whole) printf("skip  the memory of the system meanwhile: %d KiB more, Wine's Direct2D leaks by itself\n", (int)(b->heap / 1024) - (int)(a->heap / 1024));
 }
 
 /* The same updates again and again, so that whatever is kept for later is there after the first of
@@ -572,14 +584,13 @@ static void many_updates(uint32_t updates, BOOL drawn, BOOL read) {
         if (i % (updates / 5) != updates / 5 - 1) continue;
         uint32_t fifth = i / (updates / 5);
         use[fifth] = in_use();
-        printf("      %u updates: %u KiB in use of %u, %u GDI and %u USER objects, %u handles\n", i + 1, (unsigned)(use[fifth].heap / 1024), (unsigned)(use[fifth].private_bytes / 1024), (unsigned)use[fifth].gdi, (unsigned)use[fifth].user, (unsigned)use[fifth].handles);
+        printf("      %u updates: %u KiB in use, %u of them our own, of %u, %u GDI and %u USER objects, %u handles\n", i + 1, (unsigned)(use[fifth].heap / 1024), (unsigned)(use[fifth].own / 1024), (unsigned)(use[fifth].private_bytes / 1024), (unsigned)use[fifth].gdi, (unsigned)use[fifth].user, (unsigned)use[fifth].handles);
         fflush(stdout);
     }
     quick = FALSE;
     check("none of them takes hundreds of megabytes", !greedy, "%u do", greedy);
-    const Use *a = &use[1], *b = &use[4];
     snprintf(line, sizeof line, "views that come and go%s leave nothing behind", read ? ", are drawn and read out" : drawn ? " and are drawn" : "");
-    check(line, b->heap < a->heap + a->heap / 50 + 32768 && b->gdi <= a->gdi + 2 && b->user <= a->user + 2 && b->handles <= a->handles + 4, "%u KiB, %u GDI and %u USER objects and %u handles more", (unsigned)((b->heap - a->heap) / 1024), (unsigned)(b->gdi - a->gdi), (unsigned)(b->user - a->user), (unsigned)(b->handles - a->handles));
+    same_use(line, &use[1], &use[4], drawn);
 }
 
 /* One tree that stays, with contents that change all the time. */
@@ -603,7 +614,7 @@ static void many_changes(uint32_t updates) {
     }
     quick = FALSE;
     b = in_use();
-    check("contents that change all the time leave nothing behind", b.heap < a.heap + a.heap / 50 + 32768 && b.gdi <= a.gdi + 2 && b.user <= a.user + 2 && b.handles <= a.handles + 4, "%u KiB, %u GDI and %u USER objects and %u handles more", (unsigned)((b.heap - a.heap) / 1024), (unsigned)(b.gdi - a.gdi), (unsigned)(b.user - a.user), (unsigned)(b.handles - a.handles));
+    same_use("contents that change all the time leave nothing behind", &a, &b, TRUE);
     remove_all();
 }
 

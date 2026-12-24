@@ -165,32 +165,6 @@ BOOL bn_is_reached(const BnView *v) {
     return at != NULL;
 }
 
-static BOOL tab_stop(const BnView *v) { return (v->wants & BN_TAB_STOP || v->edit || v->control) && bn_can_focus(v); }
-
-/* In the order of the tree. An open overlay keeps the focus inside: past its end it starts again. */
-static void move_focus(BOOL back) {
-    BnView *at = bn_host.focus, *in = top_overlay(), *best = NULL;
-    for (BnView *v = at; v && v != bn_host.stage; v = v->parent) in = v;
-    if (!in || in->layer == 0) in = bn_host.stage;
-    BOOL passed = FALSE;
-    for (BnView *v = in; v; v = bn_next_in_tree(v, in)) {
-        if (v == at) {
-            if (back && best) break;
-            passed = TRUE;
-            if (!back) best = NULL;
-            continue;
-        }
-        if (v == bn_host.stage || !tab_stop(v)) continue;
-        if (back) best = v;                /* the last one before `at`, or of all */
-        else if (passed) { best = v; break; }
-        else if (!best) best = v;          /* the first of all, if none follows */
-    }
-    if (!back && !best) for (BnView *v = in; v && !best; v = bn_next_in_tree(v, in)) if (v != at && v != bn_host.stage && tab_stop(v)) best = v;
-    if (!best) return;
-    bn_focus(best, BN_BY_KEY);
-    bn_reveal(best);
-}
-
 /* Lets go of the mouse without a word. */
 static void drop_held(void) {
     int clicks = held.clicks;
@@ -850,7 +824,6 @@ static const char *key_name(UINT vk, LPARAM info, uint32_t *mods, char buf[8]) {
     return n > 0 ? buf : NULL;
 }
 
-#if BN_WIRE_VERSION >= 3
 /* The place of a key on the keyboard, as the web names it, by the number the keyboard sends for it. */
 static const char *place_name(UINT vk, LPARAM info) {
     static const char *const names[] = {
@@ -881,7 +854,6 @@ static void base_text(UINT vk, LPARAM info, char buf[8]) {
     n = n > 0 && w[0] >= 0x20 && w[0] != 0x7f ? WideCharToMultiByte(CP_UTF8, 0, w, min(n, 2), buf, 7, NULL, NULL) : 0;
     buf[max(n, 0)] = 0;
 }
-#endif
 
 static size_t letters(const char *s) {
     size_t n = 0;
@@ -937,14 +909,9 @@ static BOOL send_key(UINT vk, LPARAM info, const char *name, uint32_t mods, BOOL
     if (down && (strcmp(name, "ContextMenu") == 0 || (strcmp(name, "F10") == 0 && mods == BN_SHIFT)) && open_context()) return TRUE;
     BOOL types = !(mods & ~(uint32_t)BN_SHIFT) && letters(name) == 1;
     char text[64];
-#if BN_WIRE_VERSION >= 3
     char base[8];
     base_text(vk, info, base);
     snprintf(text, sizeof text, "%.12s\x1f%.12s\x1f%s\x1f%s", name, types ? name : "", place_name(vk, info), base);
-#else
-    (void)vk; (void)info;
-    snprintf(text, sizeof text, "%.12s\x1f%.12s", name, types ? name : "");
-#endif
     BnEvent e = {.kind = BN_EV_KEY, .id = v ? v->id : 1, .a = down, .b = repeat, .mods = mods, .text = text};
     bn_push(e);
     return FALSE;
@@ -959,29 +926,6 @@ void bn_type_key(const char *name, uint32_t mods) {
 void bn_step(BnView *v, BOOL up) {
     BnEvent e = {.kind = BN_EV_KEY, .id = v->id, .a = 1, .text = up ? "ArrowUp\x1f" : "ArrowDown\x1f"};
     bn_push(e);
-}
-
-/* Scrolls by a key that nobody else had a use for: what is under the pointer, or in the middle of the
- * window. */
-static BOOL scroll_by_key(UINT vk, uint32_t mods) {
-    BOOL edge = vk == VK_HOME || vk == VK_END;
-    /* Whether a view that asked for keys had a use for it is not known here. */
-    for (const BnView *v = bn_host.focus; v; v = v->parent) if (v->wants & BN_WANTS_KEYS) return FALSE;
-    if (mods & (BN_ALT | BN_SUPER) || (mods & BN_CTRL && !edge) || (mods & BN_SHIFT && vk != VK_SPACE) || (bn_host.focus && bn_host.focus->edit)) return FALSE;
-    double dx = vk == VK_LEFT ? -1 : vk == VK_RIGHT ? 1 : 0, dy = 0;
-    if (vk == VK_UP || vk == VK_PRIOR || vk == VK_HOME) dy = -1;
-    if (vk == VK_DOWN || vk == VK_NEXT || vk == VK_END) dy = 1;
-    if (vk == VK_SPACE) dy = mods & BN_SHIFT ? -1 : 1;
-    if (dx == 0 && dy == 0) return FALSE;
-    for (BnView *v = bn_pick(inside ? last_x : bn_host.width / 2, inside ? last_y : bn_host.height / 2, FALSE); v && v != bn_host.stage; v = v->parent) {
-        if (v->kind != BN_KIND_SCROLL || !can_scroll(v, dx, dy)) continue;
-        BnRect f = bn_view_frame(v);
-        BOOL arrow = vk >= VK_LEFT && vk <= VK_DOWN;
-        double x = v->gliding ? v->glide.x : v->at_x, y = v->gliding ? v->glide.y : v->at_y, by = edge ? 1e9 : arrow ? 48 : f.h * 0.9;
-        bn_scroll_to(v, x + dx * by, y + dy * by, 120);
-        return TRUE;
-    }
-    return FALSE;
 }
 
 /* The characters that Windows made of a key which was used for something else. */
@@ -1020,11 +964,6 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info) {
     }
     if (down && !(v && v->edit) && text_key(vk, mods)) { drop_chars(); return TRUE; }
     BOOL used = send_key(vk, info, name, mods, down, repeat);
-    if (down && !used && !BN_CORE_HAS_KEYS) {
-        /* An older core leaves these to the host, except for Tab in what is modal. */
-        if (is_plain_tab(name, mods) && !bn_modal()) { move_focus(mods & BN_SHIFT); used = TRUE; }
-        else if (scroll_by_key(vk, mods)) used = TRUE;
-    }
     if (down) drop_chars();
     /* Windows still needs the keys that it uses itself, such as Alt+F4. */
     return used || (msg != WM_SYSKEYDOWN && msg != WM_SYSKEYUP);

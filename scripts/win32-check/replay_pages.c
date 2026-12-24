@@ -40,17 +40,9 @@ void page_controls(void) {
     /* The keyboard. */
     focus("buttons/press");
     said(ANY);
-    char order[1024] = "";
-    for (int i = 0; i < 13; i++) {
-        type(VK_TAB);
-        said(0);
-        snprintf(order + strlen(order), sizeof order - strlen(order), "%s%s", i ? " " : "", bn_host.focus ? path_of(bn_host.focus->id) : "nothing");
-    }
-    same("the order of the focus", order, "buttons/dim/in buttons/turn/in ticks/tick ticks/on lines/level name-box/name hint-box/hint secret-box/secret big-box/big "
-        "note-box/note last/list/inside last/open buttons/press");
-    with(VK_SHIFT, VK_TAB);
-    said(0);
-    same("and back", path_of(bn_host.focus->id), "last/open");
+    type(VK_TAB);
+    same("Tab is left to the core", said(IN_FIELDS | ONLY(BN_EV_KEY)), "key buttons/press=Tab|; key buttons/press=Tab| up");
+    check("and the focus stays until it says so", bn_host.focus == view_at("buttons/press"), "it does not");
     focus("buttons/press");
     said(ANY);
     type(VK_SPACE);
@@ -203,7 +195,7 @@ void page_open(void) {
     focus("menu/ok");
     said(ANY);
     type(VK_TAB);
-    same("the focus stays in it", said(ONLY(BN_EV_FOCUS)), "");
+    same("on Tab the focus shows, and the core moves it", said(ONLY(BN_EV_FOCUS)), "focus menu/ok=1!");
 }
 
 void page_input(void) {

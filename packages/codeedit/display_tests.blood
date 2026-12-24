@@ -1,0 +1,864 @@
+// Ported from nsh crates/nsh-base/src/editor/display.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+/// A font whose letters are 10 wide, its ideographs and emoji 20, in rows of 20.
+priv fn plain_face() -> Face { Face.fixed(10.0, 20.0) }
+
+/// Another font: every cluster `size` wide.
+priv fn sized_face(size: f64, height: f64) -> Face { Face { advance: size, wide: size, line_height: height } }
+
+/// An editor, and a map that follows it.
+priv struct MapRig {
+    editor: CodeEditor,
+    map: DisplayMap,
+}
+
+priv fn map_rig(text: str, wrap: Option<f64>, folds: [FoldRange]) -> MapRig {
+    let editor = CodeEditor.new(text, editing.EditOptions {}, editing.CodeRules {})
+    let map = DisplayMap.new(editor.text(), DisplaySettings { font: plain_face(), wrap_width: wrap })
+    map.set_folds(folds)
+    MapRig { editor: move editor, map: move map }
+}
+
+/// Puts `text` in place of the bytes from `start` to `end`.
+priv fn MapRig.edit(mut r: MapRig, start: u64, end: u64, text: str) {
+    let version = r.editor.revisions().text
+    let _outcome = r.editor.edit([editing.Replacement { range: sp(start, end), text: text.clone() }])
+    r.map.follow(r.editor.text(), r.editor.news(version))
+    check_rebuilt(r)
+}
+
+/// Laid out from scratch with all that is in it, the map would be the same.
+priv fn check_rebuilt(r: MapRig) {
+    let fresh = DisplayMap.new(r.editor.text(), r.map.settings())
+    assert fresh.text().to_str() == r.map.text().to_str()
+    fresh.set_folds(r.map.folds())
+    fresh.set_fonts(r.map.fonts.faces.clone(), r.map.fonts.runs)
+    fresh.set_inlays(r.map.inlays())
+    let blocks: Vec<Block> = [one.block for one in r.map.blocks.view_of()]
+    fresh.set_blocks(blocks)
+    assert row_list(fresh) == row_list(r.map)
+    assert fresh.rows == r.map.rows
+    assert fresh.line_rows == r.map.line_rows
+    assert fresh.folds() == r.map.folds()
+    assert slot_list(fresh) == slot_list(r.map)
+    assert placed_list(fresh) == placed_list(r.map)
+    if r.map.row_count() <= EAGER_ROWS {
+        let kept = r.map.clone()
+        assert fresh.widest_row() == kept.widest_row()
+    }
+}
+
+/// The bytes of the rows: "0..3 3..6".
+priv fn row_list(d: DisplayMap) -> str {
+    std.text.join(["${row.range.start}..${row.range.end}" for row in d.rows], " ")
+}
+
+/// The tops of the rows' text and their heights.
+priv fn slot_list(d: DisplayMap) -> str {
+    std.text.join(["${points(d.row_top(row))}+${points(d.row_height(row))}" for row in 0..d.row_count()], " ")
+}
+
+/// `x` without a ".0".
+priv fn points(x: f64) -> str {
+    let shown = "$x"
+    if shown.ends_with(".0") { shown[0..shown.len() - 2].clone() } else { shown }
+}
+
+/// The blocks that show: which, their tops and heights.
+priv fn placed_list(d: DisplayMap) -> str {
+    let all = d.blocks_in(RowSpan { first: 0, end: d.row_count() })
+    std.text.join(["${one.item}:${points(one.top)}+${points(one.height)}" for one in all], " ")
+}
+
+/// The lines blocks are at: "0^1" is block 0 above line 1.
+priv fn block_list(d: DisplayMap) -> str {
+    let blocks = [one.block for one in d.blocks]
+    blocks.sort_by { a, b => a.item.cmp(b.item) }
+    std.text.join(["${one.item}${if one.above { "^" } else { "_" }}${one.line}" for one in blocks], " ")
+}
+
+priv fn fold(start: u64, end: u64) -> FoldRange { FoldRange { start, end } }
+
+priv fn boxed(start: u64, end: u64, width: f64) -> Inlay { Inlay { range: sp(start, end), width } }
+
+/// Each row is as wide as its indent and its text, measured from its start.
+priv fn check_widths(d: DisplayMap) {
+    let measured = d.clone()
+    measured.widest_row()
+    for i in 0..measured.rows.len() {
+        let row = measured.rows[i]
+        let text = measured.text().slice(row.range)
+        let is_last = i + 1 == measured.rows.len() || measured.rows[i + 1].line != row.line
+        let width = row.indent + row_width(measured.fonts, row.range.start, text, is_last)
+        let gap = measured.widths[i] - width
+        assert gap < 0.001 && gap > -0.001
+    }
+}
+
+/// No row starts or ends inside of a cluster or a box.
+priv fn check_units(d: DisplayMap) {
+    let text = d.text().to_str()
+    let borders: Vec<u64> = [text.len()]
+    let walk = walk_units(text, 0, d.fonts.inlays, true)
+    while next_unit(mut walk, text, d.fonts.inlays) is .Some(unit) {
+        borders.push(unit.start)
+    }
+    for row in d.rows {
+        assert borders.contains(row.range.start) && borders.contains(row.range.end)
+    }
+}
+
+/// The rows of `text` wrapped at `width`.
+priv fn wrapped(text: str, width: f64) -> str {
+    let r = map_rig(text, .Some(width), [])
+    check_widths(r.map)
+    check_units(r.map)
+    row_list(r.map)
+}
+
+// ---- Rows ----
+
+test "an empty text is one empty row" {
+    let r = map_rig("", .None, [])
+    assert r.map.row_count() == 1
+    assert r.map.row(0).range == sp(0, 0)
+    assert r.map.row(5).range == sp(0, 0)
+    assert r.map.widest_row() == 0.0
+    assert r.map.locate(0) == editing.RowPlace { row: 0, x: 0.0 }
+    assert r.map.offset_at(0, 100.0) == 0
+}
+
+test "rows are lines without wrapping" {
+    let r = map_rig("a\nbc\n", .None, [])
+    assert row_list(r.map) == "0..1 2..4 5..5"
+    assert r.map.rows.view_of().all({ row => row.first })
+    assert r.map.line_row(1) == 1
+    assert r.map.line_row(9) == 2
+    assert r.map.widest_row() == 20.0
+}
+
+test "lines end at line feeds only" {
+    let r = map_rig("a\u{2028}b\nc", .None, [])
+    assert row_list(r.map) == "0..5 6..7"
+    assert r.map.locate(6) == editing.RowPlace { row: 1, x: 0.0 }
+    r.edit(6, 6, "x\u{2029}\n")
+    assert r.map.row_count() == 3
+}
+
+test "rows wrap after blanks" {
+    let r = map_rig("hello world foo", .Some(60.0), [])
+    assert row_list(r.map) == "0..6 6..12 12..15"
+    assert r.map.rows[0].first && !r.map.rows[1].first && !r.map.rows[2].first
+    assert r.map.line_row(0) == 0
+    assert r.map.line_rows(0) == RowSpan { first: 0, end: 3 }
+    assert r.map.widest_row() == 60.0
+    assert wrapped("abcdefghij", 30.0) == "0..3 3..6 6..9 9..10"
+}
+
+test "rows of a wrapped line start at its indentation" {
+    let r = map_rig("    aaaa bbbb", .Some(80.0), [])
+    assert row_list(r.map) == "0..9 9..13"
+    assert r.map.row(0).indent == 0.0
+    assert r.map.row(1).indent == 40.0
+    assert r.map.locate(9).x == 40.0
+    assert r.map.locate(11).x == 60.0
+    assert r.map.offset_at(1, 0.0) == 9
+    assert r.map.offset_at(1, 56.0) == 11
+    // One over half of the width is not kept.
+    let deep = map_rig("      abcdefgh", .Some(100.0), [])
+    assert row_list(deep.map) == "0..10 10..14"
+    assert deep.map.row(1).indent == 0.0
+}
+
+test "wide chars take two cells" {
+    let r = map_rig("中文字", .Some(50.0), [])
+    assert row_list(r.map) == "0..6 6..9"
+    assert r.map.locate(3).x == 20.0
+    assert r.map.offset_at(0, 25.0) == 3
+}
+
+test "text without blanks wraps where its script allows" {
+    // Ideographs fill the row, they do not go down as a whole.
+    assert wrapped("ab 中文字符", 70.0) == "0..9 9..15"
+    assert wrapped("a Mac上没", 60.0) == "0..5 5..11"
+    // What closes never starts a row: the char before it goes along.
+    assert wrapped("中文，字。", 50.0) == "0..3 3..9 9..15"
+    // What opens never ends one.
+    assert wrapped("说「你好」吧", 40.0) == "0..3 3..9 9..15 15..18"
+    // Small kana stay with the char before them.
+    assert wrapped("ちょっと待って", 100.0) == "0..12 12..21"
+    assert wrapped("ちょっと待って", 70.0) == "0..9 9..18 18..21"
+    // Between syllables, as in a browser.
+    assert wrapped("한국어 문장입니다", 90.0) == "0..13 13..25"
+    // Blanks before what closes stay together.
+    assert wrapped("中文中文  ，", 80.0) == "0..9 9..17"
+    assert wrapped("中  ，", 40.0) == "0..5 5..8"
+    // A row of nothing but commas has to end somewhere.
+    assert wrapped("，，，，", 50.0) == "0..6 6..12"
+}
+
+test "code wraps only after blanks" {
+    // Unicode's rules alone would cut `->`, `!=`, `!done` and `well-known`.
+    let cases: Vec<(str, f64, str)> = [
+        ("fn f() -> T", 80.0, "0..7 7..11"),
+        ("a != b", 30.0, "0..2 2..5 5..6"),
+        ("if !done", 50.0, "0..3 3..8"),
+        ("|x| x + 1", 20.0, "0..2 2..4 4..6 6..8 8..9"),
+        ("well-known", 70.0, "0..7 7..10"),
+        ("注 fn f() -> T", 110.0, "0..11 11..15"),
+        ("注 a != b", 50.0, "0..6 6..10"),
+        ("注 if !done", 60.0, "0..7 7..12"),
+        ("注 |x| x + 1", 40.0, "0..4 4..8 8..12 12..13"),
+        ("注 well-known", 80.0, "0..4 4..12 12..14"),
+    ]
+    for (text, width, rows) in cases {
+        assert wrapped(text, width) == rows
+    }
+}
+
+test "a tab that goes to a new row counts from its start" {
+    // The comma does not fit after the tab and starts no row, so the tab goes
+    // down with the char before it, to the stop at 40 instead of 80.
+    assert wrapped("中文\t，", 50.0) == "0..3 3..7 7..10"
+}
+
+test "rows never cut a cluster" {
+    // Three emoji joined to one.
+    assert wrapped("中👨\u{200D}👩\u{200D}👧文", 30.0) == "0..3 3..21 21..24"
+    // An emoji with a skin color; too wide for a row it still gets one.
+    assert wrapped("a👍🏽b", 20.0) == "0..1 1..9 9..10"
+    assert wrapped("a👍🏽b", 5.0) == "0..1 1..9 9..10"
+    // Unicode allows breaks inside of these; those after them still count.
+    assert wrapped("中😀🏻文", 50.0) == "0..11 11..14"
+    assert wrapped("中 \u{301}文，", 60.0) == "0..6 6..12"
+    assert wrapped("ab \u{301}cd", 30.0) == "0..5 5..7"
+    let r = map_rig("a👍🏽b", .None, [])
+    assert r.map.locate(9).x == 30.0
+    assert r.map.offset_at(0, 18.0) == 1
+    assert r.map.offset_at(0, 22.0) == 9
+}
+
+test "rows of any line measure what they hold" {
+    let pool: Vec<str> = [
+        "a", "b", " ", " ", "\t", "-", "!", "(", ")", "/", "中", "文", "，", "。", "「", "」", "ち", "っ", "한", "😀",
+        "🏻", "\u{301}", "\u{3000}",
+    ]
+    let widths: Vec<f64> = [25.0, 40.0, 50.0, 70.0, 100.0]
+    let rng = std.rand.seeded(7)
+    for _ in 0..500 {
+        let text = ""
+        for _ in 0..rng.range_u64(1, 41) {
+            text.push(pool[rng.range_u64(0, pool.len())])
+        }
+        let r = map_rig(text, .Some(widths[rng.range_u64(0, widths.len())]), [])
+        let borders: Vec<u64> = [0]
+        while borders[borders.len() - 1] < text.len() {
+            borders.push(std.text.next_grapheme(text, borders[borders.len() - 1]))
+        }
+        // Half of them have a part in a wider font, a third a box over some
+        // clusters.
+        if rng.range_u64(0, 2) == 0 {
+            let i = rng.range_u64(0, borders.len() - 1)
+            let j = rng.range_u64(i + 1, borders.len())
+            r.map.set_fonts([sized_face(20.0, 20.0)], [FontRun { range: sp(borders[i], borders[j]), face: 0 }])
+        }
+        if rng.range_u64(0, 3) == 0 {
+            let i = rng.range_u64(0, borders.len() - 1)
+            let j = rng.range_u64(i + 1, borders.len())
+            r.map.set_inlays([boxed(borders[i], borders[j], rng.range_u64(0, 50).to_f64())])
+        }
+        let end: u64 = 0
+        for row in r.map.rows {
+            assert row.range.start == end
+            end = row.range.end
+        }
+        assert end == text.len()
+        check_units(r.map)
+        check_widths(r.map)
+        check_rebuilt(r)
+    }
+}
+
+// ---- Places ----
+
+test "a wrapped line's offsets and places" {
+    let r = map_rig("hello world foo", .Some(60.0), [])
+    // Where a line wraps is the start of the next row.
+    assert r.map.locate(6) == editing.RowPlace { row: 1, x: 0.0 }
+    assert r.map.locate(5) == editing.RowPlace { row: 0, x: 50.0 }
+    assert r.map.locate(15) == editing.RowPlace { row: 2, x: 30.0 }
+    assert r.map.offset_at(0, 24.0) == 2
+    assert r.map.offset_at(0, 26.0) == 3
+    // Past a wrapped row's end: before its last cluster.
+    assert r.map.offset_at(0, 1000.0) == 5
+    assert r.map.offset_at(2, 1000.0) == 15
+    assert r.map.offset_at(1, -5.0) == 6
+    assert r.map.offset_at(1, 15.0) == 8
+}
+
+test "in a terminal a press is before the cluster it is on" {
+    let r = map_rig("abc", .None, [])
+    assert r.map.offset_at(0, 15.0) == 2
+    let cells = r.map.settings()
+    cells.cells = true
+    assert r.map.set_settings(cells.clone())
+    assert !r.map.set_settings(move cells)
+    assert r.map.offset_at(0, 15.0) == 1
+    assert r.map.offset_at(0, 10.0) == 1
+    assert r.map.offset_at(0, 19.0) == 1
+    assert r.map.offset_at(0, 25.0) == 2
+    assert r.map.offset_at(0, 40.0) == 3
+}
+
+test "tabs go to the next stop" {
+    let r = map_rig("a\tb\n\tc", .None, [])
+    assert r.map.locate(1).x == 10.0
+    assert r.map.locate(2).x == 40.0
+    assert r.map.locate(3).x == 50.0
+    assert r.map.locate(5).x == 40.0
+    // Past the middle of a tab is after it.
+    assert r.map.offset_at(0, 24.0) == 1
+    assert r.map.offset_at(0, 26.0) == 2
+    assert r.map.widest_row() == 50.0
+}
+
+test "blanks are runs of spaces, and tabs" {
+    let r = map_rig("a  b\t c\n  x\nnone", .None, [])
+    assert r.map.blanks(0) == [
+        BlankRun { start: 1, x: 10.0, width: 20.0, count: 2, tab: false },
+        BlankRun { start: 4, x: 40.0, width: 40.0, count: 1, tab: true },
+        BlankRun { start: 5, x: 80.0, width: 10.0, count: 1, tab: false },
+    ]
+    assert r.map.blanks(1) == [BlankRun { start: 8, x: 0.0, width: 20.0, count: 2, tab: false }]
+    assert r.map.blanks(2).is_empty()
+}
+
+// ---- Folds ----
+
+test "a fold shows its first line" {
+    let r = map_rig("a\nbb\nc\nd\ne", .None, [fold(1, 3)])
+    assert row_list(r.map) == "0..1 2..4 9..10"
+    assert r.map.line_row(2) == 1
+    assert r.map.line_row(3) == 1
+    assert r.map.line_row(4) == 2
+    assert !r.map.is_hidden(1) && r.map.is_hidden(2) && r.map.is_hidden(3) && !r.map.is_hidden(4)
+    assert r.map.is_folded(1) && !r.map.is_folded(2)
+    // A place in a hidden line is at the end of the fold's first.
+    assert r.map.locate(5) == editing.RowPlace { row: 1, x: 20.0 }
+    assert r.map.locate(9) == editing.RowPlace { row: 2, x: 0.0 }
+    assert r.map.row_range(2) == sp(9, 10)
+}
+
+test "folds that hide nothing or overlap are left out" {
+    let r = map_rig("a\nb\nc\nd", .None, [fold(2, 9), fold(0, 1), fold(1, 2), fold(3, 3)])
+    assert r.map.folds() == [fold(0, 1)]
+}
+
+test "edits move folds and open those they are in" {
+    let r = map_rig("l0\nl1\nl2\nl3\nl4\nl5\nl6", .None, [fold(1, 2), fold(4, 5)])
+    r.edit(0, 0, "x\ny\n")
+    assert r.map.folds() == [fold(3, 4), fold(6, 7)]
+    let hidden = r.editor.text().line_start(4)
+    r.edit(hidden, hidden, "z")
+    assert r.map.folds() == [fold(6, 7)]
+    assert !r.map.is_hidden(4)
+    let end = r.editor.text().len()
+    r.edit(end, end, "\nmore")
+    assert r.map.folds() == [fold(6, 7)]
+    // Without its first line a fold is gone.
+    r.edit(r.editor.text().line_start(6), r.editor.text().line_start(7), "")
+    assert r.map.folds().is_empty()
+}
+
+// ---- Edits ----
+
+test "an edit lays out its lines as laying out all does" {
+    let wraps: Vec<Option<f64>> = [.None, .Some(70.0)]
+    for wrap in wraps {
+        // `edit` checks each against a map from scratch.
+        let r = map_rig("fn main() {\n    let x = 1;\n}\n\nlast line here", wrap, [])
+        r.edit(20, 20, "mut ")
+        r.edit(5, 5, "\n")
+        r.edit(r.editor.text().line_end(0), r.editor.text().line_start(3), "")
+        let end = r.editor.text().len()
+        r.edit(end, end, "\n中文 👍🏽 é")
+        r.edit(0, r.editor.text().len(), "")
+        assert r.map.row_count() == 1
+    }
+}
+
+test "a change it was not told of lays out everything" {
+    let r = map_rig("a\nb", .None, [])
+    let other = editing.Rope.new("one\ntwo\nthree\nfour")
+    r.map.edited(other, [], editing.LineSpan { first: 0, old_count: 1, new_count: 1 })
+    assert r.map.row_count() == 4
+    assert r.map.text().to_str() == other.to_str()
+}
+
+test "another font has other widths" {
+    let r = map_rig("abc", .None, [])
+    assert r.map.widest_row() == 30.0
+    assert r.map.set_settings(DisplaySettings { font: sized_face(7.0, 20.0) })
+    assert r.map.widest_row() == 21.0
+    assert r.map.locate(2).x == 14.0
+}
+
+test "a big text is laid out as lines, and an edit moves the rest" {
+    let text = ""
+    for i in 0..100000 {
+        if i > 0 {
+            text.push("\n")
+        }
+        text.push("line $i\tvalue")
+    }
+    let editor = CodeEditor.new(text, editing.EditOptions {}, editing.CodeRules {})
+    let map = DisplayMap.new(editor.text(), DisplaySettings { font: plain_face() })
+    assert map.row_count() == 100000
+    assert map.line_row(99999) == 99999
+    assert map.row(50000).line == 50000
+    let at = editor.text().line_start(99999) + 4
+    assert map.locate(at) == editing.RowPlace { row: 99999, x: 40.0 }
+    let version = editor.revisions().text
+    let _outcome = editor.edit([editing.Replacement { range: sp(0, 0), text: "first\n" }])
+    map.follow(editor.text(), editor.news(version))
+    assert map.row_count() == 100001
+    assert map.locate(at + 6) == editing.RowPlace { row: 100000, x: 40.0 }
+    assert map.row(100000).range == sp(editor.text().line_start(100000), editor.text().len())
+}
+
+test "the widest row is known until it shrinks" {
+    let r = map_rig("short\nvery_long_line\nmid_line\n", .None, [])
+    assert r.map.widest_row() == 140.0
+    r.edit(5, 5, "12")
+    assert r.map.widest == Option.Some(140.0)
+    // Longer than the widest: that is it now.
+    r.edit(0, 0, "0123456789_extra_")
+    assert r.map.widest == Option.Some(240.0)
+    r.edit(0, 0, "++")
+    assert r.map.widest == Option.Some(260.0)
+    r.edit(0, r.editor.text().line_end(0), "hi")
+    assert r.map.widest is .None
+    assert r.map.widest_row() == 140.0
+}
+
+test "rows of a huge text are measured as they show" {
+    let lines: Vec<str> = []
+    for i in 0..=EAGER_ROWS {
+        // The widest are one that shows and the last.
+        let count: u64 = if i == 5 { 20 } else if i == EAGER_ROWS { 30 } else { 2 }
+        lines.push(std.text.repeat("a", count))
+    }
+    let r = map_rig(std.text.join(lines, "\n"), .None, [])
+    assert r.map.row_count() > EAGER_ROWS
+    r.map.measure_rows(RowSpan { first: 0, end: 20 })
+    assert r.map.widest_row() == 200.0
+    r.edit(r.editor.text().line_end(1), r.editor.text().line_end(1), "b")
+    assert r.map.widest == Option.Some(200.0)
+    r.edit(r.editor.text().line_end(5), r.editor.text().line_end(5), "ww")
+    assert r.map.widest == Option.Some(220.0)
+    r.edit(r.editor.text().line_start(5), r.editor.text().line_end(5), "x")
+    assert r.map.widest is .None
+    r.map.measure_rows(RowSpan { first: 0, end: 20 })
+    assert r.map.widest_row() == 30.0
+    // With a line less all are measured, the last one too.
+    r.edit(r.editor.text().line_start(2), r.editor.text().line_start(3), "")
+    assert r.map.row_count() == EAGER_ROWS
+    assert r.map.widest is .None
+    assert r.map.widest_row() == 300.0
+}
+
+// ---- Inlays ----
+
+test "a box in place of text is one thing" {
+    let r = map_rig("a b\tcdef g\nxy", .None, [])
+    // "cdef" as a box 25 wide, after the tab's stop at 40.
+    assert r.map.set_inlays([boxed(4, 8, 25.0)])
+    assert !r.map.set_inlays([boxed(4, 8, 25.0)])
+    assert r.map.locate(4).x == 40.0
+    // Inside of it: at its start.
+    assert r.map.locate(6).x == 40.0
+    assert r.map.locate(8).x == 65.0
+    assert r.map.locate(10).x == 85.0
+    assert r.map.offset_at(0, 50.0) == 4
+    assert r.map.offset_at(0, 55.0) == 8
+    let blanks = r.map.blanks(0)
+    assert [blank.x for blank in blanks] == [10.0, 30.0, 65.0]
+    assert [blank.tab for blank in blanks] == [false, true, false]
+    assert r.map.widest_row() == 85.0
+    // As text again the row is as before.
+    assert r.map.set_inlays([])
+    assert r.map.locate(8).x == 80.0
+    assert r.map.widest_row() == 100.0
+    // A row never cuts it.
+    let narrow = map_rig("a b\tcdef g\nxy", .Some(60.0), [])
+    assert narrow.map.set_inlays([boxed(4, 8, 25.0)])
+    assert row_list(narrow.map) == "0..4 4..10 11..13"
+    check_rebuilt(narrow)
+}
+
+test "a box between chars takes room and hides nothing" {
+    let r = map_rig("arc(0.0)", .None, [])
+    let hint = boxed(4, 4, 20.0)
+    let after = Inlay { range: sp(8, 8), width: 30.0, item: 1 }
+    assert r.map.set_inlays([hint, after])
+    // The caret stands before it.
+    assert r.map.locate(4).x == 40.0
+    assert r.map.locate(5).x == 70.0
+    assert r.map.locate(8).x == 100.0
+    assert r.map.widest_row() == 130.0
+    assert r.map.offset_at(0, 45.0) == 4
+    assert r.map.offset_at(0, 55.0) == 4
+    assert r.map.offset_at(0, 62.0) == 4
+    assert r.map.offset_at(0, 68.0) == 5
+    assert r.map.offset_at(0, 115.0) == 8
+    // Several at one place are in their order.
+    assert r.map.set_inlays([boxed(4, 4, 15.0), Inlay { range: sp(4, 4), width: 10.0, item: 1 }])
+    assert r.map.locate(4).x == 40.0
+    assert r.map.locate(5).x == 75.0
+    let empty = map_rig("", .None, [])
+    assert empty.map.set_inlays([boxed(0, 0, 25.0)])
+    assert empty.map.locate(0).x == 0.0
+    assert empty.map.widest_row() == 25.0
+}
+
+test "a box at a line's end starts no row" {
+    let r = map_rig("ab cd", .Some(50.0), [])
+    assert r.map.set_inlays([boxed(3, 3, 25.0), Inlay { range: sp(5, 5), width: 40.0, item: 1 }])
+    assert row_list(r.map) == "0..3 3..5"
+    assert r.map.row_text(0).inlays.is_empty()
+    assert [one.item for one in r.map.row_text(1).inlays] == [0, 1]
+}
+
+/// The rows of `text` with boxes, wrapped at `width`.
+priv fn wrapped_with(text: str, width: f64, inlays: [Inlay]) -> str {
+    let r = map_rig(text, .Some(width), [])
+    r.map.set_inlays(inlays)
+    check_widths(r.map)
+    check_units(r.map)
+    check_rebuilt(r)
+    row_list(r.map)
+}
+
+test "rows break around a box as around the text it is for" {
+    // Like an ideograph among those.
+    assert wrapped_with("x 中文字", 60.0, [boxed(2, 8, 50.0)]) == "0..2 2..8 8..11"
+    assert wrapped_with("中文ab字", 60.0, [boxed(6, 8, 30.0)]) == "0..6 6..11"
+    // A comma stays with it.
+    assert wrapped_with("中ab，", 50.0, [boxed(3, 5, 20.0)]) == "0..3 3..8"
+    // Between letters it stays with them.
+    assert wrapped_with("注 obj.#fff", 85.0, [boxed(8, 12, 20.0)]) == "0..4 4..12"
+}
+
+test "boxes between chars keep the breaks there" {
+    let cases: Vec<(str, f64, Vec<Inlay>, str)> = [
+        ("ab cd", 30.0, [boxed(2, 2, 10.0)], "0..3 3..5"),
+        ("ab cd", 30.0, [boxed(3, 3, 10.0)], "0..3 3..5"),
+        ("é cd", 45.0, [boxed(3, 3, 10.0)], "0..3 3..5"),
+        ("中 xy", 55.0, [boxed(4, 4, 10.0)], "0..4 4..6"),
+        ("中 xy", 55.0, [boxed(4, 4, 5.0), boxed(4, 4, 5.0)], "0..4 4..6"),
+        ("a中文", 45.0, [boxed(4, 4, 15.0)], "0..4 4..7"),
+        ("中文xy", 65.0, [boxed(6, 6, 15.0)], "0..6 6..8"),
+        ("a中文x", 45.0, [boxed(1, 4, 20.0), boxed(4, 4, 15.0)], "0..4 4..8"),
+    ]
+    for (text, width, inlays, rows) in cases {
+        assert wrapped_with(text, width, inlays) == rows
+    }
+}
+
+/// A font that draws half a flag one cell wide.
+priv fn flag_face(size: f64) -> Face {
+    Face.with_widths(sized_face(size, size), [
+        ClusterWidth { cluster: "🇺", width: size },
+        ClusterWidth { cluster: "🇵", width: size },
+        ClusterWidth { cluster: "🇸🇯", width: size * 2.0 },
+    ])
+}
+
+test "a box that cuts a flag makes other flags of the rest" {
+    // What is drawn is a half flag, the box, a whole flag and another half.
+    let sizes: Vec<f64> = [56.0, 120.0]
+    for size in sizes {
+        let r = map_rig("🇺🇸🇯🇵x", .Some(60.0), [])
+        let settings = r.map.settings()
+        settings.font = Face { line_height: 20.0, ..flag_face(10.0) }
+        r.map.set_settings(move settings)
+        r.map.set_inlays([boxed(4, 4, 30.0)])
+        r.map.set_fonts([flag_face(size)], [FontRun { range: sp(8, 12), face: 0 }])
+        assert row_list(r.map) == "0..12 12..17"
+        check_units(r.map)
+        check_widths(r.map)
+        assert r.map.widest_row() == 60.0
+    }
+    let r = map_rig("🇺🇸🇯🇵x", .Some(60.0), [])
+    let settings = r.map.settings()
+    settings.font = Face { line_height: 20.0, ..flag_face(10.0) }
+    r.map.set_settings(move settings)
+    r.map.set_inlays([boxed(0, 4, 40.0)])
+    assert row_list(r.map) == "0..12 12..17"
+    check_units(r.map)
+    assert r.map.widest_row() == 60.0
+}
+
+test "boxes go along with edits, and go with their text" {
+    let r = map_rig("ab #fff cd\nx #000", .None, [])
+    r.map.set_inlays([boxed(3, 7, 15.0), Inlay { range: sp(13, 17), width: 15.0, item: 1 }])
+    r.edit(0, 0, "12")
+    assert [one.range for one in r.map.inlays()] == [sp(5, 9), sp(15, 19)]
+    // A line break in it.
+    r.edit(7, 7, "\n")
+    assert [one.item for one in r.map.inlays()] == [1]
+    r.edit(16, 20, "")
+    assert r.map.inlays().is_empty()
+}
+
+// ---- Fonts ----
+
+test "text is measured in its own font" {
+    let r = map_rig("ab cd\nef", .None, [])
+    r.map.set_fonts([sized_face(20.0, 20.0)], [FontRun { range: sp(3, 5), face: 0 }])
+    assert r.map.locate(4).x == 50.0
+    assert r.map.locate(5).x == 70.0
+    assert r.map.widest_row() == 70.0
+    assert r.map.offset_at(0, 45.0) == 4
+    assert r.map.offset_at(0, 35.0) == 3
+    // No taller than the editor's: the rows are as tall as a line.
+    assert r.map.tops.is_empty()
+    assert r.map.row_top(1) == 20.0
+    // A tab stops every four spaces of its own font.
+    let tab = map_rig("a\tb", .None, [])
+    tab.map.set_fonts([sized_face(20.0, 20.0)], [FontRun { range: sp(0, 3), face: 0 }])
+    assert tab.map.locate(2).x == 80.0
+    assert tab.map.row_text(0).text == "a   b"
+}
+
+test "rows wrap by the widths of their fonts" {
+    let r = map_rig("aa bb cc", .Some(60.0), [])
+    assert row_list(r.map) == "0..6 6..8"
+    r.map.set_fonts([sized_face(20.0, 20.0)], [FontRun { range: sp(3, 5), face: 0 }])
+    assert row_list(r.map) == "0..3 3..6 6..8"
+    check_rebuilt(r)
+    // The part that goes to the next row is as wide there as in its font.
+    let mixed = map_rig("中 abc字", .Some(80.0), [])
+    mixed.map.set_fonts([sized_face(20.0, 20.0)], [FontRun { range: sp(4, 7), face: 0 }])
+    assert row_list(mixed.map) == "0..4 4..10"
+    check_widths(mixed.map)
+}
+
+test "a row is as tall as its tallest font" {
+    let r = map_rig("# Title\nbody\n## Sub\nend", .None, [])
+    let faces: Vec<Face> = [sized_face(15.0, 30.0), sized_face(12.5, 25.0)]
+    r.map.set_fonts(move faces, [FontRun { range: sp(0, 7), face: 0 }, FontRun { range: sp(13, 19), face: 1 }])
+    assert [r.map.row_top(row) for row in 0..=5] == [0.0, 30.0, 50.0, 75.0, 95.0, 115.0]
+    assert [r.map.row_height(row) for row in 0..4] == [30.0, 20.0, 25.0, 20.0]
+    assert r.map.rows_height() == 95.0
+    assert r.map.row_at_y(29.9) == 0
+    assert r.map.row_at_y(30.0) == 1
+    assert r.map.row_at_y(60.0) == 2
+    assert r.map.row_at_y(-5.0) == 0
+    assert r.map.row_at_y(1000.0) == 3
+    // Fonts go along with edits.
+    r.edit(3, 3, "!")
+    assert r.map.row_top(3) == 75.0
+    r.edit(13, 13, "\nnew")
+    assert r.map.row_top(3) == 70.0
+    assert r.map.row_height(3) == 25.0
+    assert r.map.rows_height() == 115.0
+    // Without them every row is as tall as a line again.
+    r.map.set_fonts([], [])
+    assert r.map.tops.is_empty()
+    assert r.map.row_top(3) == 60.0
+    assert r.map.row_at_y(60.0) == 3
+}
+
+test "new fonts lay out their lines only and keep the folds" {
+    let r = map_rig("aa bb cc\nfn f() {\n  x\n}\naa bb cc\nlast", .Some(60.0), [fold(1, 3)])
+    let before = r.map.rows.clone()
+    r.map.set_fonts([sized_face(20.0, 30.0)], [FontRun { range: sp(27, 29), face: 0 }])
+    assert r.map.folds() == [fold(1, 3)]
+    assert r.map.rows.slice(0, 3) == before.slice(0, 3)
+    assert r.map.row_count() == before.len() + 1
+    check_rebuilt(r)
+    // Over a folded line: the row of the fold is as tall.
+    r.map.set_fonts([sized_face(20.0, 30.0)], [FontRun { range: sp(9, 11), face: 0 }])
+    assert r.map.row_height(r.map.line_row(1)) == 30.0
+    assert r.map.row_height(r.map.row_count() - 2) == 20.0
+    assert !r.map.set_fonts([sized_face(20.0, 30.0)], [FontRun { range: sp(9, 11), face: 0 }])
+}
+
+/// 300 lines, every other a heading in a font 30 tall.
+priv fn headings() -> MapRig {
+    let lines = [if i % 2 == 0 { "# head $i" } else { "body $i" } for i in 0..300]
+    let r = map_rig(std.text.join(lines, "\n"), .None, [])
+    let runs: Vec<FontRun> = []
+    for line in 0..150 {
+        runs.push(FontRun { range: r.editor.text().line_range(line * 2), face: 0 })
+    }
+    r.map.set_fonts([sized_face(15.0, 30.0)], runs)
+    r
+}
+
+test "an edit above tall rows keeps or moves them" {
+    let r = headings()
+    assert r.map.rows_height() == 150.0 * 30.0 + 150.0 * 20.0
+    let body = r.editor.text().line_start(1) + 2
+    r.edit(body, body, "x")
+    r.edit(3, 3, "yy")
+    assert r.map.fonts.runs[0].range == r.editor.text().line_range(0)
+    assert r.map.row_top(299) == 150.0 * 30.0 + 149.0 * 20.0
+    // Without its text a heading is no taller than a line.
+    r.edit(0, r.editor.text().line_end(0), "")
+    assert r.map.row_height(0) == 20.0
+    assert r.map.row_top(2) == 40.0
+    // Both lines of one that is broken are in its font.
+    let at = r.editor.text().line_start(2) + 4
+    r.edit(at, at, "\n")
+    assert r.map.row_height(2) == 30.0
+    assert r.map.row_height(3) == 30.0
+    r.edit(r.editor.text().line_start(5), r.editor.text().line_start(7), "")
+    // A line that wraps to a row more.
+    let settings = r.map.settings()
+    settings.wrap_width = .Some(200.0)
+    r.map.set_settings(move settings)
+    let rows = r.map.row_count()
+    let end = r.editor.text().line_end(10)
+    r.edit(end, end, "wwwwwwwwwwwwwww ")
+    assert r.map.row_count() == rows + 1
+}
+
+// ---- Blocks ----
+
+/// Puts blocks of these lines, sides (above?) and heights in, counted from 0.
+priv fn put_blocks(mut d: DisplayMap, blocks: [(u64, bool, f64)]) {
+    let list: Vec<Block> = []
+    for (line, above, height) in blocks {
+        list.push(Block { line, above, height, item: list.len() })
+    }
+    let _changed = d.set_blocks(list)
+}
+
+test "blocks take room between rows" {
+    let r = map_rig("a\nb\nc", .None, [])
+    put_blocks(mut r.map, [(0, false, 50.0), (2, true, 30.0)])
+    assert slot_list(r.map) == "0+20 70+20 120+20"
+    assert r.map.slot_top(2) == 90.0
+    assert r.map.rows_height() == 140.0
+    // A block is in the slot of its row, but beside no text.
+    assert r.map.row_at_y(30.0) == 0
+    assert r.map.row_at_y(100.0) == 2
+    assert r.map.is_in_block(30.0) && r.map.is_in_block(100.0)
+    assert !r.map.is_in_block(10.0) && !r.map.is_in_block(75.0) && !r.map.is_in_block(150.0)
+    assert r.map.has_room_before(1) && r.map.has_room_before(2) && !r.map.has_room_before(0)
+    assert placed_list(r.map) == "0:20+50 1:90+30"
+    assert r.map.blocks_in(RowSpan { first: 1, end: 3 }).len() == 1
+    put_blocks(mut r.map, [])
+    assert r.map.row_top(2) == 40.0
+    assert !r.map.is_in_block(30.0)
+}
+
+test "a page counts the room of blocks" {
+    let r = map_rig("0\n1\n2\n3\n4\n5\n6\n7", .None, [])
+    assert r.map.paged(0, 3) == 3
+    // Rows 0 and 1 are at 0 and 20, the block from 40, row 2 at 140.
+    put_blocks(mut r.map, [(1, false, 100.0)])
+    // A page is 60: from row 0 that is in the block, a row on at least.
+    assert r.map.paged(0, 3) == 1
+    assert r.map.paged(1, 3) == 2
+    assert r.map.paged(2, 3) == 5
+    assert r.map.paged(5, -3) == 2
+    assert r.map.paged(2, -3) == 1
+    assert r.map.paged(1, -3) == -1
+    assert r.map.paged(6, 3) == 8
+}
+
+test "blocks of a line are one after another" {
+    let r = map_rig("a\n\nc", .None, [])
+    // The start of the empty line is its end: what is above comes first.
+    put_blocks(mut r.map, [(0, false, 10.0), (1, false, 7.0), (0, false, 20.0), (1, true, 5.0)])
+    assert r.map.row_top(1) == 55.0
+    assert placed_list(r.map) == "0:20+10 2:30+20 3:50+5 1:75+7"
+    assert r.map.row_top(2) == 82.0
+}
+
+test "the blocks of a wrapped line are above and below all of it" {
+    let r = map_rig("aaaa aaaa aaaa\nb", .Some(60.0), [])
+    assert r.map.row_count() == 4
+    put_blocks(mut r.map, [(0, true, 10.0), (0, false, 30.0)])
+    assert slot_list(r.map) == "10+20 30+20 50+20 100+20"
+    assert !r.map.has_room_before(1) && r.map.has_room_before(3)
+    assert placed_list(r.map) == "0:0+10 1:70+30"
+}
+
+test "a fold hides the blocks in it" {
+    let r = map_rig("a\nb\nc\nd", .None, [fold(0, 2)])
+    put_blocks(mut r.map, [(0, true, 10.0), (0, false, 20.0), (1, true, 30.0), (2, false, 40.0), (3, true, 50.0)])
+    // What is above its line and above the line after it still shows.
+    assert placed_list(r.map) == "0:0+10 4:30+50"
+    assert r.map.row_top(1) == 80.0
+    assert r.map.rows_height() == 100.0
+    r.map.set_folds([])
+    assert r.map.blocks_in(RowSpan { first: 0, end: 4 }).len() == 5
+    assert r.map.rows_height() == 230.0
+}
+
+test "a block past the last line is at the last, one without height takes no room" {
+    let r = map_rig("a\nb", .None, [])
+    put_blocks(mut r.map, [(9, false, 10.0), (0, false, 0.0), (0, true, std.f64.NAN)])
+    assert block_list(r.map) == "0_1 1_0 2^0"
+    assert placed_list(r.map) == "0:40+10"
+    assert r.map.rows_height() == 50.0
+}
+
+test "in a terminal blocks take whole rows" {
+    let r = map_rig("a\nb", .None, [])
+    r.map.set_settings(DisplaySettings { font: plain_face(), cells: true })
+    put_blocks(mut r.map, [(0, false, 25.0)])
+    assert r.map.row_top(1) == 60.0
+    assert placed_list(r.map) == "0:20+40"
+}
+
+test "blocks stay with their lines through edits" {
+    let r = map_rig("one\ntwo\nthree", .None, [])
+    put_blocks(mut r.map, [(0, false, 10.0), (1, true, 20.0), (2, false, 30.0)])
+    r.edit(3, 3, "!")
+    r.edit(5, 5, "~")
+    assert r.editor.text().to_str() == "one!\n~two\nthree"
+    assert block_list(r.map) == "0_0 1^1 2_2"
+    // A line break at the end: the block below stays below that.
+    r.edit(4, 4, "\n")
+    assert block_list(r.map) == "0_0 1^2 2_3"
+    // One at the start: the block above goes along.
+    let at = r.editor.text().line_start(2)
+    r.edit(at, at, "\n")
+    assert block_list(r.map) == "0_0 1^3 2_4"
+    r.edit(0, 0, "zero\n")
+    assert block_list(r.map) == "0_1 1^4 2_5"
+}
+
+test "the blocks of a deleted line stay where it was" {
+    let r = map_rig("a\nb\nc\nd", .None, [])
+    put_blocks(mut r.map, [(1, true, 10.0), (1, false, 20.0)])
+    r.edit(2, 4, "")
+    assert r.editor.text().to_str() == "a\nc\nd"
+    assert block_list(r.map) == "0^1 1_1"
+    // Joined to the line before.
+    r.edit(1, 2, "")
+    assert block_list(r.map) == "0^0 1_0"
+    assert placed_list(r.map) == "0:0+10 1:30+20"
+    r.edit(0, r.editor.text().len(), "")
+    assert block_list(r.map) == "0^0 1_0"
+    assert r.map.rows_height() == 50.0
+}
+
+test "blocks and tall rows together" {
+    let r = headings()
+    put_blocks(mut r.map, [(0, false, 15.0), (4, true, 25.0)])
+    assert r.map.row_height(0) == 30.0
+    assert r.map.row_top(1) == 45.0
+    assert r.map.row_top(4) == 15.0 + 2.0 * 30.0 + 2.0 * 20.0 + 25.0
+    let at = r.editor.text().line_start(2)
+    r.edit(at, at, "x\n")
+    r.edit(0, r.editor.text().line_end(0), "")
+    assert r.map.row_height(0) == 20.0
+    assert r.map.row_top(1) == 35.0
+}

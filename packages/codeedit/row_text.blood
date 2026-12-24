@@ -1,0 +1,193 @@
+// Ported from nsh crates/nsh-base/src/editor/display.rs and state.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What a row shows, for whoever draws it.
+namespace codeedit
+
+/// A tab and the spaces it shows as, or a replaced range and the empty place
+/// its inlay is at: the only text of a row that is another one on the screen.
+@derive(Copy, Eq, Show)
+priv struct Swap {
+    bytes: editing.Span,
+    shown: editing.Span,
+}
+
+/// A box of the host's in a row.
+@derive(Copy, Eq, Show)
+struct PlacedInlay {
+    /// Which of the host's it is.
+    item: u64,
+    /// The bytes it stands for; empty for one between two chars.
+    range: editing.Span,
+    /// Where in the row's text it goes.
+    at: u64,
+    x: f64,
+    width: f64,
+}
+
+/// The text of a row as it is drawn, and which bytes of the whole text it is.
+@derive(Eq, Show)
+struct RowText {
+    /// The row's text with tabs as spaces and without what inlays replace.
+    text: str,
+    /// The bytes the row shows.
+    range: editing.Span,
+    /// The inlays in it, in order.
+    inlays: Vec<PlacedInlay> = [],
+    priv swaps: Vec<Swap> = [],
+}
+
+/// `range` of the whole text as a range of `RowText.text`, as much of it as is
+/// in the row.
+fn RowText.shown(row: RowText, range: editing.Span) -> editing.Span {
+    let start = row.shown_offset(range.start)
+    editing.Span { start, end: std.num.max(start, row.shown_offset(range.end)) }
+}
+
+/// Where `offset` of the whole text is in `RowText.text`: in what an inlay
+/// replaces, where that is.
+fn RowText.shown_offset(row: RowText, offset: u64) -> u64 {
+    let at = std.num.clamp(offset, row.range.start, row.range.end)
+    let before = row.swaps.view_of().partition_point { swap => swap.bytes.start < at }
+    if before == 0 {
+        return at - row.range.start
+    }
+    let swap = row.swaps[before - 1]
+    if at < swap.bytes.end { swap.shown.start } else { swap.shown.end + (at - swap.bytes.end) }
+}
+
+/// Where `at` of `RowText.text` is in the whole text: among a tab's spaces,
+/// at the tab.
+fn RowText.offset_of(row: RowText, at: u64) -> u64 {
+    let shown = std.num.min(at, row.text.len())
+    let before = row.swaps.view_of().partition_point { swap => swap.shown.start < shown }
+    if before == 0 {
+        return row.range.start + shown
+    }
+    let swap = row.swaps[before - 1]
+    if shown < swap.shown.end {
+        swap.bytes.start
+    } else {
+        std.num.min(swap.bytes.end + (shown - swap.shown.end), row.range.end)
+    }
+}
+
+/// What row `row` shows.
+fn DisplayMap.row_text(d: DisplayMap, row: u64) -> RowText {
+    let info = d.row(row)
+    let source = d.text.slice(info.range)
+    let text: str = std.text.with_capacity(source.len())
+    let swaps: Vec<Swap> = []
+    let inlays: Vec<PlacedInlay> = []
+    let x = 0.0
+    let run = run_from(d.fonts, info.range.start)
+    let walk = walk_units(source, info.range.start, d.fonts.inlays, row + 1 >= d.rows.len() || d.rows[row + 1].first)
+    while next_unit(mut walk, source, d.fonts.inlays) is .Some(unit) {
+        let bytes = editing.Span { start: info.range.start + unit.start, end: info.range.start + unit.end }
+        let width = unit_width(d.fonts, mut run, walk, source, unit, x)
+        let at = text.len()
+        if unit.inlay is .Some(i) {
+            if !bytes.is_empty() {
+                swaps.push(Swap { bytes, shown: editing.Span.at(at) })
+            }
+            inlays.push(PlacedInlay { item: d.fonts.inlays[i].item, range: bytes, at, x: info.indent + x, width })
+            x += width
+            continue
+        }
+        let cluster: view str = source[unit.start..unit.end]
+        if cluster == "\t" {
+            // As many spaces of its font as it is wide.
+            let space = face_at(d.fonts, mut run, bytes.start).width(" ")
+            let count = if space > 0.0 { std.num.max((width / space).round().to_u64(), 1) } else { d.fonts.tab_size }
+            for _ in 0..count {
+                text.push(" ")
+            }
+            swaps.push(Swap { bytes, shown: editing.Span { start: at, end: text.len() } })
+        } else {
+            text.push(cluster)
+        }
+        x += width
+    }
+    RowText { text: move text, range: info.range, inlays: move inlays, swaps: move swaps }
+}
+
+/// A piece of a row that is drawn in one go: text of one color in one font, or
+/// a box of the host's.
+@derive(Eq, Show)
+struct RowPiece {
+    x: f64,
+    width: f64,
+    /// The bytes it shows.
+    range: editing.Span,
+    /// What to draw: empty for an inlay.
+    text: str = "",
+    token: Option<Token> = .None,
+    /// Which of the fonts given to `DisplayMap.set_fonts`; None: the editor's.
+    face: Option<u64> = .None,
+    /// Which of the host's inlays.
+    inlay: Option<u64> = .None,
+}
+
+/// The pieces row `row` is drawn as, from left to right. `tokens` are those of
+/// its line, counted from where the line starts.
+fn DisplayMap.pieces(d: DisplayMap, row: u64, tokens: [TokenSpan]) -> Vec<RowPiece> {
+    let info = d.row(row)
+    let line_start = d.text.line_start(info.line)
+    let source = d.text.slice(info.range)
+    let out: Vec<RowPiece> = []
+    let x = 0.0
+    let run = run_from(d.fonts, info.range.start)
+    let walk = walk_units(source, info.range.start, d.fonts.inlays, row + 1 >= d.rows.len() || d.rows[row + 1].first)
+    let next = tokens.partition_point { token => token.end <= info.range.start - line_start }
+    while next_unit(mut walk, source, d.fonts.inlays) is .Some(unit) {
+        let bytes = editing.Span { start: info.range.start + unit.start, end: info.range.start + unit.end }
+        let width = unit_width(d.fonts, mut run, walk, source, unit, x)
+        if unit.inlay is .Some(i) {
+            out.push(RowPiece { x: info.indent + x, width, range: bytes, inlay: .Some(d.fonts.inlays[i].item) })
+            x += width
+            continue
+        }
+        let at = bytes.start - line_start
+        while next < tokens.len() && tokens[next].end <= at {
+            next += 1
+        }
+        let token: Option<Token> =
+            if next < tokens.len() && tokens[next].start <= at { .Some(tokens[next].token) } else { .None }
+        let cluster: view str = source[unit.start..unit.end]
+        // A tab only takes room.
+        let shown: view str = if cluster == "\t" { "" } else { cluster }
+        let runs = d.fonts.runs.view_of()
+        while run < runs.len() && runs[run].range.end <= bytes.start {
+            run += 1
+        }
+        let face: Option<u64> =
+            if run < runs.len() && runs[run].range.start <= bytes.start { .Some(runs[run].face) } else { .None }
+        let count = out.len()
+        let joins = count > 0 && !shown.is_empty() && out[count - 1].inlay is .None && !out[count - 1].text.is_empty()
+            && out[count - 1].token == token && out[count - 1].face == face
+        if joins {
+            out[count - 1].text.push(shown)
+            out[count - 1].width += width
+            out[count - 1].range.end = bytes.end
+        } else if !shown.is_empty() {
+            out.push(RowPiece { x: info.indent + x, width, range: bytes, text: shown.to_owned(), token, face })
+        }
+        x += width
+    }
+    out
+}
+
+/// `inlays` without those in place of text that a selection touches: their text
+/// shows then, to be edited. For an editor that has the focus.
+fn inlays_away_from(inlays: [Inlay], selections: editing.Selections) -> Vec<Inlay> {
+    let away: Vec<Inlay> = []
+    for inlay in inlays {
+        let touched = selections.all().view_of().any { one =>
+            let range = one.range()
+            range.start <= inlay.range.end && inlay.range.start <= range.end
+        }
+        if inlay.range.is_empty() || !touched {
+            away.push(inlay)
+        }
+    }
+    away
+}

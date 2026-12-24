@@ -1,0 +1,1180 @@
+// Ported from nsh crates/nsh-base/src/editor/display.rs and state.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The text as rows on the screen. nsh borrows the text for every question;
+// here the map keeps a copy that each edit brings up to date, so that it can
+// answer while the editor is changing (`CodeEditor.run` takes it as the rows).
+namespace codeedit
+
+/// Texts of more rows than this have their rows measured as they show, not
+/// all at once.
+const EAGER_ROWS: u64 = 20000
+/// The width of a row that was not measured yet.
+const NOT_MEASURED: f64 = -1.0
+
+/// How a text is laid out.
+@derive(Eq, Show)
+struct DisplaySettings {
+    font: Face = Face.fixed(8.0, 20.0),
+    /// The columns between two tab stops.
+    tab_size: u64 = 4,
+    /// The width rows wrap at; None: a line is one row, however long.
+    wrap_width: Option<f64> = .None,
+    /// For a terminal: a press is before the cluster whose cells it is in,
+    /// not at the nearer edge, and blocks take whole rows.
+    cells: bool = false,
+}
+
+/// A row: a line, the part of a wrapped line it shows, or the first line of a
+/// fold.
+@derive(Copy, Eq, Show)
+struct DisplayRow {
+    line: u64 = 0,
+    /// The bytes it shows, without the line break.
+    range: editing.Span = editing.Span { start: 0, end: 0 },
+    /// Whether it starts its line; the other rows of a wrapped one do not.
+    first: bool = true,
+    /// Where its text starts. The rows a line wraps to start at its
+    /// indentation, unless that is over half of the width.
+    indent: f64 = 0.0,
+}
+
+/// The rows from `first` to before `end`.
+@derive(Copy, Eq, Show)
+struct RowSpan {
+    first: u64,
+    end: u64,
+}
+
+fn RowSpan.contains(rows: RowSpan, row: u64) -> bool { rows.first <= row && row < rows.end }
+
+/// Room of the host's above or below a line.
+@derive(Copy, Eq, Show)
+struct Block {
+    line: u64,
+    above: bool = false,
+    height: f64,
+    /// Which of the host's it is.
+    item: u64 = 0,
+}
+
+/// Where a block shows, from the top of the first row.
+@derive(Copy, Eq, Show)
+struct PlacedBlock {
+    item: u64,
+    top: f64,
+    height: f64,
+}
+
+/// A block, and the offset it goes with: its line's start, or its end.
+@derive(Copy, Eq)
+priv struct Anchored {
+    anchor: u64,
+    block: Block,
+}
+
+/// The room of blocks above a row's text, and how tall the text is.
+@derive(Copy)
+priv struct Slot {
+    above: f64,
+    height: f64,
+}
+
+/// A text laid out in rows: wrapped, folded, with boxes of the host's in and
+/// between its lines. It answers where an offset shows and what is at a
+/// point, in the points of the box around all rows. `follow` keeps it up with
+/// its editor.
+struct DisplayMap {
+    /// The text the rows are of.
+    priv text: editing.Rope,
+    priv fonts: Fonts,
+    priv wrap_width: Option<f64>,
+    priv cells: bool,
+    /// In order and apart.
+    priv folds: Vec<FoldRange> = [],
+    priv rows: Vec<DisplayRow> = [],
+    /// The first row of every line; a hidden line has its fold's.
+    priv line_rows: Vec<u64> = [],
+    /// How wide each row is, its indent included.
+    priv widths: Vec<f64> = [],
+    /// The widest of those, until that changes.
+    priv widest: Option<f64> = .None,
+    /// The top of every row's slot and the bottom of the last; empty as long
+    /// as every row is as tall as a line and there are no blocks.
+    priv tops: Vec<f64> = [],
+    /// With blocks, every row's.
+    priv slots: Vec<Slot> = [],
+    /// By anchor, then those above first, then as they were given.
+    priv blocks: Vec<Anchored> = [],
+}
+
+/// `text` laid out as `settings` say.
+fn DisplayMap.new(text: editing.Rope, move settings: DisplaySettings) -> DisplayMap {
+    let d = DisplayMap {
+        text: text.clone(),
+        fonts: Fonts { base: settings.font.clone(), tab_size: settings.tab_size },
+        wrap_width: settings.wrap_width,
+        cells: settings.cells,
+    }
+    d.rebuild()
+    d
+}
+
+/// The settings it was laid out with.
+fn DisplayMap.settings(d: DisplayMap) -> DisplaySettings {
+    DisplaySettings {
+        font: d.fonts.base.clone(),
+        tab_size: d.fonts.tab_size,
+        wrap_width: d.wrap_width,
+        cells: d.cells,
+    }
+}
+
+/// Lays the text out with other settings. Whether they were other ones.
+fn DisplayMap.set_settings(mut d: DisplayMap, move settings: DisplaySettings) -> bool {
+    if d.settings() == settings {
+        return false
+    }
+    d.fonts.tab_size = settings.tab_size
+    d.wrap_width = settings.wrap_width
+    d.cells = settings.cells
+    d.fonts.base = move settings.font
+    d.rebuild()
+    true
+}
+
+/// The text the rows are of: the editor's when `follow` was last called.
+fn DisplayMap.text(d: DisplayMap) -> view editing.Rope from { d } { d.text }
+
+/// Lays out what changed since the version of the text the map has: `news` is
+/// what `CodeEditor.news` says of that version. Whether anything did.
+fn DisplayMap.follow(mut d: DisplayMap, text: editing.Rope, news: TextNews) -> bool {
+    match news {
+        .Same => false,
+        .Reload => {
+            d.reset(text)
+            true
+        },
+        .Changed { changes, lines } => {
+            d.edited(text, changes, lines)
+            true
+        },
+    }
+}
+
+/// Lays out another text. The folds, fonts, inlays and blocks were for the old
+/// one and are gone.
+fn DisplayMap.reset(mut d: DisplayMap, text: editing.Rope) {
+    d.text = text.clone()
+    d.folds.clear()
+    d.fonts.runs.clear()
+    d.fonts.inlays.clear()
+    d.blocks.clear()
+    d.rebuild()
+}
+
+/// Lays out only the lines an edit touched. The folds among them open, all
+/// that comes after moves along: folds, fonts, inlays and blocks, until they
+/// are set again. An inlay whose text is gone, or that has a line break in it
+/// now, is dropped.
+fn DisplayMap.edited(mut d: DisplayMap, text: editing.Rope, changes: [editing.Change], span: editing.LineSpan) {
+    let old_lines = d.line_rows.len()
+    let end = span.first + span.old_count
+    let fits = span.old_count > 0 && span.new_count > 0 && end <= old_lines
+        && old_lines + span.new_count == text.line_count() + span.old_count
+    if !fits {
+        // A change the map was not told of.
+        d.reset(text)
+        return
+    }
+    let old = editing.Span { start: d.text.line_start(span.first), end: d.text.line_end(end - 1) }
+    let new = editing.Span {
+        start: text.line_start(span.first),
+        end: text.line_end(span.first + span.new_count - 1),
+    }
+    if old.start != new.start || d.text.len() - old.end != text.len() - new.end {
+        d.reset(text)
+        return
+    }
+    d.text.replace(old, text.slice(new))
+    let carry = Carry.new(changes)
+    d.carry_items(carry)
+    // The old lines from `a` to before `b` are laid out: those of the span,
+    // and all of every fold it touches.
+    let a = span.first
+    let b = end
+    let folds: Vec<FoldRange> = []
+    for fold in d.folds {
+        if fold.end < span.first {
+            folds.push(fold)
+        } else if fold.start >= end {
+            folds.push(FoldRange {
+                start: fold.start + span.new_count - span.old_count,
+                end: fold.end + span.new_count - span.old_count,
+            })
+        } else {
+            a = std.num.min(a, fold.start)
+            b = std.num.max(b, fold.end + 1)
+        }
+    }
+    d.folds = move folds
+    d.lay_out(a, b, b + span.new_count - span.old_count, [])
+}
+
+/// Moves what is at places of the text through an edit of it.
+priv fn DisplayMap.carry_items(mut d: DisplayMap, carry: Carry) {
+    let runs: Vec<FontRun> = []
+    for run in d.fonts.runs {
+        let range = carry.range(run.range)
+        if !range.is_empty() {
+            runs.push(FontRun { range, face: run.face })
+        }
+    }
+    d.fonts.runs = move runs
+    let inlays: Vec<Inlay> = []
+    for inlay in d.fonts.inlays {
+        let range = carry.range(inlay.range)
+        let gone = range.is_empty() && !inlay.range.is_empty()
+        if !gone && is_on_one_line(d.text, range) {
+            inlays.push(Inlay { range, width: inlay.width, item: inlay.item })
+        }
+    }
+    d.fonts.inlays = move inlays
+    let blocks: Vec<Anchored> = []
+    for one in d.blocks {
+        // One above a line goes with what follows its start, one below with
+        // what is before its end. When its line is gone it stays there.
+        let at = carry.offset(one.anchor, if one.block.above { .Right } else { .Left })
+        let block = one.block
+        block.line = d.text.line_of(at)
+        blocks.push(anchored(d.text, block))
+    }
+    d.blocks = move blocks
+    order_blocks(mut d.blocks)
+}
+
+priv fn is_on_one_line(text: editing.Rope, range: editing.Span) -> bool {
+    range.is_empty() || text.line_of(range.start) == text.line_of(range.end)
+}
+
+// ---- What is in the text and between its lines ----
+
+/// The lines folded away under others, in order and apart.
+fn DisplayMap.folds(d: DisplayMap) -> [FoldRange] from { d } { d.folds }
+
+/// Hides the lines of `folds` but the first of each. Those that hide nothing,
+/// go past the last line or overlap an earlier one are left out.
+fn DisplayMap.set_folds(mut d: DisplayMap, folds: [FoldRange]) {
+    let valid: Vec<FoldRange> = []
+    let sorted = folds.to_vec()
+    sorted.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { a.end.cmp(b.end) } }
+    let lines = d.text.line_count()
+    for fold in sorted {
+        let apart = valid.is_empty() || fold.start > valid[valid.len() - 1].end
+        if apart && fold.start < fold.end && fold.end < lines {
+            valid.push(fold)
+        }
+    }
+    if valid == d.folds {
+        return
+    }
+    d.folds = move valid
+    d.rebuild()
+}
+
+/// Draws the text of `runs` in the fonts they name of `faces`. They are apart;
+/// a row is as tall as the tallest of its fonts. Whether any line changed.
+fn DisplayMap.set_fonts(mut d: DisplayMap, move faces: Vec<Face>, runs: [FontRun]) -> bool {
+    let kept: Vec<FontRun> = []
+    let sorted = runs.to_vec()
+    sorted.sort_by { a, b => a.range.start.cmp(b.range.start) }
+    for run in sorted {
+        let range = editing.Span { start: d.text.clip(run.range.start), end: d.text.clip(run.range.end) }
+        let apart = kept.is_empty() || range.start >= kept[kept.len() - 1].range.end
+        if apart && !range.is_empty() && run.face < faces.len() {
+            kept.push(FontRun { range, face: run.face })
+        }
+    }
+    let old_faces = std.mem.replace(mut d.fonts.faces, move faces)
+    let old_runs = std.mem.replace(mut d.fonts.runs, move kept)
+    let changed = changed_fonts(old_runs, old_faces, d.fonts.runs, d.fonts.faces)
+    let .Some(bytes) = changed else { return false }
+    d.lay_out_again(d.text.line_of(bytes.start), d.text.line_of(bytes.end) + 1)
+    true
+}
+
+/// The inlays shown, in order.
+fn DisplayMap.inlays(d: DisplayMap) -> [Inlay] from { d } { d.fonts.inlays }
+
+/// Shows `inlays` in the text, and lays out only the lines where that is
+/// another one than before. One that has a line break in it is left out, and
+/// so is one inside of or overlapping an earlier one. Whether any changed.
+fn DisplayMap.set_inlays(mut d: DisplayMap, inlays: [Inlay]) -> bool {
+    let sorted: Vec<Inlay> = []
+    for inlay in inlays {
+        let start = d.text.clip(inlay.range.start)
+        let range = editing.Span { start, end: std.num.max(start, d.text.clip(inlay.range.end)) }
+        let width = if inlay.width > 0.0 { inlay.width } else { 0.0 }
+        if is_on_one_line(d.text, range) {
+            sorted.push(Inlay { range, width, item: inlay.item })
+        }
+    }
+    sorted.sort_by { a, b =>
+        if a.range.start != b.range.start { a.range.start.cmp(b.range.start) } else { a.range.end.cmp(b.range.end) }
+    }
+    let kept: Vec<Inlay> = []
+    let last_end: u64 = 0
+    for inlay in sorted {
+        if inlay.range.start >= last_end {
+            last_end = inlay.range.end
+            kept.push(inlay)
+        }
+    }
+    // What is in one list and not in the other, by a merge of both.
+    let lines: Vec<u64> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < d.fonts.inlays.len() || j < kept.len() {
+        let old = d.fonts.inlays.get_cloned(i)
+        let new = kept.get_cloned(j)
+        if old == new {
+            i += 1
+            j += 1
+            continue
+        }
+        let takes_old = if old is .Some(a) {
+            if new is .Some(b) { !comes_after(a.range, b.range) } else { true }
+        } else {
+            false
+        }
+        let one = if takes_old { d.fonts.inlays[i] } else { kept[j] }
+        lines.push(d.text.line_of(one.range.start))
+        if takes_old {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+    if lines.is_empty() {
+        return false
+    }
+    d.fonts.inlays = move kept
+    lines.sort_u64()
+    lines.dedup()
+    lines.reverse()
+    for line in lines {
+        d.lay_out_again(line, line + 1)
+    }
+    true
+}
+
+priv fn comes_after(a: editing.Span, b: editing.Span) -> bool {
+    a.start > b.start || a.start == b.start && a.end > b.end
+}
+
+/// Puts `blocks` above and below lines; one of a line past the last goes to
+/// the last. Whether they were other ones.
+fn DisplayMap.set_blocks(mut d: DisplayMap, blocks: [Block]) -> bool {
+    let last = d.text.line_count() - 1
+    let placed: Vec<Anchored> = []
+    for given in blocks {
+        let block = given
+        block.line = std.num.min(block.line, last)
+        block.height = if block.height > 0.0 { block.height } else { 0.0 }
+        placed.push(anchored(d.text, block))
+    }
+    order_blocks(mut placed)
+    if placed == d.blocks {
+        return false
+    }
+    d.blocks = move placed
+    d.build_tops()
+    true
+}
+
+fn DisplayMap.has_blocks(d: DisplayMap) -> bool { !d.blocks.is_empty() }
+
+priv fn anchored(text: editing.Rope, block: Block) -> Anchored {
+    Anchored { anchor: if block.above { text.line_start(block.line) } else { text.line_end(block.line) }, block }
+}
+
+priv fn order_blocks(mut blocks: Vec<Anchored>) {
+    blocks.sort_by { a, b =>
+        if a.anchor != b.anchor {
+            a.anchor.cmp(b.anchor)
+        } else {
+            let first: u64 = if a.block.above { 0 } else { 1 }
+            let second: u64 = if b.block.above { 0 } else { 1 }
+            first.cmp(second)
+        }
+    }
+}
+
+// ---- Laying out ----
+
+/// What laying out lines makes.
+priv struct Laid {
+    rows: Vec<DisplayRow> = [],
+    widths: Vec<f64> = [],
+    line_rows: Vec<u64> = [],
+}
+
+/// Lays everything out.
+priv fn DisplayMap.rebuild(mut d: DisplayMap) {
+    let laid = Laid {}
+    layout_lines(d.fonts, d.wrap_width, d.text, 0, d.text.line_count(), d.folds, 0, mut laid)
+    d.rows = std.mem.take(mut laid.rows)
+    d.widths = std.mem.take(mut laid.widths)
+    d.line_rows = std.mem.take(mut laid.line_rows)
+    d.widest = .None
+    d.build_tops()
+}
+
+/// Lays out the lines from `first` to before `end` whose text is as it was,
+/// and with them the folds they are in.
+priv fn DisplayMap.lay_out_again(mut d: DisplayMap, first: u64, end: u64) {
+    let count = d.line_rows.len()
+    let a = std.num.min(first, count)
+    let b = std.num.min(end, count)
+    for fold in d.folds {
+        if fold.start < b && fold.end >= a {
+            a = std.num.min(a, fold.start)
+            b = std.num.max(b, fold.end + 1)
+        }
+    }
+    if a < b {
+        let folds = [fold for fold in d.folds if a <= fold.start && fold.start < b]
+        d.lay_out(a, b, b, folds)
+    }
+}
+
+/// Lays out the lines from `a` to before `new_end`, which were those to before
+/// `old_end`, folded as `folds` say, and moves what comes after. No fold goes
+/// over either end.
+priv fn DisplayMap.lay_out(mut d: DisplayMap, a: u64, old_end: u64, new_end: u64, folds: [FoldRange]) {
+    let old_rows = d.rows.len()
+    let r0 = d.line_rows[a]
+    let r1 = if old_end < d.line_rows.len() { d.line_rows[old_end] } else { old_rows }
+    let laid = Laid {}
+    layout_lines(d.fonts, d.wrap_width, d.text, a, new_end, folds, r0, mut laid)
+    let made = laid.rows.len()
+    let rest = r0 + made
+    if r1 < old_rows {
+        let old_start = d.rows[r1].range.start
+        let start = d.text.line_start(new_end)
+        if new_end != old_end || start != old_start {
+            for i in r1..old_rows {
+                let row = d.rows[i]
+                row.line = row.line + new_end - old_end
+                row.range = editing.Span {
+                    start: row.range.start + start - old_start,
+                    end: row.range.end + start - old_start,
+                }
+                d.rows[i] = row
+            }
+        }
+    }
+    if rest != r1 {
+        for i in old_end..d.line_rows.len() {
+            d.line_rows[i] = d.line_rows[i] + rest - r1
+        }
+    }
+    splice(mut d.rows, r0, r1, std.mem.take(mut laid.rows))
+    splice(mut d.line_rows, a, old_end, std.mem.take(mut laid.line_rows))
+    d.splice_widths(old_rows, r0, r1, std.mem.take(mut laid.widths))
+    d.update_tops(r0, r1 - r0, made)
+}
+
+/// Puts `new` where the items from `from` to before `to` were.
+priv fn splice<T: std.Clone>(mut list: Vec<T>, from: u64, to: u64, move new: Vec<T>) {
+    if new.len() == to - from {
+        for i in 0..new.len() {
+            list[from + i] = new[i].clone()
+        }
+        return
+    }
+    let tail = list.slice(to, list.len())
+    list.truncate(from)
+    list.append_move(move new)
+    list.append_move(move tail)
+}
+
+/// Puts in the widths of rows laid out, and keeps knowing the widest row as
+/// long as that takes only them to measure.
+priv fn DisplayMap.splice_widths(mut d: DisplayMap, old_rows: u64, r0: u64, r1: u64, move new: Vec<f64>) {
+    let made = new.len()
+    let known = d.widest
+    let lost = if known is .Some(widest) {
+        widest > 0.0 && d.widths.slice(r0, r1).any({ width => width >= widest })
+    } else {
+        false
+    }
+    splice(mut d.widths, r0, r1, move new)
+    let .Some(widest) = known else { return }
+    let eager = d.rows.len() <= EAGER_ROWS
+    if eager && old_rows > EAGER_ROWS {
+        d.widest = .None
+        return
+    }
+    let measures = eager || lost && made <= 64
+    let most = 0.0
+    for row in r0..r0 + made {
+        if measures {
+            d.measure(row)
+        }
+        most = std.num.max(most, d.widths[row])
+    }
+    d.widest = if lost && most < widest { .None } else { .Some(std.num.max(most, widest)) }
+}
+
+/// Measures `row`, if it was not.
+priv fn DisplayMap.measure(mut d: DisplayMap, row: u64) {
+    if d.widths[row] < 0.0 {
+        let info = d.rows[row]
+        let text = d.text.slice(info.range)
+        d.widths[row] = info.indent + row_width(d.fonts, info.range.start, text, d.is_last_of_line(row))
+    }
+}
+
+/// Lays out the lines from `first` to before `end` of `text` into `out`, the
+/// rows counted from `row_base`; `folds` start among them.
+priv fn layout_lines(
+    fonts: Fonts, wrap: Option<f64>, text: editing.Rope, first: u64, end: u64, folds: [FoldRange], row_base: u64,
+    mut out: Laid,
+) {
+    if first >= end {
+        return
+    }
+    let line = first
+    let fold = folds.partition_point { one => one.start < first }
+    let at = text.line_start(first)
+    let chunk = text.chunk_at(at)
+    // Lines are counted down to here: hidden ones have no row of their own.
+    let hidden_to = first
+    let row = row_base
+    while line < end {
+        // Where the line ends.
+        let start = at
+        let line_end = at
+        loop {
+            let from = line_end - chunk.start
+            let found = std.text.find_byte_in(chunk.text, from, chunk.text.len(), '\n')
+            line_end = chunk.start + found
+            if found < chunk.text.len() || line_end >= text.len() {
+                break
+            }
+            chunk = text.chunk_at(line_end)
+        }
+        at = std.num.min(line_end + 1, text.len())
+        if at > line_end && at < text.len() && at >= chunk.start + chunk.text.len() {
+            chunk = text.chunk_at(at)
+        }
+        if line < hidden_to {
+            out.line_rows.push(row)
+            line += 1
+            continue
+        }
+        row = row_base + out.rows.len()
+        out.line_rows.push(row)
+        let range = editing.Span { start, end: line_end }
+        let folded = fold < folds.len() && folds[fold].start == line
+        if folded {
+            hidden_to = folds[fold].end + 1
+            fold += 1
+        }
+        if !folded && wrap is .Some(width) {
+            wrap_line(fonts, width, line, start, text.slice(range), mut out)
+        } else {
+            out.rows.push(DisplayRow { line, range })
+            out.widths.push(NOT_MEASURED)
+        }
+        line += 1
+    }
+}
+
+/// Whether `text` is blank: a cluster does not end a row then.
+priv fn is_blank_text(text: str) -> bool {
+    for c in text.chars() {
+        if !is_blank_char(c) {
+            return false
+        }
+    }
+    true
+}
+
+/// Wraps the line `text`, which starts at `start`, at `width`: where it last
+/// may break before that (`last_break`), or else between two clusters. Blanks
+/// never wrap, they hang past the edge.
+priv fn wrap_line(fonts: Fonts, width: f64, line: u64, start: u64, text: str, mut out: Laid) {
+    let most = std.num.max(width, 1.0)
+    let ascii = text.is_ascii()
+    let whole = editing.Span { start, end: start + text.len() }
+    // Most lines fit: that is seen without a look at each char.
+    if ascii && is_plain(fonts) && text.len().to_f64() * fonts.base.advance <= most && !text.contains("\t") {
+        out.rows.push(DisplayRow { line, range: whole })
+        out.widths.push(text.len().to_f64() * fonts.base.advance)
+        return
+    }
+    let lead = std.text.skip_bytes(text, 0) { b => b == ' ' || b == '\t' }
+    let lead_width = row_width(fonts, start, text[0..lead], false)
+    let indent = if lead_width > most / 2.0 { 0.0 } else { lead_width }
+    let row_start: u64 = 0
+    let row_indent = 0.0
+    let available = most
+    let x: f64 = 0.0
+    // In ASCII, after the last blank: its place and the x there. Other lines
+    // look for theirs when a row is full.
+    let break_at: Option<(u64, f64)> = .None
+    let at: u64 = 0
+    let at_x: f64 = 0.0
+    let run = run_from(fonts, start)
+    let walk = walk_units(text, start, fonts.inlays, true)
+    while next_unit(mut walk, text, fonts.inlays) is .Some(unit) {
+        if unit.start != at {
+            at = unit.start
+            at_x = x
+        }
+        let cluster: view str = text[unit.start..unit.end]
+        let blank = unit.inlay is .None && is_blank_text(cluster)
+        let advance = unit_width(fonts, mut run, walk, text, unit, x)
+        // An inlay at the very end stays on the last row, however long.
+        while !blank && at > row_start && at < text.len() && x + advance > available {
+            let found: Option<(u64, f64)> = if ascii {
+                break_at
+            } else if last_break(text, start, fonts.inlays, row_start, lead, at) is .Some(offset) {
+                Option.Some((offset, x_before(fonts, start, text, row_start, offset, at, at_x)))
+            } else {
+                .None
+            }
+            let (end, end_x) = found ?? (at, at_x)
+            out.rows.push(DisplayRow {
+                line,
+                range: editing.Span { start: start + row_start, end: start + end },
+                first: row_start == 0,
+                indent: row_indent,
+            })
+            out.widths.push(row_indent + end_x)
+            // What is before `at` moves to the new row, where a tab in it goes
+            // to another stop; so do inlays at `at` that were passed.
+            let moved: view str = text[end..at]
+            let moved_x = if moved.contains("\t") { row_width(fonts, start + end, moved, false) } else { at_x - end_x }
+            x = moved_x + (x - at_x)
+            at_x = moved_x
+            row_start = end
+            row_indent = indent
+            available = most - indent
+            break_at = .None
+        }
+        x += advance
+        // After the indentation there is no place to break: that would leave a
+        // row of nothing else.
+        if ascii && blank && unit.end > lead {
+            break_at = .Some((unit.end, x))
+        }
+    }
+    out.rows.push(DisplayRow {
+        line,
+        range: editing.Span { start: start + row_start, end: whole.end },
+        first: row_start == 0,
+        indent: row_indent,
+    })
+    out.widths.push(row_indent + x)
+}
+
+/// Whether every ASCII char is as wide as a cell.
+priv fn is_plain(fonts: Fonts) -> bool {
+    fonts.runs.is_empty() && fonts.inlays.is_empty() && fonts.base.others.is_empty()
+}
+
+/// Where the row from `row_start` of a line's `text` may break last, past the
+/// line's indentation of `lead` bytes and up to `at`, where it is full. The
+/// text an inlay replaces is one thing in the row, which breaks as a picture
+/// does.
+priv fn last_break(text: str, start: u64, inlays: [Inlay], row_start: u64, lead: u64, at: u64) -> Option<u64> {
+    let floor = std.num.max(row_start, lead)
+    let first = inlays.partition_point { one => one.range.start < start }
+    // Those of the line up to `at` that were not looked at yet, from the last.
+    let left = inlays.partition_point { one => one.range.start <= start + at }
+    let bound = at
+    let inclusive = true
+    if left > first {
+        let label = counted_from(inlays[left - 1].range, start)
+        if label.start == at && !label.is_empty() {
+            if at > floor && breaks_before_label(text, label) {
+                return .Some(at)
+            }
+            left -= 1
+            inclusive = false
+        }
+    }
+    while left > first && inlays[left - 1].range.start == start + at {
+        left -= 1
+    }
+    let clear = left == first || inlays[left - 1].range.end < start + at
+    if inclusive && at > floor && clear && between_ideographs(text, at) {
+        return .Some(at)
+    }
+    loop {
+        let label: Option<editing.Span> = .None
+        if left > first {
+            left -= 1
+            label = .Some(counted_from(inlays[left].range, start))
+        }
+        let context = if label is .Some(one) { one.end } else { 0 }
+        if text_break(text, row_start, context, floor, bound, inclusive) is .Some(offset) {
+            return .Some(offset)
+        }
+        let .Some(one) = label else { return .None }
+        if one.end <= floor {
+            return .None
+        }
+        if one.is_empty() {
+            inclusive = inclusive || one.end < bound
+            bound = one.start
+            while left > first && counted_from(inlays[left - 1].range, start) == one {
+                left -= 1
+            }
+            continue
+        }
+        if (inclusive || one.end < bound) && breaks_after_label(text, one) {
+            return .Some(one.end)
+        }
+        if one.start > floor && breaks_before_label(text, one) {
+            return .Some(one.start)
+        }
+        bound = one.start
+        inclusive = false
+        if bound <= floor {
+            return .None
+        }
+    }
+}
+
+/// `range` counted from `start`.
+priv fn counted_from(range: editing.Span, start: u64) -> editing.Span {
+    editing.Span { start: range.start - start, end: range.end - start }
+}
+
+/// The x of `offset` in the row from `row_start` of `text`, which has `at`,
+/// further on, at `x`.
+priv fn x_before(fonts: Fonts, start: u64, text: str, row_start: u64, offset: u64, at: u64, x: f64) -> f64 {
+    let between: view str = text[offset..at]
+    if between.contains("\t") {
+        return row_width(fonts, start + row_start, text[row_start..offset], false)
+    }
+    x - row_width(fonts, start + offset, between, false)
+}
+
+// ---- How tall rows are ----
+
+/// Whether rows differ in height, or there is room between them.
+priv fn DisplayMap.has_tops(d: DisplayMap) -> bool {
+    let line_height = d.fonts.base.line_height
+    !d.blocks.is_empty()
+        || !d.fonts.runs.is_empty() && d.fonts.faces.any({ face => face.line_height > line_height })
+}
+
+priv fn DisplayMap.build_tops(mut d: DisplayMap) {
+    d.tops = []
+    d.slots = []
+    if d.has_tops() {
+        let (tops, slots) = d.slots_of(0, d.rows.len(), 0.0)
+        d.tops = move tops
+        d.slots = move slots
+    }
+}
+
+/// The tops of the slots of the rows from `first` to before `end`, the first
+/// at `y`, and the bottom of the last; with blocks what is in each slot, too.
+priv fn DisplayMap.slots_of(d: DisplayMap, first: u64, end: u64, y: f64) -> (Vec<f64>, Vec<Slot>) {
+    let tops: Vec<f64> = Vec.with_capacity<f64>(end - first + 1)
+    let slots: Vec<Slot> = []
+    let bottom = y
+    let run = if first < d.rows.len() { run_from(d.fonts, d.rows[first].range.start) } else { 0 }
+    let start_line = if first < d.rows.len() { d.rows[first].line } else { 0 }
+    let block = d.blocks.view_of().partition_point { one => one.block.line < start_line }
+    for r in first..end {
+        let row = d.rows[r]
+        let height = d.text_height(row, mut run)
+        tops.push(bottom)
+        if d.blocks.is_empty() {
+            bottom += height
+            continue
+        }
+        while block < d.blocks.len() && d.blocks[block].block.line < row.line {
+            block += 1
+        }
+        let above = 0.0
+        let below = 0.0
+        // Below the last row of a line; those below a folded one are in it.
+        let has_below = d.is_last_of_line(r) && !d.is_folded(row.line)
+        let i = block
+        while i < d.blocks.len() && d.blocks[i].block.line == row.line {
+            let one = d.blocks[i].block
+            if one.above && row.first {
+                above += d.block_height(one)
+            } else if !one.above && has_below {
+                below += d.block_height(one)
+            }
+            i += 1
+        }
+        slots.push(Slot { above, height })
+        bottom += above + height + below
+    }
+    tops.push(bottom)
+    (tops, slots)
+}
+
+/// How tall the text of `row` is: as the tallest font in it. `run` is the
+/// first run that may reach it.
+priv fn DisplayMap.text_height(d: DisplayMap, row: DisplayRow, mut run: u64) -> f64 {
+    let runs = d.fonts.runs.view_of()
+    while run < runs.len() && runs[run].range.end <= row.range.start {
+        run += 1
+    }
+    // An empty row is in the run around it.
+    let end = std.num.max(row.range.end, row.range.start + 1)
+    let height = d.fonts.base.line_height
+    let i = run
+    while i < runs.len() && runs[i].range.start < end {
+        height = std.num.max(height, d.fonts.faces[runs[i].face].line_height)
+        i += 1
+    }
+    height
+}
+
+/// How tall `block` is: in a terminal whole rows.
+priv fn DisplayMap.block_height(d: DisplayMap, block: Block) -> f64 {
+    let line_height = d.fonts.base.line_height
+    if d.cells && line_height > 0.0 { (block.height / line_height).ceil() * line_height } else { block.height }
+}
+
+/// Works out the tops after the rows from `r0` on, `old_count` of them,
+/// became `new_count`: those after them only move.
+priv fn DisplayMap.update_tops(mut d: DisplayMap, r0: u64, old_count: u64, new_count: u64) {
+    if !d.has_tops() {
+        d.tops = []
+        d.slots = []
+        return
+    }
+    let old_rows = d.rows.len() + old_count - new_count
+    let slots = if d.blocks.is_empty() { 0 } else { old_rows }
+    if d.tops.len() != old_rows + 1 || d.slots.len() != slots {
+        d.build_tops()
+        return
+    }
+    let old_bottom = d.tops[r0 + old_count]
+    let (tops, new_slots) = d.slots_of(r0, r0 + new_count, d.tops[r0])
+    let bottom = tops[new_count]
+    tops.truncate(new_count)
+    splice(mut d.tops, r0, r0 + old_count, move tops)
+    if !d.blocks.is_empty() {
+        splice(mut d.slots, r0, r0 + old_count, move new_slots)
+    }
+    if bottom != old_bottom {
+        for i in r0 + new_count..d.tops.len() {
+            d.tops[i] = d.tops[i] + (bottom - old_bottom)
+        }
+    }
+}
+
+/// How tall a row is that has nothing taller in it.
+fn DisplayMap.line_height(d: DisplayMap) -> f64 { d.fonts.base.line_height }
+
+/// Where the slot of `row` starts: its text, or the blocks above it. Past the
+/// last row, rows as tall as a line follow.
+fn DisplayMap.slot_top(d: DisplayMap, row: u64) -> f64 {
+    let line_height = d.fonts.base.line_height
+    if d.tops.is_empty() {
+        return row.to_f64() * line_height
+    }
+    let last = d.tops.len() - 1
+    if row <= last { d.tops[row] } else { d.tops[last] + (row - last).to_f64() * line_height }
+}
+
+/// Where the text of `row` starts, below the blocks above it.
+fn DisplayMap.row_top(d: DisplayMap, row: u64) -> f64 {
+    d.slot_top(row) + (if row < d.slots.len() { d.slots[row].above } else { 0.0 })
+}
+
+/// How tall the text of `row` is.
+fn DisplayMap.row_height(d: DisplayMap, row: u64) -> f64 {
+    if row < d.slots.len() {
+        d.slots[row].height
+    } else if row + 1 < d.tops.len() {
+        d.tops[row + 1] - d.tops[row]
+    } else {
+        d.fonts.base.line_height
+    }
+}
+
+/// How tall all rows are together, with the blocks between them.
+fn DisplayMap.rows_height(d: DisplayMap) -> f64 { d.slot_top(d.rows.len()) }
+
+/// The row whose slot is at `y`: the first above them all, the last below.
+fn DisplayMap.row_at_y(d: DisplayMap, y: f64) -> u64 {
+    let last = d.rows.len() - 1
+    if y <= 0.0 {
+        return 0
+    }
+    if d.tops.is_empty() {
+        return std.num.min((y / std.num.max(d.fonts.base.line_height, 1.0)).to_u64(), last)
+    }
+    let after = d.tops.view_of().partition_point { top => top <= y }
+    std.num.min(if after > 0 { after - 1 } else { 0 }, last)
+}
+
+/// Whether there are blocks between `row` and the one before it.
+fn DisplayMap.has_room_before(d: DisplayMap, row: u64) -> bool {
+    row > 0 && row < d.slots.len() && d.row_top(row) > d.row_top(row - 1) + d.row_height(row - 1)
+}
+
+/// Whether `y` is in a block, not beside text.
+fn DisplayMap.is_in_block(d: DisplayMap, y: f64) -> bool {
+    if d.slots.is_empty() || y < 0.0 || y >= d.rows_height() {
+        return false
+    }
+    let row = d.row_at_y(y)
+    let top = d.row_top(row)
+    y < top || y >= top + d.row_height(row)
+}
+
+/// Where the blocks of the rows `rows` are. Those of one line and side are in
+/// the order given; those of hidden lines, and those below the first line of a
+/// fold, do not show.
+fn DisplayMap.blocks_in(d: DisplayMap, rows: RowSpan) -> Vec<PlacedBlock> {
+    let out: Vec<PlacedBlock> = []
+    // Where the last one of the same line and side ends.
+    let line: Option<(u64, bool)> = .None
+    let bottom = 0.0
+    for one in d.blocks {
+        let block = one.block
+        let height = d.block_height(block)
+        if height <= 0.0 || d.is_hidden(block.line) || !block.above && d.is_folded(block.line) {
+            continue
+        }
+        let row = if block.above {
+            d.line_rows[block.line]
+        } else if block.line + 1 < d.line_rows.len() {
+            d.line_rows[block.line + 1] - 1
+        } else {
+            d.rows.len() - 1
+        }
+        let same = line is .Some((of, above)) && of == block.line && above == block.above
+        let top = if same {
+            bottom
+        } else if block.above {
+            d.slot_top(row)
+        } else {
+            d.row_top(row) + d.row_height(row)
+        }
+        line = .Some((block.line, block.above))
+        bottom = top + height
+        if rows.contains(row) {
+            out.push(PlacedBlock { item: block.item, top, height })
+        }
+    }
+    out
+}
+
+// ---- Rows and lines ----
+
+/// Row `row`; the last, for one past it.
+fn DisplayMap.row(d: DisplayMap, row: u64) -> DisplayRow { d.rows[std.num.min(row, d.rows.len() - 1)] }
+
+/// The first row of `line`, or of the fold that hides it.
+fn DisplayMap.line_row(d: DisplayMap, line: u64) -> u64 { d.line_rows[std.num.min(line, d.line_rows.len() - 1)] }
+
+/// The rows of `line`: one, unless it wraps. Those of a hidden line are its
+/// fold's.
+fn DisplayMap.line_rows(d: DisplayMap, line: u64) -> RowSpan {
+    let first = d.line_row(line)
+    let end = first + 1
+    while end < d.rows.len() && !d.rows[end].first {
+        end += 1
+    }
+    RowSpan { first, end }
+}
+
+/// The fold that hides `line`: one it is in, and not the first line of.
+fn DisplayMap.hiding_fold(d: DisplayMap, line: u64) -> Option<FoldRange> {
+    let at = d.folds.view_of().partition_point { fold => fold.end < line }
+    if at < d.folds.len() && d.folds[at].start < line { .Some(d.folds[at]) } else { .None }
+}
+
+fn DisplayMap.is_hidden(d: DisplayMap, line: u64) -> bool { d.hiding_fold(line) is .Some(_) }
+
+/// Whether `line` shows, with lines folded under it.
+fn DisplayMap.is_folded(d: DisplayMap, line: u64) -> bool {
+    let at = d.folds.view_of().partition_point { fold => fold.start < line }
+    at < d.folds.len() && d.folds[at].start == line
+}
+
+priv fn DisplayMap.is_last_of_line(d: DisplayMap, row: u64) -> bool {
+    row + 1 >= d.rows.len() || d.rows[row + 1].first
+}
+
+// ---- Along a row ----
+
+/// The width of a space in the editor's font.
+fn DisplayMap.space_width(d: DisplayMap) -> f64 { d.fonts.base.width(" ") }
+
+/// How wide `text` would be on one line at `offset`, in the font there.
+fn DisplayMap.width_at(d: DisplayMap, offset: u64, text: str) -> f64 {
+    let run = run_from(d.fonts, offset)
+    face_at(d.fonts, mut run, offset).text_width(text, d.fonts.tab_size)
+}
+
+/// The x of `offset` in row `row`: one past its ends is taken to be at them.
+/// `locate` has the end of a row that wraps at the start of the next.
+fn DisplayMap.x_in(d: DisplayMap, row: u64, offset: u64) -> f64 {
+    let info = d.row(row)
+    let end = std.num.clamp(offset, info.range.start, info.range.end)
+    // Inside the text an inlay replaces: at the inlay.
+    let after = d.fonts.inlays.view_of().partition_point { one => one.range.start < end }
+    if after > 0 && d.fonts.inlays[after - 1].range.end > end {
+        end = std.num.max(d.fonts.inlays[after - 1].range.start, info.range.start)
+    }
+    let text = d.text.slice(editing.Span { start: info.range.start, end })
+    info.indent + row_width(d.fonts, info.range.start, text, false)
+}
+
+/// The widest row: what the text needs sideways when it does not wrap. In a
+/// text of more than `EAGER_ROWS` rows, the widest of those that were shown
+/// (`measure_rows`).
+fn DisplayMap.widest_row(mut d: DisplayMap) -> f64 {
+    if d.widest is .Some(widest) {
+        return widest
+    }
+    let widest = 0.0
+    let eager = d.rows.len() <= EAGER_ROWS
+    for row in 0..d.rows.len() {
+        if eager {
+            d.measure(row)
+        }
+        widest = std.num.max(widest, d.widths[row])
+    }
+    d.widest = .Some(widest)
+    widest
+}
+
+/// Measures the rows of `rows`, which show now.
+fn DisplayMap.measure_rows(mut d: DisplayMap, rows: RowSpan) {
+    if d.rows.len() <= EAGER_ROWS {
+        return
+    }
+    for row in rows.first..std.num.min(rows.end, d.rows.len()) {
+        d.measure(row)
+        if d.widest is .Some(widest) && d.widths[row] > widest {
+            d.widest = .Some(d.widths[row])
+        }
+    }
+}
+
+/// Blanks to draw a mark for: a run of spaces, or a tab.
+@derive(Copy, Eq, Show)
+struct BlankRun {
+    /// Its first byte.
+    start: u64,
+    /// Where it is, the row's indent included.
+    x: f64,
+    width: f64,
+    /// How many spaces; 1 for a tab.
+    count: u64,
+    tab: bool,
+}
+
+/// The spaces and tabs of row `row`.
+fn DisplayMap.blanks(d: DisplayMap, row: u64) -> Vec<BlankRun> {
+    let info = d.row(row)
+    let text = d.text.slice(info.range)
+    let out: Vec<BlankRun> = []
+    let x = info.indent
+    let after_space = false
+    let run = run_from(d.fonts, info.range.start)
+    let walk = walk_units(text, info.range.start, d.fonts.inlays, d.is_last_of_line(row))
+    while next_unit(mut walk, text, d.fonts.inlays) is .Some(unit) {
+        let width = unit_width(d.fonts, mut run, walk, text, unit, x - info.indent)
+        let cluster: view str = text[unit.start..unit.end]
+        let space = unit.inlay is .None && cluster == " "
+        if space && after_space {
+            let last = out.len() - 1
+            out[last].width += width
+            out[last].count += 1
+        } else if space || unit.inlay is .None && cluster == "\t" {
+            out.push(BlankRun { start: info.range.start + unit.start, x, width, count: 1, tab: !space })
+        }
+        after_space = space
+        x += width
+    }
+    out
+}
+
+/// Presses, and moves by rows, find their places here.
+impl editing.RowLayout for DisplayMap {
+    fn row_count(l: Self) -> u64 { l.rows.len() }
+
+    fn locate(l: Self, offset: u64) -> editing.RowPlace {
+        let at = l.text.clip(offset)
+        let line = l.text.line_of(at)
+        if l.hiding_fold(line) is .Some(fold) {
+            let row = l.line_rows[fold.start]
+            return editing.RowPlace { row, x: l.x_in(row, l.rows[row].range.end) }
+        }
+        let rows = l.line_rows(line)
+        let row = rows.first
+        // By halves, as a long line has many.
+        let end = rows.end
+        while row + 1 < end {
+            let middle = (row + end) / 2
+            if l.rows[middle].range.start <= at {
+                row = middle
+            } else {
+                end = middle
+            }
+        }
+        editing.RowPlace { row, x: l.x_in(row, at) }
+    }
+
+    fn offset_at(l: Self, row: u64, x: f64) -> u64 {
+        let index = std.num.min(row, l.rows.len() - 1)
+        let info = l.rows[index]
+        let text = l.text.slice(info.range)
+        let target = x - info.indent
+        let so_far = 0.0
+        let last: Option<u64> = .None
+        let run = run_from(l.fonts, info.range.start)
+        let ends_line = l.is_last_of_line(index)
+        let walk = walk_units(text, info.range.start, l.fonts.inlays, ends_line)
+        while next_unit(mut walk, text, l.fonts.inlays) is .Some(unit) {
+            let width = unit_width(l.fonts, mut run, walk, text, unit, so_far)
+            let edge = if l.cells { width } else { width / 2.0 }
+            if target < so_far + edge {
+                return info.range.start + unit.start
+            }
+            so_far += width
+            last = .Some(unit.start)
+        }
+        // Where a line wraps, its next row starts at the end of this one: a
+        // caret that stays here is before the last cluster.
+        if !ends_line && last is .Some(start) { info.range.start + start } else { info.range.end }
+    }
+
+    fn row_range(l: Self, row: u64) -> editing.Span { l.row(row).range }
+
+    fn paged(l: Self, row: u64, rows: i64) -> i64 {
+        let from = row.to_i64()
+        if l.tops.is_empty() || rows == 0 {
+            return from + rows
+        }
+        // A page is a height: taller rows and blocks count.
+        let y = l.row_top(row) + rows.to_f64() * l.fonts.base.line_height
+        let to = if y < 0.0 {
+            0 - 1
+        } else if y >= l.rows_height() {
+            l.rows.len().to_i64()
+        } else {
+            l.row_at_y(y).to_i64()
+        }
+        if rows > 0 { std.num.max(to, from + 1) } else { std.num.min(to, from - 1) }
+    }
+}

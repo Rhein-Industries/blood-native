@@ -1,0 +1,192 @@
+// Ported from nsh crates/nsh-cli/src/nshm (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace blood_native
+
+/// An app with these dependencies in `package.blood`.
+priv fn app_with(deps: str) -> Project needs { std.sys.Fs } fails { Problem } {
+    write_text("/work/app/package.blood", "Package { name: \"app\", entry: \"app.main\", deps: [$deps] }")?
+    find_project("/work/app")?
+}
+
+test "the packages of a checkout, with what they are for" {
+    provide { std.sys.MemFs } {
+        write_text("/repo/native/package.blood", "/// `native`: apps as a function\n/// of their state. More about it.\nPackage { name: \"native\" }")?
+        write_text("/repo/desktop/package.blood", "/// `desktop`: windows.\nPackage { name: \"desktop\", ffi: Ffi { symbols: [\"bn_*\"] } }")?
+        write_text("/repo/packages/icons/package.blood", "Package { name: \"icons\" }")?
+        write_text("/repo/packages/cli/package.blood", "Package { name: \"blood-native\", entry: \"blood_native.main\" }")?
+        write_text("/repo/packages/notes.txt", "x")?
+        assert read_components("/repo") == [
+            Component { name: "desktop", folder: "desktop", about: "windows", calls_c: true },
+            Component { name: "icons", folder: "packages/icons", about: "" },
+            Component { name: "native", folder: "native", about: "apps as a function of their state" },
+        ]
+    }
+}
+
+test "another package comes from where the app has native" {
+    provide { std.sys.MemFs } {
+        let icons = Component { name: "icons", folder: "packages/icons", about: "" }
+        let p = app_with("Dep { name: \"native\", source: .Git { url: \"file:///r\", rev: \"abc\", path: \"native\" } }")?
+        assert component_arguments(p, icons, origin_of(p), false) == ["pkg", "add", "file:///r", "--name", "icons", "--path", "packages/icons", "--rev", "abc"]
+        // blood-native may itself be a folder of a larger repository.
+        let p = app_with("Dep { name: \"style\", source: .Git { url: \"https://x.y/z\", branch: \"main\", path: \"ui/packages/style\" } }")?
+        let c = Component { name: "desktop", folder: "desktop", about: "", calls_c: true }
+        assert component_arguments(p, c, origin_of(p), true)
+            == ["pkg", "add", "https://x.y/z", "--name", "desktop", "--path", "ui/desktop", "--branch", "main", "--allow-ffi", "--test"]
+        assert origin_of(app_with("")?) == .Git(GitSource { url: REPOSITORY, branch: "main" })
+    }
+}
+
+test "in blood-native's own workspace a package is the folder next door" {
+    provide { std.sys.MemFs } {
+        write_text("/repo/workspace.blood", "Workspace { members: [\"native\", \"examples/*\", \"packages/*\"] }")?
+        write_text("/repo/examples/x/package.blood", "Package { name: \"x\", entry: \"x.main\", deps: [Dep { name: \"native\" }] }")?
+        let p = find_project("/repo/examples/x")?
+        assert component_arguments(p, Component { name: "icons", folder: "packages/icons", about: "" }, origin_of(p), false) == ["pkg", "add", "../../packages/icons"]
+    }
+}
+
+test "what is an address, and its parts" {
+    for a in ["github:acme/ui", "https://x.y/z", "../ui", ".", "..", "git@x.y:z", "ui/kit"] { assert is_address(a) }
+    for a in ["icons", "tls.io", "prose_markup"] { assert !is_address(a) }
+    let parts: Vec<(str, str, str)> = [
+        ("github:acme/ui@v2", "github:acme/ui", "v2"), ("github:acme/ui", "github:acme/ui", ""), ("github:acme/ui@", "github:acme/ui", ""),
+        ("git@x.y:acme/ui.git", "git@x.y:acme/ui.git", ""), ("git@x.y:acme/ui.git@1.2", "git@x.y:acme/ui.git", "1.2"), ("https://me@x.y/z", "https://me@x.y/z", ""),
+        ("https://x.y/z@>=1, <2", "https://x.y/z", ">=1, <2"), ("@", "@", ""),
+    ]
+    for (address, place, state) in parts { assert split_address(address) == (place.clone(), state.clone()) }
+    assert repository_url("github:acme/ui")? == "https://github.com/acme/ui" && repository_url("https://x.y/z")? == "https://x.y/z"
+    for bad in ["github:", "github:acme", "github:acme/", "github:/ui", "github:a/b/c"] { assert (try repository_url(bad)) is .Err(_) }
+}
+
+/// What `git ls-remote --symref` says of a repository with these tags.
+priv fn remote_with(tags: Vec<str>) -> str {
+    let out = "ref: refs/heads/trunk\tHEAD\n0123456789012345678901234567890123456789\tHEAD\n"
+    for t in tags { out.push("0123456789012345678901234567890123456789\trefs/tags/$t\n") }
+    out
+}
+
+test "the newest version that fits is taken" {
+    let all = remote_with(["v1.0.0", "v1.10.0", "v1.10.0^{}", "v1.9.3", "v2.0.0-beta.1", "0.9.0", "latest", "v1", "nightly/2"])
+    let u = "https://x.y/z"
+    for (wanted, tag) in [("", "v1.10.0"), ("1.9", "v1.10.0"), ("~1.9", "v1.9.3"), ("=1.0.0", "v1.0.0"), ("0.9", "0.9.0"), ("latest", "latest"), ("v1", "v1"), ("v1.9.3", "v1.9.3"), (">=2.0.0-beta", "v2.0.0-beta.1"), ("*", "v1.10.0")] {
+        assert pick_state(all, u, wanted)? == ("--tag", tag.clone())
+    }
+    for (wanted, why) in [
+        ("3", "no version of https://x.y/z fits 3: the newest are v2.0.0-beta.1, v1.10.0, v1.9.3, v1.0.0, 0.9.0"),
+        ("main", "https://x.y/z has no tag main, and that is no version to look for either"),
+    ] { match (try pick_state(all, u, wanted)) { .Ok(_) => assert false, .Err(p) => assert p.message == why } }
+    // Without a version, the main branch; one that is only being tried out is still better.
+    assert pick_state(remote_with(["old"]), u, "")? == ("--branch", "trunk")
+    assert pick_state(remote_with(["v0.1.0-a", "v0.1.0-b"]), u, "")? == ("--tag", "v0.1.0-b")
+    match (try pick_state("", u, "")) { .Ok(_) => assert false, .Err(p) => assert p.message == "https://x.y/z is empty" }
+    match (try pick_state(remote_with([]), u, "1")) { .Ok(_) => assert false, .Err(p) => assert p.message == "no version of https://x.y/z fits 1: it has none" }
+    let many = remote_with([])
+    for i in 0u64..10_000 { many.push("a\trefs/tags/v1.0.$i\n") }
+    assert pick_state(many, u, "1")? == ("--tag", "v1.0.9999")
+}
+
+test "a repository is asked for its versions, and a commit is taken as it is" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("versions")?
+        defer { dir.close_quiet() }
+        let at = std.sys.Fs.resolve(dir.path())?
+        write_text("$at/repo/package.blood", "Package { name: \"kit\" }")?
+        write_text("$at/app/package.blood", "Package { name: \"app\", entry: \"app.main\" }")?
+        let steps: Vec<Vec<str>> = [
+            ["init", "-q", "-b", "trunk"], ["add", "."], ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"], ["tag", "v1.2.0"], ["tag", "v1.3.0"],
+        ]
+        for args in steps { assert succeeded(std.sys.Process.run_status(call("git", args, "$at/repo"))?.status) }
+        let p = find_project("$at/app")?
+        let url = "file://$at/repo"
+        let v = Voice {}
+        assert address_arguments(v, p, url, AddOptions { path: .Some("kit"), caps: ["Fs", "Net"] })? == ["pkg", "add", url.clone(), "--tag", "v1.3.0", "--path", "kit", "--caps", "Fs,Net"]
+        assert address_arguments(v, p, "$url@~1.2", AddOptions { for_tests: true, allow_ffi: true })? == ["pkg", "add", url.clone(), "--tag", "v1.2.0", "--allow-ffi", "--test"]
+        // What is said is not looked up.
+        assert address_arguments(v, p, "github:no/where", AddOptions { branch: .Some("x") })? == ["pkg", "add", "https://github.com/no/where", "--branch", "x"]
+        let commit = "0123456789abcdef".repeat(3)[..40].clone()
+        assert address_arguments(v, p, "github:no/where@$commit", AddOptions {})? == ["pkg", "add", "https://github.com/no/where", "--rev", commit.clone()]
+        match (try address_arguments(v, p, "$url@1", AddOptions { tag: .Some("v1") })) { .Ok(_) => assert false, .Err(e) => assert e.code == 2 }
+        match (try address_arguments(v, p, "file://$at/gone", AddOptions {})) {
+            .Ok(_) => assert false, .Err(e) => { assert e.message == "cannot reach file://$at/gone"; assert e.details.contains("does not") },
+        }
+    }
+}
+
+test "a folder is a package of the app's workspace" {
+    provide { std.sys.Host } { provide { std.sys.MemFs } {
+        write_text("/repo/workspace.blood", "Workspace { members: [\"apps/*\", \"kit\"] }")?
+        for name in ["apps/one", "kit", "loose"] { write_text("/repo/$name/package.blood", "Package { name: \"${own_name(name)}\" }")? }
+        write_text("/else/package.blood", "Package { name: \"else\" }")?
+        let p = find_project("/repo/apps/one")?
+        assert folder_address(p, "/repo/kit")? == "../../kit"
+        for (path, why) in [("/repo/apps/one", "is the app itself"), ("/repo/gone", "has no package.blood"), ("/repo/loose", "are not in one workspace"), ("/else", "are not in one workspace")] {
+            match (try folder_address(p, path)) { .Ok(_) => assert false, .Err(e) => assert e.message.contains(why) }
+        }
+        assert (try address_arguments(Voice {}, p, "/repo/kit", AddOptions { tag: .Some("v1") })) is .Err(_)
+        assert address_arguments(Voice {}, p, "/repo/kit", AddOptions {})? == ["pkg", "add", "../../kit"]
+    } }
+}
+
+/// A compiler that wants `termview` to be allowed to do things, first itself and then a package below it.
+const ASKING: str = r#"#!/bin/sh
+echo "$*" >> calls
+case "$*" in *--allow-ffi*) ;; *)
+  echo '{"ok":false,"code":"authority_required","required":[{"name":"termview","direct":true,"caps":[],"allow_ffi":true,"snippet":"Dep { name: \"termview\", allow_ffi: true }","cli_flags":"--allow-ffi"}]}'; exit 3;;
+esac
+if grep -q Grant package.blood; then echo '{"ok":true}'; exit 0; fi
+echo '{"ok":false,"code":"authority_required","required":[{"name":"vt","direct":false,"via":["termview","vt"],"caps":["Env"],"snippet":"Grant { via: [\"termview\", \"vt\"], caps: [.Env] }"}]}'
+exit 3
+"#
+
+test "blood-native's own packages are allowed what they need, others only when they are trusted" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("asking")?
+        defer { dir.close_quiet() }
+        let app = bench(dir.path(), "exit 0")?
+        write_text("$app/../blood", ASKING)?
+        let before = read_file("$app/package.blood")?
+        provide { std.sys.Env.Overlay(with_compiler(app)), std.sys.Stdio.Capture } {
+            let p = find_project(app)?
+            let args: Vec<str> = ["pkg", "add", "https://x.y/z"]
+            match (try p.change(Voice {}, "adding termview", args, "could not add termview", [])) {
+                .Ok(_) => assert false,
+                .Err(e) => assert e == Problem {
+                    message: "could not add termview: app does not allow yet what is asked for. --trust allows it, and so does this in package.blood:",
+                    details: "  termview asks to call C\n    Dep { name: \"termview\", allow_ffi: true }",
+                },
+            }
+            assert read_file("$app/package.blood")? == before
+            assert calls_of(app) == ["--json pkg add https://x.y/z"]
+            p.change(Voice {}, "adding termview", args, "could not add termview", ["termview"])?
+            assert read_manifest(read_file("$app/package.blood")?)?.name == "app"
+            assert read_file("$app/package.blood")?.contains("Grant { via: [\"termview\", \"vt\"], caps: [.Env] }")
+            assert std.sys.Stdio.Capture.stderr_text()? == "→ termview may call C\n→ vt may use Env, for termview\n"
+            write_text("$app/package.blood", before)?
+            p.change(Voice {}, "adding termview", args, "could not add termview", [], true)?
+        }
+    }
+}
+
+test "grants that nothing needs any more go with the package" {
+    assert idle_grants("`vt` exceeds its package.blood edge: the grant's via must start at a root Dep, not termview") == .Some(("termview", ""))
+    assert idle_grants("`vt` exceeds its package.blood edge: a direct dependency's authority stays on its Dep edge, not a grant") == .Some(("", "vt"))
+    assert idle_grants("") is .None && idle_grants("not a grant") is .None
+}
+
+test "what add did is said with the package's own name" {
+    let none = read_manifest("Package { name: \"a\" }")?
+    let one = read_manifest("Package { name: \"a\", deps: [Dep { name: \"kit\", source: .Git { url: \"u\", tag: \"v1\" } }] }")?
+    let two = read_manifest("Package { name: \"a\", deps: [Dep { name: \"kit\", source: .Git { url: \"u\", tag: \"v2\" } }] }")?
+    assert what_came(none, one) == .Some("added kit") && what_came(one, two) == .Some("changed kit") && what_came(one, one) == .None
+    let more = read_manifest("Package { name: \"a\", deps: [Dep { name: \"kit\", source: .Git { url: \"u\", tag: \"v2\" } }, Dep { name: \"vt\" }] }")?
+    assert what_came(one, more) == .Some("added vt")
+}
+
+test "own packages are those from where native is" {
+    provide { std.sys.MemFs } {
+        let git = "source: .Git { url: \"https://x.y/z\", rev: \"abc\", path: \"native\" }"
+        assert own_packages(app_with("Dep { name: \"native\", $git }, Dep { name: \"icons\", $git }, Dep { name: \"csv\", source: .Blood }, Dep { name: \"k\", source: .Git { url: \"https://x.y/k\", rev: \"abc\" } }")?) == ["native", "icons"]
+        // The members of the user's own workspace are not blood-native's.
+        assert own_packages(app_with("Dep { name: \"native\" }, Dep { name: \"kit\" }")?) == []
+    }
+}

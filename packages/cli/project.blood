@@ -1,0 +1,223 @@
+// Ported from nsh crates/nsh-cli/src/entry.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Finding the app a command is about, and building it.
+namespace blood_native
+
+/// An app's folder, with what its files say.
+pub struct Project {
+    /// The folder with its `package.blood`, absolute.
+    pub folder: str
+    pub manifest: Manifest
+    /// The folder with the `workspace.blood` it belongs to, or its own.
+    pub root: str
+    /// From `app.toml`. An app without that file is named after its package.
+    pub app: bundler.App
+    /// What `app.toml` has that cannot be used.
+    pub warnings: Vec<str>
+    /// Folders that `dev` does not watch, from `dev.ignore` in `app.toml`.
+    pub ignore: Vec<str>
+}
+
+/// The app at `at`: its folder, or a folder or file somewhere inside it.
+pub fn find_project(at: str) -> Project needs { std.sys.Fs } fails { Problem } {
+    let there = std.sys.Fs.resolve(at) catch { std.sys.IoError { kind, .. } => fail Problem {
+        message: if kind is .NotFound { "$at does not exist" } else { "cannot open $at: $kind" },
+    } }
+    if !exists(there) { fail Problem { message: "$at does not exist" } }
+    let .Some(folder) = above_with(there, "package.blood") else {
+        if above_with(there, "workspace.blood") is .Some(root) { return fail_workspace(root)? }
+        fail Problem { message: "there is no app in $at: no package.blood there or in a folder above it. `blood-native new NAME` makes one" }
+    }
+    let manifest = read_manifest(read_file("$folder/package.blood")?)?
+    let p = Project {
+        folder: folder.clone(), root: workspace_of(folder)? ?? folder.clone(),
+        app: bundler.App { name: manifest.name.clone(), id: bundler.example_id(manifest.name) }, warnings: [], ignore: [], manifest: move manifest,
+    }
+    if exists("$folder/app.toml") {
+        let text = read_file("$folder/app.toml")?
+        let file = bundler.read_app(text) catch { bundler.Problem { message } => fail Problem { message: "${p.folder}/$message" } }
+        let bundler.AppFile { app, warnings } = move file
+        p.app = move app
+        p.ignore = read_ignored(text, mut p.warnings)
+        for w in warnings { if w != "unknown key `dev`" { p.warnings.push("app.toml: $w") } }
+    }
+    move p
+}
+
+/// `dev.ignore`, which only this tool reads.
+priv fn read_ignored(text: str, mut warnings: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Ok(.Table { entries }) = try toml.parse(text) else { return out }
+    for e in entries {
+        if e.key != "dev" { continue }
+        if e.value is .Table { entries: dev } {
+            for d in dev {
+                if d.key == "ignore" && d.value is .Array { items } {
+                    for i in items { if i is .Str { v } { out.push(v.clone()) } else { warnings.push("app.toml: dev.ignore takes folders as texts") } }
+                } else {
+                    warnings.push("app.toml: unknown key `dev.${d.key}`")
+                }
+            }
+        } else {
+            warnings.push("app.toml: dev is not a table")
+        }
+    }
+    out
+}
+
+/// The nearest folder from `from` upwards that has the file `name`.
+priv fn above_with(from: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let at = from.clone()
+    loop {
+        if exists(std.path.join(at, name)) { return .Some(move at) }
+        let .Some(up) = parent_of(at) else { return .None }
+        at = move up
+    }
+}
+
+/// The folder above, or nothing above the root.
+priv fn parent_of(path: str) -> Option<str> {
+    match (try std.path.parent(path)) { .Ok(up) => if up == path || up.is_empty() { .None } else { .Some(up.clone()) }, .Err(_) => .None }
+}
+
+/// The folder with the workspace that `folder` is a member of.
+priv fn workspace_of(folder: str) -> Option<str> needs { std.sys.Fs } fails { Problem } {
+    let .Some(root) = above_with(folder, "workspace.blood") else { return .None }
+    let w = read_workspace(read_file("$root/workspace.blood")?)?
+    let path = if folder == root { "" } else { std.path.relative(root, folder) }
+    if w.covers(path) { .Some(move root) } else { .None }
+}
+
+/// The folder is a workspace and no app: say which apps it has.
+priv fn fail_workspace(root: str) -> Project needs { std.sys.Fs } fails { Problem } {
+    let w = read_workspace(read_file("$root/workspace.blood")?)?
+    let apps: Vec<str> = []
+    for folder in member_folders(root, w) {
+        let .Ok(m) = try read_manifest(read_file("$root/$folder/package.blood")?) else { continue }
+        if !m.entry.is_empty() { apps.push("$folder") }
+    }
+    if apps.is_empty() { fail Problem { message: "$root is a workspace without an app" } }
+    fail Problem { message: "$root is a workspace. Name one of its apps: ${std.text.join(apps, ", ")}" }
+}
+
+/// The members of a workspace that are there, relative to it, in order.
+priv fn member_folders(root: str, w: Workspace) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for m in w.members {
+        let member = after(m, "./") ?? m.clone()
+        let .Some(above) = before(if member.ends_with("/**") { member[..member.len() - 1].clone() } else { member.clone() }, "/*") else {
+            if exists("$root/$member/package.blood") { out.push(move member) }
+            continue
+        }
+        let entries = std.sys.Fs.list("$root/$above") ?? []
+        let names = entries.map { e => e.name.clone() }
+        names.sort()
+        for name in names { if exists("$root/$above/$name/package.blood") { out.push("$above/$name") } }
+    }
+    out
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+priv fn read_file(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Problem { message: "cannot read $path: $kind" },
+        std.Malformed { .. } => fail Problem { message: "$path is not UTF-8 text" },
+    }
+}
+
+/// Where the tool puts what it builds. The templates keep it out of git.
+pub fn Project.output(p: Project) -> str { std.path.join(p.folder, "build") }
+
+/// Runs Blood's compiler for the app.
+pub fn Project.blood(p: Project, args: [str]) -> std.sys.Command needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let c = call(find_blood()?, args, p.root)
+    if p.manifest.has_local_git() { with_variable(mut c, "BLOOD_PKG_ALLOW_LOCAL", "1") }
+    c
+}
+
+/// Runs a step of Blood's compiler. Dependencies that are not fetched yet are, on the way.
+pub fn Project.run_blood(p: Project, v: Voice, label: str, args: [str], keep: Keep = .Together) -> std.sys.Output needs { Shell } fails { Problem } {
+    if p.manifest.has_external() && !exists("${p.root}/package.lock") { p.lock(v)? }
+    let out = v.run_step(label, p.blood(args)?, keep)?
+    if !succeeded(out.status) && (wants_lock(out.stdout) || wants_lock(out.stderr)) {
+        p.lock(v)?
+        out = v.run_step(label, p.blood(args)?, keep)?
+    }
+    move out
+}
+
+/// Whether Blood stopped because `package.lock` does not fit the packages any more.
+priv fn wants_lock(said: str) -> bool {
+    said.contains("blood pkg lock") || said.contains("blood pkg fetch") || said.contains("package.lock: ")
+}
+
+/// Fetches the dependencies and pins them in `package.lock`.
+pub fn Project.lock(p: Project, v: Voice) needs { Shell } fails { Problem } {
+    let label = "fetching packages"
+    let failed = "could not fetch the packages this app uses"
+    let c = p.blood(["pkg", "lock"])?
+    let out = v.run_step(label, c)?
+    if succeeded(out.status) { return }
+    // A new state of blood-native may want more than the app allows it. Adding what is there again says what.
+    if out.stdout.contains("exceeds its package.blood edge") && p.manifest.dependency("native") is .Some(d) {
+        if d.source is .Git(g) { return p.change(v, label, git_arguments(d.name, g, g.path, d.allow_ffi, d.for_tests), failed, own_packages(p))? }
+    }
+    fail failure(failed, out)
+}
+
+/// How a program is built.
+@derive(Copy, Eq)
+pub enum Speed {
+    /// Quick to build.
+    Dev
+    /// Optimized.
+    Release
+}
+
+/// Builds the app's program into the file `out`. `target` is one of Blood's targets, such as `macos-arm64`,
+/// or empty for this machine.
+pub fn Project.build(p: Project, v: Voice, speed: Speed, target: str, out: str, more: Vec<str> = []) needs { Shell } fails { Problem } {
+    if p.manifest.entry.is_empty() {
+        let entry = "${p.manifest.name.replace("-", "_")}.main"
+        fail Problem { message: "${p.folder}/package.blood names no `entry`: add the function that starts the app, such as `entry: \"$entry\"`" }
+    }
+    let args: Vec<str> = ["build", p.manifest.entry.clone(), if speed == .Dev { "--dev" } else { "--release" }, "-o", out.clone()]
+    if !target.is_empty() { args.push("--target"); args.push(target.clone()) }
+    for a in more { args.push(a.clone()) }
+    let run = p.run_blood(v, "building ${p.app.name}", args)?
+    if !succeeded(run.status) { fail failure("${p.app.name} does not build", run) }
+    if !exists(out) { fail failure("Blood wrote no program to $out", run) }
+}
+
+/// The app's folder as Blood's commands take it, from the root of its workspace.
+pub fn Project.member(p: Project) -> str { if p.folder == p.root { "." } else { std.path.relative(p.root, p.folder) } }
+
+/// The file name of the app's program on a system.
+pub fn Project.program(p: Project, os: bundler.Os) -> str {
+    if os == .Windows { bundler.windows_program_name(p.app) } else { p.app.program_name() }
+}
+
+/// The system a target of Blood is for, or this one for an empty text. Targets have a short name or are
+/// written as LLVM does, such as `x86_64-unknown-linux-musl`.
+priv fn os_of(target: str) -> bundler.Os fails { Problem } {
+    if target.is_empty() { return host_os() }
+    let parts = target.split("-")
+    let known = TARGETS.to_vec().contains(target)
+    let long = parts.len() > 2 && ["x86_64", "amd64", "aarch64", "arm64"].to_vec().contains(parts[0])
+    if known || long {
+        for p in parts {
+            if p == "windows" { return .Windows }
+            if p.starts_with("macos") || p.starts_with("darwin") { return .Macos }
+            if p == "linux" && !parts[parts.len() - 1].starts_with("android") { return .Linux }
+        }
+    }
+    fail Problem { message: "blood-native makes no apps for $target: its targets are ${std.text.join(TARGETS.to_vec(), ", ")}" }
+}
+
+/// The targets of Blood that apps are made for.
+const TARGETS: [str; 6] = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64", "windows-x64", "windows-arm64"]
+
+/// The system this tool runs on.
+priv fn host_os() -> bundler.Os {
+    match std.os.target() { .MacOs => .Macos, .Windows => .Windows, _ => .Linux }
+}

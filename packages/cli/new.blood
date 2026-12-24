@@ -1,0 +1,285 @@
+// Ported from nsh crates/nsh-cli/src/init.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// `blood-native new`: a new app that builds as it is.
+namespace blood_native
+
+/// Where apps get blood-native from unless they are told otherwise.
+const REPOSITORY: str = "https://github.com/Rhein-Industries/blood-native"
+/// The compiler blood-native is made for, which new apps ask for.
+const TOOLCHAIN: str = "0.0.20"
+
+/// What the new app is to be like. Empty texts take the usual answer.
+pub struct NewApp {
+    /// The folder to make it in.
+    pub folder: str
+    /// The name people see. It is the folder's otherwise.
+    pub name: str = ""
+    pub id: str = ""
+    pub template: Template = .Counter
+    /// A checkout of blood-native on this machine to take it from.
+    pub checkout: str = ""
+    /// The repository to take it from, and which state of it: the branch `main` when all three are empty.
+    pub git: str = ""
+    pub rev: str = ""
+    pub tag: str = ""
+    pub branch: str = ""
+}
+
+/// Where the packages of a new app come from.
+@derive(Eq)
+priv enum Origin {
+    /// The app is a member of blood-native's own workspace.
+    Workspace
+    /// A repository; `path` is empty.
+    Git(GitSource)
+}
+
+/// The new app's files and what is worth saying about them.
+priv struct Plan { folder: str, names: Names, files: Vec<NewFile>, notes: Vec<str> }
+
+/// Makes the app and returns its folder. Nothing is written unless all of it can be.
+pub fn create_app(v: Voice, o: NewApp) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let checkout: Option<GitSource> = if o.checkout.is_empty() { .None } else { .Some(checkout_source(v, o.checkout)?) }
+    let plan = plan_app(o, checkout)?
+    let made: Vec<str> = []
+    let kept: Vec<str> = []
+    for f in plan.files {
+        let path = "${plan.folder}/${f.path}"
+        if exists(path) { kept.push(f.path.clone()); continue }
+        write_text(path, f.text)?
+        made.push(f.path.clone())
+    }
+    let also = if kept.is_empty() { "" } else { " (kept ${std.text.join(kept, ", ")})" }
+    v.done("created ${short_path(plan.folder)}: ${std.text.join(made, ", ")}$also")
+    for note in plan.notes { v.warn(note) }
+    plan.folder.clone()
+}
+
+priv fn write_text(path: str, text: str) needs { std.sys.Fs } fails { Problem } {
+    let done = try {
+        if parent_of(path) is .Some(above) { std.sys.Fs.make_dir_all(above)? }
+        std.sys.Fs.write(path, std.bytes.of_str(text))?
+    }
+    if done is .Err(e) { fail Problem { message: "cannot write $path: ${e.kind}" } }
+}
+
+/// Works out every file of the app, and refuses what cannot work before anything is written.
+priv fn plan_app(o: NewApp, checkout: Option<GitSource>) -> Plan needs { std.sys.Fs } fails { Problem } {
+    let folder = absolute(o.folder)?
+    let own = std.path.file_name(folder) ?? "app"
+    let name = if o.name.trim().is_empty() { own } else { o.name.trim() }
+    if !bundler.is_file_name(name) {
+        fail Problem { message: "an app cannot be called \"$name\": its name also names files. Choose one with --name" }
+    }
+    let id = if o.id.is_empty() { bundler.example_id(name) } else { o.id.clone() }
+    // GTK, Flatpak and Android take no id of one part only.
+    if !bundler.is_app_id(id) || !id.contains(".") { fail Problem { message: "\"$id\" is no id: it is a reversed domain name, such as com.acme.orders" } }
+
+    let notes: Vec<str> = []
+    let pins = true
+    let origin: Origin = .Git(if checkout is .Some(g) { g.clone() } else { release_source(o) })
+    if enclosing_workspace(folder) is .Some(root) {
+        let w = read_workspace(read_file("$root/workspace.blood")?)?
+        if !w.covers(std.path.relative(root, folder)) {
+            fail Problem { message: "$folder is inside the workspace $root, which does not list it: add it to the `members` in workspace.blood, or make the app elsewhere" }
+        }
+        // The pin of the compiler belongs into the workspace's file.
+        pins = false
+        if checkout is .None && o.git.is_empty() && is_checkout(root) { origin = .Workspace }
+    }
+    let n = Names {
+        name: move name, package: package_name(o.name.trim(), own_name(folder)), id: move id,
+        local: if origin is .Git(g) { g.url.starts_with("file://") } else { false },
+    }
+    let files = o.template.files(n)
+    files.insert(0, NewFile { path: "package.blood", text: package_file(o.template, n, origin, pins) }) ?? ()
+    // What a new repository often has already stays; the app's own files are all or none.
+    for f in files {
+        if f.path == ".gitignore" || f.path == ".gitattributes" || f.path == "README.md" { continue }
+        if exists("$folder/${f.path}") {
+            fail Problem { message: "${short_path("$folder/${f.path}")} already exists: make the app in a new folder" }
+        }
+    }
+    Plan { folder: move folder, names: move n, files: move files, notes: move notes }
+}
+
+/// A path as an absolute one, whether it exists or not.
+priv fn absolute(path: str) -> str needs { std.sys.Fs } fails { Problem } {
+    std.path.resolve(path) catch { std.sys.IoError { kind, .. } => fail Problem { message: "cannot use the folder $path: $kind" } }
+}
+
+priv fn own_name(folder: str) -> str { std.path.file_name(folder) ?? "app" }
+
+/// The nearest `workspace.blood` above a folder that may not exist yet.
+priv fn enclosing_workspace(folder: str) -> Option<str> needs { std.sys.Fs } {
+    if parent_of(folder) is .Some(above) { above_with(above, "workspace.blood") } else { .None }
+}
+
+/// Whether the folder has blood-native in it.
+priv fn is_checkout(folder: str) -> bool needs { std.sys.Fs } {
+    exists("$folder/workspace.blood") && exists("$folder/native/package.blood") && exists("$folder/desktop/package.blood")
+}
+
+/// The last commit of the checkout at `path`. Blood takes packages from outside a workspace only out of a
+/// repository, so changes that are not committed do not reach the app.
+priv fn checkout_source(v: Voice, path: str) -> GitSource needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { Problem } {
+    let folder = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail Problem { message: "--source $path: $kind" } }
+    if !is_checkout(folder) { fail Problem { message: "--source: $folder is not a checkout of blood-native" } }
+    let top = std.sys.Process.run_status(call("git", ["rev-parse", "--show-toplevel", "HEAD"], folder)) catch {
+        std.sys.IoError { .. } => fail Problem { message: "--source needs git, which cannot be run" },
+    }
+    let lines = top.stdout.lines()
+    if !succeeded(top.status) || lines.len() < 2 { fail Problem { message: "--source: $folder is not a git repository with a commit" } }
+    let top = std.sys.Fs.resolve(lines[0]) ?? ""
+    let inside = if top == folder { "" } else { std.path.relative(top, folder) }
+    let changes = std.sys.Process.run_status(call("git", ["status", "--porcelain", "--", "."], folder))
+        ?? std.sys.Output { status: .Unknown, stdout: "", stderr: "" }
+    if !changes.stdout.trim().is_empty() {
+        v.warn("$folder has changes that are not committed: the app gets its last commit without them")
+    }
+    GitSource { url: "file://${lines[0]}", rev: lines[1].trim(), path: move inside }
+}
+
+priv fn release_source(o: NewApp) -> GitSource {
+    let url = if o.git.is_empty() { REPOSITORY.clone() } else { o.git.clone() }
+    let branch = if o.rev.is_empty() && o.tag.is_empty() && o.branch.is_empty() { "main" } else { o.branch.clone() }
+    GitSource { url: move url, rev: o.rev.clone(), tag: o.tag.clone(), branch: move branch }
+}
+
+/// The folder of one of blood-native's packages in its repository.
+priv fn folder_of(package: str) -> str {
+    match package { "native" | "desktop" | "base" => package.clone(), _ => "packages/$package" }
+}
+
+priv fn dependency_line(name: str, origin: Origin) -> str {
+    let source = match origin {
+        .Workspace => "",
+        .Git(g) => {
+            let path = if g.path.is_empty() { folder_of(name) } else { "${g.path}/${folder_of(name)}" }
+            ", source: .Git { url: ${quote_blood(g.url)}, ${git_state(g)}, path: ${quote_blood(path)} }"
+        },
+    }
+    // The window is made by the platform's own libraries, which are called through C.
+    let c = if name == "desktop" { ", allow_ffi: true" } else { "" }
+    "Dep { name: \"$name\"$source$c }"
+}
+
+priv fn git_state(g: GitSource) -> str {
+    if !g.rev.is_empty() { return "rev: ${quote_blood(g.rev)}" }
+    if !g.tag.is_empty() { return "tag: ${quote_blood(g.tag)}" }
+    "branch: ${quote_blood(g.branch)}"
+}
+
+priv fn package_file(t: Template, n: Names, origin: Origin, pins: bool) -> str {
+    let deps = ""
+    for p in t.packages() { deps.push("        ${dependency_line(p, origin)}\n") }
+    let pin = if pins { "    toolchain: \"$TOOLCHAIN\"\n" } else { "" }
+    let about = "${n.name}, a native app."
+    """
+        /// $about
+        Package {
+            name: ${quote_blood(n.package)}
+            version: "1.0.0"
+            entry: "${namespace_of(n.package)}.main"
+        ${pin}    deps: [
+        $deps    ]
+            test_deps: [
+                ${dependency_line("rig", origin)}
+            ]
+        }
+
+        """
+}
+
+/// Names a package cannot have: the words of Blood, its own namespaces, and `main`, which would hide the
+/// function of that name. The rest are files that Windows keeps for devices.
+const WORDS: str = """
+    all as assert blood bool break buf bundle catch com0 compiler const continue copy default defer dyn else ensures
+    enum errdefer extern f16 f32 f64 fail fails false fn for fork from i16 i32 i64 i8 if impl in is layer let linear
+    loop lpt0 main match move mut namespace needs priv prop provide pub quote race recur region requires return
+    scope self service shareable simd std str struct test trait true try type u16 u32 u64 u8 view where while
+    """
+/// The packages that come with Blood. An app of the same name could not use them, and some it does use, by
+/// way of blood-native.
+const BLOOD_PACKAGES: str = """
+    abi ansi arrow audio binfmt bitmap blas bls brotli bsqlite cache cbor color config core csv decimal diff ffv1
+    flac fuzzy gguf git gpu grammar graph grpc http image jni jsonrpc jwt kmeans kv kzg log lz4 materials math md
+    merkle mermaid metrics motion msgpack noise objc otel parquet pdf pg pool proto pty quic ratelimit rational
+    redis regex schedule secp256k1 semver shader sketch snappy sql svg syntax tar terminal time timeline tls toml
+    trie tui ui uint verify vt walk watch xml xz yaml zip
+    """
+/// The packages of blood-native, and the names of its platforms.
+const OWN_PACKAGES: str = """
+    android animate appdata base bundler charts choices code codeedit css dates desktop diffview dnd docks draw
+    editing i18n icons images ios kept keymap layout linux lists macos markup menus native numbers panes pickers
+    placement plot prose prose_markup richtext rig rows scrolling shell structure style surfaces tables tailwind
+    termview textview theme tui updater web windows
+    """
+/// The longest name this tool gives a package. Blood takes 128 letters, and file systems 255 with what tools add.
+const LONGEST_PACKAGE: u64 = 64
+
+/// The package's name for an app of this name: lower case letters and digits with dashes between
+/// (`My App` is `my-app`). A name in another script takes the folder's, and `app` if that has none either.
+priv fn package_name(name: str, folder: str) -> str {
+    let s = slug(name)
+    if s.is_empty() { s = slug(folder) }
+    if s.is_empty() { return "app" }
+    if s.len > LONGEST_PACKAGE { s = s[..LONGEST_PACKAGE].clone() }
+    s = before(s, "-") ?? s.clone()
+    if std.text.is_ascii_digit(s.byte(0)) { return "app-$s" }
+    if is_taken(s) { "$s-app" } else { s }
+}
+
+priv fn is_taken(name: str) -> bool {
+    // Files with the names of devices cannot be made on Windows.
+    is_in(WORDS, name) || is_in(BLOOD_PACKAGES, name) || is_in(OWN_PACKAGES, name) || bundler.file_stem(name) != name
+}
+
+/// Whether one of these lists has the word.
+priv fn is_in(list: str, word: str) -> bool {
+    for line in list.lines() { for w in line.split(" ") { if w == word && !w.is_empty() { return true } } }
+    false
+}
+
+priv fn slug(name: str) -> str {
+    let out = ""
+    let gap = false
+    for b in std.bytes.of_str(name) {
+        let low = std.text.ascii_lower(b)
+        if (low >= 'a' && low <= 'z') || (low >= '0' && low <= '9') {
+            if gap { out.push("-") }
+            gap = false
+            out.push_byte(low)
+        } else { gap = !out.is_empty() }
+    }
+    out
+}
+
+/// `new`: asks for the template where someone can answer, makes the app and fetches its packages.
+pub fn new_app(v: Voice, o: NewOptions) -> u8 needs { Shell } fails { Problem } {
+    let template: Template = match o.template {
+        .Some(t) => t
+        .None => if !interactive() { .Counter } else {
+            let n = v.choose("What should it start from?", [
+                Choice { name: "counter", about: "a number and two buttons in one file" }, Choice { name: "app", about: "a task list with components, a dialog and a theme" },
+            ]) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { .Counter } else { .App }
+        }
+    }
+    let folder = create_app(v, NewApp {
+        folder: o.folder.clone(), name: text_or(o.name), id: text_or(o.id), template,
+        checkout: text_or(o.source), git: text_or(o.git), rev: text_or(o.rev), tag: text_or(o.tag), branch: text_or(o.branch),
+    })?
+    if !o.no_fetch {
+        let p = find_project(folder)?
+        // The app is there without them, and the next command fetches them.
+        if p.manifest.has_external() && (try p.lock(v)) is .Err(e) {
+            if e.is_stop() { fail e }
+            v.warn("${e.message}. The next command tries again")
+            v.report(Problem { message: "", details: e.details.clone() })
+        }
+    }
+    let here = std.sys.Fs.resolve(".") ?? ""
+    let go = if folder == here { "" } else { "cd ${quoted(short_path(folder))} && " }
+    v.note("run it with ${v.paint(CYAN, "${go}blood-native dev")}")
+    0
+}

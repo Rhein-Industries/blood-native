@@ -1,0 +1,285 @@
+// Ported from nsh crates/nsh-cli/src/package.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// `blood-native package`: builds the app optimized and makes what people install, with the package `bundler`.
+namespace blood_native
+
+/// What a run of `package` works with.
+pub struct Packing {
+    pub p: Project
+    pub os: bundler.Os
+    pub formats: Vec<PackageFormat>
+    /// Where the results go, and the folder in it where they are made. A failed run leaves the results of the
+    /// one before.
+    pub out: str
+    pub work: str
+    /// The app's name as files have it.
+    pub stem: str
+    /// When the version was made, in seconds since 1970, which its archives say of their files.
+    pub time: i64
+    pub signing: bundler.Signing
+}
+
+/// Packages the app and returns the code to end with.
+pub fn package_app(v: Voice, o: PackageOptions) -> u8 needs { Shell, std.sys.Clock } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let target = text_or(o.target)
+    let os = os_of(target)?
+    let p = open_project(v, o.app)?
+    let folder = p.folder.clone()
+    override_app(mut p.app, folder, o)?
+    let formats = formats_for(os, o.format, o.notarize is .Some(_), o.installer_sign is .Some(_))?
+    let k = Packing {
+        os, formats, out: if o.out is .Some(folder) { absolute(folder)? } else { std.path.join(p.output(), "package") }, work: "",
+        stem: bundler.file_stem(p.app.name), time: release_time()?,
+        signing: bundler.Signing {
+            identity: text_or(o.sign, bundler.AD_HOC), notary: text_or(o.notarize), installer: text_or(o.installer_sign),
+        },
+        p: move p,
+    }
+    k.work = "${k.out}/.making"
+    k.check_tools()?
+    if o.run { k.check_run()? }
+    if os != .Macos && (o.sign is .Some(_) || o.notarize is .Some(_) || o.installer_sign is .Some(_)) {
+        // They may come from the environment, where one job packages for every system.
+        v.warn("the certificates and the notarytool profile are for macOS: nothing is signed for ${os_name(os)}")
+    }
+    let profile = if o.profile is .Some(file) { absolute(file)? } else { "" }
+    if os == .Macos && !k.signing.installer.is_empty() {
+        bundler.check_mac_store(k.p.app, k.signing, !profile.is_empty()) catch { bundler.Problem { message } => fail Problem { message } }
+    }
+
+    let program = if o.program is .Some(file) { absolute(file)? } else {
+        let file = std.path.join(k.p.output(), if target.is_empty() { k.p.program(os) } else { "$target/${k.p.program(os)}" })
+        k.p.build(v, .Release, target, file)?
+        file
+    }
+    let made = try { k.make(v, program, profile)? }
+    let _ = std.sys.Fs.remove_tree(k.work) ?? ()
+    let results = made?
+    v.done("packaged ${k.p.app.name} ${k.p.app.version}${v.dim(" (${time_text((std.sys.Clock.now() - start) / 1_000_000)})")}")
+    for path in results {
+        let size = tree_size(path)
+        v.detail("${short_path(path)}  ${size_text(size)}")
+    }
+    if !o.run { return 0 }
+    k.start_packaged(v, results)?
+}
+
+/// Puts the options in place of what `app.toml` says.
+priv fn override_app(mut a: bundler.App, folder: str, o: PackageOptions) needs { std.sys.Fs } fails { Problem } {
+    if o.name is .Some(x) { a.name = x.clone() }
+    if o.id is .Some(x) { a.id = x.clone() }
+    if o.app_version is .Some(x) { a.version = x.clone() }
+    if o.build is .Some(x) { a.build = x }
+    if o.icon is .Some(x) {
+        let path = std.path.relative(folder, absolute(x)?)
+        if path == ".." || path.starts_with("../") { fail Problem { message: "--icon $x: the icon has to be in the app's folder $folder" } }
+        a.icon = bundler.Icons { all: move path }
+    }
+    let from_file = o.name is .None && o.id is .None && o.app_version is .None
+    a.check() catch { bundler.Problem { message } => fail Problem { message: if from_file { "app.toml: $message" } else { message } } }
+}
+
+/// The time of `SOURCE_DATE_EPOCH`, so that two builds of the same sources make the same files, or now.
+priv fn release_time() -> i64 needs { std.sys.Clock, std.sys.Env } fails { Problem } {
+    let said = std.sys.Env.var("SOURCE_DATE_EPOCH") ?? ""
+    if said.is_empty() { return std.sys.Clock.wall().ns / 1_000_000_000 }
+    let read: Option<u64> = try std.text.parse_u64(said)
+    let .Some(n) = read else { fail Problem { message: "SOURCE_DATE_EPOCH is \"$said\", not a number of seconds" } }
+    n.to_i64()
+}
+
+/// What can be made for a system, in the order it is said.
+priv fn formats_of(os: bundler.Os) -> Vec<PackageFormat> {
+    match os {
+        .Linux => [.Folder, .TarGz, .Deb, .Rpm, .AppImage, .Flatpak]
+        .Windows => [.Folder, .Zip, .Iss, .Msix, .Setup]
+        .Macos => [.App, .Zip, .Pkg]
+    }
+}
+
+/// The name of a format as the option takes it.
+priv fn format_name(f: PackageFormat) -> str {
+    match f {
+        .Folder => "folder", .App => "app", .TarGz => "tar.gz", .Zip => "zip", .Deb => "deb", .Rpm => "rpm", .Msix => "msix",
+        .Iss => "iss", .Setup => "setup", .AppImage => "appimage", .Flatpak => "flatpak", .Pkg => "pkg",
+    }
+}
+
+/// The formats to make: those asked for, or all that need no other tool. A notarized app comes as `zip`, and
+/// one signed for the store as `pkg`.
+priv fn formats_for(os: bundler.Os, asked: Vec<PackageFormat>, notarized: bool, store: bool) -> Vec<PackageFormat> fails { Problem } {
+    let can = formats_of(os)
+    for f in asked {
+        if !can.contains(f) {
+            let names = can.map { c => format_name(c) }
+            fail Problem { message: "${format_name(f)} is no package for ${os_name(os)}: there are ${std.text.join(names, ", ")}", code: 2 }
+        }
+    }
+    let out: Vec<PackageFormat> = if !asked.is_empty() { asked.clone() } else { match os {
+        .Linux => [.Folder, .TarGz, .Deb, .Rpm]
+        .Windows => [.Folder, .Zip, .Iss, .Msix]
+        .Macos => [.App]
+    } }
+    // The installer's script takes its files from the folder next to it.
+    if out.contains(.Iss) && !out.contains(.Folder) { out.push(.Folder) }
+    if os == .Macos && notarized && !out.contains(.Zip) { out.push(.Zip) }
+    if os == .Macos && store && !out.contains(.Pkg) { out.push(.Pkg) }
+    if out.contains(.Pkg) && !store {
+        fail Problem {
+            message: "a .pkg is for the Mac App Store and has to be signed: name the certificates with --sign and --installer-sign",
+            code: 2,
+        }
+    }
+    out
+}
+
+priv fn os_name(os: bundler.Os) -> str { match os { .Linux => "Linux", .Windows => "Windows", .Macos => "macOS" } }
+
+/// Refuses formats whose tools are missing before the long build.
+pub fn Packing.check_tools(k: Packing) needs { std.sys.Env, std.sys.Fs } fails { Problem } {
+    let needed: Vec<(PackageFormat, str, str)> = [
+        (.AppImage, "appimagetool", "https://github.com/AppImage/appimagetool/releases has it"),
+        (.Flatpak, "flatpak-builder", "install the package flatpak-builder of the distribution"), (.Flatpak, "flatpak", "install the package flatpak of the distribution"),
+        (.Setup, "ISCC.exe", "Inno Setup brings it, and only for Windows (https://jrsoftware.org/isinfo.php). Elsewhere make the format iss and compile its script there"),
+    ]
+    for (format, tool, how) in needed {
+        if k.formats.contains(format) && std.sys.which(tool, .BinaryOnly) is .None {
+            fail Problem { message: "the format ${format_name(format)} needs $tool, which is not on the PATH: $how" }
+        }
+    }
+}
+
+/// Makes everything in the work folder, then moves what was asked for to its place. Returns the paths.
+pub fn Packing.make(k: Packing, v: Voice, program: str, profile: str) -> Vec<str> needs { std.sys.Fs, Steps } fails { Problem } {
+    let clean = try { std.sys.Fs.remove_tree(k.work)?; std.sys.Fs.make_dir_all(k.work)? }
+    if clean is .Err(e) { fail Problem { message: "cannot write to ${k.out}: ${e.kind}" } }
+    let packed = bundler.pack(k.p.app, k.os, program, k.p.folder, k.work, k.time, profile) catch {
+        bundler.Problem { message } => fail Problem { message },
+    }
+    for w in packed.warnings { v.warn(w) }
+    let names: Vec<str> = []
+    for path in packed.paths {
+        if format_of(path) is .Some(f) { if k.formats.contains(f) { names.push(own_name(path)) } }
+    }
+    match k.os {
+        .Linux => {
+            if k.formats.contains(.AppImage) { names.push(k.make_appimage(v, packed.tree, program)?) }
+            if k.formats.contains(.Flatpak) { names.push(k.make_flatpak(v, packed.tree)?) }
+        }
+        .Windows => if k.formats.contains(.Setup) {
+            let _ = v.must_run("making the installer", bundler_call(bundler.inno_setup("${k.work}/${k.stem}.iss", k.work)), "Inno Setup made no installer")?
+            names.push("${k.stem}-setup.exe")
+        }
+        .Macos => k.sign_app(v, packed.tree, mut names)?
+    }
+    let out: Vec<str> = []
+    for name in names {
+        let from = "${k.work}/$name"
+        if !exists(from) { fail Problem { message: "no $name was made" } }
+        let to = "${k.out}/$name"
+        k.guard(to)?
+        let moved = try { std.sys.Fs.remove_tree(to)?; std.sys.Fs.rename(from, to)? }
+        if moved is .Err(e) { fail Problem { message: "cannot write $to: ${e.kind}" } }
+        out.push(move to)
+    }
+    out
+}
+
+/// Which format a file of the bundler is, or nothing for one that only helps to make another.
+priv fn format_of(path: str) -> Option<PackageFormat> {
+    if path.ends_with(".tar.gz") { return .Some(.TarGz) }
+    for f in [PackageFormat.Deb, PackageFormat.Rpm, PackageFormat.Zip, PackageFormat.Msix, PackageFormat.Iss, PackageFormat.App] {
+        if path.ends_with(".${format_name(f)}") { return .Some(f) }
+    }
+    if path.ends_with(".entitlements") { .None } else { .Some(.Folder) }
+}
+
+/// Refuses to put a result in the place of the app's own folder.
+pub fn Packing.guard(k: Packing, to: str) needs { std.sys.Fs } fails { Problem } {
+    let there = std.sys.Fs.resolve(to) ?? return
+    if k.p.folder == there || k.p.folder.starts_with("$there/") {
+        fail Problem { message: "the package would take the place of the app's folder $there: choose another folder with -o" }
+    }
+}
+
+priv fn bundler_call(c: bundler.Command) -> std.sys.Command { call(c.program, c.args) }
+
+pub fn Packing.make_appimage(k: Packing, v: Voice, folder: bundler.Tree, program: str) -> str needs { std.sys.Fs, Steps } fails { Problem } {
+    let bytes = std.sys.Fs.read(program) catch { std.sys.IoError { kind, .. } => fail Problem { message: "cannot read $program: $kind" } }
+    let arch = bundler.elf_arch(bytes) ?? "x86_64"
+    let dir = "${k.work}/${k.stem}.AppDir"
+    let image = "${k.stem}-$arch.AppImage"
+    let t = bundler.app_dir(k.p.app, folder) catch { bundler.Problem { message } => fail Problem { message } }
+    t.write(dir) catch { std.sys.IoError { kind, .. } => fail Problem { message: "cannot write $dir: $kind" } }
+    let _ = v.must_run("making the AppImage", bundler_call(bundler.appimagetool(dir, "${k.work}/$image", arch)), "appimagetool made no AppImage")?
+    image
+}
+
+pub fn Packing.make_flatpak(k: Packing, v: Voice, folder: bundler.Tree) -> str needs { std.sys.Fs, Steps } fails { Problem } {
+    let text = bundler.flatpak_manifest(k.p.app, folder, .Path { path: "${k.stem}.tar.gz" }) catch {
+        bundler.Problem { message } => fail Problem { message },
+    }
+    let manifest = "${k.work}/${k.p.app.id}.yml"
+    write_text(manifest, text)?
+    let file = "${k.stem}.flatpak"
+    let build = bundler_call(bundler.flatpak_builder(manifest, "${k.work}/flatpak", "${k.work}/repo"))
+    let _ = v.must_run("building the Flatpak", build, "flatpak-builder could not build the app")?
+    let pack = bundler_call(bundler.flatpak_bundle("${k.work}/repo", "${k.work}/$file", k.p.app.id))
+    let _ = v.must_run("bundling the Flatpak", pack, "flatpak could not bundle the app")?
+    file
+}
+
+/// Signs the bundle. Only a Mac can: elsewhere the app stays as it is, and the commands are said.
+pub fn Packing.sign_app(k: Packing, v: Voice, tree: bundler.Tree, mut names: Vec<str>) needs { std.sys.Fs, Steps } fails { Problem } {
+    let s = bundler.Signing { identity: k.signing.identity.clone(), notary: k.signing.notary.clone(), installer: k.signing.installer.clone() }
+    let grants = "${k.stem}.entitlements"
+    if exists("${k.work}/$grants") { s.entitlements = "${k.work}/$grants" }
+    let steps = bundler.signing_steps(k.p.app, tree, k.work, s) catch { bundler.Problem { message } => fail Problem { message } }
+    if host_os() != .Macos {
+        if !s.entitlements.is_empty() { names.push(grants) }
+        // Only what is there without a Mac's tools.
+        names.retain { n => n != "${k.stem}.pkg" }
+        v.warn("the app is not signed, and macOS starts none without a signature. On a Mac, run")
+        for c in steps { v.detail(c.line().replace(k.work, k.out)) }
+        return
+    }
+    for c in steps { let _ = v.must_run("signing ${k.p.app.name}", bundler_call(c), "could not sign ${k.p.app.name}")? }
+    if k.formats.contains(.Pkg) { names.push("${k.stem}.pkg") }
+    if k.formats.contains(.Zip) {
+        let zip = "${k.stem}-macos.zip"
+        if !exists("${k.work}/$zip") {
+            let c = bundler_call(bundler.ditto_zip("${k.work}/${k.stem}.app", "${k.work}/$zip"))
+            let _ = v.must_run("packing ${k.p.app.name}", c, "could not pack ${k.p.app.name}")?
+        }
+        names.push(zip)
+    }
+}
+
+/// Refuses `--run`, before the long build, where there will be nothing to start.
+pub fn Packing.check_run(k: Packing) fails { Problem } {
+    if k.os != host_os() { fail Problem { message: "--run needs a package for this system", code: 2 } }
+    if !k.formats.contains(if k.os == .Macos { .App } else { .Folder }) {
+        fail Problem { message: "--run needs the format ${if k.os == .Macos { "app" } else { "folder" }}", code: 2 }
+    }
+}
+
+/// Starts the app from its package, as `--run` asks.
+pub fn Packing.start_packaged(k: Packing, v: Voice, results: Vec<str>) -> u8 needs { std.sys.Env, Steps } fails { Problem } {
+    let file = k.p.program(k.os)
+    for path in results {
+        let inside = match format_of(path) { .Some(.Folder) => file.clone(), .Some(.App) => "Contents/MacOS/$file", _ => continue }
+        return v.report_app(k.p.app.name, run_shown(call("$path/$inside", []))?)
+    }
+    0
+}
+
+/// The bytes in a file, or in all files of a folder.
+priv fn tree_size(path: str) -> u64 needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(path) catch {
+        // A file.
+        std.sys.IoError { .. } => return match (try std.sys.Fs.stat(path)) { .Ok(s) => s.len, .Err(_) => 0 },
+    }
+    let n: u64 = 0
+    for e in entries { n += tree_size("$path/${e.name}") }
+    n
+}

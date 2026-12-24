@@ -168,40 +168,70 @@ priv fn from_json_value(value: std.json.Value) -> Node {
 }
 
 priv fn yaml_node(file: str, text: str, mut left: u64) -> Node fails { FileError } {
-    let doc = try { yaml.parse(text)? } catch {
+    let doc = try { yaml.parse_with(text, yaml.Options { allow_duplicate_keys: false })? } catch {
         yaml.Error { line, col, msg, .. } => fail FileError { file: file.clone(), reason: "$line:$col: $msg" }
     }
     match doc.root_id() {
-        .Some(root) => from_yaml(doc, root, mut left, 0) ?? fail FileError { file: file.clone(), reason: "an alias stands for itself, for too much or for nothing" }
-        .None => .Table([])
+        .Some(root) => from_yaml(file, doc, root, mut left, 0)?
+        .None => .Nothing
     }
 }
 
-/// `.None` for an alias of nothing or of what it is in, or when a file unfolds to more than
+/// Fails for an alias of nothing or of what it is in, and when a file unfolds to more than
 /// `MAX_NODES` values.
-priv fn from_yaml(doc: yaml.Doc, at: yaml.NodeId, mut left: u64, nesting: u64) -> Option<Node> {
-    if left == 0 || nesting > MAX_NESTING { return .None }
+priv fn from_yaml(file: str, doc: yaml.Doc, at: yaml.NodeId, mut left: u64, nesting: u64) -> Node fails { FileError } {
+    if left == 0 || nesting > MAX_NESTING { fail FileError { file: file.clone(), reason: "an alias stands for itself or for too much" } }
     left -= 1
-    let .Some(id) = doc.resolve(at) else { return .None }
+    let id = doc.resolve(at) ?? fail FileError { file: file.clone(), reason: "an alias stands for nothing" }
     match doc.kind(id) {
-        .Seq => .Some(.List)
+        .Seq => .List
         .Map => {
             let entries: Vec<(str, Node)> = []
+            let shared: Vec<(str, Node)> = []
             let next = doc.first_child(id)
             while next is .Some(key) {
                 let .Some(value) = doc.next_child(id, key) else { break }
-                let .Some(name) = doc.resolve(key) else { return .None }
-                let .Some(node) = from_yaml(doc, value, mut left, nesting + 1) else { return .None }
-                entries.push((doc.as_str(name) ?? "", move node))
+                let name = doc.resolve(key) ?? fail FileError { file: file.clone(), reason: "an alias stands for nothing" }
+                let text = doc.as_str(name) ?? ""
+                if text == "<<" && doc.scalar_style(name) is .Plain { add_shared(file, doc, value, mut left, nesting + 1, mut shared)? }
+                else { entries.push((move text, from_yaml(file, doc, value, mut left, nesting + 1)?)) }
                 next = doc.next_child(id, value)
             }
-            .Some(.Table(move entries))
+            if !shared.is_empty() {
+                // The map's own keys stand, then those of the map named first.
+                let names: Set<str> = Set.new()
+                for (name, _) in entries { let _ = names.insert(name.clone()) }
+                for (name, node) in shared {
+                    if names.insert(name.clone()) { entries.push((name.clone(), node.clone())) }
+                }
+            }
+            .Table(move entries)
         }
         _ => {
             let text = doc.as_str(id) ?? ""
             let empty = doc.scalar_style(id) is .Plain && (text.is_empty() || text == "~" || text == "null" || text == "Null" || text == "NULL")
-            .Some(if empty { .Nothing } else { .Text(move text) })
+            if empty { .Nothing } else { .Text(move text) }
         }
+    }
+}
+
+/// The entries of the map that `<<: *base` takes over, or of the maps of `<<: [*a, *b]`.
+priv fn add_shared(file: str, doc: yaml.Doc, at: yaml.NodeId, mut left: u64, nesting: u64, mut out: Vec<(str, Node)>) fails { FileError } {
+    let maps: Vec<yaml.NodeId> = []
+    if doc.resolve(at) is .Some(id) && doc.kind(id) is .Seq {
+        let next = doc.first_child(id)
+        while next is .Some(item) {
+            maps.push(item)
+            next = doc.next_child(id, item)
+        }
+    } else {
+        maps.push(at)
+    }
+    for map in maps {
+        let .Table { entries } = from_yaml(file, doc, map, mut left, nesting)? else {
+            fail FileError { file: file.clone(), reason: "`<<` takes over the keys of maps only" }
+        }
+        for (name, node) in entries { out.push((name.clone(), node.clone())) }
     }
 }
 

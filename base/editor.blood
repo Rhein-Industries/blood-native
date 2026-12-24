@@ -14,6 +14,8 @@ pub struct EditorOptions {
     pub placeholder: str = ""
     pub line_numbers: bool = true
     pub folding: bool = true
+    /// Colors the words of the language. Without it only the app does, with `EditorLook.tone`.
+    pub highlight: bool = true
     /// A band behind the lines with a caret.
     pub active_line: bool = true
     pub indent_guides: bool = true
@@ -28,6 +30,8 @@ pub struct EditorOptions {
     /// it is given.
     pub min_rows: u64 = 0
     pub max_rows: u64 = 0
+    /// Keeps the scroll bars this far from the edges, below bars of the app's that float over the text.
+    pub bar_inset: scrolling.Insets = scrolling.Insets {}
     /// A border around it, with round corners.
     pub framed: bool = true
     /// Takes the focus when it appears.
@@ -85,11 +89,16 @@ priv struct EditorPaper {
     line_of_first: u64
     line_of_last: u64
     font: style.TextStyle
+    /// What the scroll bars keep free around them.
+    inset: scrolling.Insets
 }
 
 /// A code editor of `s`, which the app keeps in its state. `send` turns what the editor tells into a
 /// message; the app hands it on with `s.update(msg, mut cx)`. One state is for one editor on screen: a second
 /// one shows the same text at the same place.
+///
+/// For the app's table of shortcuts it is the context `Editor`, with `read_only` and, while it lists
+/// completions, `completing`: a key bound for `Editor` is the app's before it is the editor's.
 pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: EditorOptions = EditorOptions {}, send: (move EditorMsg) -> Msg) {
     let env = v.env()
     let c = v.colors()
@@ -123,9 +132,9 @@ pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: Ed
         // Another place on screen draws the same state: that one says how large it is.
         let second = s.id != 0 && s.id != id && v.size_of(native.child_id(s.id, "text", 0)).is_some()
         let fresh = measured.is_none() && (s.id != id || editor_stirs(s))
-        let other = s.id != id || s.room != room || s.gutter != gutter || s.line != line_height || s.fonts != env.fonts || s.rows.widths.cell != f.0 || s.rows.widths.ascii != f.1
+        let other = s.id != id || s.room != room || s.grown != grown || s.gutter != gutter || s.line != line_height || s.fonts != env.fonts || s.rows.widths.cell != f.0 || s.rows.widths.ascii != f.1
         if !second && (fresh || other) {
-            v.send(send(.Laid { id, room, gutter, line: line_height, cell: f.0, ascii: f.1.clone(), fonts: env.fonts, fresh: fresh || s.id != id, focused: v.state("text").focused }))
+            v.send(send(.Laid { id, room, gutter, line: line_height, cell: f.0, ascii: f.1.clone(), fonts: env.fonts, grown, fresh: fresh || s.id != id, focused: v.state("text").focused }))
         }
     }
     let text = s.editor.text()
@@ -138,7 +147,7 @@ pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: Ed
         // Places are single precision once they reach the screen, so those of a long text start over now and then.
         base: first / 512 * 512
         shown: editing.Span { start: s.rows.row(text, first).text.start, end: s.rows.row(text, end - 1).text.end }
-        line_of_first: s.rows.line_of_row(first).0, line_of_last: s.rows.line_of_row(end - 1).0, font: font.clone()
+        line_of_first: s.rows.line_of_row(first).0, line_of_last: s.rows.line_of_row(end - 1).0, font: font.clone(), inset: o.bar_inset
     }
     // Code reads from left to right in every window.
     let look = style.new().clip().cursor(.Text).ltr()
@@ -159,7 +168,13 @@ pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: Ed
         editor_area_of(mut v, s, o, paper, send)
         editor_bars_of(mut v, s, paper, send)
     }
+    // The app's table of shortcuts may take keys from the editor by this.
+    let context = keymap.KeyContext.new("Editor").with("mode", "full")
+    if s.setup.read_only { context = (move context).named("read_only") }
+    if editor_lists(s) { context = (move context).named("completing") }
+    v.key_context_at(at, move context)
     editor_listen(mut v, s, paper, numbers, field, send)
+    if o.enabled { editor_keep_time(mut v, s, focused, send) }
     v.close()
     if o.enabled {
         let list = editor_popups_of(mut v, s, paper, field, send)
@@ -171,7 +186,19 @@ pub fn editor<Msg>(mut v: native.View<Msg>, key: str, s: EditorState, move o: Ed
         }
     }
     v.close()
-    if o.enabled { editor_keep_time(mut v, s, paper, send) }
+}
+
+/// Where `range` shows in the window, a box for each row, or for an empty one the caret's: for a menu or a card of
+/// the app's beside it. Nothing for what does not show.
+pub fn editor_boxes<Msg>(mut v: native.View<Msg>, s: EditorState, range: editing.Span) -> Vec<layout.Rect> {
+    let .Some(corner) = v.bounds_of(editor_part_id(s, "text")) else { return [] }
+    [layout.Rect { x: corner.x + b.x, y: corner.y + b.y, w: b.w, h: b.h } for b in editor_row_boxes(s, range)]
+}
+
+/// The place in the text nearest to a point in the window, or `.None` when the editor is not on screen.
+pub fn editor_offset<Msg>(mut v: native.View<Msg>, s: EditorState, at: layout.Point) -> Option<u64> {
+    let .Some(corner) = v.bounds_of(editor_part_id(s, "text")) else { return .None }
+    .Some(editor_offset_under(s, layout.Point { x: at.x - corner.x - s.gutter, y: at.y - corner.y }))
 }
 
 /// The bytes of a line that a screen reader gets at each side of the caret.
@@ -222,6 +249,12 @@ priv fn editor_listen<Msg>(mut v: native.View<Msg>, s: EditorState, paper: Edito
         v.send(send(.Key(k.clone())))
         return
     }
+    // The key for links changes what is under a pointer that rests.
+    if s.setup.defines {
+        let links = if v.env().apple { "Meta" } else { "Control" }
+        if v.key_at(field) is .Some(k) && k.key == links && !k.repeat { v.send(send(.Links(true))) }
+        if v.key_up_at(field) is .Some(k) && k.key == links { v.send(send(.Links(false))) }
+    }
     match v.take(field) {
         .Some(.Typed(text)) => v.send(send(.Typed(text.clone())))
         .Some(.Compose { text, from, to }) => v.send(send(.Composed { text: text.clone(), from, to }))
@@ -259,7 +292,7 @@ priv fn editor_listen<Msg>(mut v: native.View<Msg>, s: EditorState, paper: Edito
 }
 
 /// Asks for a picture when something will look different by itself.
-priv fn editor_keep_time<Msg>(mut v: native.View<Msg>, s: EditorState, paper: EditorPaper, send: (move EditorMsg) -> Msg) {
+priv fn editor_keep_time<Msg>(mut v: native.View<Msg>, s: EditorState, focused: bool, send: (move EditorMsg) -> Msg) {
     let now = v.env().now
     if s.id == 0 { return }
     if editor_is_busy(s) {
@@ -269,7 +302,7 @@ priv fn editor_keep_time<Msg>(mut v: native.View<Msg>, s: EditorState, paper: Ed
     if s.hover.due_ms() is .Some(due) {
         if now >= due { v.send(send(.Tick)) } else { v.wake(due) }
     }
-    if paper.focused && v.env().active && !v.env().reduced_motion && now - s.moved_at < EDITOR_BLINKS_FOR { v.wake(s.moved_at + ((now - s.moved_at) / EDITOR_BLINK_MS).floor() * EDITOR_BLINK_MS + EDITOR_BLINK_MS) }
+    if focused && v.env().active && !v.env().reduced_motion && now - s.moved_at < EDITOR_BLINKS_FOR { v.wake(s.moved_at + ((now - s.moved_at) / EDITOR_BLINK_MS).floor() * EDITOR_BLINK_MS + EDITOR_BLINK_MS) }
 }
 
 /// How long the caret shows and then does not, and when it stays, so that an editor nobody types in does
@@ -323,7 +356,7 @@ priv fn editor_gutter_of<Msg>(mut v: native.View<Msg>, s: EditorState, o: Editor
         }
         if o.folding {
             let closed = closed.is_some()
-            if closed || (over || p.touch) && editor_can_fold(s, at.line) {
+            if closed || (over || p.touch) && s.folds.can_fold(text, at.line) {
                 let side = (p.line * 0.8).round()
                 let gap = (p.line - side) / 2.0
                 let on = v.state("f$slot")
@@ -442,8 +475,8 @@ priv fn editor_area_of<Msg>(mut v: native.View<Msg>, s: EditorState, o: EditorOp
         let _ = v.add("ruler$i", .View, style.new().absolute().top(p.y(p.first)).left((o.rulers[i].to_f64() * p.cell).round()).size(1.0, (p.end - p.first).to_f64() * p.line + p.room.h).bg(c.border))
     }
     if o.indent_guides { editor_guides(mut v, s, p, all) }
-    editor_boxes(mut v, s, p, all)
-    let colors = editor_tones(s, all)
+    editor_behind(mut v, s, p, all)
+    let colors: Vec<Vec<syntax.Span>> = if o.highlight { editor_tones(s, all) } else { [[] for _ in all] }
     let unknown: Vec<str> = []
     for i in 0..all.len() {
         s.rows.widths.unknown(all[i].text, mut unknown)
@@ -517,7 +550,7 @@ priv fn editor_part_of(s: EditorState, p: EditorPaper, r: EditorStrip, range: ed
 priv fn editor_laid_at(move s: style.Style, y: f64, at: (f64, f64), high: f64) -> style.Style { (move s).absolute().top(y).left(at.0).size(at.1, high) }
 
 /// What is behind the text: matches, selections and the brackets at the caret.
-priv fn editor_boxes<Msg>(mut v: native.View<Msg>, s: EditorState, p: EditorPaper, all: Vec<EditorStrip>) {
+priv fn editor_behind<Msg>(mut v: native.View<Msg>, s: EditorState, p: EditorPaper, all: Vec<EditorStrip>) {
     let c = p.c
     let found = s.editor.matches()
     let from = found.view_of().partition_point { m => m.end < p.shown.start }
@@ -577,7 +610,9 @@ priv fn editor_cuts_of(s: EditorState, p: EditorPaper, r: EditorStrip, spans: Ve
     for i in marks.touching(own.start, own.end) {
         let at = editor_inside(own, marks.all()[i].range)
         let look = editor_look_of(s, marks.all()[i].item)
-        if !at.is_empty() && (look.text != style.TextStyle {}) { out.push(EditorCut { start: at.start, end: at.end, look: look.text.clone() }) }
+        let own = look.text.clone()
+        if look.tone is .Some(tone) && own.color.is_clear() { own.color = editor_code_color(tone, p.dark, p.c) }
+        if !at.is_empty() && (own != style.TextStyle {}) { out.push(EditorCut { start: at.start, end: at.end, look: move own }) }
     }
     for run in codeedit.note_runs(s.editor.diagnostics(), s.editor.text(), own) {
         if !run.note.faded && !run.note.struck { continue }
@@ -766,17 +801,23 @@ priv fn editor_thumb_of(shown: f64, beyond: f64, at: f64) -> (f64, f64, f64) {
     (at / beyond * free, size, beyond / free)
 }
 
+/// The room for the scroll bars.
+priv fn editor_bar_room(p: EditorPaper) -> layout.Size {
+    layout.Size { w: (p.room.w - p.inset.left - p.inset.right).max(0.0), h: (p.room.h - p.inset.top - p.inset.bottom).max(0.0) }
+}
+
 priv fn editor_bars_of<Msg>(mut v: native.View<Msg>, s: EditorState, p: EditorPaper, send: (move EditorMsg) -> Msg) {
     let far = editor_furthest(s)
     editor_overview(mut v, s, p)
-    if far.y > 0.5 { editor_bar_of(mut v, "down", true, editor_thumb_of(p.room.h, far.y, s.scroll.y), p, send) }
-    if far.x > 0.5 { editor_bar_of(mut v, "side", false, editor_thumb_of(p.room.w - 12.0, far.x, s.scroll.x), p, send) }
+    if far.y > 0.5 { editor_bar_of(mut v, "down", true, editor_thumb_of(editor_bar_room(p).h, far.y, s.scroll.y), p, send) }
+    if far.x > 0.5 { editor_bar_of(mut v, "side", false, editor_thumb_of(editor_bar_room(p).w - 12.0, far.x, s.scroll.x), p, send) }
 }
 
 priv fn editor_bar_of<Msg>(mut v: native.View<Msg>, key: str, upright: bool, thumb: (f64, f64, f64), p: EditorPaper, send: (move EditorMsg) -> Msg) {
     let at = v.state(key)
     let track = style.new().absolute().cursor(.Default)
-    track = if upright { (move track).top(0.0).right(0.0).bottom(0.0).w(12.0) } else { (move track).left(p.gutter).right(12.0).bottom(0.0).h(12.0) }
+    let free = p.inset
+    track = if upright { (move track).top(free.top).right(free.right).bottom(free.bottom).w(12.0) } else { (move track).left(p.gutter + free.left).right(12.0 + free.right).bottom(free.bottom).h(12.0) }
     let wants = if p.touch { native.NO_POINTER } else { native.WANTS_POINTER | native.WANTS_HOVER }
     let id = v.open(key, move track, wants, native.Access { hidden: true })
     let color = p.c.muted_foreground.opacity(if at.pressed { 0.7 } else if at.hovered { 0.55 } else { 0.35 })
@@ -794,9 +835,10 @@ priv fn editor_overview<Msg>(mut v: native.View<Msg>, s: EditorState, p: EditorP
     let problems = s.editor.diagnostics()
     if s.spots.is_empty() && problems.is_empty() && own.is_empty() { return }
     let d = draw.new()
-    let rev: u64 = p.room.h.to_u64()
+    let shown = editor_bar_room(p).h
+    let rev: u64 = shown.to_u64()
     let rows = s.rows.count().to_f64()
-    let high = if rows * p.line < p.room.h { rows * p.line } else { p.room.h }
+    let high = (rows * p.line).min(shown)
     for m in own {
         let item = s.editor.decorations().all()[m.index].item
         let (x, wide): (f64, f64) = match item.ruler ?? .Left { .Left => (0.0, 4.0), .Center => (4.0, 4.0), .Right => (8.0, 4.0), .Full => (0.0, 12.0) }
@@ -807,7 +849,7 @@ priv fn editor_overview<Msg>(mut v: native.View<Msg>, s: EditorState, p: EditorP
     for q in problems.all().view_of() {
         if q.item.severity != .Hint { editor_put_mark(mut d, mut rev, layout.Rect { x: 8.0, y: s.rows.row_of_line(text.line_of(q.range.start)).to_f64() / rows * high, w: 4.0, h: 3.0 }, editor_severity_color(q.item.severity, p.dark, p.c)) }
     }
-    let _ = v.add("overview", .Canvas, style.new().absolute().top(0.0).right(0.0).size(12.0, p.room.h), .Canvas { drawing: move d, rev }, native.NO_POINTER, native.Access { hidden: true })
+    let _ = v.add("overview", .Canvas, style.new().absolute().top(p.inset.top).right(p.inset.right).size(12.0, shown), .Canvas { drawing: move d, rev }, native.NO_POINTER, native.Access { hidden: true })
 }
 
 priv fn editor_put_mark(mut d: draw.Drawing, mut rev: u64, at: layout.Rect, color: style.Color) {

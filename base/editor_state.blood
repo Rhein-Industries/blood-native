@@ -25,16 +25,22 @@ pub struct EditorSetup {
     pub completes: bool = false
     /// What else it hears that after: `.`, `::`.
     pub triggers: Vec<str> = []
-    /// The app can tell where a name is defined: Ctrl or Command makes names links.
+    /// The app can tell where a name is defined: it hears `EditorEvent.Link` while Ctrl or Command is held
+    /// over one, and `EditorEvent.Define`.
     pub defines: bool = false
-    /// The text scrolls on until its last line is at the top.
-    pub past_end: bool = true
+    /// How far a text that does not show as a whole scrolls past its last line. An editor as high as its
+    /// text has no room there.
+    pub past_end: codeedit.ScrollBeyond = .Screen
+    /// The rows that stay in view around the caret as it moves. Without it one, or less in a low editor.
+    pub around: Option<u64> = .None
 }
 
 /// How the marks of an app look (`EditorState.decorate`). Unset parts stay as they are.
 @derive(Eq) pub struct EditorLook {
     /// How the text is drawn.
     pub text: style.TextStyle = style.TextStyle {}
+    /// Colored as this kind of word is, in light and dark: what a language server or a parser of the app's says.
+    pub tone: Option<syntax.Tone> = .None
     /// Behind the text, or behind its lines from edge to edge.
     pub tint: style.Color = style.Color {}
     /// Beside the numbers of its lines and beside the scroll bar.
@@ -100,22 +106,30 @@ priv fn EditorItem.as_completion(i: EditorItem, indent: str, tab: str) -> codeed
     Accepted(EditorItem)
     /// The pointer rests on a word. The app answers with `EditorState.explain`.
     Hover(editing.Span)
+    /// The pointer is over this name, with the key for links held. The app answers with `EditorState.link`
+    /// when it leads somewhere.
+    Link(editing.Span)
     /// Where is this defined?
     Define(editing.Span)
-    /// What can be done about the code at this selection?
+    /// What can be done about the code at this selection? `editor_boxes` says where that is.
     Act(editing.Span)
-    /// A menu is wanted at a point in the window.
-    Menu(layout.Point)
+    /// A character was pressed, and the caret is there now.
+    Pressed { offset: u64, clicks: u32, mods: u32 }
+    /// A menu is wanted at a point in the window, about what is at `offset` in the text. The caret is there,
+    /// or it is in what is selected.
+    Menu { at: layout.Point, offset: u64 }
 }
 
 /// What a drawn editor tells its state. An app only hands it on.
 pub enum EditorMsg {
     /// How large the text is drawn and how much room there is. `id` is the editor's node, `fresh` when it
     /// was not on screen before with this state, and `fonts` counts the changes of the system's fonts.
-    Laid { id: u64, room: layout.Size, gutter: f64, line: f64, cell: f64, ascii: Vec<f64>, fonts: u32, fresh: bool, focused: bool }
+    Laid { id: u64, room: layout.Size, gutter: f64, line: f64, cell: f64, ascii: Vec<f64>, fonts: u32, grown: bool, fresh: bool, focused: bool }
     /// Widths of characters that are not ASCII.
     Measured(Vec<(str, f64)>)
     Key(native.Key)
+    /// The key for links went down or up.
+    Links(bool)
     Typed(str)
     Composed { text: str, from: u64, to: u64 }
     Pasted(str)
@@ -178,8 +192,7 @@ pub struct EditorState {
     priv search: codeedit.Search = codeedit.Search {}
     priv panel: Option<EditorPanel> = .None
     priv looks: Vec<EditorLook> = []
-    /// The folds an app gave instead of those of the indentation.
-    priv given: Option<Vec<code.Fold>> = .None
+    priv folds: codeedit.Folds
     /// The bracket at the caret and its partner.
     priv pair: Option<editing.BracketMatch> = .None
     priv completion: codeedit.Completion
@@ -200,7 +213,8 @@ pub struct EditorState {
     /// What the pointer rests on, and what the app says about it.
     priv about: Option<EditorAbout> = .None
     priv card: Option<EditorCard> = .None
-    /// The word under the pointer while the key that makes it a link is held.
+    /// The word under the pointer while the key for links is held, and what of it the app says is one.
+    priv named: Option<editing.Span> = .None
     priv link: Option<editing.Span> = .None
     /// Where a block of columns is dragged from.
     priv block: Option<editing.RowPlace> = .None
@@ -217,6 +231,8 @@ pub struct EditorState {
     /// How much of the width the line numbers take.
     priv gutter: f64 = 0.0
     priv line: f64 = 20.0
+    /// It is as high as its text.
+    priv grown: bool = false
     priv fonts: u32 = 0
     priv focused: bool = false
     /// Where the app wants the focus as soon as the editor is on screen.
@@ -248,7 +264,8 @@ pub fn EditorState.new(text: str, move setup: EditorSetup = EditorSetup {}) -> E
     let seen = editor.revisions()
     let completion = codeedit.Completion.new(editor, setup.triggers.clone())
     completion.enabled = setup.completes
-    EditorState { setup: move setup, editor: move editor, rows: move rows, colors: move colors, completion: move completion, seen }
+    let folds = codeedit.Folds.new(editor.options().tab_size)
+    EditorState { setup: move setup, editor: move editor, folds: move folds, rows: move rows, colors: move colors, completion: move completion, seen }
 }
 
 priv fn editor_options_of(setup: EditorSetup, language: editing.Language) -> editing.EditOptions {
@@ -280,8 +297,8 @@ pub fn EditorState.span_of(s: EditorState, from: editing.Position, to: editing.P
     codeedit.bytes_of(s.editor.text(), codeedit.Utf16Range { start: from, end: to })
 }
 
-/// The folds that are closed.
-pub fn EditorState.folded(s: EditorState) -> view Vec<code.Fold> from { s } { s.rows.folded }
+/// The folds that are closed, those in others too, to be kept with the file: `set_folded`.
+pub fn EditorState.folded(s: EditorState) -> [codeedit.FoldRange] from { s } { s.folds.folded() }
 
 // ---- What an app changes ----
 
@@ -313,6 +330,7 @@ pub fn EditorState.open(mut s: EditorState, text: str, language: str) {
     next.room = s.room
     next.gutter = s.gutter
     next.line = s.line
+    next.grown = s.grown
     next.fonts = s.fonts
     next.focused = s.focused
     next.awaits = std.mem.replace(mut s.awaits, .Nothing)
@@ -327,6 +345,7 @@ pub fn EditorState.open(mut s: EditorState, text: str, language: str) {
     search.in_selection = false
     if next.panel.is_some() { next.find(move search) } else { next.search = move search }
     next.events = std.mem.take(mut s.events)
+    if !s.folds.folded().is_empty() { next.events.push(.Folded) }
     next.events.push(.Changed)
     next.events.push(.Moved)
     s = move next
@@ -364,9 +383,10 @@ pub fn EditorState.configure(mut s: EditorState, move setup: EditorSetup) {
         s.walk = .None
         if s.panel is .Some(p) && p.replaces { s.panel = .Some(EditorPanel { replaces: false, with: p.with.clone() }) }
     }
-    if !s.setup.defines { s.link = .None }
+    if !s.setup.defines { editor_unlink(mut s) }
     if relaid {
         s.rows.widths.tab = options.tab_size
+        s.folds.tab_size = options.tab_size
         editor_lay_out(mut s)
         editor_scroll_to(mut s, top)
     } else { editor_clamp_scroll(mut s) }
@@ -460,7 +480,7 @@ pub fn EditorState.offer(mut s: EditorState, move items: Vec<EditorItem>, id: u6
 
 /// Whether something goes on that ends when the editor leaves the screen.
 priv fn editor_stirs(s: EditorState) -> bool {
-    s.asked != 0 || s.completion.is_open() || s.about.is_some() || s.link.is_some() || s.over.is_some() || s.finger.is_some() || s.grab.is_some() || s.glide != 0.0 || s.editor.is_dragging()
+    s.asked != 0 || s.completion.is_open() || s.about.is_some() || s.named.is_some() || s.over.is_some() || s.finger.is_some() || s.grab.is_some() || s.glide != 0.0 || s.editor.is_dragging()
 }
 
 /// Whether the list of completions shows. One for a caret out of sight has no place.
@@ -480,6 +500,17 @@ priv fn editor_end_completion(mut s: EditorState) {
     s.pointed = .None
 }
 
+/// Makes the name of an `EditorEvent.Link` a link, or `range` around it, while the pointer still is there
+/// with the key held.
+pub fn EditorState.link(mut s: EditorState, word: editing.Span, range: Option<editing.Span> = .None) {
+    if s.named == .Some(word) { s.link = .Some(range ?? word) }
+}
+
+priv fn editor_unlink(mut s: EditorState) {
+    s.named = .None
+    s.link = .None
+}
+
 /// Shows `card` at `word`, after `EditorEvent.Hover`, while the pointer still rests there.
 pub fn EditorState.explain(mut s: EditorState, word: editing.Span, move card: EditorCard) {
     if s.about is .Some(a) && a.word == word { s.card = .Some(move card) }
@@ -487,72 +518,63 @@ pub fn EditorState.explain(mut s: EditorState, word: editing.Span, move card: Ed
 
 // ---- Folds ----
 
-/// Folds that a language server found, or `.None` for those of the indentation.
-pub fn EditorState.set_folds(mut s: EditorState, folds: Option<Vec<code.Fold>>) {
+/// Where the text can fold, as a language server says it, or `.None` for where the indentation gets deeper.
+/// The ranges stay on their lines through edits until there are new ones.
+pub fn EditorState.set_fold_ranges(mut s: EditorState, ranges: Option<[codeedit.FoldRange]>) {
     let lines = s.line_count()
-    s.given = if folds is .Some(all) { .Some(code.tidy_folds(all, lines)) } else { .None }
-}
-
-/// The fold that `line` can close or has closed.
-pub fn EditorState.fold_at(s: EditorState, line: u64) -> Option<code.Fold> {
-    if s.rows.fold_on(line) is .Some(f) { return .Some(f) }
-    if s.given is .Some(all) { return all.find { f => f.start == line } }
-    code.fold_at(s.editor.text(), line, s.editor.options().tab_size)
-}
-
-priv fn editor_can_fold(s: EditorState, line: u64) -> bool {
-    if s.given is .Some(all) { return all.any { f => f.start == line } }
-    code.can_fold(s.editor.text(), line, s.editor.options().tab_size)
+    s.folds.set_ranges(ranges, lines)
 }
 
 /// Closes the fold that starts on `line`, or else the innermost one around it.
-pub fn EditorState.fold(mut s: EditorState, line: u64) {
-    let found: Option<code.Fold> = .None
-    if s.given is .Some(all) {
-        for f in all { if f.start <= line && line <= f.end && !s.rows.folded.contains(f) { found = .Some(f) } }
-    } else { found = code.fold_around(s.editor.text(), line, s.editor.options().tab_size) }
-    if found is .Some(f) && !s.rows.folded.contains(f) {
-        let all = s.rows.folded.clone()
-        all.push(f)
-        s.set_folded(move all)
-    }
-}
+pub fn EditorState.fold(mut s: EditorState, line: u64) { let did = s.folds.fold(s.editor.text(), line); editor_refold(mut s, did) }
 
 /// Opens the fold on `line`, or those that hide it.
-pub fn EditorState.unfold(mut s: EditorState, line: u64) {
-    s.set_folded([f for f in s.rows.folded if f.start != line && !(f.start < line && line <= f.end)])
-}
+pub fn EditorState.unfold(mut s: EditorState, line: u64) { let did = s.folds.unfold(line); editor_refold(mut s, did) }
 
-pub fn EditorState.toggle_fold(mut s: EditorState, line: u64) { if s.rows.fold_on(line).is_some() { s.unfold(line) } else { s.fold(line) } }
+pub fn EditorState.toggle_fold(mut s: EditorState, line: u64) { let did = s.folds.toggle(s.editor.text(), line); editor_refold(mut s, did) }
+
+/// Closes the fold on `line` and all in it, or opens them.
+pub fn EditorState.fold_deep(mut s: EditorState, line: u64) { let did = s.folds.fold_deep(s.editor.text(), line); editor_refold(mut s, did) }
+pub fn EditorState.unfold_deep(mut s: EditorState, line: u64) { let did = s.folds.unfold_deep(s.editor.text(), line); editor_refold(mut s, did) }
 
 /// Closes every fold, or with a `level` those that are so deep in others, from 1.
 pub fn EditorState.fold_all(mut s: EditorState, level: u64 = 0) {
-    let all = if s.given is .Some(given) { given.clone() } else { code.all_folds(s.editor.text(), s.editor.options().tab_size) }
-    if level > 0 {
-        let levels = code.fold_levels(all)
-        all = [all[i] for i in 0..all.len() if levels[i] == level]
-    }
-    s.set_folded(move all)
+    let did = if level > 0 { s.folds.fold_level(s.editor.text(), level) } else { s.folds.fold_all(s.editor.text()) }
+    editor_refold(mut s, did)
 }
 
-pub fn EditorState.unfold_all(mut s: EditorState) { s.set_folded([]) }
+pub fn EditorState.unfold_all(mut s: EditorState) { let did = s.folds.unfold_all(); editor_refold(mut s, did) }
 
-/// Folds exactly these, as `folded` gave them.
-pub fn EditorState.set_folded(mut s: EditorState, move folded: Vec<code.Fold>) {
+/// Closes the lines after `start` to `end` below it, whether they can fold or not.
+pub fn EditorState.fold_lines(mut s: EditorState, start: u64, end: u64) { let did = s.folds.fold_lines(s.editor.text(), start, end); editor_refold(mut s, did) }
+
+/// Closes the lines of each selection that goes over several.
+pub fn EditorState.fold_selected(mut s: EditorState) { let did = s.folds.fold_selections(s.editor.text(), s.editor.selections()); editor_refold(mut s, did) }
+
+/// Closes exactly these, as `folded` gave them for the same text.
+pub fn EditorState.set_folded(mut s: EditorState, folded: [codeedit.FoldRange]) {
     let lines = s.line_count()
-    let next = code.tidy_folds(folded, lines)
-    if next == s.rows.folded { return }
-    s.rows.fold(move next)
+    let did = s.folds.set_folded(folded, lines)
+    editor_refold(mut s, did)
+}
+
+/// Shows what `folds` says now, when something `did` change in it.
+priv fn editor_refold(mut s: EditorState, did: bool) {
+    if !did { return }
+    s.rows.fold(s.folds.outer())
     s.events.push(.Folded)
     // A caret in a fold that closed goes to its end, so that it shows and does not open it again.
-    let text = s.editor.text()
-    let shown = s.editor.selections().map { one => editing.Selection { anchor: editor_visible(s.rows, text, one.anchor), head: editor_visible(s.rows, text, one.head) } }
+    let shown = codeedit.out_of_folds(s.editor.selections(), s.editor.text(), s.rows.hidden)
     if !shown.same_places(s.editor.selections()) { editor_choose(mut s, shown); editor_settle(mut s) }
     editor_clamp_scroll(mut s)
 }
 
-priv fn editor_visible(rows: code.Rows, text: editing.Rope, offset: u64) -> u64 {
-    if rows.hidden_by(text.line_of(offset)) is .Some(f) { text.line_end(f.start) } else { offset }
+/// Opens what hides one of `lines`.
+priv fn editor_open_folds(mut s: EditorState, lines: Vec<u64>) {
+    let count = s.line_count()
+    let left = [f for f in s.folds.folded() if !(lines.any { line => f.start < line && line <= f.end })]
+    let did = s.folds.set_folded(left, count)
+    editor_refold(mut s, did)
 }
 
 // ---- Search ----
@@ -661,18 +683,21 @@ priv fn editor_settle(mut s: EditorState) {
             .Reload => {
                 s.colors = code.Colors.new(editing.language(s.setup.language))
                 let _ = s.colors.read(s.editor.text(), EDITOR_READ_LINES)
-                s.rows.folded = code.tidy_folds(s.rows.folded, s.line_count())
-                s.given = .None
+                let lines = s.line_count()
+                s.folds.set_ranges(.None, lines)
+                let left = s.folds.folded().to_vec()
+                let _ = s.folds.set_folded(left, lines)
+                s.rows.hidden = s.folds.outer()
                 editor_lay_out(mut s)
             }
         }
         s.card = .None
         s.about = .None
-        s.link = .None
+        editor_unlink(mut s)
         let _ = s.hover.end()
         s.events.push(.Changed)
-        let goes_on = if s.walk is .Some(w) { w.follow(s.editor) } else { true }
-        if !goes_on { s.walk = .None }
+        // What a pattern binds is a copy.
+        if std.mem.take(mut s.walk) is .Some(w) { if w.follow(s.editor) { s.walk = .Some(w.clone()) } }
     }
     if now.search != was.search { s.spot_matches() }
     if now.selections != was.selections {
@@ -686,29 +711,23 @@ priv fn editor_settle(mut s: EditorState) {
 
 /// A caret that went into a fold opens it.
 priv fn EditorState.show_carets(mut s: EditorState) {
-    if s.rows.folded.is_empty() { return }
+    if s.rows.hidden.is_empty() { return }
     let lines: Vec<u64> = []
     for one in s.editor.selections().all().view_of() {
         let line = s.editor.text().line_of(one.head)
         if s.rows.hidden_by(line).is_some() { lines.push(line) }
     }
-    if lines.is_empty() { return }
-    let open = [f for f in s.rows.folded if !(lines.any { line => f.start < line && line <= f.end })]
-    s.rows.fold(move open)
-    s.events.push(.Folded)
+    if !lines.is_empty() { editor_open_folds(mut s, lines) }
 }
 
 /// The text changed, on these lines.
 priv fn EditorState.follow(mut s: EditorState, lines: editing.LineSpan) {
-    let left = code.folds_after(s.rows.folded, lines)
-    if left.len() != s.rows.folded.len() { s.events.push(.Folded) }
-    s.rows.edited(s.editor.text(), lines, move left)
+    let was = s.folds.folded().to_vec()
+    let count = s.line_count()
+    s.folds.follow(lines, count)
+    if s.folds.folded() != was.view_of() { s.events.push(.Folded) }
+    s.rows.edited(s.editor.text(), lines, s.folds.outer())
     s.colors.edited(lines)
-    if s.given is .Some(all) {
-        let carried: Vec<code.Fold> = []
-        for one in all { if code.fold_carried(one, lines) is .Some(f) { carried.push(f) } }
-        s.given = .Some(move carried)
-    }
 }
 
 /// Lays out everything again.
@@ -725,7 +744,8 @@ priv const EDITOR_EDGE: f64 = 16.0
 priv fn editor_furthest(s: EditorState) -> layout.Point {
     let rows = s.rows.count()
     let high = rows.to_f64() * s.line
-    let beyond = if high <= s.room.h { 0.0 } else if s.setup.past_end { high - s.line } else { high - s.room.h }
+    let past = if s.grown { 0.0 } else { match s.setup.past_end { .Nothing => 0.0, .Screen => if high <= s.room.h { 0.0 } else { s.room.h - s.line }, .Rows(n) => n.to_f64() * s.line } }
+    let beyond = (high + past - s.room.h).max(0.0)
     let wide = if s.rows.room > 0.0 { 0.0 } else { (s.rows.width() + 4.0 * s.rows.widths.cell + EDITOR_EDGE - s.room.w).max(0.0) }
     layout.Point { x: wide, y: beyond }
 }
@@ -748,13 +768,13 @@ priv fn editor_scroll_to(mut s: EditorState, top: (u64, f64)) {
     editor_clamp_scroll(mut s)
 }
 
-/// Scrolls until the caret shows, with a line around it.
+/// Scrolls until the caret shows, with some rows around it.
 priv fn editor_follow_caret(mut s: EditorState) {
     if s.id == 0 { s.follows = true; s.reveals = .None; return }
     s.glide = 0.0
     let at = s.rows.place(s.editor.text(), s.editor.selections().primary().head)
     let y = at.row.to_f64() * s.line
-    let around = if s.room.h > 4.0 * s.line { s.line } else { 0.0 }
+    let around = codeedit.surrounding_margin(s.setup.around, s.room.h, s.line)
     if y - around < s.scroll.y { s.scroll.y = y - around }
     if y + s.line + around > s.scroll.y + s.room.h { s.scroll.y = y + s.line + around - s.room.h }
     if s.rows.room <= 0.0 {
@@ -769,7 +789,7 @@ priv fn editor_follow_caret(mut s: EditorState) {
 /// where the text ends no earlier. What hides it is unfolded.
 pub fn EditorState.reveal(mut s: EditorState, line: u64, at_top: bool = false) {
     let at = std.num.min(line, s.line_count() - 1)
-    if s.rows.hidden_by(at).is_some() { s.set_folded([f for f in s.rows.folded if !(f.start < at && at <= f.end)]) }
+    if s.rows.hidden_by(at).is_some() { editor_open_folds(mut s, [at]) }
     s.follows = false
     s.glide = 0.0
     if s.id == 0 { s.reveals = .Some((at, at_top)); return }

@@ -1,0 +1,162 @@
+// Ported from nsh crates/nsh-core/src/desktop/window_state.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The window and the displays: what an app hears of them, and how it changes its window.
+///
+/// An app hears `Event.Window` and `Event.Displays` as it starts and at every change, and keeps what it needs:
+///
+///     .System(.Window(w)) => s.window = .Some(w)
+///     .System(.Displays(all)) => s.displays = all.clone()
+///     .FillScreen => system.ask(mut cx, .Window { tag: "window", change: .Mode(.FullScreen) })
+///
+/// Places on the screen are in points, x to the right and y down, and all displays share them. On Wayland the
+/// desktop places the windows: there `x`, `y` and `frame` are none, and a window cannot be moved.
+namespace system
+
+@derive(Copy, Eq, Show, std.Json) pub enum WindowMode { Normal, Maximized, FullScreen }
+
+/// How a window stands: what to keep to give it back later with `WindowChange.Put`. It is plain data with a
+/// JSON form (`std.json.encode`). For its one window an app need not do that itself: see `App.keeps_window`.
+@derive(Copy, Eq, Show, std.Json) pub struct Placement {
+    pub mode: WindowMode = .Normal
+    /// The size in the normal mode, which a window that fills the screen goes back to. As `App.width` and
+    /// `App.height`.
+    pub width: f64
+    pub height: f64
+    /// The top left corner in the normal mode, title bar included. None where the system does not say it.
+    pub x: Option<f64> = .None
+    pub y: Option<f64> = .None
+}
+
+/// The window as the system tells of it.
+@derive(Eq, Show) pub struct WindowState {
+    pub placement: Placement
+    /// Put away into the dock or the task bar.
+    pub minimized: bool = false
+    /// On the screen, though others may cover it: neither hidden nor minimized.
+    pub visible: bool = true
+    /// It has the keyboard.
+    pub focused: bool = false
+    /// What it takes up on the screen now, title bar included.
+    pub frame: Option<layout.Rect> = .None
+    /// The `id` of the display that has most of it, empty if not known.
+    pub display: str = ""
+    /// The pixels in a point.
+    pub scale: f64 = 1.0
+}
+
+/// A screen.
+@derive(Eq, Show) pub struct Display {
+    /// The same the next time the app starts. To compare, not to read.
+    pub id: str
+    /// As people know it, or empty.
+    pub name: str = ""
+    pub bounds: layout.Rect
+    /// The part that windows use, without menu bar, dock and taskbar. All of it where the system does not say.
+    pub work: layout.Rect
+    /// The one with the menu bar or the taskbar. It comes first in a list.
+    pub main: bool = false
+    pub scale: f64 = 1.0
+    /// How many pictures it shows in a second, if known.
+    pub rate: Option<f64> = .None
+    /// The parts that a camera covers, such as the notch of a MacBook.
+    pub cutouts: Vec<layout.Rect> = []
+}
+
+/// What `Ask.Window` does.
+@derive(Eq, Show) pub enum WindowChange {
+    /// Asked for again it changes nothing.
+    Mode(WindowMode)
+    Minimize
+    /// Brings it back from the dock and to the front, in the mode it had.
+    Restore
+    /// Moves and sizes it, in the normal mode. What is none stays. `animated` counts where the system does that itself, as macOS.
+    Bounds { x: Option<f64> = .None, y: Option<f64> = .None, width: Option<f64> = .None, height: Option<f64> = .None, animated: bool = false }
+    /// Gives it a placement kept earlier, fitted to the displays there are now (`Placement.fitted_to`). Where
+    /// the desktop places the windows, size and mode count and the answer is `Done` all the same.
+    Put(Placement)
+    /// Moves it to the middle of the display with this id, or of the one it is on.
+    Center { display: str = "" }
+}
+
+/// How much of the upper edge of a window has to be on a display for a hand to reach it, and how much of a
+/// window is that upper edge.
+priv const GRAB: layout.Size = layout.Size { w: 100.0, h: 20.0 }
+priv const STRIP: f64 = 40.0
+
+/// The placement on `displays`: as it is while its title bar can be reached on one of them, else in the
+/// middle of the main one and no larger than that. Without a place it gets no larger than the largest display.
+/// A size that makes no sense becomes that of the display.
+pub fn Placement.fitted_to(p: Placement, displays: [Display]) -> Placement {
+    if displays.len == 0 { return p }
+    if p.x is .Some(x) && p.y is .Some(y) && x.is_finite() && y.is_finite() {
+        let has_size = is_length(p.width) && is_length(p.height)
+        for d in displays { if has_size && can_grab(layout.Rect { x, y, w: p.width, h: p.height }, d.work) { return p } }
+        let room = displays[0].work
+        for d in displays { if d.main { room = d.work; break } }
+        let (w, h) = (within(p.width, room.w), within(p.height, room.h))
+        return Placement { mode: p.mode, width: w, height: h, x: .Some(room.x + (room.w - w) / 2.0), y: .Some(room.y + (room.h - h) / 2.0) }
+    }
+    let largest = displays[0].work
+    for d in displays { if d.work.w * d.work.h > largest.w * largest.h { largest = d.work } }
+    Placement { mode: p.mode, width: within(p.width, largest.w), height: within(p.height, largest.h), x: .None, y: .None }
+}
+
+priv fn is_length(x: f64) -> bool { x.is_finite() && x > 0.0 }
+
+priv fn within(length: f64, most: f64) -> f64 { if is_length(length) { std.num.min(length, most) } else { most } }
+
+/// Whether enough of the upper edge of `at` is in `room`.
+priv fn can_grab(at: layout.Rect, room: layout.Rect) -> bool {
+    let high = std.num.min(at.h, STRIP)
+    let w = std.num.min(at.x + at.w, room.x + room.w) - std.num.max(at.x, room.x)
+    let h = std.num.min(at.y + high, room.y + room.h) - std.num.max(at.y, room.y)
+    w > 0.0 && h > 0.0 && w >= std.num.min(GRAB.w, at.w) && h >= std.num.min(GRAB.h, high)
+}
+
+/// Why a change cannot be asked for, if so.
+priv fn change_mistake(c: WindowChange) -> Option<str> {
+    match c {
+        .Bounds { x, y, width, height, .. } => {
+            for v in [x, y] { if v is .Some(n) && !n.is_finite() { return .Some("$n is no place for a window") } }
+            for v in [width, height] { if v is .Some(n) && !is_length(n) { return .Some("$n is no size for a window") } }
+            .None
+        }
+        _ => .None
+    }
+}
+
+// --- Keeping it from one start to the next ---
+
+/// The smallest window that comes back, so that a broken file does not hide the app.
+priv const LEAST: f64 = 100.0
+
+/// How the window of `app` begins: as it was, if that was kept and makes sense, on `displays`.
+priv fn first_placement(app: App, displays: [Display]) -> Placement needs { std.sys.Env, std.sys.Fs } {
+    let usual = Placement { width: app.width, height: app.height }
+    let kept = if app.keeps_window { kept_placement(app) ?? usual } else { usual }
+    if !(kept.width >= LEAST && kept.height >= LEAST && kept.width < 1.0e5 && kept.height < 1.0e5) {
+        kept = Placement { mode: kept.mode, ..usual }
+    }
+    kept.fitted_to(displays)
+}
+
+priv fn placement_folder(app: App) -> Option<str> needs { std.sys.Env } {
+    let dirs = appdata.AppDirs.of(app.id, appdata.Platform.host())?
+    .Some(dirs.data.clone())
+}
+
+/// What was kept, or none for the first start and for a file that cannot be read.
+priv fn kept_placement(app: App) -> Option<Placement> needs { std.sys.Env, std.sys.Fs } {
+    let bytes: Option<Vec<u8>> = try std.sys.Fs.read("${placement_folder(app)?}/window.json")
+    let p: Option<Placement> = try std.json.decode_bytes<Placement>(bytes?)
+    p
+}
+
+/// Keeps it and says whether that worked. An app that cannot write starts with its usual size the next
+/// time, which is no reason to bother anyone.
+priv fn keep_placement(app: App, p: Placement) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if p.width < LEAST || p.height < LEAST { return false }
+    // Also told when only the keyboard came or went.
+    if kept_placement(app) == .Some(p) { return true }
+    let .Some(folder) = placement_folder(app) else { return false }
+    try { save_whole(folder, "window.json", std.json.encode(p))?; true } catch { std.sys.IoError { .. } => false }
+}

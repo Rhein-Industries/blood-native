@@ -459,16 +459,25 @@ static void on_item_call(GDBusConnection *bus, const char *sender, const char *p
             g_dbus_method_invocation_return_error(call, G_DBUS_ERROR, G_DBUS_ERROR_UNKNOWN_METHOD, "this icon only has a menu");
             return;
         }
-        tell(event(BN_TELL_TRAY_CLICKED, t->tag));
+        gint32 x, y;
+        g_variant_get(args, "(ii)", &x, &y);
+        /* Only the place of the pointer comes, and zeros from a panel that does not say it. On Wayland it
+         * would be of no use: no app can put a window there. */
+        double scale = x11_scale();
+        gboolean known = scale > 0 && (x || y);
+        Out *o = event(BN_TELL_TRAY_CLICKED, t->tag);
+        out_u8(o, known);
+        if (known) out_f64(o, x / scale), out_f64(o, y / scale), out_f64(o, 0), out_f64(o, 0);
+        tell(o);
     }
     g_dbus_method_invocation_return_value(call, NULL);
 }
 
 /* Every request gets an answer, also one that came while another waited. */
-static void tray_answer(Tray *t, const char *why) {
+static void tray_answer(Tray *t, uint8_t reason, const char *why) {
     t->known = TRUE;
     for (; t->asked; t->asked--) {
-        if (why) failed(t->tag, "%s", why);
+        if (why) failed(t->tag, reason, "%s", why);
         else done(t->tag);
     }
 }
@@ -493,10 +502,10 @@ static void on_registered(GObject *bus, GAsyncResult *result, gpointer data) {
     Tray *t = tray_named(name);
     if (t && answer) {
         t->shown = TRUE;
-        tray_answer(t, NULL);
+        tray_answer(t, 0, NULL);
     } else if (t) {
         g_dbus_error_strip_remote_error(error);
-        tray_answer(t, error->message);
+        tray_answer(t, why_error(error), error->message);
     }
     g_clear_error(&error);
 }
@@ -512,7 +521,7 @@ static void on_no_watcher(GDBusConnection *bus, const char *name, gpointer data)
     (void)bus, (void)name;
     Tray *t = data;
     t->shown = FALSE;
-    tray_answer(t, NO_PANEL);
+    tray_answer(t, BN_NO_UNAVAILABLE, NO_PANEL);
 }
 
 /* The name is ours, so a panel can find the icon by it. */
@@ -524,7 +533,7 @@ static void on_name(GDBusConnection *bus, const char *name, gpointer data) {
 
 static void tray_free(gpointer data) {
     Tray *t = data;
-    tray_answer(t, "the app took the icon away");
+    tray_answer(t, BN_NO_WITHDRAWN, "the app took the icon away");
     if (t->watch) g_bus_unwatch_name(t->watch);
     if (t->owner) g_bus_unown_name(t->owner);
     if (t->object) g_dbus_connection_unregister_object(t->bus, t->object);
@@ -647,7 +656,7 @@ static void tray_ask(const char *tag, In *in) {
                                       g_variant_new("(sa{sv}as)", ITEM, &changed, NULL), NULL);
     }
     /* While the first request waits for its answer, this one gets the same. */
-    if (t->known) tray_answer(t, t->shown ? NULL : NO_PANEL);
+    if (t->known) tray_answer(t, BN_NO_UNAVAILABLE, t->shown ? NULL : NO_PANEL);
 }
 
 /* --- The menu bar --- */
@@ -664,9 +673,9 @@ static void bar_call(const char *method, GVariant *args, GAsyncReadyCallback the
                            then, GUINT_TO_POINTER(bar_run));
 }
 
-static void bar_answer(const char *why) {
+static void bar_answer(uint8_t reason, const char *why) {
     for (guint i = 0; i < bar_asked->len; i++) {
-        if (why) failed(bar_asked->pdata[i], "%s", why);
+        if (why) failed(bar_asked->pdata[i], reason, "%s", why);
         else done(bar_asked->pdata[i]);
     }
     g_ptr_array_set_size(bar_asked, 0);
@@ -674,7 +683,7 @@ static void bar_answer(const char *why) {
 
 static void bar_free(void) {
     if (!bar) return;
-    bar_answer("the app took the menus away");
+    bar_answer(BN_NO_WITHDRAWN, "the app took the menus away");
     if (bar_watch) g_bus_unwatch_name(bar_watch);
     bar_watch = 0;
     bar_there = FALSE;
@@ -697,22 +706,21 @@ static void on_bar(GObject *bus, GAsyncResult *result, gpointer data) {
     /* For menus the app took away meanwhile. */
     if (!bar || GPOINTER_TO_UINT(data) != bar_run) return;
     if (answer) {
-        bar_answer(NULL);
+        bar_answer(0, NULL);
         bar_watch = g_bus_watch_name_on_connection(bar->bus, REGISTRAR, G_BUS_NAME_WATCHER_FLAGS_NONE, on_registrar, NULL, NULL, NULL);
         return;
     }
     g_dbus_error_strip_remote_error(error);
-    bar_answer(is_absent(error) ? "this desktop has no menu bar for apps" : error->message);
+    bar_answer(why_error(error), is_absent(error) ? "this desktop has no menu bar for apps" : error->message);
     bar_free();
 }
 
 /* The number by which the desktop knows the window, or 0: only X11 has one. */
 static guint32 window_number(void) {
+    GdkSurface *surface = x11_surface();
 #ifdef GDK_WINDOWING_X11
-    GtkWindow *window = app_window();
-    GdkSurface *surface = window ? gtk_native_get_surface(GTK_NATIVE(window)) : NULL;
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    if (surface && GDK_IS_X11_SURFACE(surface)) return (guint32)gdk_x11_surface_get_xid(surface);
+    if (surface) return (guint32)gdk_x11_surface_get_xid(surface);
     G_GNUC_END_IGNORE_DEPRECATIONS
 #endif
     return 0;
@@ -738,7 +746,7 @@ static void bar_ask(const char *tag, In *in) {
     GDBusConnection *bus = session_bus(&error);
     bar_window = window_number();
     if (bus && !bar_window) {
-        failed(tag, "this desktop has no menu bar for apps");
+        failed(tag, BN_NO_UNAVAILABLE, "this desktop has no menu bar for apps");
         g_ptr_array_unref(entries);
         return;
     }

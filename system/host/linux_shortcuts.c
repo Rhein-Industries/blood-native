@@ -46,17 +46,17 @@ static void close_session(char *path) {
     g_free(path);
 }
 
-static void refuse_one(Shortcut *s, const char *why) {
-    for (; s->asked; s->asked--) failed(s->tag, "%s", why);
+static void refuse_one(Shortcut *s, uint8_t reason, const char *why) {
+    for (; s->asked; s->asked--) failed(s->tag, reason, "%s", why);
 }
 
 /* Tells the requests that the session on its way was for that it did not work, and forgets their
  * shortcuts. Those that came later get a session of their own. */
-static void refuse(const char *why) {
+static void refuse(uint8_t reason, const char *why) {
     for (guint i = shortcuts->len; i > 0; i--) {
         Shortcut *s = shortcuts->pdata[i - 1];
         if (!s->asked || !s->sent) continue;
-        refuse_one(s, why);
+        refuse_one(s, reason, why);
         g_ptr_array_remove_index(shortcuts, i - 1);
     }
 }
@@ -70,9 +70,9 @@ static void binding_end(void) {
     if (again) bind_soon();
 }
 
-static void binding_failed(const char *why) {
+static void binding_failed(uint8_t reason, const char *why) {
     close_session(g_steal_pointer(&binding->session));
-    refuse(why);
+    refuse(reason, why);
     binding_end();
 }
 
@@ -101,7 +101,7 @@ static void on_called(GObject *source, GAsyncResult *result, gpointer data) {
     g_autoptr(GError) error = NULL;
     g_autoptr(GVariant) answer = g_dbus_connection_call_finish(bus, result, &error);
     /* The answer itself comes as a signal. */
-    if (!answer && binding) binding_failed(why_not(error));
+    if (!answer && binding) binding_failed(why_error(error), why_not(error));
 }
 
 static void on_bound(GDBusConnection *from, const char *sender, const char *path, const char *interface, const char *name,
@@ -111,7 +111,7 @@ static void on_bound(GDBusConnection *from, const char *sender, const char *path
     g_autoptr(GVariant) results = NULL;
     g_variant_get(args, "(u@a{sv})", &code, &results);
     if (code != 0) {
-        binding_failed(code == 1 ? "the person did not allow the shortcut" : "the desktop did not give the shortcut");
+        binding_failed(code == 1 ? BN_NO_DENIED : BN_NO_BROKEN, code == 1 ? "the person did not allow the shortcut" : "the desktop did not give the shortcut");
         return;
     }
     close_session(bound);
@@ -134,7 +134,7 @@ static void on_bound(GDBusConnection *from, const char *sender, const char *path
             g_variant_unref(more);
         }
         if (!found) {
-            refuse_one(s, "the desktop did not give the shortcut");
+            refuse_one(s, BN_NO_DENIED, "the desktop did not give the shortcut");
             g_ptr_array_remove_index(shortcuts, i - 1);
             continue;
         }
@@ -159,7 +159,7 @@ static void on_session(GDBusConnection *from, const char *sender, const char *pa
     g_variant_get(args, "(u@a{sv})", &code, &results);
     if (code != 0 || !g_variant_lookup(results, "session_handle", "s", &binding->session) || !g_variant_is_object_path(binding->session)) {
         g_clear_pointer(&binding->session, g_free);
-        binding_failed("the desktop did not give the shortcut");
+        binding_failed(BN_NO_BROKEN, "the desktop did not give the shortcut");
         return;
     }
     GVariantBuilder all;
@@ -228,7 +228,7 @@ static void on_portal_gone(GDBusConnection *from, const char *name, gpointer dat
     /* Its answer will not come. The first time this only says that the portal was not started yet. */
     if (is_there && binding) {
         g_clear_pointer(&binding->session, g_free);
-        binding_failed("the desktop's portal stopped");
+        binding_failed(BN_NO_BROKEN, "the desktop's portal stopped");
     }
     is_there = FALSE;
 }
@@ -292,7 +292,7 @@ void shortcuts_ask(uint8_t kind, const char *tag, In *in) {
     gboolean had = at < shortcuts->len;
     if (kind == BN_ASK_NO_SHORTCUT) {
         if (had) {
-            refuse_one(shortcuts->pdata[at], "the app no longer wants it");
+            refuse_one(shortcuts->pdata[at], BN_NO_WITHDRAWN, "the app no longer wants it");
             g_ptr_array_remove_index(shortcuts, at);
             bind_soon();
         }

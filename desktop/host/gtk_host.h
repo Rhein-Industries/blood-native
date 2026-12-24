@@ -20,6 +20,7 @@ struct _BnView {
     guint64 born;       /* tells it from an earlier view with the same id */
     uint32_t kind, layer, wants, depth;
     uint8_t role;
+    GtkWidget *awaits;  /* what it goes into, while it is not in there yet */
     BnRect frame;
     BnSides pad;
     BnLook look;
@@ -76,6 +77,7 @@ typedef struct {
 extern GtkWidget *bn_window;
 extern BnView *bn_stage;    /* holds the page and the overlays; its id is 0 */
 extern int bn_applying;     /* above 0 while the app changes the views, which is not an event */
+extern guint bn_changes;    /* how many views came, went or moved so far in the update being applied */
 void bn_push(BnEvent ev);
 /* Whether the app has yet to hear of a newer change that the user made to `v`. */
 gboolean bn_is_waiting(BnView *v, uint8_t kind);
@@ -88,6 +90,8 @@ void bn_scroll_to(BnView *v, double x, double y, gboolean smooth);
 
 /* gtk_input.c */
 void bn_view_wants(BnView *v, uint32_t wants);
+/* `v` is about to go: nothing that GTK has still under way reaches it from here on. */
+void bn_view_goes(BnView *v);
 void bn_input_open(void);
 void bn_input_close(void);
 /* Works out who has the focus and tells the app if that changed. */
@@ -111,6 +115,8 @@ void bn_type_at(BnView *v, BnRect at);
 
 /* What counts as a double click, a triple one and so on. */
 int bn_count_clicks(BnView *v, uint32_t button, double x, double y);
+/* The next press is the first of its kind again. */
+void bn_forget_clicks(void);
 
 /* The window manager holds the pointer now: the release of its button is not heard here. */
 void bn_pointer_taken(void);
@@ -121,11 +127,13 @@ void bn_claim(GtkGesture *g);
 /* Puts right what GTK would stumble over. Call it before GTK starts. */
 void bn_before_start(void);
 extern const char *bn_nvidia; /* the file that is there with NVIDIA's driver */
-/* A press on a view that is a title bar or an edge of the window, and a drag that began with it. */
-void bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double y);
+/* A press on a view that is a title bar or an edge of the window. TRUE if a drag may follow. */
+gboolean bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double y);
 void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy);
 const char *bn_edge_cursor(uint32_t wants);
 uint32_t bn_window_state(void); /* of BN_ENV_* */
+/* Gives the content this size, without the title bar. The window has to be realized. */
+void bn_set_size(double w, double h);
 void bn_maximize(void);
 void bn_restore(void);
 

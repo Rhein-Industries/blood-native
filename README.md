@@ -113,7 +113,8 @@ On a Mac, start with `scripts/check.sh`, then look at the layout of `tasks`.
 
 - Only the seven widgets above, in one window. There is no scrolling, so a long list makes the
   window taller. There are no images, menus of your own, dialogs, styling or themes.
-- Nothing but user input can update an app: no timers or background work yet.
+- Slow work goes to other threads with the package `work`: files, programs, or anything else that an
+  app does in a function of its own. See `examples/foldersizes`. That has run on Linux only.
 - On macOS, AppKit handles a slider drag in a loop of its own, so the app should see the new values
   only when the mouse button is released.
 - Blood doesn't run `pkg-config`, so GTK's header folders are listed in `native/package.blood` for

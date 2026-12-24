@@ -163,7 +163,13 @@ static void rare_texts(void) {
     create(7, 1, 0, BN_KIND_TEXT, 0); place(7, 200, 60, 60, 40); letters(7, 0, FALSE, "HHHH");
     out->data[started + 4 + 8 + 4 + 7 + 4 + 4 + 4 + 4 + 4 + 4 + 2 + 1 + 4 + 4] = 1; /* underlined */
     u8(0); f32(0); u16(1); u32(0); u32(1); u32(0x0000ffff); u8(BN_FORM_SOLID); f32(4); u8(1); f32(6); seal();
+    /* All of it is selected, on yellow. */
+    create(8, 1, 0, BN_KIND_TEXT, 0); place(8, 0, 120, 60, 40); letters(8, 0, TRUE, "HHHH");
+    u8(0); f32(0); u16(1); u32(0); u32(64); u32(0xffff00ff); seal();
     end();
+    drain(0);
+    gboolean mouse = has_input();
+    if (mouse) { point_at(8, 10, 10); for (int i = 0; i < 3; i++) click(1); }
     shoot();
     int l, r;
     ink(0, 100, 0, 40, &l, &r);
@@ -178,6 +184,10 @@ static void rare_texts(void) {
     check(red > 40 && red < 60 * 20 && !other, "a background can show through the letters alone");
     int blue = count_of(0x0000ff, 200, 60, 60, 40);
     check(blue > 30 * 4 - 40 && blue < 60 * 5, "a line under a text can have its own color, place and thickness");
+    int yellow = count_of(0xffff00, 0, 120, 60, 40), dark = 0;
+    for (int x = 0; x < 60; x++) for (int y = 120; y < 160; y++) dark += dot_at(x, y) >> 16 < 0x40;
+    if (!(yellow > 200 && dark > 40)) fprintf(stderr, "      %d yellow and %d dark\n", yellow, dark);
+    check(mouse && yellow > 200 && dark > 40, "what is selected can have its own color behind the letters");
     begin(); remove_it(1); end();
     drain(0);
 }

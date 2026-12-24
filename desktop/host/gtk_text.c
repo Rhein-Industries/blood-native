@@ -673,7 +673,7 @@ static void add_px(GString *css, const char *name, double x) {
 
 /* The name again and again wins over the rules of the theme and of the host. */
 static void add_selection(GString *css, uint32_t color) {
-    g_string_append_printf(css, "\001\001\001 selection, \001\001\001 selection:focus-within { background-color: #%08x; }\n", color);
+    g_string_append_printf(css, "\001\001\001 selection, \001\001\001 selection:focus-within { background-color: #%08x; color: inherit; }\n", color);
 }
 
 static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {

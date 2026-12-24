@@ -5,6 +5,9 @@
 | `native/` | The core: tree, events, keys, layout pass, comparison, the buffer for the hosts |
 | `desktop/` | Runs an app in a window. The hosts in C are in `desktop/host/`. |
 | `base/` | Components |
+| `console/` | Runs an app in a terminal |
+| `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
+| `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `packages/` | Models and other packages without platform code, listed below |
 | `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, and `examples/gallery` with a page for each component |
@@ -76,7 +79,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/plot` | Charts drawn into `draw.Drawing`: scales, axes, lines, areas, bars, rules, dots, cells, pies, radars, sankeys, treemaps, legends, and the row under the pointer |
 | `packages/prose` | A rich text document to write in |
 | `packages/prose_markup` | Markdown and HTML as documents to edit with `prose` |
-| `packages/richtext` | The core of a rich text editor: schemas, document trees, steps, transactions, selections and history, with commands, tables, input rules, links and suggestions on top |
+| `packages/richtext` | The core of a rich text editor: schemas, document trees, steps, transactions, selections and history, with commands, tables, input rules, links and suggestions on top, and reading and writing HTML, Markdown, JSON and text |
 | `packages/rig` | An app without a platform, for unit tests of components |
 | `packages/rows` | Choosing from a long list |
 | `packages/scrolling` | Scroll offsets and how they move, snapping, nested scrollers, anchors and scroll bars |

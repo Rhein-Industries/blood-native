@@ -56,11 +56,23 @@ static void set_focused(BnView *v, BOOL on) {
     bn_dirty();
 }
 
+/* Whether the focus is to be seen changes while it stays where it is, too: a ring goes with a click
+ * and comes with an arrow key. */
+static void show_focus(BOOL on) {
+    if (bn_host.focus_visible == on) return;
+    bn_host.focus_visible = on;
+    BnView *v = bn_host.focus;
+    if (!v || !v->focused) return;
+    if (v->control) bn_control_focus(v, TRUE);
+    if (v->wants & BN_WANTS_FOCUS) push(BN_EV_FOCUS, v, 1, on, 0, 0);
+    bn_dirty();
+}
+
 void bn_focus(BnView *v, int by) {
     if (v && !bn_can_focus(v)) return;
     BnView *old = bn_host.focus;
+    if (old == v) { if (by != BN_BY_APP) show_focus(by == BN_BY_KEY); return; }
     if (by != BN_BY_APP) bn_host.focus_visible = by == BN_BY_KEY;
-    if (old == v) return;
     bn_host.focus = NULL;
     set_focused(old, FALSE);
     bn_host.focus = v;
@@ -756,6 +768,9 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info) {
         if (name && letters(name) == 1 && !(mods & ~(uint32_t)BN_SHIFT) && !bn_edit_readonly(v)) return TRUE;
     }
     if (!name) return FALSE;
+    /* Such a key often makes the app move the focus, which then has to be seen. */
+    BOOL moves = vk >= VK_PRIOR && vk <= VK_DOWN; /* the pages, End, Home and the arrows */
+    if (down && moves && !(mods & ~(uint32_t)BN_SHIFT) && !(v && v->edit)) show_focus(TRUE);
     if (v && v->control && bn_control_key(v, vk, mods, down, repeat)) {
         if (down) drop_chars();
         return FALSE;

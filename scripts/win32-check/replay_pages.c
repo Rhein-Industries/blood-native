@@ -236,6 +236,12 @@ void page_input(void) {
     snprintf(want, sizeof want, "context button=%g,%g", x + 1 - frame_at("button")->x, y + 2 - frame_at("button")->y);
     same("the other button", said(MAIN), want);
 
+    type(VK_DOWN);
+    same("an arrow key shows the focus", said(ANY & ~ONLY(BN_EV_HOVER)), "focus button=1!; key button=ArrowDown|; key button=ArrowDown| up");
+    type(VK_DOWN);
+    same("and says so once", said(ONLY(BN_EV_FOCUS)), "");
+    click_at(x, y);
+    same("a click hides it again", said(ONLY(BN_EV_FOCUS)), "focus button=1");
     type(VK_F5);
     same("a key", said(MAIN), "key button=F5|; key button=F5| up");
     type('A');

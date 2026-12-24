@@ -1,0 +1,185 @@
+/// Reads a line of Markdown, with the code in its fences.
+namespace markup
+
+/// Where a line of Markdown starts.
+@derive(Copy, Eq)
+enum MarkdownPlace {
+    /// At the first line, where a block of YAML can be.
+    Start
+    Front(YamlPlace)
+    Text
+    Comment
+    /// In a block of code that so many of this character open and close.
+    Fence(u8, u64, CodeReader)
+}
+
+/// Reads `line` on from where the last one ended, and adds its runs to `out`.
+fn read_markdown(mut place: MarkdownPlace, line: str, mut out: Vec<CodeRun>) {
+    if place is .Start {
+        place = if line.trim_end_view() == "---" { .Front(.Lines(0)) } else { .Text }
+        if place is .Front(_) { return }
+    }
+    if place is .Front(yaml) {
+        let inside = yaml
+        let bare = line.trim_end_view()
+        if bare == "---" || bare == "..." { place = .Text } else {
+            read_yaml(mut inside, line, mut out)
+            place = .Front(inside)
+        }
+        return
+    }
+    if place is .Fence(mark, count, code) {
+        let inside = code
+        let (from, run) = fence_at(line, 0)
+        if run >= count && line.byte(from) == mark && is_blank_text(line[from + run..line.len()]) { place = .Text } else {
+            inside.read(line, mut out)
+            place = .Fence(mark, count, inside)
+        }
+        return
+    }
+    let at: u64 = 0
+    if place is .Text {
+        at = markdown_start(line)
+        let (from, run) = fence_at(line, at)
+        let info = from + run
+        if run > 0 && !(line.byte(from) == '`' && find_byte(line, info, '`') < line.len()) {
+            let start = std.text.skip_bytes(line, info) { b => b == ' ' || b == '{' || b == '.' }
+            let end = std.text.skip_bytes(line, start) { b => b != ' ' && b != ',' && b != '{' && b != '}' }
+            add_run(mut out, start, end, .Number)
+            place = .Fence(line.byte(from), run, CodeReader.named(line[start..end]))
+            return
+        }
+        let marks = run_of(line, at, '#')
+        let is_heading = marks > 0 && marks <= 6 && (at + marks == line.len() || line.byte(at + marks) == ' ')
+        let underline = run_of(line, at, '=')
+        if is_heading || (underline > 1 && is_blank_text(line[at + underline..line.len()])) { return add_run(mut out, at, line.trim_end_view().len(), .Keyword) }
+    }
+    read_inline_code(mut place, line, at, mut out)
+}
+
+/// Past what starts a line of Markdown before its own text: blanks, the signs of quotes and those of
+/// lists.
+priv fn markdown_start(line: str) -> u64 {
+    let at: u64 = 0
+    loop {
+        let from = std.text.skip_bytes(line, at) { b => b == ' ' || b == '\t' || b == '>' }
+        let digits = digits_at(line, from)
+        let sign: u8 = if from + digits < line.len() { line.byte(from + digits) } else { ' ' }
+        let is_marker = if digits == 0 { sign == '-' || sign == '*' || sign == '+' } else { digits < 10 && (sign == '.' || sign == ')') }
+        if !is_marker || !byte_is(line, from + digits + 1, ' ') { return from }
+        at = from + digits + 1
+    }
+}
+
+/// Where the three or more ` or ~ after the blanks from `at` on start, and how many they are; 0 for
+/// none.
+priv fn fence_at(line: str, at: u64) -> (u64, u64) {
+    let from = at + run_of(line, at, ' ')
+    if !(byte_is(line, from, '`') || byte_is(line, from, '~')) { return (from, 0) }
+    let run = run_of(line, from, line.byte(from))
+    (from, if run >= 3 { run } else { 0 })
+}
+
+/// The runs of a mark in a line that nothing ends, by their length: no later one has an end either,
+/// and is not looked for.
+@derive(Copy)
+priv struct Unended { ticks: u64 = 0, stars: u64 = 0, underscores: u64 = 0 }
+
+/// Reads the text of a paragraph.
+priv fn read_inline_code(mut place: MarkdownPlace, line: str, from: u64, mut out: Vec<CodeRun>) {
+    let unended = Unended {}
+    let at = from
+    while at < line.len() {
+        let b = line.byte(at)
+        if place is .Comment || starts_at(line, at, "<!--") {
+            let (end, closed) = string_end(line, at, "-->", "")
+            add_run(mut out, at, end, .Comment)
+            place = if closed { .Text } else { .Comment }
+            at = end
+        } else if b == '\\' {
+            at += 2
+        } else if b == '`' {
+            let run = run_of(line, at, '`')
+            let end: Option<u64> = if has_bit(unended.ticks, run) { .None } else { run_end(line, at + run, '`', run) }
+            if end is .Some(to) { add_run(mut out, at, to, .String) } else { unended.ticks |= bit(run) }
+            at = end ?? at + run
+        } else if b == '*' {
+            at = read_emphasis(line, at, b, mut unended.stars, mut out)
+        } else if b == '_' {
+            at = read_emphasis(line, at, b, mut unended.underscores, mut out)
+        } else if b == '[' {
+            at = read_link_text(line, at, mut out)
+        } else if b == '<' {
+            at = read_angle(line, at, mut out)
+        } else {
+            at += 1
+        }
+    }
+}
+
+/// The bit of a run of `count`; those from 63 on share one, and are looked for each time.
+priv fn bit(count: u64) -> u64 { if count < 63 { 1 << count } else { 0 } }
+
+priv fn has_bit(set: u64, count: u64) -> bool { (set & bit(count)) != 0 }
+
+/// Where the next run of just `count` of `mark` from `from` on ends.
+priv fn run_end(line: str, from: u64, mark: u8, count: u64) -> Option<u64> {
+    let at = find_byte(line, from, mark)
+    while at < line.len() {
+        let run = run_of(line, at, mark)
+        if run == count { return .Some(at + run) }
+        at = find_byte(line, at + run, mark)
+    }
+    .None
+}
+
+/// Reads the text that the run of `mark` at `at` makes bold or italic, if one ends it, and gives where
+/// to go on.
+priv fn read_emphasis(line: str, at: u64, mark: u8, mut unended: u64, mut out: Vec<CodeRun>) -> u64 {
+    let run = run_of(line, at, mark)
+    let start = at + run
+    let is_alone = mark == '*' || at == 0 || !is_word_byte(line.byte(at - 1))
+    if start == line.len() || line.byte(start) == ' ' || !is_alone || run > 3 || has_bit(unended, run) { return start }
+    let from = start
+    while run_end(line, from, mark, run) is .Some(end) {
+        let last = line.byte(end - run - 1)
+        let is_inside = mark == '_' && end < line.len() && is_word_byte(line.byte(end))
+        if last != ' ' && last != '\\' && !is_inside {
+            add_run(mut out, at, end, if run == 1 { .Italic } else { .Bold })
+            return end
+        }
+        from = end
+    }
+    unended |= bit(run)
+    start
+}
+
+/// Reads the text of `[text](address)`, `[text][name]` or `[name]:`, or just the bracket.
+priv fn read_link_text(line: str, at: u64, mut out: Vec<CodeRun>) -> u64 {
+    let close = std.text.skip_bytes(line, at + 1) { b => b != ']' && b != '[' }
+    let next: u8 = if byte_is(line, close, ']') && close + 1 < line.len() { line.byte(close + 1) } else { ' ' }
+    if next == ':' {
+        add_run(mut out, at + 1, close, .Attribute)
+        return close + 2
+    }
+    if next != '(' && next != '[' { return std.num.max<u64>(close, at + 1) }
+    add_run(mut out, at + 1, close, .String)
+    let end = find_byte(line, close + 2, if next == '(' { ')' } else { ']' })
+    std.num.min<u64>(end + 1, line.len())
+}
+
+/// Reads the name of a tag, or an address, after a `<`.
+priv fn read_angle(line: str, at: u64, mut out: Vec<CodeRun>) -> u64 {
+    let name = if byte_is(line, at + 1, '/') { at + 2 } else { at + 1 }
+    let to = std.text.skip_bytes(line, name) { b => is_word_byte(b) || b == '-' }
+    if to == name || to == line.len() { return to }
+    if has_byte(" >/", line.byte(to)) {
+        add_run(mut out, name, to, .Type)
+        return to
+    }
+    let end = std.text.skip_bytes(line, to) { b => b != '>' && b != ' ' && b != '<' }
+    if !byte_is(line, end, '>') { return to }
+    // An address on its own.
+    add_run(mut out, at + 1, end, .String)
+    end + 1
+}

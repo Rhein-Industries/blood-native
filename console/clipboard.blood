@@ -1,0 +1,119 @@
+// Ported from nsh crates/nsh-tui-host/src/clipboard.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What other programs have copied. An app in a terminal gives what it copies to the terminal, which may be on another
+/// computer, and asks the programs of the desktop for what it pastes, as few terminals tell.
+namespace console
+
+/// Which text is asked for: what was copied, or what the user selected last, which Linux keeps beside it.
+@derive(Copy, Eq) enum Clip { Copied, Selected }
+
+/// The commands that print the clipboard of `os` as text, the best first.
+fn clip_commands(os: native.Os, wayland: bool, what: Clip) -> Vec<Vec<str>> {
+    let selected = what == .Selected
+    match os {
+        .MacOs => if selected { [] } else { [["pbpaste"]] }
+        // The system is asked itself there: see `windows_text`.
+        .Windows => []
+        _ => {
+            let own: Vec<str> = ["wl-paste", "--no-newline", "--type", "text"]
+            let x11: Vec<Vec<str>> = [["xclip", "-selection", if selected { "primary" } else { "clipboard" }, "-out"], ["xsel", if selected { "--primary" } else { "--clipboard" }, "--output"]]
+            if selected { own.push("--primary") }
+            if !wayland { return x11 }
+            let all: Vec<Vec<str>> = [move own]
+            for c in move x11 { all.push(move c) }
+            all
+        }
+    }
+}
+
+/// How long a command may take, in nanoseconds.
+priv const CLIP_PATIENCE: u64 = 1_000_000_000
+
+/// The text in the clipboard of Windows, which has it in UTF-16.
+fn windows_text() -> Option<str> needs { ErrorPipe } {
+    if !(std.os.target() is .Windows) { return .None }
+    // Only one program at a time may have it open.
+    let tries: u32 = 20
+    while ErrorPipe.win_open_clipboard(0) == 0 {
+        tries -= 1
+        if tries == 0 { return .None }
+        ErrorPipe.win_sleep(10)
+    }
+    let out: Option<str> = .None
+    if ErrorPipe.win_clipboard(UNICODE_TEXT) is .Some(memory) && ErrorPipe.win_lock(memory) is .Some(text) {
+        let none: [u8; 1] = [0]
+        let bytes = ErrorPipe.win_utf8(UTF8, 0, text, -1, mut none, 0, 0, 0)
+        if bytes > 1 {
+            let all: Vec<u8> = [0 for _ in 0..bytes]
+            let got = ErrorPipe.win_utf8(UTF8, 0, text, -1, mut all, bytes, 0, 0)
+            // The last one is the end of a text in C.
+            if got > 1 { out = .Some(std.text.from_utf8_lossy(all[0..(got - 1).to_u64()]).replace("\r\n", "\n")) }
+        }
+        let _ = ErrorPipe.win_unlock(memory)
+    }
+    let _ = ErrorPipe.win_close_clipboard()
+    out
+}
+priv const UNICODE_TEXT: u32 = 13
+priv const UTF8: u32 = 65001
+
+/// The language that the user of Windows has set, such as `"de-AT"`.
+fn windows_language() -> str needs { ErrorPipe } {
+    if !(std.os.target() is .Windows) { return "" }
+    let name: [u16; 85] = [0; 85]
+    let n = ErrorPipe.win_locale(mut name, 85)
+    let out = ""
+    for i in 0..n - 1 { out.push(std.text.from_scalar(name[i.to_u64()].to_u32())) }
+    out
+}
+
+/// The output of the first of `commands` that ends well, as text. `.None` if none does or there is nothing in it.
+fn first_output(commands: Vec<Vec<str>>, patience: u64) -> Option<str> needs { std.sys.Process } {
+    for words in commands {
+        let c = std.sys.argv_command(words)
+        c.stdout = .Capture
+        c.stderr = .Capture
+        c.timeout_ns = patience
+        let got = (try std.sys.run_bytes(c, 0x1000000)).ok()
+        if got is .Some(o) && !o.timed_out && o.status is .Code { code: 0 } { return if o.stdout.is_empty() { .None } else { .Some(std.text.from_utf8_lossy(o.stdout.view_of())) } }
+    }
+    .None
+}
+
+/// What another program put into the clipboard of the desktop that this program runs on.
+fn desktop_text(wayland: bool, what: Clip) -> Option<str> needs { std.sys.Process, ErrorPipe } {
+    let os = this_system()
+    if os == .Windows { return if what == .Selected { .None } else { windows_text() } }
+    first_output(clip_commands(os, wayland, what), CLIP_PATIENCE)
+}
+
+// ---- which clipboard counts ----
+
+/// Whose text `Desk.clip` is.
+@derive(Eq) enum ClipFrom {
+    /// Whatever the desktop has now.
+    Outside
+    /// Copied in the app. What another program copied before is older.
+    App
+    /// The same, and since then the user was in another program. The desktop had this text when they left the
+    /// app: only another one is newer.
+    Left(Option<str>)
+}
+
+/// Whether to ask the desktop before something is pasted.
+fn Stage.asks_outside(s: Stage) -> bool { !(s.desk.from is .App) }
+
+/// Whether a key pastes into the field with the focus and the desktop has to be asked first: see `lend`.
+fn Stage.wants_clip(s: Stage, k: native.Key) -> bool { pastes(k) && s.edits() && s.asks_outside() && !s.shows_log() }
+
+/// The text of the desktop's clipboard, asked for just now.
+fn Stage.lend(mut s: Stage, text: Option<str>) {
+    if s.desk.from is .Left(old) {
+        // A terminal that does not take what the app copies leaves the desktop with an older text.
+        if text.is_none() || text == old { return }
+    }
+    s.desk.from = .Outside
+    s.desk.clip = match text { .Some(t) => t.clone(), .None => "" }
+}
+
+/// The user leaves the app for another program. `text` is what the desktop has then.
+fn Stage.leave_clip(mut s: Stage, text: Option<str>) { if s.desk.from is .App { s.desk.from = .Left(text.clone()) } }

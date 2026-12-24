@@ -97,7 +97,7 @@ void access_of(uint64_t id, const BnAccess *a) {
     put32((a->disabled ? 1u : 0u) | (a->hidden ? 2u : 0u) | (a->read_only ? 4u : 0u) | (a->required ? 8u : 0u) | (a->invalid ? 16u : 0u) | (a->busy ? 32u : 0u)
         | (a->orientation == 1 ? 64u : a->orientation == 2 ? 128u : 0u) | 0x300u | (a->ranged ? 1024u : 0u) | 2048u
         | (a->skipped ? 0x1000u : 0u) | (a->one ? 0x2000u : 0u) | (a->live ? 0x4000u : 0u) | (a->current ? 0x8000u : 0u) | (a->popup ? 0x10000u : 0u)
-        | (a->description.len ? 0x20000u : 0u) | (a->test_id.len ? 0x80000u : 0u));
+        | (a->description.len ? 0x20000u : 0u) | (a->n_actions ? 0x40000u : 0u) | (a->test_id.len ? 0x80000u : 0u));
     put8(a->checked); put8(a->selected); put8(a->expanded); put8(a->pressed);
     put_str(a->label); put_str(a->hint); put_str(a->value);
     put32(a->level); put32(a->position); put32(a->count);
@@ -107,6 +107,7 @@ void access_of(uint64_t id, const BnAccess *a) {
     if (a->current) put8(a->current);
     if (a->popup) put8(a->popup);
     if (a->description.len) put_str(a->description);
+    if (a->n_actions) { put16(a->n_actions); for (const uint8_t *p = a->actions.p; p < a->actions.end; p++) put8(*p); }
     if (a->test_id.len) put_str(a->test_id);
 }
 void name(uint64_t id, const char *text) {

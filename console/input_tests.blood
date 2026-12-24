@@ -1,0 +1,287 @@
+/// Keys on their way: from the bytes of a terminal to the app, to a field, and back to what they do by themselves.
+namespace console
+
+/// An app with a table of shortcuts, a field of one line, one of several, and a row that hears every key.
+priv struct KeyDesk { log: Vec<str> = [], line: str = "some words", note: str = "", page: u64 = 0, mode: str = "" }
+priv enum KeyMsg { Log(str), Line(str), Note(str), Page(u64), Paste(native.Goods), Insert }
+
+priv const SHORTCUTS: str = """
+[
+  { "bindings": { "mod+k": "app::Palette", "mod+s": "app::Save", "mod+k mod+t": "app::Theme", "cmd+j": "app::Jump", "f9": "app::Off" } },
+  { "context": "Row", "bindings": { "mod+b": "row::Bold" } }
+]
+"""
+
+impl rig.App<KeyMsg> for KeyDesk {
+    fn draw(s: KeyDesk, mut v: native.View<KeyMsg>) {
+        v.use_keys(SHORTCUTS)
+        v.on_action("app::Palette", .Log("palette"))
+        v.on_action("app::Save", .Log("save"))
+        v.on_action("app::Theme", .Log("theme"))
+        v.on_action("app::Jump", .Log("jump"))
+        if s.page > 0 { v.on_back(.Page(s.page - 1)) }
+        v.view("page", style.new().fill()) { mut v =>
+            if s.mode == "capture" { v.capture_keys(["Enter", "ctrl+a"]) { move k => .Log("captured ${k.key}") } }
+            v.text("labels", "${v.keys_of("app::Palette")} ${v.keys_of("app::Theme")} ${v.key_label("mod+shift+enter")} page ${s.page}")
+            v.field("line", native.Field { text: s.line.clone(), select_on_focus: s.mode == "select" }, style.new().w(160.0)) { move t => .Line(move t) }
+            v.on_submit("line", .Log("line sent"))
+            if s.mode == "tells" {
+                v.on_typing("line") { move k => .Log("types $k") }
+                v.on_caret("line") { r => .Log("caret ${r.x},${r.y},${r.h}") }
+            }
+            if s.mode == "paste" { v.on_paste("line") { move g => .Paste(move g) } }
+            if s.mode == "hold" { v.on_paste("line", hold: true) { move g => .Paste(move g) } }
+            let does: native.ReturnDoes = match s.mode { "send" => .Send, "leave" => .SendAndLeave, _ => .Auto }
+            v.field("note", native.Field { text: s.note.clone(), multiline: true, on_return: does }, style.new().h(48.0)) { move t => .Note(move t) }
+            v.on_submit("note", .Log("note sent"))
+            let id = v.open("row", style.new(), native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP)
+            v.key_context("Row")
+            v.on_action("row::Bold", .Log("bold"))
+            if v.key_at(id) is .Some(k) && k.key.len() == 1 && k.mods == 0 { v.send(.Log("${k.key}${if k.repeat { " again" } else { "" }}${if k.code.is_empty() { "" } else { " ${k.code}" }}")); v.stop() }
+            if v.key_up_at(id) is .Some(k) { v.send(.Log("${k.key} up${if k.cancelled { " cancelled" } else { "" }}")); v.stop() }
+            v.text("t", "Row")
+            v.close()
+            v.button("insert", "Insert", .Insert)
+        }
+    }
+    fn on(mut s: KeyDesk, move msg: KeyMsg, mut cx: native.Cx<KeyMsg>) {
+        match move msg {
+            .Log(t) => s.log.push(move t)
+            .Line(t) => s.line = move t
+            .Note(t) => s.note = move t
+            .Page(n) => s.page = n
+            .Paste(g) => s.log.push(if g.files.is_empty() { "pasted ${g.text}" } else { "file ${g.files[0].name} of ${g.files[0].path}" })
+            .Insert => cx.insert(["page", "line"], "+")
+        }
+    }
+}
+
+priv fn desk(mode: str = "", os: native.Os = .Linux) -> Driver<KeyDesk, KeyMsg> needs { std.sys.Fs } {
+    let d: Driver<KeyDesk, KeyMsg> = open(KeyDesk { mode: mode.clone() }, Screen { cols: 60, rows: 12 })
+    if os != .Linux { d.h.stage.os = os; d.h.stage.push_env(); d.settle() }
+    d
+}
+
+/// What the app wrote down since the last time.
+priv fn log_of(mut d: Driver<KeyDesk, KeyMsg>) -> str { std.text.join(std.mem.replace(mut d.h.app.state.log, []), "; ") }
+
+/// The terminal sends `bytes`.
+priv fn sent(mut d: Driver<KeyDesk, KeyMsg>, mut screen: terminal.Screen, bytes: [u8]) needs { std.sys.Fs } {
+    let first = true
+    screen.keys_from_start()
+    while true {
+        let e = if first { screen.read_event(bytes) } else { screen.read_event([]) }
+        first = false
+        if e is .None { break }
+        let _ = d.h.stage.hear(d.h.app.scene.nodes, e, screen, d.h.now)
+        d.settle()
+    }
+}
+
+priv fn a_screen() -> terminal.Screen { terminal.Screen.from_caps(terminal.Caps { color: .Truecolor, glyphs: .Block, glyph_override: false }, ui.tokens.Theme.Dark, 60, 12) }
+
+test "releases and repeats arrive where the terminal tells of them, and what is held ends with the focus" {
+    provide { std.sys.SystemFs } {
+        let d = desk()
+        let screen = a_screen()
+        d.press("id:row")
+        // A plain terminal sends letters and nothing else, and none is made up.
+        sent(mut d, mut screen, b"ab")
+        assert log_of(mut d) == "a; b"
+        d.h.stage.activate(d.h.app.scene.nodes, false)
+        d.h.stage.activate(d.h.app.scene.nodes, true)
+        d.settle()
+        assert log_of(mut d) == ""
+        // The keyboard protocol of kitty: down, again, up, and with it where the key is.
+        sent(mut d, mut screen, b"\x1b[?31u")
+        sent(mut d, mut screen, b"\x1b[106;1:1;106u\x1b[106;1:2;106u\x1b[106;1:3u")
+        assert log_of(mut d) == "j KeyJ; j again KeyJ; j up"
+        // A key with a Cyrillic letter at the place of S.
+        sent(mut d, mut screen, b"\x1b[1099::115;5:1u")
+        assert log_of(mut d) == "save"
+        sent(mut d, mut screen, b"\x1b[1099::115;5:3u")
+        let _ = log_of(mut d)
+        // Still down when the user goes to another window.
+        sent(mut d, mut screen, b"\x1b[120;1:1;120u")
+        assert log_of(mut d) == "x KeyX"
+        sent(mut d, mut screen, b"\x1b[O")
+        assert log_of(mut d) == "x up cancelled"
+    }
+}
+
+test "a table of shortcuts works in a terminal, with labels that can be typed" {
+    provide { std.sys.SystemFs } {
+        let d = desk()
+        assert d.shows("text:Ctrl+K Ctrl+K Ctrl+T Ctrl+Shift+Enter page 0")
+        d.press("id:row")
+        d.key("ctrl+b")
+        d.key("ctrl+s")
+        assert log_of(mut d) == "bold; save"
+        // The first key of two waits for the second.
+        d.key("ctrl+k")
+        assert log_of(mut d) == ""
+        d.key("ctrl+t")
+        assert log_of(mut d) == "theme"
+        d.key("ctrl+k")
+        d.wait(3000.0)
+        assert log_of(mut d) == "palette"
+        // What Ctrl+B does without the table where nothing binds it: it goes to the left.
+        d.press("id:insert")
+        let _ = log_of(mut d)
+        d.key("ctrl+f")
+        assert log_of(mut d) == ""
+    }
+}
+
+test "shortcuts come before the keys that a field has like a shell, and those come if nothing is bound" {
+    provide { std.sys.SystemFs } {
+        let d = desk()
+        d.press("id:line")
+        d.key("home")
+        d.key("ctrl+right")
+        d.key("ctrl+k")
+        d.wait(3000.0)
+        assert log_of(mut d) == "palette" && d.state().line == "some words"
+        d.key("ctrl+u")
+        assert d.state().line == " words"
+        d.key("ctrl+e")
+        d.key("ctrl+w")
+        assert d.state().line == " " && log_of(mut d) == ""
+        // Faster than the app looks.
+        d.h.key("a")
+        d.h.key("w", native.CTRL)
+        d.h.key("b")
+        d.settle()
+        assert d.state().line == " b"
+        // In a password nobody hears of it.
+        d.key("ctrl+s")
+        assert log_of(mut d) == "save"
+    }
+}
+
+test "Ctrl stands for Command in a terminal on a Mac" {
+    provide { std.sys.SystemFs } {
+        let d = desk("", .MacOs)
+        assert d.shows("text:Ctrl+K Ctrl+K Ctrl+T Ctrl+Shift+Enter page 0")
+        d.press("id:row")
+        d.key("ctrl+j")
+        assert log_of(mut d) == "jump"
+        d.press("id:line")
+        d.key("ctrl+j")
+        assert log_of(mut d) == "jump"
+        // Unbound keys do what they always do, once.
+        d.key("end")
+        d.key("ctrl+w")
+        assert d.state().line == "some " && log_of(mut d) == ""
+        d.key("escape")
+        d.key("ctrl+n")
+        assert d.has_focus("id:note")
+        d.press("id:row")
+        d.key("ctrl+c")
+        assert d.has_quit()
+    }
+    provide { std.sys.SystemFs } {
+        let d = desk()
+        d.press("id:row")
+        d.key("ctrl+j")
+        assert log_of(mut d) == ""
+    }
+}
+
+test "Enter sends a field of several lines that asks for it, and Shift or Alt with it break the line" {
+    provide { std.sys.SystemFs } {
+        for mode in ["send", "leave"] {
+            let d = desk(mode)
+            d.type_text("id:note", "one")
+            d.key("alt+Enter")
+            d.key("t")
+            d.key("shift+Enter")
+            d.key("u")
+            assert d.state().note == "one\nt\nu" && log_of(mut d) == ""
+            d.key("Enter")
+            assert d.state().note == "one\nt\nu" && log_of(mut d) == "note sent" && d.has_focus("id:note") == (mode == "send")
+        }
+        let d = desk()
+        d.type_text("id:note", "one\ntwo")
+        assert d.state().note == "one\ntwo" && log_of(mut d) == ""
+    }
+}
+
+test "a container has the keys it captures before a field, and the field those it leaves" {
+    provide { std.sys.SystemFs } {
+        let d = desk("capture")
+        d.press("id:line")
+        d.key("Enter")
+        d.key("ctrl+a")
+        assert log_of(mut d) == "captured Enter; captured a"
+        d.key("x")
+        d.key("ctrl+e")
+        d.key("!")
+        assert d.state().line.contains("x") && d.state().line.ends_with("!")
+        d.press("id:insert")
+        let was = d.state().line.clone()
+        d.key("Enter")
+        assert d.state().line == was && log_of(mut d) == "captured Enter"
+        d.key("space")
+        assert d.state().line != was
+    }
+}
+
+test "a field tells of its keys, its caret and what is pasted" {
+    provide { std.sys.SystemFs } {
+        let d = desk("tells")
+        d.press("id:line")
+        d.key("end")
+        let _ = log_of(mut d)
+        d.key("!")
+        assert log_of(mut d) == "types !; caret 88.0,0.0,16.0"
+        d.key("Backspace")
+        assert log_of(mut d) == "types Backspace; caret 80.0,0.0,16.0"
+        d.key("left")
+        assert log_of(mut d) == "caret 72.0,0.0,16.0"
+        let p = desk("paste")
+        p.paste("id:line", "in")
+        assert log_of(mut p) == "pasted in" && p.state().line.contains("in")
+        p.paste("id:line", "/tmp/a\\ b.png")
+        assert log_of(mut p) == "file a b.png of /tmp/a b.png" && !p.state().line.contains("png")
+        let q = desk("hold")
+        q.paste("id:line", "kept")
+        assert log_of(mut q) == "pasted kept" && q.state().line == "some words"
+    }
+}
+
+test "a field that selects itself does so by the pointer as well, and text can be put in" {
+    provide { std.sys.SystemFs } {
+        let d = desk("select")
+        d.press("id:line")
+        d.key("n")
+        assert d.state().line == "n"
+        d.press("id:insert")
+        assert d.state().line == "n+" || d.state().line == "+n" || d.state().line == "+"
+        // The second press puts the caret where it is.
+        d.press("id:line")
+        d.press("id:line")
+        d.key("m")
+        assert d.state().line.len() > 1
+    }
+}
+
+test "Ctrl+G and Escape go back, after they left a field" {
+    provide { std.sys.SystemFs } {
+        for key in ["ctrl+g", "escape"] {
+            let d = desk()
+            d.h.app.state.page = 2
+            d.settle()
+            d.h.stage.tell(.Frame)
+            d.settle()
+            d.press("id:line")
+            d.key(key)
+            assert d.state().page == 2 && !d.has_focus("id:line")
+            d.key(key)
+            d.key(key)
+            assert d.state().page == 0
+            d.key(key)
+            assert d.state().page == 0 && !d.has_quit()
+        }
+    }
+}

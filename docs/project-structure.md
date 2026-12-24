@@ -77,7 +77,7 @@ State, messages, `draw` and `on` do not know where they run. Put them into a pac
 small package with a `main`. `examples/terminal_tasks` shows the task list of `examples/tasks` in a terminal this way:
 
 <!-- blood: needs Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true } -->
-<!-- blood: needs Dep { name: "console", caps: [.Env, .Fs, .Process], allow_ffi: true } -->
+<!-- blood: needs Dep { name: "console", caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true } -->
 <!-- blood: needs Dep { name: "tasks", caps: [.Env], allow_ffi: true } -->
 <!-- blood: in pub fn main() -> u8 -->
 ```blood

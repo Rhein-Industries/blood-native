@@ -1,0 +1,404 @@
+/* Ported from nsh crates/nsh-platform-windows/src/file_requests.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+ * File dialogs, message boxes, opening and showing files, the Recycle Bin, and the files used lately. All of
+ * it runs on threads of its own: a dialog waits for the person, and Explorer can take its time. */
+#include "windows_host.h"
+#include <commctrl.h>
+#include <propkey.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <shlwapi.h>
+#include <shobjidl.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* The way Explorer writes a path: with `\`, and without the `\\?\` before it that only programs know. */
+static void as_explorer(WCHAR *path) {
+    if (wcsncmp(path, L"\\\\?\\UNC\\", 8) == 0) memmove(path + 1, path + 7, (wcslen(path + 7) + 1) * sizeof *path);
+    else if (wcsncmp(path, L"\\\\?\\", 4) == 0) memmove(path, path + 4, (wcslen(path + 4) + 1) * sizeof *path);
+    for (WCHAR *c = path; *c; c++) if (*c == L'/') *c = L'\\';
+}
+
+static BOOL is_whole(const WCHAR *path) { return (*path && path[1] == L':' && path[2] == L'\\') || (path[0] == L'\\' && path[1] == L'\\'); }
+
+/* --- Dialogs --- */
+
+typedef struct {
+    WCHAR *title, *button, *folder, *name;
+    COMDLG_FILTERSPEC *filters;
+    UINT count;
+    WCHAR *extension;
+} Wanted;
+
+static Wanted in_dialog(In *in) {
+    Wanted w = {in_wide(in), in_wide(in), in_wide(in), in_wide(in), NULL, 0, NULL};
+    for (uint32_t left = in_u32(in); left > 0 && in->at < in->end; left--) {
+        WCHAR *name = in_wide(in), **kinds = in_wides(in), *pattern = copy_wide(L"");
+        for (WCHAR **k = kinds; *k; k++) {
+            WCHAR *more = joined(pattern, k == kinds ? L"*." : L";*.", *k, NULL);
+            free(pattern);
+            pattern = more;
+            if (!w.extension) w.extension = copy_wide(*k);
+        }
+        if (!*pattern) { free(pattern); pattern = copy_wide(L"*.*"); }
+        w.filters = realloc(w.filters, (w.count + 1) * sizeof *w.filters);
+        if (!w.filters) abort();
+        w.filters[w.count].pszName = joined(name, L" (", pattern, L")", NULL);
+        w.filters[w.count++].pszSpec = pattern;
+        free(name);
+        free_wides(kinds);
+    }
+    return w;
+}
+
+static void free_dialog(Wanted *w) {
+    for (UINT i = 0; i < w->count; i++) {
+        free((void *)w->filters[i].pszName);
+        free((void *)w->filters[i].pszSpec);
+    }
+    free(w->filters);
+    free(w->title), free(w->button), free(w->folder), free(w->name), free(w->extension);
+}
+
+static void set_up(IFileDialog *d, const Wanted *w, BOOL folders) {
+    if (*w->title) IFileDialog_SetTitle(d, w->title);
+    if (*w->button) IFileDialog_SetOkButtonLabel(d, w->button);
+    if (*w->name) IFileDialog_SetFileName(d, w->name);
+    if (*w->folder) {
+        IShellItem *at = NULL;
+        as_explorer(w->folder);
+        if (SUCCEEDED(SHCreateItemFromParsingName(w->folder, NULL, &IID_IShellItem, (void **)&at))) IFileDialog_SetFolder(d, at);
+        DROP(at);
+    }
+    if (w->count && !folders) {
+        IFileDialog_SetFileTypes(d, w->count, w->filters);
+        if (w->extension) IFileDialog_SetDefaultExtension(d, w->extension);
+    }
+}
+
+/* Adds the path of an item to an answer; whether it has one. */
+static BOOL out_item(Out *o, IShellItem *item) {
+    WCHAR *path = NULL;
+    if (!item || FAILED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &path))) return FALSE;
+    out_wide(o, path);
+    CoTaskMemFree(path);
+    return TRUE;
+}
+
+static void tell_files(const char *tag, uint32_t count, Out *paths) {
+    Out o = event(BN_TELL_FILES, tag);
+    out_u32(&o, count);
+    for (size_t i = 0; i < paths->len; i++) out_u8(&o, paths->p[i]);
+    free(paths->p);
+    tell(&o);
+}
+
+static void open_dialog(const char *tag, In *in, HWND owner) {
+    Wanted w = in_dialog(in);
+    BOOL folders = in_u8(in), several = in_u8(in);
+    IFileOpenDialog *d = NULL;
+    IShellItemArray *all = NULL;
+    FILEOPENDIALOGOPTIONS how = 0;
+    Out paths = {NULL, 0, 0};
+    uint32_t found = 0;
+    DWORD count = 0;
+    HRESULT hr = CoCreateInstance(&CLSID_FileOpenDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOpenDialog, (void **)&d);
+    if (SUCCEEDED(hr)) {
+        IFileOpenDialog_GetOptions(d, &how);
+        how |= FOS_FORCEFILESYSTEM | (folders ? FOS_PICKFOLDERS : FOS_FILEMUSTEXIST) | (several ? FOS_ALLOWMULTISELECT : 0);
+        IFileOpenDialog_SetOptions(d, how);
+        set_up((IFileDialog *)d, &w, folders);
+        hr = IFileOpenDialog_Show(d, owner);
+    }
+    if (SUCCEEDED(hr)) hr = IFileOpenDialog_GetResults(d, &all);
+    if (SUCCEEDED(hr)) IShellItemArray_GetCount(all, &count);
+    for (DWORD i = 0; i < count; i++) {
+        IShellItem *item = NULL;
+        if (SUCCEEDED(IShellItemArray_GetItemAt(all, i, &item))) found += (uint32_t)out_item(&paths, item);
+        DROP(item);
+    }
+    if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) tell_files(tag, found, &paths);
+    else failed_with(tag, hr);
+    DROP(all);
+    DROP(d);
+    free_dialog(&w);
+}
+
+static void save_dialog(const char *tag, In *in, HWND owner) {
+    Wanted w = in_dialog(in);
+    IFileSaveDialog *d = NULL;
+    IShellItem *item = NULL;
+    FILEOPENDIALOGOPTIONS how = 0;
+    Out paths = {NULL, 0, 0};
+    HRESULT hr = CoCreateInstance(&CLSID_FileSaveDialog, NULL, CLSCTX_INPROC_SERVER, &IID_IFileSaveDialog, (void **)&d);
+    if (SUCCEEDED(hr)) {
+        IFileSaveDialog_GetOptions(d, &how);
+        IFileSaveDialog_SetOptions(d, how | FOS_FORCEFILESYSTEM);
+        set_up((IFileDialog *)d, &w, FALSE);
+        hr = IFileSaveDialog_Show(d, owner);
+    }
+    if (SUCCEEDED(hr)) hr = IFileSaveDialog_GetResult(d, &item);
+    if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) tell_files(tag, (uint32_t)out_item(&paths, item), &paths);
+    else failed_with(tag, hr);
+    DROP(item);
+    DROP(d);
+    free_dialog(&w);
+}
+
+/* --- Files --- */
+
+static HRESULT open_with_shell(const WCHAR *what) {
+    SHELLEXECUTEINFOW e = {.cbSize = sizeof e, .fMask = SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC, .lpVerb = L"open", .lpFile = what, .nShow = SW_SHOWNORMAL};
+    return ShellExecuteExW(&e) ? S_OK : HRESULT_FROM_WIN32(GetLastError() ? GetLastError() : ERROR_NO_ASSOCIATION);
+}
+
+static HRESULT reveal(const WCHAR *path) {
+    ITEMIDLIST *item = ILCreateFromPathW(path);
+    if (!item) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    HRESULT hr = SHOpenFolderAndSelectItems(item, 0, NULL, 0);
+    ILFree(item);
+    return hr;
+}
+
+static HRESULT trash_as_before(const WCHAR *path) {
+    /* The list of paths ends with an empty one. */
+    size_t n = wcslen(path);
+    WCHAR *list = alloc((n + 2) * sizeof *list);
+    wcscpy(list, path);
+    SHFILEOPSTRUCTW op = {.wFunc = FO_DELETE, .pFrom = list, .fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT};
+    int code = SHFileOperationW(&op);
+    free(list);
+    return !code && !op.fAnyOperationsAborted ? S_OK : code && code < 0x70 ? HRESULT_FROM_WIN32((DWORD)code) : E_FAIL;
+}
+
+static HRESULT trash(const WCHAR *path) {
+    enum { RECYCLE = 0x00080000 /* FOFX_RECYCLEONDELETE */ };
+    IFileOperation *op = NULL;
+    IShellItem *item = NULL;
+    BOOL stopped = FALSE;
+    HRESULT hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item);
+    if (FAILED(hr)) return hr;
+    hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOperation, (void **)&op);
+    if (SUCCEEDED(hr)) hr = IFileOperation_SetOperationFlags(op, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | RECYCLE);
+    if (SUCCEEDED(hr)) hr = IFileOperation_DeleteItem(op, item, NULL);
+    if (SUCCEEDED(hr)) hr = IFileOperation_PerformOperations(op);
+    if (SUCCEEDED(hr) && SUCCEEDED(IFileOperation_GetAnyOperationsAborted(op, &stopped)) && stopped) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
+    DROP(item);
+    DROP(op);
+    return hr == E_NOTIMPL || hr == REGDB_E_CLASSNOTREG || hr == E_NOINTERFACE ? trash_as_before(path) : hr;
+}
+
+void files_job(uint8_t kind, const char *tag, In *in, HWND owner) {
+    if (kind == BN_ASK_OPEN) { open_dialog(tag, in, owner); return; }
+    if (kind == BN_ASK_SAVE) { save_dialog(tag, in, owner); return; }
+    WCHAR *what = in_wide(in);
+    HRESULT hr;
+    if (kind == BN_ASK_OPEN_URL) hr = open_with_shell(what);
+    else {
+        as_explorer(what);
+        /* Windows would look for a program of that name elsewhere. */
+        if (!is_whole(what)) hr = E_INVALIDARG;
+        else if (GetFileAttributesW(what) == INVALID_FILE_ATTRIBUTES) hr = HRESULT_FROM_WIN32(GetLastError());
+        else hr = kind == BN_ASK_OPEN_PATH ? open_with_shell(what) : kind == BN_ASK_REVEAL ? reveal(what) : trash(what);
+    }
+    if (SUCCEEDED(hr)) done(tag);
+    else failed_with(tag, hr);
+    free(what);
+}
+
+/* --- Message boxes --- */
+
+void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
+    typedef HRESULT(WINAPI * Show)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
+    enum { FIRST = 1000 };
+    (void)kind;
+    WCHAR *title = in_wide(in), *text = in_wide(in), **labels = in_wides(in);
+    uint32_t cancel = in_u32(in), preferred = in_u32(in);
+    UINT count = 0;
+    while (labels[count]) count++;
+    TASKDIALOG_BUTTON *buttons = alloc((count + 1) * sizeof *buttons);
+    for (UINT i = 0; i < count; i++) {
+        /* One `&` would mark the letter that chooses the button. */
+        WCHAR *label = alloc((wcslen(labels[i]) * 2 + 1) * sizeof *label), *at = label;
+        for (const WCHAR *c = labels[i]; *c; c++) {
+            if (*c == L'&') *at++ = L'&';
+            *at++ = *c;
+        }
+        free(labels[i]);
+        labels[i] = label;
+        buttons[i].nButtonID = FIRST + (int)i;
+        buttons[i].pszButtonText = labels[i];
+    }
+    TASKDIALOGCONFIG c;
+    memset(&c, 0, sizeof c);
+    c.cbSize = sizeof c;
+    c.hwndParent = owner;
+    /* Escape closes it, whatever its buttons are. */
+    c.dwFlags = TDF_ALLOW_DIALOG_CANCELLATION | TDF_POSITION_RELATIVE_TO_WINDOW | TDF_SIZE_TO_CONTENT;
+    c.pszWindowTitle = app_name;
+    c.pszMainInstruction = *title ? title : NULL;
+    c.pszContent = *text ? text : NULL;
+    c.cButtons = count;
+    c.pButtons = count ? buttons : NULL;
+    c.dwCommonButtons = count ? 0 : TDCBF_OK_BUTTON;
+    c.nDefaultButton = preferred < count ? FIRST + (int)preferred : 0;
+    /* Only the newer of the two libraries of this name has it. */
+    ULONG_PTR cookie = bn_styles_on();
+    HMODULE m = LoadLibraryW(L"comctl32.dll");
+    FARPROC p = m ? GetProcAddress(m, "TaskDialogIndirect") : NULL;
+    Show show;
+    memcpy(&show, &p, sizeof show);
+    int pressed = 0;
+    HRESULT hr = show ? show(&c, &pressed, NULL, NULL) : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    bn_styles_off(cookie);
+    if (SUCCEEDED(hr)) {
+        Out o = event(BN_TELL_CHOSEN, tag);
+        out_u32(&o, pressed >= FIRST ? (uint32_t)(pressed - FIRST) : cancel < count ? cancel : BN_SYS_NONE);
+        tell(&o);
+    } else failed_with(tag, hr);
+    free(buttons);
+    free(title), free(text);
+    free_wides(labels);
+}
+
+/* --- Files used lately --- */
+
+/* Where Windows keeps a link to every document that was opened, for all apps. */
+static WCHAR *recent_folder(void) {
+    WCHAR *path = NULL, *own;
+    if (FAILED(SHGetKnownFolderPath(&FOLDERID_Recent, 0, NULL, &path))) return NULL;
+    own = copy_wide(path);
+    CoTaskMemFree(path);
+    return own;
+}
+
+typedef struct {
+    WCHAR *link, *path;
+    ULONGLONG at; /* in tenths of a microsecond since 1601 */
+} Used;
+
+/* The file that a link leads to, or NULL. */
+static WCHAR *target_of(const WCHAR *link) {
+    IShellLinkW *l = NULL;
+    IPersistFile *f = NULL;
+    WCHAR path[MAX_PATH] = L"";
+    if (FAILED(CoCreateInstance(&CLSID_ShellLink, NULL, CLSCTX_INPROC_SERVER, &IID_IShellLinkW, (void **)&l))) return NULL;
+    if (SUCCEEDED(IShellLinkW_QueryInterface(l, &IID_IPersistFile, (void **)&f)) && SUCCEEDED(IPersistFile_Load(f, link, STGM_READ))) IShellLinkW_GetPath(l, path, ARRAYSIZE(path), NULL, 0);
+    DROP(f);
+    DROP(l);
+    return *path ? copy_wide(path) : NULL;
+}
+
+static int later_first(const void *a, const void *b) {
+    ULONGLONG x = ((const Used *)a)->at, y = ((const Used *)b)->at;
+    return x < y ? 1 : x > y ? -1 : 0;
+}
+
+static Used *used_lately(size_t *count) {
+    WCHAR *folder = recent_folder(), *all = folder ? joined(folder, L"\\*.lnk", NULL) : NULL;
+    WIN32_FIND_DATAW f;
+    Used *list = NULL;
+    *count = 0;
+    HANDLE h = all ? FindFirstFileW(all, &f) : INVALID_HANDLE_VALUE;
+    for (BOOL more = h != INVALID_HANDLE_VALUE; more; more = FindNextFileW(h, &f)) {
+        WCHAR *link = joined(folder, L"\\", f.cFileName, NULL), *path = target_of(link);
+        /* The folder of a file is in it, too. */
+        if (!path || PathIsDirectoryW(path)) { free(link); free(path); continue; }
+        list = realloc(list, (*count + 1) * sizeof *list);
+        if (!list) abort();
+        list[(*count)++] = (Used){link, path, (ULONGLONG)f.ftLastWriteTime.dwHighDateTime << 32 | f.ftLastWriteTime.dwLowDateTime};
+    }
+    if (h != INVALID_HANDLE_VALUE) FindClose(h);
+    if (*count) qsort(list, *count, sizeof *list, later_first);
+    free(all);
+    free(folder);
+    return list;
+}
+
+static void free_used(Used *all, size_t count) {
+    for (size_t i = 0; i < count; i++) free(all[i].link), free(all[i].path);
+    free(all);
+}
+
+static BOOL is_used(const WCHAR *path) {
+    size_t count;
+    Used *all = used_lately(&count);
+    BOOL found = FALSE;
+    for (size_t i = 0; i < count; i++) found |= _wcsicmp(all[i].path, path) == 0;
+    free_used(all, count);
+    return found;
+}
+
+static void tell_recent(const char *tag) {
+    size_t count;
+    Used *all = used_lately(&count);
+    Out o = event(BN_TELL_RECENT, tag);
+    out_u32(&o, (uint32_t)count);
+    for (size_t i = 0; i < count; i++) {
+        WCHAR kind[200] = L"";
+        DWORD size = sizeof kind;
+        RegGetValueW(HKEY_CLASSES_ROOT, PathFindExtensionW(all[i].path), L"Content Type", RRF_RT_REG_SZ, NULL, kind, &size);
+        out_wide(&o, all[i].path);
+        out_wide(&o, kind);
+        out_f64(&o, (double)all[i].at / 10000 - 11644473600000.0);
+    }
+    free_used(all, count);
+    tell(&o);
+}
+
+static void forget_links(const WCHAR *path) {
+    size_t count;
+    Used *all = used_lately(&count);
+    for (size_t i = 0; i < count; i++) if (_wcsicmp(all[i].path, path) == 0) DeleteFileW(all[i].link);
+    free_used(all, count);
+}
+
+/* What the app added, which Windows keeps by its id. With `path` only that is forgotten, else all. */
+static void forget(const WCHAR *path) {
+    IApplicationDocumentLists *lists = NULL;
+    IApplicationDestinations *own = NULL;
+    IObjectArray *all = NULL;
+    IShellItem *item = NULL;
+    UINT count = 0;
+    if (path) forget_links(path);
+    else if (SUCCEEDED(CoCreateInstance(&CLSID_ApplicationDocumentLists, NULL, CLSCTX_INPROC_SERVER, &IID_IApplicationDocumentLists, (void **)&lists))) {
+        IApplicationDocumentLists_SetAppID(lists, app_id);
+        if (SUCCEEDED(IApplicationDocumentLists_GetList(lists, ADLT_RECENT, 0, &IID_IObjectArray, (void **)&all))) IObjectArray_GetCount(all, &count);
+        for (UINT i = 0; i < count; i++) {
+            WCHAR *at = NULL;
+            if (SUCCEEDED(IObjectArray_GetAt(all, i, &IID_IShellItem, (void **)&item)) && SUCCEEDED(IShellItem_GetDisplayName(item, SIGDN_FILESYSPATH, &at))) forget_links(at);
+            CoTaskMemFree(at);
+            DROP(item);
+        }
+    }
+    if (SUCCEEDED(CoCreateInstance(&CLSID_ApplicationDestinations, NULL, CLSCTX_INPROC_SERVER, &IID_IApplicationDestinations, (void **)&own))) {
+        IApplicationDestinations_SetAppID(own, app_id);
+        if (!path) IApplicationDestinations_RemoveAllDestinations(own);
+        else if (SUCCEEDED(SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item))) IApplicationDestinations_RemoveDestination(own, (IUnknown *)item);
+    }
+    DROP(item);
+    DROP(all);
+    DROP(own);
+    DROP(lists);
+}
+
+void recent_job(uint8_t kind, const char *tag, In *in, HWND owner) {
+    enum { NOTHING, ADD, FORGET, CLEAR };
+    (void)kind, (void)owner;
+    uint8_t what = in_u8(in);
+    WCHAR *path = what == ADD || what == FORGET ? in_wide(in) : NULL;
+    if (path) as_explorer(path);
+    if (path && !is_whole(path)) failed(tag, BN_NO_INVALID, "the path is not an absolute one");
+    else if (what == ADD && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) failed_with(tag, HRESULT_FROM_WIN32(GetLastError()));
+    else {
+        if (what == ADD) {
+            ITEMIDLIST *item = ILCreateFromPathW(path);
+            if (item) SHAddToRecentDocs(SHARD_PIDL, item);
+            if (item) ILFree(item);
+            /* Windows writes it down a little later. */
+            for (int i = 0; i < 10 && !is_used(path); i++) Sleep(100);
+        }
+        if (what == FORGET || what == CLEAR) forget(path);
+        tell_recent(tag);
+    }
+    free(path);
+}

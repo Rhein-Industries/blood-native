@@ -151,7 +151,7 @@ result "$out/start.log" $code
 
 if localedef -i he_IL -f UTF-8 "$out/he_IL.UTF-8" 2>/dev/null; then
     say "A user who reads from the right"
-    code=0; LOCPATH=$out LC_ALL=he_IL.UTF-8 screen 120 wine "$out/replay.exe" "$out/record" hebrew >"$out/hebrew.log" || code=$?
+    code=0; screen 120 env LOCPATH="$out" LC_ALL=he_IL.UTF-8 wine "$out/replay.exe" "$out/record" hebrew >"$out/hebrew.log" || code=$?
     result "$out/hebrew.log" $code
 else
     echo "skip  no Hebrew here for right to left"

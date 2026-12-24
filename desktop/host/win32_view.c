@@ -422,8 +422,10 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
     float len = 0;
     for (int i = 1; i < n; i++) len += hypotf(way[i].x - way[i - 1].x, way[i].y - way[i - 1].y);
     if (!(len > 0)) return;
-    /* The pattern is stretched a little so that it comes out even at the corners. */
-    float unit = max(dots ? 2 * width : 6 * width, 0.25f), count = min(max(roundf(len / unit), 1), 1e6f), step = len / count, on = dots ? 0 : step / 2, first = dots ? step / 2 : step / 4;
+    /* The pattern is stretched a little so that it comes out even at the corners. One that is finer than
+     * the screen would take long and only be a shade. */
+    float zoom = bn_gfx.scale * max(hypotf(bn_gfx.world.a, bn_gfx.world.b), hypotf(bn_gfx.world.c, bn_gfx.world.d));
+    float unit = max(max(dots ? 2 * width : 6 * width, 0.25f), zoom > 0.01f ? 2 / zoom : 200), count = min(max(roundf(len / unit), 1), 1e6f), step = len / count, on = dots ? 0 : step / 2, first = dots ? step / 2 : step / 4;
     BnSink *s;
     BnGeometry *g = bn_path(&s);
     if (!g) return;
@@ -592,6 +594,9 @@ static BnBox own_reach(const BnView *v, const BnLook *look) {
         BnBox in = bn_view_inside(v);
         bn_para_measure(v->para, in.right - in.left + 0.6f, &w, &h, &base);
         r.bottom = max(r.bottom, in.top + (float)h);
+        /* A word that is longer than its line goes on beyond it, to either side. */
+        float beyond = (float)w - (in.right - in.left);
+        if (beyond > 0) { r.left -= beyond; r.right += beyond; }
     }
     return r;
 }

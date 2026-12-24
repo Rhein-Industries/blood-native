@@ -429,7 +429,7 @@ static void other_screen(void) {
     float scale = bn_host.scale;
     UINT dpi = bn_host.dpi;
     RECT was, to;
-    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 10, 10, 100, 100); ground(1, 0x3366ccff); end();
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 10, 10, 94, 94); ground(1, 0x3366ccff); end();
     said(ANY);
     GetWindowRect(w, &was);
     double wide = bn_host.width / (double)scale;
@@ -443,7 +443,7 @@ static void other_screen(void) {
     check("on a screen with smaller dots the app has the same room", fabs(x - wide) < 1 && fabs(k - scale * 1.5) < 0.01, "%s", s);
     BnPixmap p = on_window(0, 0, 130, 130);
     BOOL sharp = p.bits != NULL;
-    int edge = (int)(110 * bn_host.scale + 0.5f), row = (int)(50 * bn_host.scale);
+    int edge = (int)(104 * bn_host.scale + 0.5f), row = (int)(50 * bn_host.scale);
     if (sharp) sharp = (p.bits[row * p.w + edge - 1] & 0xffffff) == 0x3366cc && (p.bits[row * p.w + edge] & 0xffffff) != 0x3366cc;
     check("and is drawn with all of them", sharp, "the edge is not at %d", edge);
     free(p.bits);

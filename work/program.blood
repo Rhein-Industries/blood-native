@@ -16,7 +16,8 @@ pub struct Program {
     pub env: Vec<(str, str)> = []
     /// What it reads from its input.
     pub input: Vec<u8> = []
-    /// Ends it after so many milliseconds. `0`: never.
+    /// Ends it after so many milliseconds. `0`: `run` gives it 30 seconds, `talk` all the time it wants.
+    /// Whoever waits for more than that says so, with `std.f64.INFINITY` for ever.
     pub limit: f64 = 0.0
     /// How much `run` takes of each output. It is ended if it writes more.
     pub most: ByteSize = MOST_OUTPUT
@@ -61,6 +62,8 @@ pub const MOST_PROGRAMS: u32 = 32
 pub const MOST_OUTPUT: ByteSize = ByteSize { bytes: 8388608 }
 /// A longer line comes in pieces.
 priv const LONGEST_LINE: u64 = 8388608
+/// How long `run` waits for a program unless told otherwise, in milliseconds.
+priv const LONGEST_RUN: f64 = 30000.0
 /// How much input is taken from the app before the program has read it.
 priv const MOST_INPUT: u64 = 1048576
 /// How long a program has to end after it was asked to, in milliseconds.
@@ -77,7 +80,7 @@ priv const LAST_WORDS: f64 = 100.0
 pub fn run<Msg>(p: Program, t: Task<Msg>) -> Ran needs { std.sys.Process } fails { Failure } {
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
-    let c = start_child(p, t)?
+    let c = start_child(p, t, LONGEST_RUN)?
     c.input_over = true
     while c.step(t, mut out, mut err) {
         if out.len() > p.most.bytes || err.len() > p.most.bytes { c.failure = .Some(.TooLarge(p.most)) }
@@ -87,20 +90,27 @@ pub fn run<Msg>(p: Program, t: Task<Msg>) -> Ran needs { std.sys.Process } fails
 }
 
 /// Runs a program and gives `hear` each line as soon as it is written. If `hear` waits, as
-/// `Task.tell` does when the app is busy, the program waits too, so nothing piles up.
+/// `Task.tell` does when the app is busy, the program waits too, so nothing piles up. A line of more than
+/// 8 MiB comes in pieces. Once the work is over `hear` is not called any more.
 ///
 /// After its `input` the program reads what the app sends to the work with `send`. `end_input` ends that.
 /// Fails with `.TimedOut` when the program went over its `limit`.
 pub fn talk<Msg>(p: Program, mut t: Task<Msg>, hear: (mut Task<Msg>, move Said) -> ()) -> End needs { std.sys.Process } fails { Failure } {
-    let c = start_child(p, t)?
+    let c = start_child(p, t, std.f64.INFINITY)?
+    c.longest_nap = 10.0
     hear(mut t, .Started(c.pid))
     let out = Lines { b: std.bytes.Bytes.new() }
     let err = Lines { b: std.bytes.Bytes.new() }
     while true {
         while c.next_input(t) {}
         let more = c.step(t, mut out.b, mut err.b)
-        while out.line(!more) is .Some(line) { hear(mut t, .Out(line)) }
-        while err.line(!more) is .Some(line) { hear(mut t, .Err(line)) }
+        while !t.is_over() && out.line(!more) is .Some(line) { hear(mut t, .Out(line)) }
+        while !t.is_over() && err.line(!more) is .Some(line) { hear(mut t, .Err(line)) }
+        // Its last words, which nobody wants.
+        if t.is_over() {
+            out.drop_all()
+            err.drop_all()
+        }
         if !more { break }
     }
     finish_child(move c, t)?
@@ -126,13 +136,18 @@ priv struct Child {
     ended: Option<std.sys.Exit> = .None
     ended_at: f64 = 0.0
     failure: Option<Why> = .None
-    /// How long to wait for the next thing, in milliseconds. Grows while nothing happens.
+    /// How long to wait for the next thing, in milliseconds. Grows while nothing happens, up to
+    /// `longest_nap`: input from the app and lines of errors wake nobody.
     nap: f64 = 1.0
+    longest_nap: f64 = 25.0
 }
 
 priv fn clock_ms() -> f64 { std.perf.now_ns().to_f64() / 1.0e6 }
 
-priv fn start_child<Msg>(p: Program, t: Task<Msg>) -> Child needs { std.sys.Process } fails { Failure } {
+/// `usual`: its limit unless it has one.
+priv fn start_child<Msg>(p: Program, t: Task<Msg>, usual: f64) -> Child needs { std.sys.Process } fails { Failure } {
+    // Whoever ends the work may do so just now, and then nobody waits for a program any more.
+    if t.is_over() || !t.line.with({ l => l.calm.try_recv().is_ok() }) { fail Failure { of: p.name.clone(), why: .Cancelled } }
     if t.box.with({ b => b.programs.fetch_add(1, .AcqRel) }) >= MOST_PROGRAMS {
         t.leave()
         fail Failure { of: p.name.clone(), why: .TooMany(MOST_PROGRAMS.to_u64()) }
@@ -143,9 +158,10 @@ priv fn start_child<Msg>(p: Program, t: Task<Msg>) -> Child needs { std.sys.Proc
             let pid = io.pid()
             let input = std.bytes.Bytes.new()
             input.push_bytes(p.input)
+            let limit = time_of(p, usual)
             Child {
                 io: move io, pid, name: p.name.clone(), input: move input,
-                until: if p.limit > 0.0 { .Some(clock_ms() + p.limit) } else { .None },
+                until: if limit < std.f64.INFINITY { .Some(clock_ms() + limit) } else { .None },
             }
         }
         .Err(e) => {
@@ -155,8 +171,14 @@ priv fn start_child<Msg>(p: Program, t: Task<Msg>) -> Child needs { std.sys.Proc
     }
 }
 
+/// How long it may run, in milliseconds. `usual` unless it says.
+priv fn time_of(p: Program, usual: f64) -> f64 { if p.limit > 0.0 { p.limit } else { usual } }
+
 /// One program less runs.
-priv fn Task.leave<Msg>(t: Task<Msg>) { let _ = t.box.with { b => b.programs.fetch_sub(1, .AcqRel) } }
+priv fn Task.leave<Msg>(t: Task<Msg>) {
+    let _ = t.box.with { b => b.programs.fetch_sub(1, .AcqRel) }
+    let _ = t.line.with { l => l.calm.try_send(1) }
+}
 
 /// The app's own variables with `more`. `.None` stands for just its own.
 priv fn Task.variables<Msg>(t: Task<Msg>, more: Vec<(str, str)>) -> Option<Vec<str>> {
@@ -212,7 +234,7 @@ priv fn Child.step<Msg>(mut c: Child, t: Task<Msg>, mut out: std.bytes.Bytes, mu
     if c.asked is .Some(at) && now >= at + GRACE { return false }
     if c.failure.is_some() && c.asked.is_none() && c.ended.is_none() {
         c.asked = .Some(now)
-        std.sys.Process.kill(c.pid.to_u64(), SIGTERM) ?? ()
+        ask_to_end(c.pid)
         c.input_over = true
         c.input.clear()
         c.read = 0
@@ -229,7 +251,7 @@ priv fn Child.step<Msg>(mut c: Child, t: Task<Msg>, mut out: std.bytes.Bytes, mu
         c.ended = c.io.wait_within(nap) ?? .None
     }
     if c.ended.is_none() { c.ended = c.io.try_wait() ?? .None }
-    c.nap = if out.len() + err.len() > had { 1.0 } else { std.f64.min(c.nap * 2.0, 25.0) }
+    c.nap = if out.len() + err.len() > had { 1.0 } else { std.f64.min(c.nap * 2.0, c.longest_nap) }
     if c.ended.is_none() { return true }
     if c.ended_at == 0.0 { c.ended_at = now }
     // A program that it started may still hold the outputs open.
@@ -237,6 +259,17 @@ priv fn Child.step<Msg>(mut c: Child, t: Task<Msg>, mut out: std.bytes.Bytes, mu
 }
 
 priv const SIGTERM: i32 = 15
+
+/// Asks a program and all that it started to end. It must not have ended yet, or its number could be that
+/// of another one.
+priv fn ask_to_end(pid: u32) needs { std.sys.Process } {
+    if !(std.os.target() is .Windows) {
+        // It leads a group of its own. Only a shell reaches that without calls into the system.
+        let all = std.sys.Command { args: ["-c", "kill -s TERM -- -$pid"], ..std.sys.command("sh") }
+        if (try std.sys.Process.run_status(all)) is .Ok(r) && r.status is .Code { code: 0 } { return }
+    }
+    std.sys.Process.kill(pid.to_u64(), SIGTERM) ?? ()
+}
 
 /// Whether an output is still open after reading from it.
 priv fn goes_on(got: Result<u64, std.sys.IoError>) -> bool { match got { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut | .WouldBlock } }
@@ -254,8 +287,13 @@ priv fn finish_child<Msg>(move c: Child, t: Task<Msg>) -> End needs { std.sys.Pr
     }
 }
 
-/// The names that are the same number everywhere, and what is left as `signal 7`.
+/// The name of a signal. Some have another number on macOS than on Linux.
 priv fn signal_name(n: u8) -> str {
+    let mac = std.os.target() is .MacOs
+    if n == (if mac { 10 } else { 7 }) { return "SIGBUS" }
+    if n == (if mac { 30 } else { 10 }) { return "SIGUSR1" }
+    if n == (if mac { 31 } else { 12 }) { return "SIGUSR2" }
+    if n == (if mac { 12 } else { 31 }) { return "SIGSYS" }
     match n {
         1 => "SIGHUP"
         2 => "SIGINT"
@@ -281,6 +319,12 @@ struct Lines {
     /// Where the next line starts, and how far there is no end of it.
     from: u64 = 0
     seen: u64 = 0
+}
+
+priv fn Lines.drop_all(mut l: Lines) {
+    l.b.clear()
+    l.from = 0
+    l.seen = 0
 }
 
 /// The next whole line, without its end, or the rest if `all` is set.

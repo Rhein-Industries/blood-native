@@ -609,7 +609,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     if (whole) bn_read_out(known);
     if (whole && !shown) {
         shown = TRUE;
-        gtk_window_present(GTK_WINDOW(bn_window));
+        if (!bn_starts_hidden()) gtk_window_present(GTK_WINDOW(bn_window));
     }
     bn_applying--;
     bn_focus_moved();

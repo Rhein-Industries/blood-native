@@ -77,7 +77,8 @@ to a tested app.
 - **App life:** start, changes, closing with a question, timers, parts with state and messages of their own
 - **Background work:** jobs on other threads with progress and a typed result, files, programs, and values that load
 - **The desktop around the window**, on Linux so far: file dialogs, message boxes, notifications, a tray icon, the
-  clipboard, shortcuts that work everywhere, links that open the app, starting at login, with the package `system`
+  clipboard, shortcuts that work everywhere, links that open the app, starting at login, the window's place and mode,
+  the displays, media keys, a color from the screen, with the package `system`
 - **Models without a window:** Markdown, code editing, translations, dates in 19 languages, charts, a terminal and more in
   `packages/`
 - **Tests** that press, type and wait without a display

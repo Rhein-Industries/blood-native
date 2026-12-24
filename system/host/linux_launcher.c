@@ -21,10 +21,9 @@ static gboolean update(GVariantBuilder *changes, GError **error) {
 
 static gboolean set_attention(gboolean on, GError **error) {
 #ifdef GDK_WINDOWING_X11
-    GtkWindow *window = app_window();
-    GdkSurface *surface = window ? gtk_native_get_surface(GTK_NATIVE(window)) : NULL;
+    GdkSurface *surface = x11_surface();
     G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    if (surface && GDK_IS_X11_SURFACE(surface)) gdk_x11_surface_set_urgency_hint(surface, on);
+    if (surface) gdk_x11_surface_set_urgency_hint(surface, on);
     G_GNUC_END_IGNORE_DEPRECATIONS
 #endif
     GVariantBuilder changes;

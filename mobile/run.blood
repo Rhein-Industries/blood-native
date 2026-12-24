@@ -1,0 +1,115 @@
+/// Running an app on a phone. The system owns the loop there, so an app is a library whose functions
+/// the host calls: `bn_app_start`, `bn_app_step`, `bn_app_stop` and, to go on after the system has
+/// ended the app, `bn_app_save`. The functions here are their bodies; `ios/example/main.blood` shows
+/// all of an app.
+///
+/// An app lives behind a number, so nothing here is global and a process may hold several.
+namespace mobile
+
+/// What `step` returns when nothing is due: wait for the next event.
+pub const FOREVER: f64 = -1.0
+
+/// What an event about the whole view says in place of its node when an empty view has taken the
+/// place of the one before.
+pub const NEW_VIEWS: u64 = 1
+
+/// The kinds of events that speak about the whole view, and where an event has its node.
+priv const ENV: u8 = 19
+priv const LOCALE: u8 = 24
+priv const NODE_AT: u64 = 1
+
+/// How many posts one step works off at most, so that the view is not kept waiting.
+priv const MOST_POSTS: u64 = 32
+
+/// What a handle stands for: the app, and whether what is outside has heard that it is there.
+priv struct Kept<S, Msg> { session: native.Session<S, Msg>, opened: bool = false }
+
+/// Keeps an app with the given state and returns the handle that the other functions take.
+pub fn start<S: Storable, Msg: Storable>(move state: S) -> u64 {
+    std.hot.box_new<Kept<S, Msg>>(Kept { session: native.Session.new(move state, native.Env {}) })
+}
+
+/// Lets `read` look at the app behind a handle, for tests and for exports of its own.
+pub fn peek<S: Storable, Msg: Storable, T>(app: u64, read: (native.Session<S, Msg>) -> T) -> T {
+    let a = std.hot.box_take<Kept<S, Msg>>(app)
+    let out = read(a.session)
+    std.hot.box_put(app, move a)
+    out
+}
+
+/// Lets the app work off one event at the time `now`, in milliseconds; no bytes mean that only time
+/// has passed or that a post waits. Returns in how many milliseconds to call again, or `FOREVER`.
+///
+/// `draw` declares the view for the state. `on` changes the state for each message.
+pub fn step<S: Storable, Msg: Storable>(
+    app: u64, event: [u8], now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> f64 needs { Host } {
+    provide { Alone } { step_in<S, Msg>(app, event, now, draw, on) }
+}
+
+/// `step` with something around the view that answers the app's posts. What is provided lasts for this
+/// one step: whatever it has to remember belongs somewhere else, such as in the host.
+pub fn step_in<S: Storable, Msg: Storable>(
+    app: u64, event: [u8], now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> f64 needs { Host, native.Outside } {
+    let a = std.hot.box_take<Kept<S, Msg>>(app)
+    if !a.opened { native.Outside.opened() }
+    a.opened = true
+    if event.len() > NODE_AT + 8 && (event[0] == ENV || event[0] == LOCALE) && std.bytes.load_u64_le(event, NODE_AT) == NEW_VIEWS {
+        forget_views(mut a.session.scene)
+        // A frame that the view before was asked for does not come.
+        a.session.framed = false
+    }
+    let wait = provide { Sizes } { work(mut a.session, native.read_signal(event), now, draw, on) }
+    std.hot.box_put(app, move a)
+    wait
+}
+
+priv fn work<S, Msg: Storable>(
+    mut a: native.Session<S, Msg>, move signal: native.Signal, now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> f64 needs { Host, native.Outside, native.Gauge } {
+    let first = a.handle(move signal, now, draw, on)
+    if carry_out(a.scene.nodes, first) { return FOREVER }
+    // A post waits until the app has drawn for the first time.
+    let posts: u64 = 0
+    while a.ready && posts < MOST_POSTS && native.Outside.next() is .Some(p) {
+        posts += 1
+        let u = a.handle(.Post(p.clone()), now, draw, on)
+        if carry_out(a.scene.nodes, u) { return FOREVER }
+    }
+    let late = a.catch_up(now, draw, on)
+    if carry_out(a.scene.nodes, late) { return FOREVER }
+    native.Outside.settled()
+    if a.needs_frame() { Host.want_frame() }
+    if posts == MOST_POSTS { 0.0 } else { a.patience(now) }
+}
+
+/// Shows an update and sends its posts. Returns whether the app has ended itself.
+priv fn carry_out(nodes: Vec<native.Node>, u: native.Update) -> bool needs { Host, native.Outside } {
+    show(nodes, u)
+    for c in u.commands { if c is .Post(p) { native.Outside.send(p) } }
+    if u.quit { Host.quit() }
+    u.quit
+}
+
+/// The next update declares every node anew. Nothing touches the new views yet, while the core gives
+/// back the focus.
+priv fn forget_views(mut s: native.Scene) {
+    for n in std.mem.take(mut s.nodes) {
+        s.mem.note(native.Event { id: n.id, input: .Hover(false) })
+        s.mem.note(native.Event { id: n.id, input: .Active(false) })
+        s.mem.note(native.Event { id: n.id, input: .DragOver(false) })
+    }
+}
+
+/// Hands what `pack` makes of the state to the host, which gives it to `bn_app_start` when it brings
+/// the app back after the system has ended it. Keep it small: iOS allows a few kilobytes, Android
+/// about a megabyte.
+pub fn save<S: Storable, Msg: Storable>(app: u64, pack: (S) -> str) needs { Host } {
+    let text = peek<S, Msg, str>(app) { a => pack(a.state) }
+    Host.keep(text)
+}
+
+/// Ends the app and drops its state.
+pub fn stop<S: Storable, Msg: Storable>(app: u64) { let _ = std.hot.try_box_drop<Kept<S, Msg>>(app) }

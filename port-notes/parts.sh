@@ -30,6 +30,7 @@ for p in "${parts[@]}"; do
   for try in 1 2; do
     room "$p"
     /usr/bin/env blood test $p > "$t" 2>&1; rc=$?
+    [ $rc = 143 ] && [ $try = 1 ] && { echo "somebody stopped this part from outside, once more: $p"; continue; }
     [ $rc = 137 ] && [ $try = 1 ] && { echo "out of memory, this part once more: $p"; sleep 20; continue; }
     break
   done

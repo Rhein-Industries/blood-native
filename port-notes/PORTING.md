@@ -258,5 +258,7 @@ with them, and `rm -rf .blood` in your worktree as the very last step before you
 - All tests in one run take more than 9 GB and get killed (exit 137). `$S/bb blood test` with nothing after it therefore runs
   them in parts (`parts.sh`), one full run at a time per machine. Do not run all tests yourself before landing, `land.sh` does
   exactly that. Test what you touched: `$S/bb blood test packages/x base`. "Killed" means memory, not your code.
+- Stop only processes you started, by their process id. Never `pkill` or `killall` with a pattern: `pkill -f "blood test"` has
+  already ended the landing of somebody else.
 - Do not wait for a landing with long sleeps while anything useful is left to do.
 - Outside your folders others are at work, on other machines too. Keep changes there small and in commits of their own.

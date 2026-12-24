@@ -30,6 +30,7 @@ priv fn do_j(move j: J, mut t: Task<M>) -> M needs { std.tasks.Tasks, std.sys.Cl
         }
         .Tick(n) => {
             for i in 0..n { let _ = t.latest(.At(i)) }
+            let _ = t.tell(.Said(n))
             let _ = t.heard()
             .Got(n)
         }
@@ -84,6 +85,15 @@ priv fn App.hear(a: App, ms: f64 = 5000.0) -> Option<M> needs { std.sys.Clock } 
         std.sys.Clock.sleep(std.time.millis(1))
     }
     .None
+}
+
+/// How many letters wait for the app.
+priv fn App.waiting(a: App) -> u64 { a.desk.box.with { b => b.mail.with { mut mail => mail.len() } } }
+
+/// Waits until so many do, without hearing of them, and gives up after ten seconds.
+priv fn App.wait_for_mail(a: App, count: u64) needs { std.sys.Clock } {
+    let until = now() + 10000.0
+    while a.waiting() < count && now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
 /// Everything until the message `last`.
@@ -167,8 +177,10 @@ test "messages come in order, and work waits while too many of them wait" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         with_app { a =>
             a.on { mut cx => start(mut cx, "a", J.Say(100), room: 4) }
+            a.wait_for_mail(4)
+            // Time enough for more of them, if it did not wait.
             std.sys.Clock.sleep(std.time.millis(50))
-            ahead = a.desk.box.with { b => b.mail.with { mut mail => mail.len() } }
+            ahead = a.waiting()
             all = a.hear_until(.Got(100))
         }
     }
@@ -182,14 +194,14 @@ test "of progress only the newest waits" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         with_app { a =>
             a.on { mut cx => start(mut cx, "a", J.Tick(1000)) }
-            std.sys.Clock.sleep(std.time.millis(100))
-            all.push(a.hear() ?? .Late)
-            all.push(a.hear(50.0) ?? .Late)
+            // The app hears nothing before the work has said all: then one step waits, and what follows it.
+            a.wait_for_mail(2)
+            for _ in 0..2 { all.push(a.hear() ?? .Late) }
             a.on { mut cx => end_input(mut cx, "a") }
             all.push(a.hear() ?? .Late)
         }
     }
-    assert all == [.At(999), .Late, .Got(1000)]
+    assert all == [.At(999), .Said(1000), .Got(1000)]
 }
 
 test "a new piece takes the place of the old one of its name" {
@@ -223,11 +235,12 @@ test "cancelling ends whatever the work waits for" {
                 cancel_group(mut cx, "g")
             }
             none = a.hear(100.0).is_none()
+            while a.desk.busy() > 0 && now() - from < 10000.0 { std.sys.Clock.sleep(std.time.millis(1)) }
             left = a.desk.busy()
         }
     }
+    // One of them would wait for a minute, and one for ever.
     assert none && left == 0
-    assert now() - from < 5000.0
 }
 
 test "work ends with its time" {
@@ -306,6 +319,99 @@ test "without threads the work is done in steps" {
         }
         assert a.desk.step<J, M>(do_j)
         assert a.hear_until(.Heard("end")) == [.Heard("hi"), .Heard("end")]
+    }
+    a.close()
+}
+
+/// How long `count` small pieces take, in milliseconds, if the app hears of each once.
+priv fn small_pieces(count: u64) -> f64 needs { std.tasks.Tasks, std.sys.Clock } {
+    let n: u64 = 0
+    let sum: u64 = 0
+    let from = now()
+    with_app { a =>
+        a.on { mut cx => for i in 0..count { start(mut cx, "", J.Double(i), limit: 60000.0) } }
+        while n < count && a.hear() is .Some(.Got(x)) {
+            n += 1
+            sum += x
+        }
+    }
+    assert n == count && sum == count * (count - 1)
+    now() - from
+}
+
+test "each of thousands of small pieces takes as long as one of a few" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let few = small_pieces(5000)
+        let many = small_pieces(20000)
+        // Four times as long, and not sixteen times, as if each of them looked through all others.
+        assert many < few * 10.0 + 1000.0
+    }
+}
+
+test "one name after the other, thousands of times, leaves the last" {
+    let all: Vec<M> = []
+    let left: u64 = 9
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx => for i in 0..5000 { start(mut cx, "a", J.Double(i)) } }
+            all.push(a.hear() ?? .Late)
+            all.push(a.hear(50.0) ?? .Late)
+            left = a.desk.busy()
+        }
+    }
+    assert all == [.Got(9998), .Late] && left == 0
+}
+
+test "an empty name is that of no work" {
+    let all: Vec<M> = []
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx =>
+                start(mut cx, "", J.Two(1))
+                start(mut cx, "", J.Echo, group: "g")
+                send_text(mut cx, "", "to nobody")
+                end_input(mut cx, "")
+                cancel(mut cx, "")
+                cancel_group(mut cx, "")
+            }
+            all.push(a.hear() ?? .Late)
+            all.push(a.hear(50.0) ?? .Late)
+        }
+    }
+    assert all == [.Got(20), .Late]
+}
+
+test "a limit ends work that still waits for its turn, and one without end is none" {
+    let all: Vec<M> = []
+    let after: f64 = 0.0
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        with_app { a =>
+            a.on { mut cx =>
+                for _ in 0..MOST_AT_ONCE { start(mut cx, "", J.Hang, group: "g", limit: std.f64.INFINITY) }
+                start(mut cx, "a", J.Double(1), limit: 30.0, late: .Some(M.Late))
+                start(mut cx, "b", J.Double(2), limit: std.f64.NAN)
+            }
+            all.push(a.hear() ?? .Got(0))
+            after = a.desk.patience(now())
+            a.on { mut cx => cancel_group(mut cx, "g") }
+            all.push(a.hear() ?? .Got(0))
+        }
+    }
+    assert all == [.Late, .Got(4)]
+    assert after == -1.0
+}
+
+test "whoever takes the place of finished work clears away what it still had to say" {
+    let a = App { desk: Desk.new(), heard: std.sync.Mutex.new([]) }
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        a.on { mut cx => start(mut cx, "a", J.Say(3)) }
+        assert a.desk.step<J, M>(do_j)
+        a.on { mut cx => start(mut cx, "a", J.Double(1)) }
+        assert a.desk.step<J, M>(do_j) && a.hear() == .Some(.Got(2)) && a.desk.next(now()).is_none()
+        a.on { mut cx => start(mut cx, "a", J.Double(1)) }
+        assert a.desk.step<J, M>(do_j)
+        a.on { mut cx => cancel(mut cx, "a") }
+        assert a.desk.next(now()).is_none() && a.desk.busy() == 0
     }
     a.close()
 }

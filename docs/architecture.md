@@ -8,6 +8,7 @@ library.
 ```text
 your app        state, draw, on
 base            components, made of nodes
+work            jobs on other threads, files, programs
 native          the tree, events, keys, layout, the comparison    pure Blood, no platform code
 desktop         runs an app in a window
 host            real views: GTK 4 on Linux                        C, behind one small interface
@@ -33,7 +34,8 @@ tested without a window. `base` turns them into something to see.
 
 If a component asked for a size that this layout changed, steps 3 to 5 run again before anything is shown.
 
-Everything runs on one thread. Between events the host sleeps, and an idle app uses no processor time. The host runs
+The view, the state and the host live on one thread. The package `work` has more for slow jobs, which reach the app only
+through messages. Between events the host sleeps, and an idle app uses no processor time. The host runs
 scrolling, transitions and the text cursor by itself.
 
 ## The host

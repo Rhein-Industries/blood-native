@@ -21,13 +21,7 @@ Two files say what belongs together. `workspace.blood` lists the packages and pi
 <!-- blood: file workspace.blood -->
 ```blood
 Workspace {
-    members: [
-        "app"
-        "blood-native/base"
-        "blood-native/desktop"
-        "blood-native/native"
-        "blood-native/packages/*"
-    ]
+    members: ["app", "blood-native/*", "blood-native/packages/*"]
     toolchain: "0.0.20"
 }
 ```

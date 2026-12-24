@@ -141,8 +141,17 @@ def sample_package(page, known):
     used = names_in("\n".join(out), known) - {package}
     for line, text in manifests:
         if "Workspace {" in text:
-            for member in re.findall(r'"blood-native/([^"*]+)(?:/\*)?"', text):
-                if not (ROOT / member).is_dir(): problem(page, line, f"the repository has no folder {member}")
+            # Whatever an app of the page needs has to be among the members.
+            given = [m.removeprefix("blood-native/") for m in re.findall(r'"(blood-native/[^"]+)"', text)]
+            todo = sorted(used)
+            seen = set(todo)
+            while todo:
+                at = known[todo.pop()]
+                if not any(re.fullmatch(m.replace("*", "[^/]+"), at) for m in given): problem(page, line, f"{at} is needed, and no member")
+                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / at / "package.blood").read_text()):
+                    if d in known and d not in seen:
+                        seen.add(d)
+                        todo.append(d)
             pin = re.compile(r'toolchain: "([^"]+)"')
             if (at_pin := pin.search(text)) and at_pin.group(1) != pin.search((ROOT / "workspace.blood").read_text()).group(1):
                 problem(page, line, "the toolchain is not the one in workspace.blood")

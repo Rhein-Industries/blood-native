@@ -180,7 +180,7 @@ for everything below with `v.use_colors(...)`.
 | a signal | a field of the state |
 | `computed`, a memo | a function of the state |
 | an effect | the line in `on` that changes the value |
-| a resource | a field for each stage, set by messages ([Background work](background-work.md)) |
+| a resource | a `work.Load` in the state ([Loading a value](background-work.md#loading-a-value)) |
 | a context | a parameter |
 | cleanup when a component goes | nothing: state kept for a node goes with the node |
 

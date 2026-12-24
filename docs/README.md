@@ -46,13 +46,13 @@ The library draws again and changes only the native views that differ.
 3. [Project structure](project-structure.md): files, packages and updates
 4. [State and messages](state.md): the model in full, drawing twice, keys and identity
 5. [Components](components.md): use them and write your own
-6. [Background work](background-work.md): timers, long work, tasks
+6. [Background work](background-work.md): timers, files, programs, loading, progress
 
 Then:
 
 - [Architecture](architecture.md): how an update travels from your state to the screen
 - [What works where](../README.md#what-works-where): the state of each platform
-- `examples/`: a counter, a task list, and a gallery of all components with their options
+- `examples/`: a counter, a task list, an app that works in the background, and a gallery of all components
 - `blood show NAME`, for example `blood show base.select`: the documentation of any function
 - [Notes for contributors](dev/README.md)
 

@@ -5,8 +5,9 @@
 | `native/` | The core: tree, events, keys, layout pass, comparison, the buffer for the hosts |
 | `desktop/` | Runs an app in a window. The hosts in C are in `desktop/host/`. |
 | `base/` | Components |
+| `work/` | Jobs on other threads, files, programs, values that load |
 | `packages/` | Models and other packages without platform code, listed below |
-| `examples/` | `examples/counter`, `examples/tasks`, and `examples/gallery` with a page for each component |
+| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, and `examples/gallery` with a page for each component |
 | `checks/` | A program that drives real widgets, checks of the GTK host in C, and measurements of speed and memory |
 | `docs/` | These pages. `docs/samples/` is written from them by a script. |
 | `scripts/` | Checks and generators |

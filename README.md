@@ -57,6 +57,7 @@ cd blood-native
 blood run counter.main   # the smallest app
 blood run tasks.main     # a task list
 blood run gallery.main   # every component
+blood run foldersizes.main -- /usr   # work in the background
 ```
 
 [Installation](docs/installation.md) has the details, and [Your first app](docs/first-app.md) takes you from an empty folder
@@ -72,6 +73,7 @@ to a tested app.
   docks and a rich text editor
 - **Input:** pointer, wheel, keyboard shortcuts with contexts, input methods, drop
 - **Accessibility:** roles, names and states for screen readers, focus order, reduced motion
+- **Background work:** jobs on other threads with progress and a typed result, files, programs, and values that load
 - **Models without a window:** Markdown, code editing, translations, dates in 19 languages, charts, a terminal and more in
   `packages/`
 - **Tests** that press, type and wait without a display
@@ -88,8 +90,8 @@ to a tested app.
 Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
 checks pass.
 
-Also missing: more than one window, hot reload, requests over the network and a pool of workers
-([what to do meanwhile](docs/background-work.md)), sound and video, and a tool that makes and packages apps.
+Also missing: more than one window, hot reload, functions for requests over the network, sound and video, and a tool that
+makes and packages apps.
 
 ## Documentation
 

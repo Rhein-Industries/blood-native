@@ -1,18 +1,17 @@
 # Background work
 
-`draw` and `on` run on the window's thread, so while one of them works, the window stands still. Keep both short:
-a hundredth of a second is fine, a second is not. This page shows what to do with the rest.
-
-> [!NOTE]
-> The library has timers and a way in for messages from outside the window. It has no pool of workers, no
-> requests over the network and no cancelling of its own yet; you use Blood's tasks for that, as shown below.
+`draw` and `on` run on the window's thread. While one of them works, the window stands still. Keep both short: a
+hundredth of a second is fine, a second is not. This page shows what to do with the rest.
 
 | You want to | Use |
 |---|---|
 | do something later or every second | [`cx.after`](#later-and-again) |
-| do long work on the state | [work in slices](#long-work-in-slices) |
-| do slow work beside the window | [a task that answers with posts](#a-task-beside-the-window) |
+| read a file, run a program, compute for long | [`work.start`](#slow-work) |
+| show whether something is loading, there or failed | [`work.Load`](#loading-a-value) |
+| do long work without threads | [slices](#long-work-in-slices) |
 | move something on screen | `style.Transition`, or [`v.animate`](#motion) in a component |
+
+Requests over the network have no function of their own yet. Use the package `http` of Blood in a job.
 
 ## Later and again
 
@@ -68,11 +67,183 @@ test "stop and start within a second leave one clock" {
 }
 ```
 
+## Slow work
+
+The package `work` does jobs on other threads and brings the result back as a message. Name the kinds of work in an
+enum, and do them in one function:
+
+<!-- blood: new -->
+<!-- blood: with
+pub struct State { pub path: str = "", pub lines: u64 = 0, pub words: Option<u64> = .None, pub busy: bool = false, pub problem: str = "" }
+-->
+```blood
+pub enum Job { Count(str) }
+
+pub enum Msg {
+    Path(str)
+    Count
+    Stop
+    Lines(u64)
+    Counted(Result<u64, work.Failure>)
+}
+
+fn do_job(move job: Job, mut t: work.Task<Msg>) -> Msg needs { std.sys.Fs } {
+    match move job {
+        .Count(path) => .Counted(try {
+            let words: u64 = 0
+            let lines: u64 = 0
+            for line in work.read_text(path)?.lines() {
+                for word in line.split(" ") { if !word.is_empty() { words += 1 } }
+                lines += 1
+                if !t.latest(.Lines(lines)) { break }
+            }
+            words
+        })
+    }
+}
+```
+
+What the function returns goes to `on`. On the way, `t.latest(msg)` reports progress: the app gets only the newest
+report, so you can send as many as you like. `t.tell(msg)` sends a part of the result, which arrives for sure and in
+order. Both return `false` once nobody waits for the work any more. Stop then.
+
+The function runs on another thread and cannot see the state. Put everything it needs into the job.
+
+`on` starts the work and hears of it:
+
+```blood
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match move msg {
+        .Path(text) => s.path = move text
+        .Count => {
+            s.busy = true
+            s.problem = ""
+            work.start(mut cx, "count", Job.Count(s.path.clone()))
+        }
+        .Stop => {
+            work.cancel(mut cx, "count")
+            s.busy = false
+        }
+        .Lines(n) => s.lines = n
+        .Counted(result) => {
+            s.busy = false
+            match move result {
+                .Ok(words) => s.words = .Some(words)
+                .Err(e) => s.problem = "$e"
+            }
+        }
+    }
+}
+```
+
+`"count"` is the name of the work. Only one piece of work has a name at a time: starting another one replaces it, and
+the old answer is never heard. That is what a search wants that runs again with each letter.
+
+The app has to be started with the function, and `main` provides what the work reaches for:
+
+<!-- blood: with
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    v.view("page", style.new().fill().pad(16.0).gap(12.0)) { mut v =>
+        base.input(mut v, "path", s.path, title: "File") { t => Msg.Path(t.clone()) }
+        if s.busy { base.button(mut v, "stop", "Stop", .Stop, variant: .Outline) } else { base.button(mut v, "count", "Count", .Count) }
+        v.text("lines", "${s.lines} lines")
+        if s.words is .Some(n) { v.text("words", "$n words") }
+        if !s.problem.is_empty() { v.text("problem", s.problem) }
+    }
+}
+-->
+```blood
+pub fn main() -> u8 {
+    provide { desktop.Host, desktop.Bell, std.sys.Host, std.tasks.PoolTasks } {
+        desktop.run_working<State, Msg, Job>("Words", 360.0, 240.0, State {}, draw, on, do_job)
+    }
+}
+```
+
+Add `Dep { name: "work" }` to `package.blood`.
+
+`work.start` takes more, by name:
+
+| Option | What it does |
+|---|---|
+| `within: ["results"]` | ends the work when that node is no longer shown |
+| `limit: 5000.0`, `late: .Some(msg)` | ends it after so many milliseconds, and says so |
+| `group: "previews"` | lets `work.cancel_group` end several at once |
+| `lasts: true` | lets it finish after the window has closed, for a file that is being saved |
+
+`work.read`, `work.write`, `work.list` and others handle files, with limits and with errors that people can read.
+`work.run` runs a program and returns what it wrote. `blood map --sig work` lists them all, and `examples/foldersizes` is an
+app that lists, counts and runs a program at once.
+
+## Loading a value
+
+A value that has to be fetched is in one of several stages. `work.Load` keeps them together, so you do not need a
+flag, an error and a value side by side:
+
+<!-- blood: new -->
+```blood
+pub struct Notes { pub folder: str = "", pub names: work.Load<Vec<str>, work.Failure> = work.Load.new() }
+
+pub enum NotesMsg { Open(str), Again, Got(Result<Vec<str>, work.Failure>) }
+pub enum NotesJob { List(str) }
+
+pub fn on_notes(mut s: Notes, move msg: NotesMsg, mut cx: native.Cx<NotesMsg>) {
+    let load = false
+    match move msg {
+        .Open(folder) => {
+            s.folder = move folder
+            load = s.names.wants(s.folder)
+        }
+        .Again => load = s.names.again()
+        .Got(r) => s.names.take(move r)
+    }
+    if load { work.start(mut cx, "names", NotesJob.List(s.folder.clone())) }
+}
+
+pub fn draw_notes(s: Notes, mut v: native.View<NotesMsg>) {
+    v.view("notes", style.new().gap(8.0)) { mut v =>
+        if s.names.error is .Some(e) { base.alert(mut v, "error", "These notes cannot be shown", text: "$e", destructive: true) }
+        if s.names.is_pending() { base.spinner(mut v, "wait") }
+        for name in s.names.value ?? [] { v.text(name, name) }
+        base.button(mut v, "again", "Look again", .Again, busy: s.names.is_loading())
+    }
+}
+```
+
+`wants` starts a load only if the source is another one than before. While it loads again, and after a failure, the
+old value stays, so the list does not flicker.
+
+## Testing it
+
+A test does the work right away. `work.answers` takes what the app has asked for and returns the messages:
+
+```blood
+fn do_notes(move job: NotesJob, mut _t: work.Task<NotesMsg>) -> NotesMsg needs { std.sys.Fs } {
+    match move job { .List(folder) => .Got(try { [e.name.clone() for e in work.list(folder)?] }) }
+}
+
+impl rig.App<NotesMsg> for Notes {
+    fn draw(s: Self, mut v: native.View<NotesMsg>) { draw_notes(s, mut v) }
+    fn on(mut s: Self, move msg: NotesMsg, mut cx: native.Cx<NotesMsg>) { on_notes(mut s, move msg, mut cx) }
+}
+
+test "a folder that is not there is reported" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Gauge.Estimate } {
+        let r = rig.start<Notes, NotesMsg>(Notes { folder: "/nowhere" })
+        r.press(["notes", "again"])
+        assert r.shows(["notes", "wait"])
+        for p in work.answers<NotesJob, NotesMsg>(std.mem.take(mut r.asked), do_notes) { r.signal(.Post(p.clone())) }
+        assert r.has_text("These notes cannot be shown")
+        assert !r.shows(["notes", "wait"])
+    }
+}
+```
+
 ## Long work in slices
 
 `cx.after(0.0, msg)` comes back as soon as the window has shown this update and heard what else is waiting. Do a slice
-of the work for each message, and the window stays alive, shows how far it is and can stop it. This needs no
-threads, so it works on every platform:
+of the work for each message, and the window stays alive, shows how far it is and can stop it. The work runs on the
+window's thread, so it can use the state:
 
 <!-- blood: new -->
 ```blood
@@ -121,90 +292,10 @@ fn is_prime(n: u64) -> bool {
 }
 ```
 
-## A task beside the window
+## Threads of your own
 
-Reading a large file or asking a server cannot be cut into slices. For that, run a task beside the window. The two talk
-in **posts**: a name and some bytes.
-
-- `cx.post("slow", bytes)` hands a post to whatever is outside the window.
-- `v.post("slow")` in `draw` gives the post that has come back, if one has. Turn it into a message there.
-- `desktop.run_in` runs the app with a layer around it that you write, a `native.Outside`. It takes the posts of
-  the app and hands over the answers.
-
-<!-- blood: new -->
-```blood
-pub struct State { pub waiting: bool = false, pub answer: str = "" }
-
-pub enum Msg { Ask, Look, Answer(str) }
-
-pub fn draw(s: State, mut v: native.View<Msg>) {
-    if v.post("slow") is .Some(p) {
-        v.send(.Answer(std.text.from_utf8_lossy(p.bytes)))
-        v.stop()
-    }
-    v.view("page", style.new().fill().center().gap(12.0)) { mut v =>
-        v.text("answer", if s.answer.is_empty() { "Nothing yet" } else { s.answer })
-        base.button(mut v, "ask", "Ask", .Ask, busy: s.waiting)
-    }
-}
-
-pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
-    match move msg {
-        .Ask => {
-            s.waiting = true
-            cx.post("slow", std.bytes.of_str("a question"))
-            cx.after(50.0, .Look)
-        }
-        .Look => if s.waiting { cx.after(50.0, .Look) }
-        .Answer(text) => {
-            s.waiting = false
-            s.answer = move text
-        }
-    }
-}
-
-/// Hands questions to the task and answers to the app.
-layer Desk(questions: view std.sync.Channel<str>, answers: view std.sync.Channel<str>): native.Outside {
-    fn opened() {}
-    fn send(post: native.Post) { let _ = questions.try_send(std.text.from_utf8_lossy(post.bytes)) }
-    fn next() -> Option<native.Post> {
-        match answers.try_recv() { .Ok(text) => .Some(native.Post { of: "slow", bytes: std.bytes.of_str(text) }), .Err(_) => .None }
-    }
-    fn settled() {}
-}
-
-/// The task: one question after the other, until there are no more.
-fn work(questions: std.sync.Channel<str>, answers: std.sync.Channel<str>) needs { std.tasks.Tasks } {
-    while true {
-        let question = questions.recv() catch { std.sync.ChannelClosed { .. } => return }
-        std.tasks.sleep(std.time.seconds(2)) catch { std.tasks.Cancelled { .. } => return }
-        let _ = answers.try_send("The answer to $question")
-    }
-}
-
-pub fn main() -> u8 {
-    provide { desktop.Host, std.tasks.PoolTasks } {
-        let questions: std.sync.Channel<str> = std.sync.Channel.new<str>(0)
-        let answers: std.sync.Channel<str> = std.sync.Channel.new<str>(0)
-        let status = scope {
-            let worker = fork { work(questions, answers) }
-            let status = provide { Desk(questions, answers) } { desktop.run_in<State, Msg>("Ask", 320.0, 200.0, State {}, draw, on) }
-            worker.cancel()
-            status
-        }
-        std.sync.Channel.release(move questions)
-        std.sync.Channel.release(move answers)
-        status
-    }
-}
-```
-
-`Desk` runs on the window's thread and must not block. The task runs beside it and reaches the window only through the
-two channels. A task may not wake the window yet, so `.Look` has the app look for an answer twenty times a second
-while it waits for one. `worker.cancel()` ends the task when the window closes, even in the middle of its sleep.
-
-In a real app, `work` would call `std.sys.Fs` or the package `http` of Blood in place of `sleep`. Failures belong in
-the answer: send back what went wrong, and show it.
+Code that already has a thread, such as a C library that calls back, sends the app a message with `desktop.tell`. It
+comes to `on` as if a view had sent it. `examples/foldersizes` does not need this, and most apps will not either.
 
 ## Motion
 

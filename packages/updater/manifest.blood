@@ -1,0 +1,210 @@
+// Ported from nsh crates/nsh-updater/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// `latest.json`: what a feed offers. Everything in it is under the manifest's signature, the
+/// hashes of the archives included. The fields are nsh's, `rollout` is new.
+@derive(std.Json, Eq)
+@std.Json(rename_all: "camelCase")
+pub struct Manifest {
+    pub id: str
+    pub version: str
+    /// What changed, for the user.
+    @std.Json(omit_empty: true)
+    pub notes: Option<str>
+    /// `notes` in other languages by BCP 47 tag (`en`, `zh-TW`), each in a file of its own.
+    /// `notes` is for every other language.
+    @std.Json(omit_empty: true)
+    pub localized_notes: std.Map<str, NotesFile>
+    /// By [[platform]].
+    pub platforms: std.Map<str, Asset> = std.Map.new()
+    /// The share of installs that get this version now, in percent. Without it, all of them. See
+    /// [[Audience]].
+    @std.Json(omit_empty: true)
+    pub rollout: Option<u8>
+}
+
+/// Release notes in one language.
+@derive(std.Json, Eq)
+pub struct NotesFile {
+    /// Absolute, or relative to the manifest.
+    pub url: str
+    /// In hex.
+    pub sha256: str
+}
+
+/// One platform's download.
+@derive(std.Json, Eq)
+pub struct Asset {
+    /// Absolute, or relative to the manifest. Without a `sha256` it's a page for the user (a
+    /// store's), never something to install.
+    pub url: str
+    /// The archive's SHA-256 in hex.
+    @std.Json(omit_empty: true)
+    pub sha256: Option<str>
+    /// The archive's size in bytes.
+    @std.Json(omit_empty: true)
+    pub size: Option<u64>
+    /// Patches from earlier versions: an app running `from` downloads one instead of the archive.
+    @std.Json(omit_empty: true)
+    pub deltas: Vec<Delta>
+}
+
+/// A patch from an earlier version, made with [[make_patch]].
+@derive(std.Json, Eq)
+pub struct Delta {
+    /// The version it patches.
+    pub from: str
+    /// The SHA-256 of that version's files as [[base_archive]] packs them.
+    pub base: str
+    /// Absolute, or relative to the manifest.
+    pub url: str
+    /// The patch's own SHA-256.
+    pub sha256: str
+    /// The patch's size in bytes.
+    pub size: u64
+    /// The SHA-256 of what it makes: a `.tar` of the new app.
+    pub result: str
+}
+
+/// A newer version for this machine, its URLs absolute and checked.
+@derive(Eq)
+pub struct Available {
+    pub version: str
+    pub notes: Option<str>
+    /// [[notes_for]] picks one.
+    pub localized_notes: std.Map<str, NotesFile>
+    pub url: str
+    /// `.None`: `url` is a page to open, not an archive.
+    pub sha256: Option<str>
+    pub size: Option<u64>
+    /// The patch from the running version, if there is one.
+    pub delta: Option<Delta>
+}
+
+/// Whether `update` is only a page to send the user to.
+pub fn Available.is_page(update: Available) -> bool { update.sha256 is .None }
+
+/// One source of updates, from [[Config.feed]], [[Config.channel]] or [[Config.feed_at]].
+pub struct Feed {
+    /// The manifest's URL.
+    pub url: str
+    priv running: str
+    priv key: Option<PublicKey>
+    priv allow_http: bool
+}
+
+/// The signature's URL, next to the manifest. `.None`: the app has no key, so there is nothing to
+/// check (GitHub without `publicKey`).
+pub fn Feed.signature_url(feed: Feed) -> Option<str> {
+    if feed.key is .None { .None } else { .Some(resolve_url(feed.url, SIGNATURE)) }
+}
+
+/// What `manifest` offers `platform`, or `.None` when that isn't newer than the running version,
+/// isn't for this platform, or hasn't reached this install yet. `platform` is [[platform]]'s
+/// answer; `android-aarch64` falls back to `android`.
+///
+/// It fails, and nothing may be installed, when the signature is missing or wrong, the manifest
+/// can't be read, or a URL isn't HTTPS. A valid manifest of an older version is `.None`: replaying
+/// one never downgrades an app, and neither does leaving a channel.
+///
+/// nsh reads any text as a hash and lets the download fail; here such a manifest fails.
+pub fn Feed.check(
+    feed: Feed,
+    manifest: [u8],
+    signature: Option<Vec<u8>>,
+    platform: str,
+    audience: Audience,
+) -> Option<Available> fails { Error } {
+    if feed.key is .Some(key) {
+        let .Some(given) = signature else { fail Error.Manifest { why: "the manifest is not signed" } }
+        verify(key, manifest, given)?
+    }
+    let offered = std.json.decode_bytes<Manifest>(manifest) catch { bad => fail Error.Manifest { why: bad.format() } }
+    let version = semver.Version.parse(offered.version) catch { bad => fail Error.Manifest { why: "version ${std.text.fmt_quoted(offered.version)}: $bad" } }
+    let running = semver.Version.parse(feed.running) catch { bad => fail Error.Config { why: "version ${std.text.fmt_quoted(feed.running)}: $bad" } }
+    // Build metadata takes no part in precedence, so it can't make a version newer.
+    if version.cmp_precedence(running) is .Less | .Equal { return .None }
+    let .Some(asset) = asset_for(offered.platforms, platform) else { return .None }
+    if offered.rollout is .Some(percent) && percent > 100 { fail Error.Manifest { why: "rollout: $percent is not a percentage" } }
+    if !audience.gets(offered.version, offered.rollout ?? 100) { return .None }
+
+    let notes: std.Map<str, NotesFile> = std.Map.new()
+    for tag in offered.localized_notes.keys() {
+        let .Some(file) = offered.localized_notes.get_view(tag) else { continue }
+        check_hash(file.sha256)?
+        notes.insert(tag.clone(), NotesFile { url: feed.absolute(file.url)?, sha256: file.sha256.clone() })
+    }
+    if asset.sha256 is .Some(hash) { check_hash(hash)? }
+    .Some(Available {
+        version: offered.version.clone(),
+        notes: offered.notes.clone(),
+        localized_notes: move notes,
+        url: feed.absolute(asset.url)?,
+        sha256: asset.sha256.clone(),
+        size: asset.size,
+        delta: feed.delta(asset.deltas)?,
+    })
+}
+
+/// The patch from exactly the running version.
+priv fn Feed.delta(feed: Feed, deltas: Vec<Delta>) -> Option<Delta> fails { Error } {
+    let .Some(i) = deltas.find_index({ delta => delta.from == feed.running }) else { return .None }
+    let delta = deltas[i].clone()
+    check_hash(delta.base)?
+    check_hash(delta.sha256)?
+    check_hash(delta.result)?
+    delta.url = feed.absolute(delta.url)?
+    .Some(delta)
+}
+
+/// `url` next to the manifest: HTTPS, or plain HTTP on the origin of a plain-HTTP manifest the app
+/// allowed, so that one opt-in covers one server.
+priv fn Feed.absolute(feed: Feed, url: str) -> str fails { Error } {
+    let full = resolve_url(feed.url, url)
+    if feed.allow_http && http_origin(full) is .Some(target) {
+        if http_origin(feed.url) is .Some(own) && own == target { return full }
+        fail Error.Manifest { why: "${std.text.fmt_quoted(full)} is plain HTTP off the manifest's origin: only the feed's own server may serve it without HTTPS" }
+    }
+    if check_url(full) is .Err(why) { fail Error.Manifest { why } }
+    full
+}
+
+priv fn asset_for(platforms: std.Map<str, Asset>, platform: str) -> Option<Asset> {
+    let own = platforms.get_cloned(platform)
+    if own is .None && platform.starts_with("android-") { return platforms.get_cloned("android") }
+    own
+}
+
+priv fn check_hash(hash: str) fails { Error } {
+    if !is_hash(hash) { fail Error.Manifest { why: "${std.text.fmt_quoted(hash)} is not a SHA-256" } }
+}
+
+/// 64 hex digits, in either case.
+priv fn is_hash(text: str) -> bool {
+    for i in 0..text.len() {
+        if !std.text.is_ascii_hexdigit(text.byte(i)) { return false }
+    }
+    text.len() == 64
+}
+
+/// The notes for `locale` (a BCP 47 tag, `_` read as `-`): its own, else those of each shorter tag
+/// in turn (`zh-Hant`, then `zh`), whatever their case. `.None`: show the update's `notes`.
+pub fn notes_for(notes: std.Map<str, NotesFile>, locale: str) -> Option<NotesFile> {
+    let tag = std.text.replace(locale, "_", "-")
+    let names = notes.keys()
+    loop {
+        for name in names {
+            if std.text.eq_ignore_ascii_case(std.text.replace(name, "_", "-"), tag) { return notes.get_cloned(name) }
+        }
+        let end = tag.rfind("-") catch { NotFound {} => return .None }
+        tag = tag[..end].clone()
+    }
+}
+
+/// The text of a notes file from its downloaded `bytes`, if the hash matches.
+pub fn NotesFile.open(file: NotesFile, bytes: [u8]) -> str fails { Error } {
+    if sha256(bytes) != std.text.ascii_lower_str(file.sha256) {
+        fail Error.Manifest { why: "${file.url}: not the notes the manifest names" }
+    }
+    std.text.from_utf8_slice(bytes) catch { std.Malformed {} => fail Error.Manifest { why: "${file.url}: not UTF-8" } }
+}

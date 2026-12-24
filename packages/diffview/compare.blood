@@ -1,0 +1,241 @@
+// Ported from nsh crates/nsh-base/src/diff/model.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The line diff of two texts, and the changed lines that are alike side by side.
+namespace diffview
+
+/// Lines `old` of the old text became lines `new` of the new one. Either may be empty.
+@derive(Copy, Eq, Show)
+pub struct Hunk { pub old: Span, pub new: Span }
+
+/// The changes between two texts. The texts are not kept: pass the same ones to its functions.
+pub struct Diff {
+    pub old: Lines = Lines {}
+    pub new: Lines = Lines {}
+    /// In order. Equal lines are between any two.
+    pub hunks: Vec<Hunk> = []
+}
+
+/// Two changed lines side by side, or one alone.
+@derive(Copy, Eq, Show)
+pub struct Pair { pub old: Option<u64> = .None, pub new: Option<u64> = .None }
+
+/// Compares line by line: the histogram diff, its hunks placed by git's indent heuristic. With
+/// `ignore_whitespace`, lines that differ only in ASCII whitespace are equal; a missing final line
+/// break is still a change.
+pub fn compare(old: str, new: str, ignore_whitespace: bool = false) -> Diff {
+    let d = Diff { old: lines_of(old), new: lines_of(new) }
+    if ignore_whitespace {
+        let a = without_whitespace(old)
+        let b = without_whitespace(new)
+        d.hunks = line_hunks(a.view_of(), lines_of_bytes(a.view_of()).view_of(), b.view_of(), lines_of_bytes(b.view_of()).view_of())
+    } else {
+        d.hunks = line_hunks(old, d.old.starts.view_of(), new, d.new.starts.view_of())
+    }
+    move d
+}
+
+/// A diff whose changes are known, not computed.
+pub fn known(old: str, new: str, move hunks: Vec<Hunk>) -> Diff {
+    Diff { old: lines_of(old), new: lines_of(new), hunks: move hunks }
+}
+
+/// A diff whose changes lie within `blocks`, such as a patch's: each block is compared alone, and what
+/// is between them is equal. Blocks past the end of a text are cut.
+pub fn compare_within(old: str, new: str, blocks: [Hunk]) -> Diff {
+    let d = known(old, new, [])
+    let a: [u8] = old
+    let b: [u8] = new
+    for i in 0..blocks.len {
+        let block = Hunk { old: blocks[i].old.clamp(d.old.count()), new: blocks[i].new.clamp(d.new.count()) }
+        if block.old.is_empty() && block.new.is_empty() { continue }
+        if block.old.is_empty() || block.new.is_empty() {
+            d.hunks.push(block)
+            continue
+        }
+        let x = d.old.span(block.old)
+        let y = d.new.span(block.new)
+        let xs = starts_within(d.old.starts, block.old)
+        let ys = starts_within(d.new.starts, block.new)
+        for h in line_hunks(a[x.start..x.end], xs.view_of(), b[y.start..y.end], ys.view_of()) {
+            d.hunks.push(Hunk { old: moved(h.old, block.old.start), new: moved(h.new, block.new.start) })
+        }
+    }
+    move d
+}
+
+priv fn moved(s: Span, by: u64) -> Span { Span { start: s.start + by, end: s.end + by } }
+
+priv fn starts_within(starts: Vec<u64>, lines: Span) -> Vec<u64> {
+    let first = starts[lines.start]
+    [starts[i] - first for i in lines.start..lines.end]
+}
+
+priv fn line_hunks(old: [u8], old_starts: [u64], new: [u8], new_starts: [u64]) -> Vec<Hunk> {
+    let t = tokens(old, old_starts, new, new_starts)
+    let c = histogram(t)
+    settle(t, mut c, true)
+    hunks_of(c)
+}
+
+/// The text without its whitespace but with its line breaks: the same lines.
+priv fn without_whitespace(text: str) -> Vec<u8> {
+    let b: [u8] = text
+    let out: Vec<u8> = Vec.with_capacity(b.len)
+    for i in 0..b.len {
+        let c = b[i]
+        // Rust's ASCII whitespace: a vertical tab (11) is not.
+        if c == '\n' || !(c == ' ' || c == '\t' || c == 12 || c == '\r') { out.push(c) }
+    }
+    move out
+}
+
+priv fn lines_of_bytes(b: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    if b.len > 0 { starts.push(0) }
+    for i in 1..b.len { if b[i - 1] == '\n' { starts.push(i) } }
+    move starts
+}
+
+/// Lines added and deleted.
+@derive(Copy, Eq, Show)
+pub struct Stats { pub added: u64 = 0, pub deleted: u64 = 0 }
+
+pub fn Diff.stats(d: Diff) -> Stats {
+    let out = Stats {}
+    for h in d.hunks {
+        out.added += h.new.len()
+        out.deleted += h.old.len()
+    }
+    out
+}
+
+/// The hunk that holds new line `line`, or the last one before it.
+pub fn Diff.hunk_at_new(d: Diff, line: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.hunks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.hunks[mid].new.start <= line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+/// The hunk that holds old line `line`, or the last one before it.
+pub fn Diff.hunk_at_old(d: Diff, line: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = d.hunks.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if d.hunks[mid].old.start <= line { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == 0 { .None } else { .Some(lo - 1) }
+}
+
+/// The new text with a hunk taken back: its new lines replaced by its old ones.
+pub fn revert_hunk(old: str, new: str, hunk: Hunk) -> str { splice(new, hunk.new, old, hunk.old) }
+
+/// The old text with a hunk taken in: its old lines replaced by its new ones.
+pub fn accept_hunk(old: str, new: str, hunk: Hunk) -> str { splice(old, hunk.old, new, hunk.new) }
+
+priv fn splice(into: str, lines: Span, from: str, from_lines: Span) -> str {
+    let gone = lines_of(into).span(lines)
+    let come = lines_of(from).span(from_lines)
+    let head: view str = into[0..gone.start]
+    let mid: view str = from[come.start..come.end]
+    let tail: view str = into[gone.end..into.len()]
+    "$head$mid$tail"
+}
+
+/// Hunks with more lines than this on a side pair them in order: comparing all with all is quadratic.
+priv const PAIR_CAP: u64 = 64
+/// Lines less alike than this are not a pair.
+priv const SIMILAR: f64 = 0.4
+
+/// The lines of hunk `index` side by side, in the order to show them. Lines that are alike go together;
+/// those between two such pairs are paired in order while both sides have some, and the rest are alone,
+/// old ones first.
+pub fn Diff.pairs(d: Diff, index: u64, old: str, new: str) -> Vec<Pair> {
+    if index >= d.hunks.len() { return [] }
+    let h = d.hunks[index]
+    let n = h.old.len()
+    let m = h.new.len()
+    let anchors: Vec<(u64, u64)> = []
+    // One line for one line leaves no choice.
+    if n > 0 && m > 0 && n <= PAIR_CAP && m <= PAIR_CAP && n + m > 2 {
+        let a: Vec<LineWords> = [line_words(d.old.line(old, i)) for i in h.old.start..h.old.end]
+        let b: Vec<LineWords> = [line_words(d.new.line(new, i)) for i in h.new.start..h.new.end]
+        anchors = align(a, b)
+    }
+    let out: Vec<Pair> = Vec.with_capacity(std.num.max(n, m))
+    let i: u64 = 0
+    let j: u64 = 0
+    for k in 0..anchors.len() + 1 {
+        let last = k == anchors.len()
+        let (x, y) = if last { (n, m) } else { anchors[k] }
+        while i < x && j < y {
+            out.push(Pair { old: .Some(h.old.start + i), new: .Some(h.new.start + j) })
+            i += 1
+            j += 1
+        }
+        while i < x {
+            out.push(Pair { old: .Some(h.old.start + i) })
+            i += 1
+        }
+        while j < y {
+            out.push(Pair { new: .Some(h.new.start + j) })
+            j += 1
+        }
+        if !last { out.push(Pair { old: .Some(h.old.start + x), new: .Some(h.new.start + y) }) }
+        i = x + 1
+        j = y + 1
+    }
+    move out
+}
+
+/// The pairs of most total likeness, in order on both sides: a weighted longest common subsequence.
+priv fn align(a: Vec<LineWords>, b: Vec<LineWords>) -> Vec<(u64, u64)> {
+    let n = a.len()
+    let m = b.len()
+    let width = m + 1
+    let score: Vec<f64> = [0.0 for _ in 0..(n + 1) * width]
+    // 0 takes the pair, 1 skips the old line, 2 the new one.
+    let step: Vec<u8> = [0 for _ in 0..(n + 1) * width]
+    for i in 1..n + 1 {
+        for j in 1..m + 1 {
+            let best = -1.0
+            let choice: u8 = 1
+            let alike = similarity(a[i - 1], b[j - 1])
+            if alike >= SIMILAR {
+                best = score[(i - 1) * width + j - 1] + alike
+                choice = 0
+            }
+            let up = score[(i - 1) * width + j]
+            if up > best {
+                best = up
+                choice = 1
+            }
+            let left = score[i * width + j - 1]
+            if left > best {
+                best = left
+                choice = 2
+            }
+            score[i * width + j] = best
+            step[i * width + j] = choice
+        }
+    }
+    let out: Vec<(u64, u64)> = []
+    let i = n
+    let j = m
+    while i > 0 && j > 0 {
+        match step[i * width + j] {
+            0 => {
+                i -= 1
+                j -= 1
+                out.push((i, j))
+            }
+            1 => i -= 1
+            _ => j -= 1
+        }
+    }
+    out.reverse()
+    move out
+}

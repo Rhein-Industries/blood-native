@@ -1,0 +1,271 @@
+// Ported from nsh crates/nsh-core/src/url_scheme.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace appdata
+
+/// Schemes no app may claim: the web's, files', other apps', and those that run code or reach an
+/// app's own data.
+priv const RESERVED_SCHEMES: [str; 18] = [
+    "http", "https", "ws", "wss", "file", "ftp", "mailto", "tel", "sms", "javascript", "vbscript",
+    "data", "blob", "about", "asset", "content", "intent", "nsh",
+]
+
+/// The longest name of a host, in bytes, as DNS has it.
+priv const HOST_MAX: u64 = 253
+
+/// Checks a scheme an app claims and answers it in lower case: a letter, then letters, digits,
+/// `+`, `-` or `.`, and none that belongs to the system or to other apps.
+pub fn claimed_scheme(scheme: str) -> str fails { Refused } {
+    if !is_scheme_name(scheme) {
+        fail Refused { why: "`${scheme}` is not a URL scheme: a letter, then letters, digits, `+`, `-` or `.`" }
+    }
+    let lower = std.text.ascii_lower_str(scheme)
+    if is_one_of(lower, RESERVED_SCHEMES) {
+        fail Refused { why: "`${scheme}:` belongs to the system or to other apps: claim a scheme of the app's own" }
+    }
+    lower
+}
+
+/// A web host whose `https` links open the app, and which of its paths do: Universal Links on iOS
+/// and macOS, App Links on Android.
+@derive(Eq, Show)
+pub struct WebLink { priv host: str, priv paths: Vec<str> }
+
+/// The links of `host`, a domain such as `example.com`, or `*.example.com` for its subdomains and
+/// not for `example.com` itself. An international name is put in its `xn--` form.
+///
+/// `paths` are written decoded, each whole (`/about`) or the start of one (`/orders/*`). None means
+/// every path. They are compared with their case, as the systems do.
+pub fn WebLink.new(host: str, paths: Vec<str> = []) -> WebLink fails { Refused } {
+    let ascii = claimed_host(host)?
+    let kept: Vec<str> = []
+    for path in paths {
+        admit_link_path(path)?
+        if kept.contains(path) { fail Refused { why: "`${path}` is listed twice" } }
+        kept.push(path.clone())
+    }
+    WebLink { host: ascii, paths: kept }
+}
+
+pub fn WebLink.host(link: WebLink) -> view str { link.host }
+
+/// None: every path of the host.
+pub fn WebLink.paths(link: WebLink) -> [str] { link.paths }
+
+/// Whether `host`, a parsed URL's, is this link's.
+priv fn WebLink.has_host(link: WebLink, host: str) -> bool {
+    if !link.host.starts_with("*.") { return link.host == host }
+    let parent = link.host[1..]
+    if !host.ends_with(parent) { return false }
+    // Every step before the parent is a name. A parser of URLs lets empty ones through.
+    let sub = host[..host.len() - parent.len()].clone()
+    if sub.is_empty() { return false }
+    for label in sub.split(".") { if label.is_empty() { return false } }
+    true
+}
+
+/// Whether a URL's path is one of this link's.
+priv fn WebLink.has_path(link: WebLink, path: str) -> bool {
+    if link.paths.is_empty() { return true }
+    let bytes = percent_decoded(path)
+    for want in link.paths {
+        let whole: [u8] = want
+        let found = if want.ends_with("*") {
+            std.bytes.starts_with(bytes.view_of(), whole[..whole.len - 1])
+        } else {
+            std.bytes.eq(bytes.view_of(), whole)
+        }
+        if found { return true }
+    }
+    false
+}
+
+/// Checks the host of a web link and answers it as [[WebLink]] keeps it.
+priv fn claimed_host(host: str) -> str fails { Refused } {
+    let wrong = "`${host}` is not a host name: a domain such as `example.com`, or `*.example.com` for its subdomains, with no scheme, port, path or IP address"
+    let wild = host.starts_with("*.")
+    let name = if wild { host[2..].clone() } else { host.clone() }
+    if name.is_empty() || name.ends_with(".") || name.contains("%") || name.contains("*") { fail Refused { why: wrong } }
+    let ascii = match try { parse_host(name)? } catch { _ => fail Refused { why: wrong } } {
+        .Domain { name: domain } => domain.clone(),
+        .Address => fail Refused { why: "`${host}` is an IP address: a link opens the app from a domain name, which the system verifies" },
+    }
+    let labels = ascii.split(".")
+    if ascii.len() > HOST_MAX || labels.len() < 2 { fail Refused { why: wrong } }
+    for label in labels { if !is_host_label(label) { fail Refused { why: wrong } } }
+    // A name ends in a word, and an address in another form does not.
+    if !has_letter(labels[labels.len() - 1]) { fail Refused { why: wrong } }
+    if wild { "*.${ascii}" } else { ascii }
+}
+
+priv fn is_host_label(label: str) -> bool {
+    if label.is_empty() || label.len() > 63 || label.starts_with("-") || label.ends_with("-") { return false }
+    let bytes: [u8] = label
+    for c in bytes { if !std.text.is_ascii_alnum(c) && c != '-' { return false } }
+    true
+}
+
+priv fn has_letter(label: str) -> bool {
+    let bytes: [u8] = label
+    for c in bytes { if std.text.is_ascii_alpha(c) { return true } }
+    false
+}
+
+priv fn admit_link_path(path: str) fails { Refused } {
+    if !path.starts_with("/") { fail Refused { why: "`${path}` is not a path: it starts with `/`" } }
+    if path.len() > URL_MAX { fail Refused { why: "a path has at most ${URL_MAX} bytes" } }
+    let bytes: [u8] = path
+    if first_of(path, 0, "*") + 1 < bytes.len { fail Refused { why: "`${path}`: `*` comes only at the end of a path (`/orders/*`)" } }
+    let plain = !has_space_or_control(path)
+    for c in bytes { if c == '?' || c == '#' || c == '%' || c == '\\' { plain = false } }
+    if !plain {
+        fail Refused { why: "`${path}` is not a path: no query, anchor, `%` escape, backslash or white space (write it decoded)" }
+    }
+}
+
+/// The links that open an app: URLs of the schemes it claims, and `https` URLs of its web links.
+/// They come from what the app ships with, and its package tells the system the same.
+@derive(Eq, Show)
+pub struct AppLinks { priv schemes: Vec<str>, priv web: Vec<WebLink> }
+
+/// The links of an app that says them in its code.
+pub fn AppLinks.new(schemes: Vec<str> = [], web: Vec<WebLink> = []) -> AppLinks fails { Refused } {
+    let links = AppLinks { schemes: [], web: [] }
+    for scheme in schemes { links.add_scheme(scheme)? }
+    for link in web { links.add_web(link)? }
+    links
+}
+
+/// The links of an app's settings, and what could not be read of them.
+pub struct AppLinksRead {
+    pub links: AppLinks
+    /// Each a sentence for whoever wrote the settings.
+    pub left_out: Vec<str>
+}
+
+/// Reads `"schemes"` and `"links"` of an app's settings:
+/// `{"schemes": ["myapp"], "links": [{"host": "example.com", "paths": ["/orders/*"]}]}`.
+///
+/// What it cannot take is left out, so an app claims less and never more. A web link with a part
+/// that is not understood is left out whole, for that part might have narrowed it.
+pub fn AppLinks.from_json(settings: std.json.Value) -> AppLinksRead {
+    let links = AppLinks { schemes: [], web: [] }
+    let left_out: Vec<str> = []
+    match settings.get_view("schemes") {
+        .Some(.List { items }) => for i in 0..items.len() {
+            match items[i].as_str() {
+                .Some(scheme) => try { links.add_scheme(scheme)? } catch { Refused { why } => left_out.push("schemes: ${why}") },
+                .None => left_out.push("schemes: ${items[i].encode()} is not a string"),
+            }
+        },
+        .Some(other) => left_out.push("schemes: ${other.encode()} is not a list of URL schemes (`[\"myapp\"]`)"),
+        .None => {},
+    }
+    match settings.get_view("links") {
+        .Some(.List { items }) => for i in 0..items.len() {
+            try { links.add_web(web_link_from_json(items[i])?)? } catch { Refused { why } => left_out.push("links: ${why}: the link is left out") }
+        },
+        .Some(other) => left_out.push("links: ${other.encode()} is not a list of links (`[{ \"host\": \"example.com\" }]`)"),
+        .None => {},
+    }
+    AppLinksRead { links, left_out }
+}
+
+/// As [[AppLinks.from_json]] reads them, each part only when there is something in it.
+pub fn AppLinks.to_json(links: AppLinks) -> std.json.Value {
+    let out = std.json.object()
+    if !links.schemes.is_empty() { out.push("schemes", json_texts(links.schemes)) }
+    if !links.web.is_empty() {
+        let web = std.buf.new<std.json.Value>()
+        for link in links.web {
+            let entry = std.json.object()
+            entry.push("host", .Str { value: link.host.clone() })
+            if !link.paths.is_empty() { entry.push("paths", json_texts(link.paths)) }
+            web.push(entry.finish())
+        }
+        out.push("links", .List { items: web })
+    }
+    out.finish()
+}
+
+/// In lower case.
+pub fn AppLinks.schemes(links: AppLinks) -> [str] { links.schemes }
+
+pub fn AppLinks.web(links: AppLinks) -> [WebLink] { links.web }
+
+pub fn AppLinks.is_empty(links: AppLinks) -> bool { links.schemes.is_empty() && links.web.is_empty() }
+
+/// Checks a URL the system opened the app with. It is of a scheme the app claims, or an `https` URL
+/// of one of its web links, without a user or a port, which the systems verify neither of.
+pub fn AppLinks.admit(links: AppLinks, url: str) fails { Refused } {
+    admit_address(url, "a link")?
+    let parsed = parsed_url(url, "a link")?
+    if parsed.scheme != "https" || links.web.is_empty() {
+        if !links.schemes.contains(parsed.scheme) { fail Refused { why: "`${parsed.scheme}:` is not a scheme the app claims" } }
+        return
+    }
+    if !parsed.userinfo.is_empty() { fail Refused { why: "a web link has no user name or password" } }
+    if parsed.port.is_some() { fail Refused { why: "a web link has no port" } }
+    let has_host = false
+    for link in links.web {
+        if !link.has_host(parsed.host) { continue }
+        if link.has_path(parsed.path) { return }
+        has_host = true
+    }
+    if has_host { fail Refused { why: "`${parsed.path}` is not a path the app claims of `${parsed.host}`" } }
+    fail Refused { why: "`${parsed.host}` is not a host the app claims" }
+}
+
+priv fn AppLinks.add_scheme(mut links: AppLinks, scheme: str) fails { Refused } {
+    let lower = claimed_scheme(scheme)?
+    if links.schemes.contains(lower) { fail Refused { why: "`${lower}` is listed twice" } }
+    links.schemes.push(lower)
+}
+
+priv fn AppLinks.add_web(mut links: AppLinks, link: WebLink) fails { Refused } {
+    for other in links.web {
+        if other.host == link.host { fail Refused { why: "`${link.host}` is listed twice: list its paths in one entry" } }
+    }
+    links.web.push(link.clone())
+}
+
+priv fn web_link_from_json(entry: std.json.Value) -> WebLink fails { Refused } {
+    let host: Option<str> = .None
+    let paths: Vec<str> = []
+    match entry {
+        .Object { keys, values } => for i in 0..keys.len() {
+            match keys[i] {
+                "host" => match values[i] {
+                    .Str { value } => host = .Some(value.clone()),
+                    _ => {},
+                },
+                "paths" => paths = paths_from_json(values[i])?,
+                key => fail Refused { why: "${entry.encode()} has `${key}`, which is not known here" },
+            }
+        },
+        _ => fail Refused { why: "${entry.encode()} is not a link (`{ \"host\": \"example.com\", \"paths\": [\"/orders/*\"] }`)" },
+    }
+    match host {
+        .Some(name) => WebLink.new(name, paths)?,
+        .None => fail Refused { why: "${entry.encode()} names no `host`" },
+    }
+}
+
+priv fn paths_from_json(value: std.json.Value) -> Vec<str> fails { Refused } {
+    let out: Vec<str> = []
+    match value {
+        .List { items } => for i in 0..items.len() {
+            match items[i] {
+                .Str { value: path } => out.push(path.clone()),
+                _ => fail Refused { why: "${items[i].encode()} is not a path" },
+            }
+        },
+        _ => fail Refused { why: "${value.encode()} is not a list of paths (`[\"/orders/*\"]`)" },
+    }
+    if out.is_empty() { fail Refused { why: "it lists no paths (leave `paths` out for every path)" } }
+    out
+}
+
+priv fn json_texts(texts: Vec<str>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for text in texts { items.push(.Str { value: text.clone() }) }
+    .List { items }
+}

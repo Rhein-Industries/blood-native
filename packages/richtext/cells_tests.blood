@@ -1,0 +1,153 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/cell_selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tests of selections of table cells.
+namespace richtext
+
+priv fn found(s: Option<Selection>) -> Selection fails { Error } { s ?? fail state_error("There is no such selection") }
+priv fn select(s: Schema, doc: Node, from: str, to: str) -> Option<Selection> { Selection.cells(doc, cell_pos(s, doc, from), cell_pos(s, doc, to)) }
+
+/// Rows that were copied, as `shape` writes them.
+priv fn rows_shape(s: Schema, slice: Slice) -> str fails { Error } {
+    let rows: Vec<Node> = []
+    for r in slice.content.nodes { rows.push(r.clone()) }
+    shape(s, tn(s, "table", rows)?)
+}
+
+test "a selection of cells has the content of each, the head first" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b|c/d|e|f/g|h|i")?
+    let cells = found(select(s, doc, "a", "e"))?
+    let head = cell_pos(s, doc, "e")
+    assert (cells.from(), cells.to(), cells.is_empty()) == (head + 1, head + 4, false)
+    assert cells.cell_positions(doc) == [cell_pos(s, doc, "a"), cell_pos(s, doc, "b"), cell_pos(s, doc, "d"), head]
+    let ranges = cells.ranges(doc)
+    assert ranges.len() == 4
+    assert ranges[0] == Range { from: head + 1, to: head + 4 }
+    assert !cells.is_visible()
+    assert !cells.is_rows() && !cells.is_columns()
+    cells.check(doc)?
+}
+
+test "only cells of one table can be selected" {
+    let s = kit_schema()?
+    let doc = tdoc(s, [grid(s, "a|b")?, grid(s, "c|d")?])?
+    assert select(s, doc, "a", "c") is .None
+    assert Selection.cells(doc, 0, 0) is .None
+    let a = cell_pos(s, doc, "a")
+    assert Selection.cells(doc, a, a + 1) is .None
+    assert Selection.cells(doc, a, doc.content.size + 5) is .None
+}
+
+test "rows and columns are selected whole" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b|c/d|e|f/g|h|i")?
+    let e = cell_pos(s, doc, "e")
+    let row = found(Selection.rows(doc, e, e))?
+    assert row.is_rows() && !row.is_columns()
+    assert row.cell_positions(doc) == [cell_pos(s, doc, "d"), e, cell_pos(s, doc, "f")]
+    let column = found(Selection.columns(doc, e, cell_pos(s, doc, "c")))?
+    assert column.is_columns() && !column.is_rows()
+    assert column.cell_positions(doc).len() == 6
+    // The ends keep their order.
+    assert column == .Cells { anchor: cell_pos(s, doc, "h"), head: cell_pos(s, doc, "c"), from: column.from(), to: column.to(), reach: .Columns }
+    let all = found(select(s, doc, "a", "i"))?
+    assert all.is_rows() && all.is_columns()
+}
+
+test "selected cells are copied as rows, and cut where they reach out" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b(2,1)/c(1,2)|d|e/f|g")?
+    let part = found(select(s, doc, "a", "d"))?
+    let slice = part.content(doc)
+    assert (slice.open_start, slice.open_end) == (1, 1)
+    assert rows_shape(s, slice)? == "a|b/c|d"
+    // A cell that starts before the rectangle is empty in it.
+    let right = found(select(s, doc, "e", "g"))?
+    assert rows_shape(s, right.content(doc))? == "e/g"
+    let both = found(Selection.cells(doc, cell_pos(s, doc, "e"), cell_pos(s, doc, "b")))?
+    assert rows_shape(s, both.content(doc))? == "b(2,1)/d|e"
+    let all = found(select(s, doc, "a", "g"))?
+    assert all.content(doc).content.nodes[0].kind.is_table()
+}
+
+test "a cell that starts left of what is copied leaves its place empty" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a(2,1)|b/c|d|e")?
+    let part = found(select(s, doc, "d", "b"))?
+    let slice = part.content(doc)
+    for r in slice.content.nodes { r.check(s)? }
+    assert rows_shape(s, slice)? == "|b/d|e"
+}
+
+test "selected rows stay whole when the table changes" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b/c|d")?
+    let c = cell_pos(s, doc, "c")
+    let state = EditorState.new(s.clone(), StateOptions { doc: .Some(doc.clone()), selection: Selection.rows(doc, c, c) })?
+    let tr = state.tr()
+    // A column more at the end of the second row.
+    let end = cell_pos(s, doc, "d") + 5
+    tr.transform.insert(s, end, [tds(s, "x", 1, 1)?])?
+    tr.transform.insert(s, cell_pos(s, doc, "b") + 5, [tds(s, "y", 1, 1)?])?
+    let now = tr.selection(s)
+    assert now.is_rows()
+    assert now.cell_positions(tr.doc()) == [cell_pos(s, tr.doc(), "c"), cell_pos(s, tr.doc(), "d"), cell_pos(s, tr.doc(), "x")]
+    // Without its table it becomes text.
+    let gone = state.tr()
+    gone.transform.replace_with(s, 0, doc.content.size, [kp(s, "hi")?])?
+    assert gone.selection(s) is .Text { .. }
+}
+
+test "typing over cells puts the text in the head and empties the others" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b/c|d")?
+    let state = EditorState.new(s.clone(), StateOptions { doc: .Some(doc.clone()), selection: select(s, doc, "a", "d") })?
+    let tr = state.tr()
+    tr.insert_text(s, "x")?
+    assert shape(s, first_table(tr.doc())) == "|/|x"
+    assert tr.selection(s) == Selection.cursor_at(cell_pos(s, tr.doc(), "x") + 3)
+    let cut = state.tr()
+    cut.delete_selection(s)?
+    assert shape(s, first_table(cut.doc())) == "|/|"
+}
+
+test "a selection of cells is written to JSON and found again after changes" {
+    let s = kit_schema()?
+    let doc = tdoc(s, [kp(s, "x")?, grid(s, "a|b/c|d")?])?
+    let cells = found(select(s, doc, "a", "b"))?
+    let a = cell_pos(s, doc, "a")
+    assert std.json.encode(cells.to_json()) == "{\"type\":\"cell\",\"anchor\":$a,\"head\":${a + 5}}"
+    assert Selection.from_json(doc, cells.to_json())? == cells
+    let t = Transform.new(doc.clone())
+    t.insert(s, 0, [kp(s, "yy")?])?
+    let back = cells.bookmark().map(t.mapping()).resolve(t.doc(), s)
+    assert Option.Some(back) == Selection.cells(t.doc(), a + 4, a + 9)
+}
+
+test "dragging between cells selects them, and between tables the cells that hold both" {
+    let s = kit_schema()?
+    let doc = table_doc(s, "a|b/c|d")?
+    let a = cell_pos(s, doc, "a")
+    assert Selection.cells_around(doc, a + 2, cell_pos(s, doc, "d") + 3) == select(s, doc, "a", "d")
+    assert Selection.cells_around(doc, a + 2, a + 3) is .None
+    // A table in the first cell of another.
+    let inner = grid(s, "x|y")?
+    let outer = tn(s, "table", [tn(s, "tableRow", [tn(s, "tableCell", [inner])?, tds(s, "z", 1, 1)?])?])?
+    let nested = tdoc(s, [outer])?
+    let x = cell_pos(s, nested, "x")
+    assert Selection.cells_around(nested, x + 2, cell_pos(s, nested, "z") + 2) == Selection.cells(nested, 2, cell_pos(s, nested, "z"))
+    assert Selection.cells_around(nested, x + 2, cell_pos(s, nested, "y") + 2) == select(s, nested, "x", "y")
+}
+
+test "the cell around or next to a position is found" {
+    let s = kit_schema()?
+    let doc = tdoc(s, [kp(s, "p")?, grid(s, "a|b")?])?
+    let a = cell_pos(s, doc, "a")
+    assert cell_around(doc, a + 2) == .Some(a)
+    assert cell_around(doc, 1) is .None
+    assert cell_near(doc, 3) == .Some(a)
+    assert cell_near(doc, doc.content.size) == .Some(cell_pos(s, doc, "b"))
+    assert table_at(doc, a + 2) == .Some(3)
+    let state = EditorState.new(s, StateOptions { doc: .Some(doc), selection: .Some(Selection.cursor_at(a + 2)) })?
+    assert state.is_in_table()
+    assert state.current_cell() == .Some(a)
+}

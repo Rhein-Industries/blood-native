@@ -1,0 +1,170 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What measuring rows does to a list: the rows in view stay where they are, and a list at its end
+/// stays there.
+namespace lists
+
+/// How far the end must move away at once, in viewports, for a list that follows it to animate there.
+/// Text streaming in moves it a line at a time, and an animation begun again each time would lag.
+priv const ANIMATED_STEP: f64 = 0.25
+
+/// Records what item `index` measures along the list. Returns how far to scroll so that the rows in
+/// view stay where they are, when the item's row lies above them. `List.update` does this for you.
+/// What is no finite number is left out, and less than nothing counts as nothing.
+pub fn List.measured(mut l: List, index: u64, size: f64) -> f64 { if size.is_finite() { measure_item(mut l, index, .Some(size.max(0.0))) } else { 0.0 } }
+
+/// Forgets what item `index` measured, for content that is not laid out yet. Returns how far to
+/// scroll, as `List.measured`.
+pub fn List.forget_size(mut l: List, index: u64) -> f64 { measure_item(mut l, index, .None) }
+
+priv fn measure_item(mut l: List, i: u64, size: Option<f64>) -> f64 {
+    if i >= l.count { return 0.0 }
+    let before = l.sizes.get_cloned(i)
+    if before == size { return 0.0 }
+    let unseen = before is .None
+    let row = row_of(l, i)
+    let was = row_size(l, row)
+    let start = l.item_at(i)
+    let top = measuring_offset(l)
+    // A row that the viewport's start cuts at its first measurement was never seen: only its estimate
+    // put it there. A row measured before is being read, and the rows below it move.
+    let above = (start < top && (start + was <= top || (unseen && cut_above_a_row_in_view(l, row, top)))) || (unseen && above_kept_item(l, row))
+    // The rows of an inverted list are laid out from the bottom but read from their top. One that
+    // changes keeps its top, and the newer rows under it move.
+    let read_from_top = inverted(l) && !unseen && start + was <= top + l.viewport
+    let keep = (above || read_from_top) && keeps_rows_at(l, top)
+    if size is .Some(s) { l.sizes.insert(i, s) } else { l.sizes.remove(i) }
+    let by = row_size(l, row) - was
+    if by != 0.0 { update_row(mut l, row) }
+    l.dirty = true
+    let scroll = if keep { scroll_for_change(l, by, top) } else { 0.0 }
+    l.measured_scroll += scroll
+    scroll
+}
+
+/// Records the size of an item that has none yet without scrolling, for a cell that took back the row
+/// it already shows: nothing lays it out again, so it is measured as it is placed.
+priv fn measure_unknown(mut l: List, i: u64, size: f64) {
+    if i >= l.count || !size.is_finite() || l.sizes.contains(i) { return }
+    l.sizes.insert(i, size.max(0.0))
+    update_row(mut l, row_of(l, i))
+    l.dirty = true
+}
+
+/// Records what a header, a footer or the view for no items measures, as `List.measured`.
+pub fn List.measured_extra(mut l: List, extra: Extra, measured: f64) -> f64 {
+    let .Some(was) = extra_size(l, extra) else { return 0.0 }
+    let size = measured.max(0.0)
+    if size == was || !measured.is_finite() { return 0.0 }
+    let blocks = l.blocks()
+    let top = measuring_offset(l)
+    let at = match extra {
+        .Header => blocks.header,
+        .Footer => blocks.footer,
+        .Empty => blocks.body,
+    }
+    set_extra_size(mut l, extra, .Some(size))
+    l.dirty = true
+    let keep = keeps_rows_at(l, top) && at < top && at + was <= top
+    let scroll = if keep { scroll_for_change(l, size - was, top) } else { 0.0 }
+    l.measured_scroll += scroll
+    scroll
+}
+
+/// The scroll that keeps the rows in view in place after something above them, with the viewport at
+/// `top`, grew by `by`. An inverted list cancels what `anchor_end` will scroll by, and no more than
+/// as far as its start.
+priv fn scroll_for_change(l: List, by: f64, top: f64) -> f64 { if inverted(l) { -by.max(-(top + l.inset.end)) } else { by } }
+
+/// Whether the viewport's start cuts through `row` and the next row starts in view.
+priv fn cut_above_a_row_in_view(l: List, row: u64, top: f64) -> bool {
+    let next = (row + 1) * l.options.columns
+    l.viewport > 0.0 && next < l.count && l.item_at(row * l.options.columns) - top < -SLACK && l.item_at(next) - top < l.viewport
+}
+
+/// Whether `row` lies above the item the last change kept in place. Rows inserted above it can land
+/// in the viewport, and measuring them must not push the rows being read down.
+priv fn above_kept_item(l: List, row: u64) -> bool { l.kept_item is .Some(kept) && kept < l.count && row < row_of(l, kept) }
+
+/// Where the viewport starts while a layout measures its cells, with what the measurements so far
+/// moved the rows in view by: the scroll for those comes once all are measured.
+priv fn measuring_offset(l: List) -> f64 {
+    if inverted(l) {
+        // The content's length already holds what this layout changed, so count from the end the
+        // offset was last tied to.
+        if l.anchored_end is .Some(end) { end - l.inset.end - l.offset - l.measured_scroll } else { natural_offset(l) }
+    } else if l.options.in_page {
+        natural_offset(l) + l.measured_scroll
+    } else {
+        // Content that shrank under the offset ends the viewport at its new end.
+        (l.offset + l.measured_scroll).min(own_end(l)) - leading(l)
+    }
+}
+
+/// Another list inside the row in view already scrolled this one by `by` for a change in itself.
+/// Counting only the shrinking part here keeps the row from anchoring the whole change again.
+pub fn List.scroll_for_child(mut l: List, by: f64) {
+    l.offset += by
+    l.measured_scroll -= by.max(0.0)
+}
+
+/// How far to scroll after the content or the viewport changed. An inverted list keeps its distance
+/// from the end and opens there. One that rests at its end opens there too, and like others that
+/// follow their end stays there when it moves away while the list is near it. Scrolled further up,
+/// a list keeps what is in view. `kept` is how far this layout's measurements moved the offset, which
+/// says nothing about where the user is.
+priv fn anchor_end(mut l: List, kept: f64) -> f64 {
+    l.measured_scroll = 0.0
+    l.animated_end = false
+    let (revealing, resized) = (l.revealing, l.resized)
+    l.revealing = false
+    l.resized = false
+    if l.viewport <= 0.0 {
+        l.ownership = .Idle
+        return 0.0
+    }
+    let end = own_end(l)
+    if inverted(l) {
+        let by = end - (l.anchored_end ?? l.offset)
+        l.anchored_end = .Some(end)
+        l.offset += by
+        return by
+    }
+    let rests = rests_at_end(l)
+    let near = follow_end(l) ?? if rests { SLACK } else { return 0.0 }
+    if rests && l.anchored_end is .Some(was) && last_row_waits(l) {
+        // One scroll, to where the row really ends. By its estimate it would overshoot first.
+        l.anchored_end = .Some(was + kept)
+        return 0.0
+    }
+    let before = l.anchored_end
+    l.anchored_end = .Some(end)
+    let opening = rests && before is .None
+    if !opening {
+        // The end a held list could not follow still counts, so growth past the threshold meanwhile
+        // stays unfollowed after the release.
+        if user_holds(mut l) { return 0.0 }
+        let .Some(was) = before else { return 0.0 }
+        let away = was - (l.offset - kept)
+        // Rows above shrinking while others grow can leave the end where it was and the offset just
+        // short of it. Past the end is the platform's bounce, which it finishes alone.
+        let short = rests && away >= 0.0 && away <= SLACK
+        if away > near || (end <= was && !short) { return 0.0 }
+        if revealing && end > was { return 0.0 }
+        if l.options.follow_end_animated && follow_end(l) is .Some(_) {
+            if animating_to_end(l) { return 0.0 }
+            if !resized && end - l.offset >= l.viewport * ANIMATED_STEP {
+                l.animated_end = true
+                return 0.0
+            }
+        }
+    }
+    let by = end - l.offset
+    l.offset = end
+    by
+}
+
+/// The last row is not measured yet, but the window reaches it.
+priv fn last_row_waits(l: List) -> bool {
+    if l.count == 0 || l.sizes.contains(l.count - 1) { return false }
+    l.item_at(l.count - 1) < natural_offset(l) + l.viewport + overscan(l)
+}

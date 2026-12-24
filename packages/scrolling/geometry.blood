@@ -1,0 +1,186 @@
+// Ported from nsh crates/nsh-core/src/scroll.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The arithmetic of scrolling. Nothing here keeps state.
+namespace scrolling
+
+/// The indicator stays this long after the last scroll...
+pub const INDICATOR_HOLD: f64 = 700.0
+/// ...then fades out in this long.
+pub const INDICATOR_FADE: f64 = 300.0
+/// The indicator's thickness.
+pub const INDICATOR_THICK: f64 = 3.0
+/// Space between the indicator and the edges of the viewport.
+priv const INDICATOR_MARGIN: f64 = 2.0
+/// Long enough to see in a long list.
+priv const INDICATOR_MIN: f64 = 32.0
+/// How long an eased scroll takes, and a bounce back.
+pub const ANIMATION: f64 = 300.0
+
+/// Holds `x` between two limits; the lower one wins when they cross.
+priv fn held(x: f64, lo: f64, hi: f64) -> f64 { if x > hi.max(lo) { hi.max(lo) } else if x < lo { lo } else { x } }
+
+/// `x`, or 0 when it is infinite or no number.
+priv fn finite(x: f64) -> f64 { if x.is_finite() { x } else { 0.0 } }
+
+priv fn along(p: layout.Point, horizontal: bool) -> f64 { if horizontal { p.x } else { p.y } }
+
+/// `p` with `v` along one axis.
+priv fn put(p: layout.Point, horizontal: bool, v: f64) -> layout.Point {
+    if horizontal { layout.Point { x: v, y: p.y } } else { layout.Point { x: p.x, y: v } }
+}
+
+priv fn plus(a: layout.Point, b: layout.Point) -> layout.Point { layout.Point { x: a.x + b.x, y: a.y + b.y } }
+
+/// Between `a` and `b`, landing on `b` without rounding.
+priv fn mix(a: layout.Point, b: layout.Point, k: f64) -> layout.Point {
+    if k >= 1.0 { return b }
+    layout.Point { x: a.x + (b.x - a.x) * k, y: a.y + (b.y - a.y) * k }
+}
+
+priv fn same(a: layout.Point, b: layout.Point) -> bool { a.x == b.x && a.y == b.y }
+
+/// The larger distance along an axis.
+priv fn apart(a: layout.Point, b: layout.Point) -> f64 { (b.x - a.x).abs().max((b.y - a.y).abs()) }
+
+priv fn length_of(s: layout.Size, horizontal: bool) -> f64 { if horizontal { s.w } else { s.h } }
+
+/// How far content dragged `over` points past an edge of a viewport moves.
+priv fn rubber(over: f64, viewport: f64) -> f64 {
+    let dim = viewport.max(1.0)
+    (1.0 - 1.0 / (over * 0.55 / dim + 1.0)) * dim
+}
+
+/// Where a drag to `raw` leaves the content: past `min` and `max` it resists more the farther it
+/// goes, or stops when it does not bounce.
+pub fn dragged(raw: f64, min: f64, max: f64, viewport: f64, bounces: bool) -> f64 {
+    if raw < min { if bounces { min - rubber(min - raw, viewport) } else { min } }
+    else if raw > max { if bounces { max + rubber(raw - max, viewport) } else { max } }
+    else { raw }
+}
+
+/// One step of a glide: how far it goes, and the velocity left.
+@derive(Copy) pub struct Glided { pub distance: f64, pub velocity: f64 }
+
+/// Glides for `dt` milliseconds, keeping `rate` of the velocity per millisecond. The path does not
+/// depend on the frame rate.
+pub fn glide(velocity: f64, rate: f64, dt: f64) -> Glided {
+    let k = std.f64.pow(rate, dt)
+    Glided { distance: velocity * (k - 1.0) / rate.ln(), velocity: velocity * k }
+}
+
+/// Where a glide from `offset` comes to rest.
+pub fn projected(offset: f64, velocity: f64, rate: f64) -> f64 { offset - velocity / rate.ln() }
+
+/// Cubic ease out of `t`, from 0 to 1.
+pub fn ease_out(t: f64) -> f64 {
+    let left = 1.0 - held(t, 0.0, 1.0)
+    1.0 - left * left * left
+}
+
+/// How long an eased move of `distance` takes when it starts at `velocity`. An ease out starts at
+/// three times its average speed, so this duration carries the speed of the release on.
+pub fn snap_duration(distance: f64, velocity: f64) -> f64 {
+    if distance.abs() < 0.5 { 0.0 }
+    else if velocity * distance > 0.0 { held(3.0 * distance.abs() / velocity.abs(), 180.0, 600.0) }
+    else { ANIMATION }
+}
+
+/// The indicator's opacity `since` milliseconds after the last scroll.
+pub fn indicator_alpha(since: f64) -> f64 {
+    if since < INDICATOR_HOLD { 1.0 } else { (1.0 - (since - INDICATOR_HOLD) / INDICATOR_FADE).max(0.0) }
+}
+
+/// A stretch along an axis.
+@derive(Copy, Eq) pub struct Span { pub start: f64, pub length: f64 }
+
+/// The indicator along the axis of a viewport showing `content` at `offset`, on a track that keeps
+/// `before` and `after` from its ends. Overscrolling shortens it. `.None` when everything fits, or
+/// the insets leave no room.
+pub fn indicator_span(viewport: f64, content: f64, offset: f64, before: f64 = 0.0, after: f64 = 0.0) -> Option<Span> {
+    let room = viewport - before.max(0.0) - after.max(0.0)
+    let scrolls = content > viewport + 0.5 && room > 4.0 * INDICATOR_MARGIN
+    if !scrolls { return .None }
+    let track = room - 2.0 * INDICATOR_MARGIN
+    let max = content - viewport
+    let over = if offset < 0.0 { -offset } else { (offset - max).max(0.0) }
+    let length = (track * viewport / content - over).max(INDICATOR_MIN).min(track)
+    let at = held(offset / max, 0.0, 1.0)
+    .Some(Span { start: before.max(0.0) + INDICATOR_MARGIN + (track - length) * at, length })
+}
+
+/// The fade at one end: opacity runs from `1 - strength` at the edge to full `length` points in.
+@derive(Copy, Eq) pub struct EdgeFade { pub length: f64 = 0.0, pub strength: f64 = 0.0 }
+
+/// The content's opacity right at the edge.
+pub fn EdgeFade.edge_opacity(f: EdgeFade) -> f64 { 1.0 - f.strength }
+/// Whether there is anything to draw.
+pub fn EdgeFade.is_visible(f: EdgeFade) -> bool { f.length > 0.0 && f.strength > 0.0 }
+
+priv fn edge_fade(length: f64, viewport: f64, beyond: f64) -> EdgeFade {
+    let l = held(length, 0.0, viewport / 2.0)
+    EdgeFade { length: l, strength: if l <= 0.0 { 0.0 } else { held(beyond / l, 0.0, 1.0) } }
+}
+
+/// The fades at the start and the end of a viewport. Each grows in with the content past its edge,
+/// and is held to half the viewport so the two never overlap.
+@derive(Copy, Eq) pub struct EdgeFades { pub start: EdgeFade = EdgeFade {}, pub end: EdgeFade = EdgeFade {} }
+
+/// The fades of a viewport showing `content` at `offset`, a length from the start of all that scrolls.
+pub fn edge_fades(fading: Fading, viewport: f64, content: f64, offset: f64) -> EdgeFades {
+    let max = (content - viewport).max(0.0)
+    EdgeFades {
+        start: edge_fade(fading.start, viewport, held(offset, 0.0, max))
+        end: edge_fade(fading.end, viewport, held(max - offset, 0.0, max))
+    }
+}
+
+/// Where along its `travel` a thumb is, for an offset within `range`. The inverse of `thumb_scroll`.
+pub fn thumb_place(offset: f64, range: f64, travel: f64) -> f64 {
+    if range > 0.0 { held(offset / range, 0.0, 1.0) * travel } else { 0.0 }
+}
+
+/// How far the offset moves when a thumb moves by `by`.
+pub fn thumb_scroll(by: f64, range: f64, travel: f64) -> f64 { if travel > 0.0 { by * range / travel } else { 0.0 } }
+
+/// How far to move a bar drawn at the trailing edge of a view so that it sits on the edge of the
+/// view's visible part. Zero when nothing of the view is visible.
+pub fn visible_bar_shift(size: layout.Size, visible: layout.Rect, horizontal: bool) -> layout.Point {
+    let right = (visible.x + visible.w).min(size.w)
+    let bottom = (visible.y + visible.h).min(size.h)
+    if right <= visible.x.max(0.0) || bottom <= visible.y.max(0.0) { layout.Point {} }
+    else if horizontal { layout.Point { y: bottom - size.h } }
+    else { layout.Point { x: right - size.w } }
+}
+
+/// A spoke of the refresh spinner: its angle in radians, pointing up at 0, and its opacity.
+@derive(Copy, Eq) pub struct Spoke { pub angle: f64, pub alpha: f64 }
+
+priv const SPOKES: u64 = 8
+
+/// The spokes to draw while a pull is `progress` (0 to 1) on its way to a refresh, or while the
+/// spinner, `spin` radians around, turns in whole spokes.
+pub fn spokes(progress: f64, spin: f64) -> Vec<Spoke> {
+    let step = std.f64.TAU / SPOKES.to_f64()
+    let shown = (progress.max(0.0) * SPOKES.to_f64()).ceil().min(SPOKES.to_f64()).to_u64()
+    // Half a millionth keeps a spin of exactly k spokes from landing on the one before.
+    let lead = ((spin.max(0.0) / step + 0.000_000_5).to_u64()) % SPOKES
+    let out: Vec<Spoke> = []
+    for i in 0..shown {
+        let behind = (lead + SPOKES - i) % SPOKES
+        let alpha = if progress < 1.0 { 0.8 } else { 1.0 - behind.to_f64() / SPOKES.to_f64() * 0.85 }
+        out.push(Spoke { angle: i.to_f64() * step, alpha })
+    }
+    move out
+}
+
+/// The indexes of `origins` in the order they are read on screen: along the axis, then across it.
+/// Rows a list reuses stay in the order they were made; Tab and screen readers go by this one.
+pub fn reading_order(origins: [layout.Point], horizontal: bool) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..origins.len()]
+    out.sort_by { a, b =>
+        let p = origins[a]
+        let q = origins[b]
+        let main = along(p, horizontal).cmp(along(q, horizontal))
+        if main == .Equal { along(p, !horizontal).cmp(along(q, !horizontal)) } else { main }
+    }
+    move out
+}

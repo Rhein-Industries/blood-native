@@ -1,0 +1,258 @@
+namespace editing
+
+/// A small generator, so a failing test repeats.
+@derive(Copy)
+struct Dice {
+    seed: u64 = 0x2545F4914F6CDD1D,
+}
+
+@overflow(wrap)
+fn Dice.roll(mut d: Dice, below: u64) -> u64 {
+    d.seed ^= d.seed << 13
+    d.seed ^= d.seed >> 7
+    d.seed ^= d.seed << 17
+    d.seed % below
+}
+
+/// Checks the tree's rules under `node`: sums add up, no leaf is empty, no
+/// node holds too much, and every leaf is `depth` deep.
+priv fn expect_sound(node: Node, depth: u64, is_root: bool) {
+    if node.kids.is_empty() {
+        assert depth == 0
+        assert node.sum == Measure.of(node.text)
+        assert node.text.len() <= LEAF_MAX
+        assert is_root || node.text.len() > 0
+        return
+    }
+    let sum = Measure {}
+    for kid in node.kids {
+        sum = sum.plus(kid.sum)
+        expect_sound(kid, depth - 1, false)
+    }
+    assert sum == node.sum
+    assert node.kids.len() <= FAN_MAX
+    assert !is_root || node.kids.len() > 1
+}
+
+priv fn depth_of(node: Node) -> u64 { if node.kids.is_empty() { 0 } else { 1 + depth_of(node.kids[0]) } }
+
+priv fn expect_rope(r: Rope, text: str) {
+    expect_sound(r.root, depth_of(r.root), true)
+    assert r.len() == text.len()
+    assert r.to_str() == text
+    assert r.measure() == Measure.of(text)
+}
+
+const PIECES: [str; 10] = ["a", "é", "日本語", "\n", "\r\n", "👩‍👧", "e\u{301}", "word word ", "🇫🇷🇩🇪", "\n\n"]
+
+priv fn random_text(mut dice: Dice, pieces: u64) -> str {
+    let text = ""
+    for _i in 0..pieces {
+        text.push(PIECES[dice.roll(10)])
+    }
+    text
+}
+
+test "random edits match a plain string" {
+    let dice = Dice {}
+    let r = Rope.new("")
+    let model = ""
+    for round in 0..260 {
+        let from = model.floor_char_boundary(dice.roll(model.len() + 1))
+        let most: u64 = if round % 9 == 0 { model.len() + 1 } else { 40 }
+        let to = model.floor_char_boundary(std.num.min(from + dice.roll(most), model.len()))
+        let range = Span { start: from, end: std.num.max(from, to) }
+        let count: u64 = if round % 5 == 0 { 900 } else { 6 }
+        let text = random_text(mut dice, dice.roll(count))
+        r.replace(range, text)
+        model = "${model[0..range.start]}${text}${model[range.end..]}"
+        expect_rope(r, model)
+    }
+    assert model.len() > 3 * LEAF_MAX
+}
+
+test "offsets, lines and units agree with a walk of the text" {
+    let dice = Dice { seed: 99 }
+    let text = random_text(mut dice, 3000)
+    let r = Rope.new(text)
+    expect_rope(r, text)
+    let chars: u64 = 0
+    let units: u64 = 0
+    let breaks: u64 = 0
+    let line_start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let m = r.measure_to(at)
+        assert (m.bytes, m.chars, m.units, m.breaks) == (at, chars, units, breaks)
+        assert r.offset_of_char(chars) == at
+        assert r.offset_of_utf16(units) == at
+        assert r.line_of(at) == breaks
+        assert r.line_start(breaks) == line_start
+        let c = std.text.scalar_at(text, at)
+        assert (r.char_at(at) ?? 0) == c
+        let len = std.text.scalar_len(text.byte(at))
+        assert (r.char_before(at + len) ?? 0) == c
+        assert r.clip(at + len - 1) == at
+        if c >= 0x10000 {
+            assert r.offset_of_utf16(units + 1) == at + len
+            units += 1
+        }
+        chars += 1
+        units += 1
+        at += len
+        if c == '\n' {
+            assert r.line_end(breaks) == at - 1
+            breaks += 1
+            line_start = at
+        }
+    }
+    assert r.line_count() == breaks + 1
+    assert r.line_end(breaks) == text.len()
+    assert r.offset_of_char(chars + 5) == text.len()
+    assert r.offset_of_utf16(units + 5) == text.len()
+    assert r.line_start(breaks + 5) == line_start
+    assert r.char_at(text.len()) is .None
+    assert r.char_before(0) is .None
+}
+
+test "clusters are those of the whole text, however it is cut" {
+    let dice = Dice { seed: 7 }
+    let text = random_text(mut dice, 1500)
+    // Long runs whose clusters depend on what is far before them.
+    for _i in 0..301 {
+        text.push("🇫🇷")
+    }
+    text.push("🇩x👩")
+    for _i in 0..40 {
+        text.push("\u{200D}👩")
+    }
+    text.push("e")
+    for _i in 0..200 {
+        text.push("\u{301}")
+    }
+    let r = Rope.new(text)
+    let at: u64 = 0
+    while at < text.len() {
+        let next = std.text.next_grapheme(text, at)
+        assert r.next_cluster(at) == next
+        assert r.prev_cluster(next) == at
+        at = next
+    }
+    assert r.next_cluster(text.len()) == text.len()
+    assert r.prev_cluster(0) == 0
+}
+
+test "slices and comparisons cross pieces" {
+    let dice = Dice { seed: 5 }
+    let text = random_text(mut dice, 2500)
+    let r = Rope.new(text)
+    for _i in 0..60 {
+        let a = text.floor_char_boundary(dice.roll(text.len()))
+        let b = text.floor_char_boundary(dice.roll(text.len()))
+        let range = Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+        let want: view str = text[range.start..range.end]
+        assert r.slice(range) == want
+        assert r.equals(range, want)
+        assert !r.equals(range, "${want}x")
+        assert r.common_prefix(Span { start: range.start, end: text.len() }, "${want}\0") == want.len()
+        assert r.common_suffix(Span { start: 0, end: range.end }, "\0${want}") == want.len()
+    }
+    assert !r.equals(Span { start: 0, end: 3 }, "\0\0\0")
+    assert r.slice(Span { start: 4, end: 4 }) == ""
+}
+
+test "every chunk of a text puts it back together" {
+    let dice = Dice { seed: 12 }
+    let text = random_text(mut dice, 4000)
+    let r = Rope.new(text)
+    let built = ""
+    while built.len() < r.len() {
+        let chunk = r.chunk_at(built.len())
+        assert chunk.start == built.len()
+        built.push(chunk.text)
+    }
+    assert built == text
+    // At the end, the last chunk.
+    let last = r.chunk_at(r.len())
+    assert last.start + last.text.len() == r.len()
+    assert Rope.new("").chunk_at(0).text == ""
+}
+
+test "deleting everything and starting over" {
+    let r = Rope.new(std.text.repeat("line of text\n", 4000))
+    assert r.line_count() == 4001
+    r.delete(Span { start: 0, end: r.len() })
+    expect_rope(r, "")
+    assert r.line_count() == 1
+    r.insert(0, "a\nb")
+    expect_rope(r, "a\nb")
+    // Deleting a line at a time from the front empties it too.
+    let many = Rope.new(std.text.repeat("0123456789\n", 2000))
+    while many.line_count() > 1 {
+        many.delete(Span { start: 0, end: many.line_start(1) })
+    }
+    expect_rope(many, "")
+}
+
+test "an empty text has one line" {
+    let r = Rope.new("")
+    assert r.is_empty()
+    assert r.line_count() == 1
+    assert r.line_start(0) == 0
+    assert r.line_end(0) == 0
+    assert r.line_text(5) == ""
+    assert r.position(10) == Position {}
+    assert r.char_at(0) is .None
+    assert r.char_before(0) is .None
+    assert r.position_utf16(3) == Position {}
+    assert r.offset_of_utf16_position(Position { line: 4, column: 4 }) == 0
+}
+
+test "lines and positions" {
+    let r = Rope.new("fn main() {\n\tlet 名前 = \"😀\";\n}")
+    assert r.line_count() == 3
+    assert r.line_range(0).len() == 11
+    assert r.line_text(1) == "\tlet 名前 = \"😀\";"
+    // The last line, without a line break; lines past it clamp to it.
+    assert r.line_end(2) == r.len()
+    assert r.line_start(9) == r.line_start(2)
+    let start = r.line_start(1)
+    assert r.position(start + 5) == Position { line: 1, column: 5 }
+    // Inside 名 (3 bytes from column 5): back onto its start.
+    assert r.position(start + 6) == Position { line: 1, column: 5 }
+    assert r.offset_of(Position { line: 1, column: 6 }) == start + 5
+    // Past the line's end: its end.
+    assert r.offset_of(Position { line: 0, column: 99 }) == 11
+    assert r.offset_of(Position { line: 9, column: 99 }) == r.len()
+    assert r.position(r.len() + 4) == Position { line: 2, column: 1 }
+}
+
+test "UTF-16 positions" {
+    let r = Rope.new("ab\n名😀x\n👍🏽")
+    let line1 = r.line_start(1)
+    assert r.position_utf16(line1) == Position { line: 1, column: 0 }
+    assert r.position_utf16(line1 + 3) == Position { line: 1, column: 1 }
+    assert r.position_utf16(line1 + 7) == Position { line: 1, column: 3 }
+    assert r.offset_of_utf16_position(Position { line: 1, column: 3 }) == line1 + 7
+    // Inside the surrogate pair: the char's start.
+    assert r.offset_of_utf16_position(Position { line: 1, column: 2 }) == line1 + 3
+    assert r.offset_of_utf16_position(Position { line: 1, column: 4 }) == line1 + 8
+    // Past the line's end: the end, not the next line.
+    assert r.offset_of_utf16_position(Position { line: 1, column: 40 }) == line1 + 8
+    assert r.offset_of_utf16_position(Position { line: 0, column: 9 }) == 2
+    // An emoji with a modifier: two chars, four units.
+    let line2 = r.line_start(2)
+    assert r.position_utf16(r.len()) == Position { line: 2, column: 4 }
+    assert r.offset_of_utf16_position(Position { line: 2, column: 2 }) == line2 + 4
+    assert r.offset_of_utf16_position(Position { line: 7, column: 0 }) == r.len()
+    for i in 0..=r.len() {
+        let at = r.clip(i)
+        assert r.offset_of_utf16_position(r.position_utf16(at)) == at
+    }
+}
+
+test "only a line feed breaks a line" {
+    let r = Rope.new("a\u{2028}b\u{0C}c\u{85}\nd\u{0B}\u{2029}")
+    assert r.line_count() == 2
+    assert r.line_text(1) == "d\u{0B}\u{2029}"
+}

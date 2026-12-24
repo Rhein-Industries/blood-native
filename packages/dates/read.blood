@@ -1,0 +1,310 @@
+/// Dates and times read as a locale writes them. nsh only writes them; reading is this package's own.
+namespace dates
+
+/// The longest text in bytes that is read. The longest dates of the languages here have half of it.
+priv const MAX_TEXT: u64 = 200
+
+/// What was found in a text that should be a date.
+priv struct DateWords {
+    numbers: [i64; 3] = [0; 3]
+    /// How many digits each number was written with.
+    digits: [u64; 3] = [0; 3]
+    count: u64 = 0
+    month: Option<i64> = .None
+    weekday: Option<i64> = .None
+    era: bool = false
+}
+
+/// Reads a date written in this locale: `10/16/2026`, `Oct 16, 2026` or `Friday, October 16, 2026`
+/// in `en-US`. `.None` when the text is not a whole date, or names a weekday the date does not have.
+///
+/// Names can be in any case and lose their final dot. A year first is always read as year, month, day,
+/// and `2026-10-16` as an ISO date in every locale. Two digits of a year are 1970 to 2069 (Buddhist
+/// years 2500 to 2599).
+pub fn Locale.parse_date(l: Locale, text: str) -> Option<Date> {
+    if text.trim().len() > MAX_TEXT {
+        return .None
+    }
+    if Date.parse(text) is .Some(d) {
+        return .Some(d)
+    }
+    let .Some(words) = scan_date(l, plain_text(l, text)) else { return .None }
+    let .Some(d) = date_of(l, words) else { return .None }
+    if words.weekday is .Some(w) && w != d.weekday().to_i64() {
+        return .None
+    }
+    .Some(d)
+}
+
+/// Reads a time written in this locale: `3:04 PM`, `15:04:05`, `오후 3:04` or `15 Uhr`. `AM` and `PM`,
+/// and their first letters, are read in every locale. An hour alone needs a day period or its unit.
+pub fn Locale.parse_time(l: Locale, text: str) -> Option<Time> {
+    if text.trim().len() > MAX_TEXT {
+        return .None
+    }
+    let plain = plain_text(l, text)
+    let pm: Option<bool> = .None
+    let pos = skip_spaces(plain, 0)
+    if scan_period(l, plain, pos) is .Some(hit) {
+        pm = .Some(hit.value == 1)
+        pos = skip_spaces(plain, hit.end)
+    }
+    let fields: [i64; 3] = [0; 3]
+    let count: u64 = 0
+    while count < 3 {
+        let .Some(digits) = scan_digits(plain, pos, 2) else { return .None }
+        fields[count] = digits.value
+        count += 1
+        pos = digits.end
+        if pos < plain.len() && plain.byte(pos) == ':' {
+            if count == 3 {
+                return .None
+            }
+            pos += 1
+        } else {
+            break
+        }
+    }
+    let nano: i64 = 0
+    if count == 3 && plain.matches_at(pos, l.decimal) {
+        let start = pos + l.decimal.len()
+        let .Some(digits) = scan_digits(plain, start, 9) else { return .None }
+        nano = digits.value
+        for _ in digits.end - start..9 {
+            nano = nano * 10
+        }
+        pos = digits.end
+    }
+    pos = skip_spaces(plain, pos)
+    let unit = l.hour_suffix.trim()
+    let has_unit = false
+    if match_name(plain, pos, unit) is .Some(end) {
+        has_unit = true
+        pos = skip_spaces(plain, end)
+    }
+    if pm is .None && scan_period(l, plain, pos) is .Some(hit) {
+        pm = .Some(hit.value == 1)
+        pos = skip_spaces(plain, hit.end)
+    }
+    if pos != plain.len() || count == 1 && pm is .None && !has_unit {
+        return .None
+    }
+    let hour = fields[0]
+    if pm is .Some(late) {
+        if hour > 12 {
+            return .None
+        }
+        hour = hour % 12 + (if late { 12 } else { 0 })
+    } else if hour == 24 && l.cycle() == .H24 {
+        hour = 0
+    }
+    let .Some(t) = Time.hms(hour, fields[1], fields[2]) else { return .None }
+    .Some(Time { hour: t.hour, minute: t.minute, second: t.second, nano: nano.to_u32() })
+}
+
+/// Reads a date with a time after it, or alone for midnight.
+pub fn Locale.parse_date_time(l: Locale, text: str) -> Option<DateTime> {
+    if DateTime.parse(text) is .Some(dt) {
+        return .Some(dt)
+    }
+    if l.parse_date(text) is .Some(date) {
+        return .Some(DateTime { date, time: Time.MIDNIGHT })
+    }
+    if text.trim().len() > MAX_TEXT {
+        return .None
+    }
+    // The first place that leaves a date before it and a time after it.
+    for i in 1..text.len() {
+        if !text.is_char_boundary(i) {
+            continue
+        }
+        let .Some(time) = l.parse_time(text[i..text.len()].clone()) else { continue }
+        if l.parse_date(text[0..i].clone()) is .Some(date) {
+            return .Some(DateTime { date, time })
+        }
+    }
+    .None
+}
+
+/// `text` with ASCII digits and plain spaces.
+priv fn plain_text(l: Locale, text: str) -> str {
+    l.numbering.read(text).replace("\u{a0}", " ").replace("\u{202f}", " ").trim()
+}
+
+/// The day period at `at`: 0 for the morning, 1 for the afternoon.
+priv fn scan_period(l: Locale, text: str, at: u64) -> Option<Digits> {
+    let am: [str; 4] = [plain_text(l, l.names.am), "a.m.", "am", "a"]
+    let pm: [str; 4] = [plain_text(l, l.names.pm), "p.m.", "pm", "p"]
+    let best: Option<Digits> = .None
+    let end = at
+    for i in 0u64..4u64 {
+        let morning = match_name(text, at, am[i]) ?? at
+        if morning > end {
+            end = morning
+            best = .Some(Digits { value: 0, end })
+        }
+        let evening = match_name(text, at, pm[i]) ?? at
+        if evening > end {
+            end = evening
+            best = .Some(Digits { value: 1, end })
+        }
+    }
+    best
+}
+
+priv fn scan_date(l: Locale, text: str) -> Option<DateWords> {
+    let words = DateWords {}
+    let at: u64 = 0
+    while at < text.len() {
+        let month = scan_month(l, text, at)
+        let weekday = scan_weekday(l, text, at)
+        if month is .Some(_) || weekday is .Some(_) {
+            // Spanish `mar` is Tuesday and March: before the day it is the weekday.
+            let day_first = l.text[0].field == .Day
+            let as_weekday = match (month, weekday) {
+                (.Some(m), .Some(w)) => if w.end == m.end { words.count == 0 && day_first } else { w.end > m.end },
+                (.None, _) => true,
+                _ => false,
+            }
+            let hit = (if as_weekday { weekday } else { month }) ?? Digits { value: 0, end: at + 1 }
+            if as_weekday {
+                if words.weekday is .Some(_) {
+                    return .None
+                }
+                words.weekday = .Some(hit.value)
+            } else {
+                if words.month is .Some(_) {
+                    return .None
+                }
+                words.month = .Some(hit.value + 1)
+            }
+            at = hit.end
+            continue
+        }
+        if scan_digits(text, at, 9) is .Some(digits) {
+            if words.count == 3 {
+                return .None
+            }
+            words.numbers[words.count] = digits.value
+            words.digits[words.count] = digits.end - at
+            words.count += 1
+            at = digits.end
+            continue
+        }
+        if match_name(text, at, l.buddhist_era) is .Some(end) {
+            words.era = true
+            at = end
+            continue
+        }
+        let end = skip_separator(l, text, at)
+        if end == at {
+            return .None
+        }
+        at = end
+    }
+    .Some(words)
+}
+
+/// The longest month name at `at`, with or without its final dot.
+priv fn scan_month(l: Locale, text: str, at: u64) -> Option<Digits> {
+    let best = longest(scan_name(text, at, l.names.months, l.names.months_short), scan_dotless(text, at, l.names.months_short))
+    match l.names.months_alone {
+        .Some(alone) => longest(best, scan_name(text, at, alone, l.names.months_short_alone ?? alone)),
+        .None => best,
+    }
+}
+
+priv fn scan_weekday(l: Locale, text: str, at: u64) -> Option<Digits> {
+    let named = scan_name(text, at, l.names.weekdays, l.names.weekdays_short)
+    longest(named, scan_dotless(text, at, l.names.weekdays_short))
+}
+
+/// The names without the dot that ends them.
+priv fn scan_dotless(text: str, at: u64, names: [str]) -> Option<Digits> {
+    let bare: Vec<str> = []
+    for i in 0..names.len {
+        bare.push(std.text.trim_matches(names[i], "."))
+    }
+    scan_name(text, at, bare, bare)
+}
+
+priv fn longest(a: Option<Digits>, b: Option<Digits>) -> Option<Digits> {
+    match (a, b) {
+        (.Some(x), .Some(y)) => if y.end > x.end { b } else { a },
+        (.None, _) => b,
+        _ => a,
+    }
+}
+
+/// Past what stands between the fields of this locale's dates: punctuation, spaces and words such as
+/// `de` and `年`.
+priv fn skip_separator(l: Locale, text: str, at: u64) -> u64 {
+    let orders: Vec<[DatePart; 3]> = [l.text.clone(), l.numeric.clone()]
+    if l.text_long is .Some(order) {
+        orders.push(order.clone())
+    }
+    for order in orders {
+        for i in 0u64..3u64 {
+            if match_name(text, at, order[i].after.trim()) is .Some(end) {
+                return end
+            }
+        }
+    }
+    let b = text.byte(at)
+    if b == ' ' || b == ',' || b == '.' || b == '/' || b == '-' {
+        return at + 1
+    }
+    match_name(text, at, "،") ?? at
+}
+
+priv fn date_of(l: Locale, words: DateWords) -> Option<Date> {
+    let year: u64 = 0
+    let month: i64 = 0
+    let day: i64 = 0
+    if words.month is .Some(m) {
+        if words.count != 2 {
+            return .None
+        }
+        month = m
+        let year_first = if words.digits[0] > 2 {
+            true
+        } else if words.digits[1] > 2 {
+            false
+        } else {
+            index_in(l.text, .Year) < index_in(l.text, .Day)
+        }
+        year = if year_first { 0 } else { 1 }
+        day = words.numbers[1 - year]
+    } else {
+        if words.count != 3 {
+            return .None
+        }
+        let order = l.numeric.clone()
+        if words.digits[0] > 2 {
+            order = order_of(.Year, .Month, .Day)
+        } else if words.digits[2] > 2 && order[0].field == .Year {
+            // `16/10/2026` where numbers have the year first: as the written month has it.
+            order = l.text.clone()
+            if order[0].field == .Year {
+                return .None
+            }
+        }
+        year = index_in(order, .Year)
+        month = words.numbers[index_in(order, .Month)]
+        day = words.numbers[index_in(order, .Day)]
+    }
+    let buddhist = words.era || l.calendar == .Buddhist
+    let full = words.numbers[year]
+    if words.digits[year] <= 2 {
+        full += if buddhist { 2500 } else if full < 70 { 2000 } else { 1900 }
+    }
+    Date.ymd((if buddhist { full - 543 } else { full }).to_i32(), month, day)
+}
+
+priv fn index_in(order: [DatePart; 3], field: DateUnit) -> u64 {
+    if order[0].field == field { 0 } else if order[1].field == field { 1 } else { 2 }
+}
+
+priv fn order_of(a: DateUnit, b: DateUnit, c: DateUnit) -> [DatePart; 3] {
+    order(a, "", b, "", c, "")
+}

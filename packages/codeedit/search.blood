@@ -1,0 +1,396 @@
+// Ported from nsh crates/nsh-base/src/editor/search.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Finding and replacing. A plain query is escaped into a regular expression,
+// so both kinds run on Blood's ordered matcher, which takes linear time
+// whatever the query is. It reads one string where nsh's reads the rope's
+// chunks: finding in the whole text copies it once.
+//
+// A search runs again after every edit. When no match can hold a line break,
+// a match depends on its own line alone, so after an edit only the lines it
+// changed are searched again.
+namespace codeedit
+
+/// What to find.
+@derive(Eq, Show)
+struct Search {
+    query: str = "",
+    /// "a" does not find "A". Without it, cases of every script are alike.
+    match_case: bool = false,
+    /// Only matches that neither start nor end inside a word.
+    whole_word: bool = false,
+    /// `query` is a regular expression, whose `^` and `$` match at the ends
+    /// of every line, and whose groups a replacement can name.
+    regex: bool = false,
+    /// Only inside what is selected when the search starts; with only
+    /// carets, inside their lines.
+    in_selection: bool = false,
+}
+
+/// What is wrong with a query that is no regular expression.
+@derive(Eq, Show)
+struct BadQuery {
+    /// The bytes of the query it is about.
+    range: editing.Span,
+    why: str,
+}
+
+/// A query ready to run.
+priv struct Compiled {
+    query: str,
+    match_case: bool,
+    regex: bool,
+    pike: regex.Pike,
+    work: regex.PikeWork,
+    /// No match holds a line break.
+    line_local: bool,
+}
+
+/// The matches of a search in one buffer, kept up to date with its edits.
+struct Finder {
+    priv compiled: Option<Compiled> = .None,
+    /// What the matches were found for, and in.
+    priv whole_word: bool = false,
+    priv limit: u64 = 0,
+    priv version: Option<u64> = .None,
+    priv len: u64 = 0,
+    priv ranges: Vec<editing.Span> = [],
+    priv complete: bool = true,
+}
+
+fn Finder.new() -> Finder { Finder {} }
+
+/// The matches last found, in order; none overlaps another.
+fn Finder.matches(f: Finder) -> view Vec<editing.Span> from { f } { f.ranges }
+
+/// Whether those are all there are; false when the finding stopped at the
+/// limit, so there may be more.
+fn Finder.is_complete(f: Finder) -> bool { f.complete }
+
+/// Finds the matches of `search` in `buffer`, at most `limit` of them. An
+/// empty query finds nothing. A regular expression may match empty ranges
+/// (`^` finds the start of every line), never two at one place. `buffer` is
+/// always the same one: what it says of its last edit saves reading it all.
+fn Finder.update(mut f: Finder, buffer: editing.Buffer, search: Search, limit: u64) fails { BadQuery } {
+    let ready = if f.compiled is .Some(c) {
+        c.query == search.query && c.match_case == search.match_case && c.regex == search.regex
+    } else {
+        false
+    }
+    if !ready {
+        f = Finder {}
+        if search.query.is_empty() {
+            return
+        }
+        f.compiled = .Some(compiled(search)?)
+    }
+    let same = f.whole_word == search.whole_word && f.limit == limit
+    if same && f.version == .Some(buffer.version) {
+        return
+    }
+    let .Some(c) = std.mem.replace(mut f.compiled, .None) else { return }
+    f.whole_word = search.whole_word
+    f.limit = limit
+    let one_behind = if f.version is .Some(v) { v + 1 == buffer.version } else { false }
+    if !(same && one_behind && c.line_local && find_edited(mut f, mut c, buffer)) {
+        f.ranges.clear()
+        let text = buffer.text.to_str()
+        f.complete = scan(mut c, text, 0, editing.Span { start: 0, end: text.len() }, search.whole_word, limit, mut f.ranges)
+    }
+    f.compiled = .Some(move c)
+    f.version = .Some(buffer.version)
+    f.len = buffer.text.len()
+}
+
+/// Every match in `buffer`, those past the limit too, for a search that is
+/// up to date.
+fn Finder.find_every(mut f: Finder, buffer: editing.Buffer) -> Vec<editing.Span> {
+    if f.complete {
+        return f.ranges.clone()
+    }
+    let .Some(c) = std.mem.replace(mut f.compiled, .None) else { return [] }
+    let found: Vec<editing.Span> = []
+    let text = buffer.text.to_str()
+    scan(mut c, text, 0, editing.Span { start: 0, end: text.len() }, f.whole_word, std.u64.MAX, mut found)
+    f.compiled = .Some(move c)
+    found
+}
+
+/// The edits that replace `ranges`, matches of a search that is up to date,
+/// with `with`. For a regular expression, `$1`, `$name` and `${name}` in it
+/// are the groups of the match and `$$` is a `$`: a name without braces goes
+/// on as long as it can, so `$1st` is the group "1st", and a group there is
+/// none of is empty. Where the text no longer matches, and for a plain query,
+/// it goes in as written.
+fn Finder.replacements(
+    mut f: Finder, buffer: editing.Buffer, ranges: [editing.Span], with: str,
+) -> Vec<editing.Replacement> {
+    let plain = if f.compiled is .Some(c) { !c.regex } else { true }
+    if plain || !with.contains("$$") {
+        return [editing.Replacement { range, text: with.clone() } for range in ranges]
+    }
+    let .Some(c) = std.mem.replace(mut f.compiled, .None) else { return [] }
+    // The matcher sees what is around the match, for `^` and the like.
+    let from: u64 = 0
+    let text = if c.line_local && ranges.len() == 1 {
+        let line = buffer.text.line_of(ranges[0].start)
+        let window = with_neighbors(buffer.text, buffer.text.line_range(line))
+        from = window.start
+        buffer.text.slice(window)
+    } else {
+        buffer.text.to_str()
+    }
+    let edits: Vec<editing.Replacement> = []
+    for range in ranges {
+        edits.push(editing.Replacement { range, text: expanded(mut c, text, range.start - from, with) })
+    }
+    f.compiled = .Some(move c)
+    edits
+}
+
+/// Where in `matches` the first one at or after `offset` is; past the last,
+/// the first of all.
+fn next_match(matches: [editing.Span], offset: u64) -> Option<u64> {
+    if matches.is_empty() {
+        return .None
+    }
+    let index = matches.partition_point { m => m.start < offset }
+    .Some(if index == matches.len() { 0 } else { index })
+}
+
+/// Where in `matches` the last one that starts before `offset` is; before
+/// the first, the last of all.
+fn previous_match(matches: [editing.Span], offset: u64) -> Option<u64> {
+    if matches.is_empty() {
+        return .None
+    }
+    let index = matches.partition_point { m => m.start < offset }
+    .Some(if index == 0 { matches.len() - 1 } else { index - 1 })
+}
+
+/// The matches, given in order, that lie inside one of the ranges of `scope`.
+fn within(matches: [editing.Span], scope: [editing.Span]) -> Vec<editing.Span> {
+    let ordered = scope.to_vec()
+    ordered.sort_by { a, b => a.start.cmp(b.start) }
+    let found: Vec<editing.Span> = []
+    let passed: u64 = 0
+    // How far the ranges that start before a match reach.
+    let reach: Option<u64> = .None
+    for m in matches {
+        while passed < ordered.len() && ordered[passed].start <= m.start {
+            reach = .Some(std.num.max(reach ?? 0, ordered[passed].end))
+            passed += 1
+        }
+        if reach is .Some(end) && m.end <= end {
+            found.push(m)
+        }
+    }
+    found
+}
+
+// ---- The query ----
+
+priv fn compiled(search: Search) -> Compiled fails { BadQuery } {
+    let flags = if search.match_case { "(?m)" } else { "(?im)" }
+    let pattern = if search.regex { search.query.clone() } else { escaped(editing.normalize_breaks(search.query)) }
+    try {
+        let parsed = regex.parse_runtime("$flags$pattern")?
+        let pike = regex.pike_from_parsed(parsed)?
+        let work = pike.work()
+        let line_local = !parsed.info().can_match_newline
+        Compiled {
+            query: search.query.clone(), match_case: search.match_case, regex: search.regex, pike, work, line_local,
+        }
+    } catch {
+        regex.Refused { from, to, why } => {
+            let start = if from > flags.len() { from - flags.len() } else { 0 }
+            let end = if to > flags.len() { to - flags.len() } else { 0 }
+            fail BadQuery { range: editing.Span { start, end: std.num.min(end, search.query.len()) }, why }
+        },
+    }
+}
+
+/// `text` as a regular expression that matches just it.
+priv fn escaped(text: str) -> str {
+    let out = ""
+    for c in text.chars() {
+        let one = std.text.from_scalar(c)
+        if "\\.+*?()|[]{}^$$#&-~".contains(one) {
+            out.push("\\")
+        }
+        out.push(one)
+    }
+    out
+}
+
+// ---- Matching ----
+
+/// Finds again on the lines the buffer's last change touched. The matches
+/// before them stay, those after them move along.
+priv fn find_edited(mut f: Finder, mut c: Compiled, buffer: editing.Buffer) -> bool {
+    let .Some(lines) = buffer.last_lines else { return false }
+    let text = buffer.text
+    let start = text.line_start(lines.first)
+    let end = text.line_end(lines.first + lines.new_count - 1)
+    // Those lines ended here before.
+    let old_end = end + f.len - text.len()
+    let first = f.ranges.view_of().partition_point { m => m.start < start }
+    let after = f.ranges.view_of().partition_point { m => m.start <= old_end }
+    let window = with_neighbors(text, editing.Span { start, end })
+    let ranges = f.ranges.view_of()[0..first].to_vec()
+    let area = editing.Span { start, end }
+    let reached = scan(mut c, text.slice(window), window.start, area, f.whole_word, f.limit, mut ranges)
+    for i in after..f.ranges.len() {
+        let m = f.ranges[i]
+        ranges.push(editing.Span { start: m.start - old_end + end, end: m.end - old_end + end })
+    }
+    f.ranges = move ranges
+    if !reached || f.ranges.len() > f.limit {
+        f.ranges.truncate(f.limit)
+        f.complete = false
+    } else if !f.complete && f.ranges.len() < f.limit {
+        // The limit left some out that fit now: they come after the last
+        // one, or, without any, not before `start`.
+        let at = if f.ranges.is_empty() { start } else { f.ranges[f.ranges.len() - 1].end }
+        let rest = editing.Span { start: at, end: text.len() }
+        let around = with_neighbors(text, rest)
+        f.complete = scan(mut c, text.slice(around), around.start, rest, f.whole_word, f.limit, mut f.ranges)
+    }
+    true
+}
+
+/// `range` with the char before it and the one after it.
+priv fn with_neighbors(text: editing.Rope, range: editing.Span) -> editing.Span {
+    editing.Span {
+        start: if range.start > 0 { text.char_start_before(range.start) } else { 0 },
+        end: std.num.min(char_after(text, range.end), text.len()),
+    }
+}
+
+/// Where the char at `offset` ends; past the text at its end.
+priv fn char_after(text: editing.Rope, offset: u64) -> u64 {
+    offset + (if text.char_at(offset) is .Some(c) { scalar_len(c) } else { 1 })
+}
+
+/// Adds to `found` the matches that start in `area`, its end included, until
+/// there are `limit`. `text` holds the area and starts at `from`; the last
+/// one in `found` is the one before them. Whether it got to the end.
+priv fn scan(
+    mut c: Compiled, text: str, from: u64, area: editing.Span, whole_word: bool, limit: u64, mut found: Vec<editing.Span>,
+) -> bool {
+    // An empty match right where the last one ended is what is left of that
+    // one, not a match of its own.
+    let last_end: Option<u64> = if found.is_empty() { .None } else { .Some(found[found.len() - 1].end) }
+    let at = area.start - from
+    let end = area.end - from
+    while at <= end {
+        if found.len() >= limit {
+            return false
+        }
+        let .Some(m) = regex.find_first_bytes(c.pike, mut c.work, text, at) else { break }
+        if m.lo > end {
+            break
+        }
+        let empty = m.lo == m.hi
+        // A pattern without Unicode (`(?-u:.)`) can match a part of a char.
+        let parted = !text.is_char_boundary(m.lo) || !text.is_char_boundary(m.hi)
+        if parted || empty && last_end == .Some(from + m.lo) || whole_word && !is_whole_word(text, m.lo, m.hi) {
+            // One it hides may start inside it: "ab" in "xab ab".
+            at = after_scalar(text, text.floor_char_boundary(m.lo))
+            continue
+        }
+        found.push(editing.Span { start: from + m.lo, end: from + m.hi })
+        last_end = .Some(from + m.hi)
+        at = if empty { after_scalar(text, m.hi) } else { m.hi }
+    }
+    true
+}
+
+/// `with` with the groups of the match at `at` of `text` put in.
+priv fn expanded(mut c: Compiled, text: str, at: u64, with: str) -> str {
+    let .Some(groups) = regex.captures_bytes(c.pike, mut c.work, text, at) else { return with.clone() }
+    let .Some(whole) = groups.get(0) else { return with.clone() }
+    if whole.lo != at {
+        return with.clone()
+    }
+    filled(with, text, groups)
+}
+
+/// `with` with the groups it names put in, as Rust's regex crate reads it.
+priv fn filled(with: str, text: str, groups: regex.Captures) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < with.len() {
+        let dollar = with.find_from("$$", at) ?? with.len()
+        out.push(with[at..dollar])
+        at = dollar
+        if at < with.len() {
+            if at + 1 < with.len() && with.byte(at + 1) == '$' {
+                out.push("$$")
+                at += 2
+            } else if group_name(with, at + 1) is .Some(name) {
+                if group_span(groups, with[name.start..name.end]) is .Some(span) {
+                    out.push(text[span.lo..span.hi])
+                }
+                at = if with.byte(at + 1) == '{' { name.end + 1 } else { name.end }
+            } else {
+                out.push("$$")
+                at += 1
+            }
+        }
+    }
+    out
+}
+
+/// The group's name that starts at `at`, after a `$`: what braces hold, or
+/// all the letters, digits and `_` there are. None when there is no such.
+priv fn group_name(with: str, at: u64) -> Option<editing.Span> {
+    if at < with.len() && with.byte(at) == '{' {
+        let close = with.find_from("}", at) ?? with.len()
+        return if close < with.len() { .Some(editing.Span { start: at + 1, end: close }) } else { .None }
+    }
+    let end = at
+    while end < with.len() && is_name_byte(with.byte(end)) {
+        end += 1
+    }
+    if end > at { .Some(editing.Span { start: at, end }) } else { .None }
+}
+
+priv fn is_name_byte(b: u8) -> bool { b >= '0' && b <= '9' || b >= 'A' && b <= 'Z' || b >= 'a' && b <= 'z' || b == '_' }
+
+/// What the group called `name`, or of that number, holds.
+priv fn group_span(groups: regex.Captures, name: str) -> Option<regex.Span> {
+    let index: Option<u64> = try { .Some(std.num.parse_u64(name)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if index is .Some(i) { groups.get(i) } else { groups.name(name) }
+}
+
+/// Whether neither end of `lo..hi` is between two word chars. So a query
+/// that ends in punctuation (`foo(`) is still found as a whole word.
+priv fn is_whole_word(text: str, lo: u64, hi: u64) -> bool {
+    if lo == hi {
+        return true
+    }
+    !(word_before(text, lo) && word_at_byte(text, lo)) && !(word_before(text, hi) && word_at_byte(text, hi))
+}
+
+priv fn word_at_byte(text: str, at: u64) -> bool {
+    at < text.len() && editing.is_word_char(std.text.scalar_at(text, at))
+}
+
+priv fn word_before(text: str, at: u64) -> bool {
+    if at == 0 {
+        return false
+    }
+    editing.is_word_char(std.text.scalar_at(text, text.floor_char_boundary(at - 1)))
+}
+
+/// Where the char at `at` ends; past the text at its end.
+priv fn after_scalar(text: str, at: u64) -> u64 {
+    at + (if at < text.len() { scalar_len(std.text.scalar_at(text, at)) } else { 1 })
+}
+
+/// The bytes of a char.
+priv fn scalar_len(c: u32) -> u64 {
+    if c < 0x80 { 1 } else if c < 0x800 { 2 } else if c < 0x10000 { 3 } else { 4 }
+}

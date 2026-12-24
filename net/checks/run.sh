@@ -32,6 +32,9 @@ export SSL_CERT_FILE=$out/ports/ca.pem
 
 "$cc" -std=gnu17 -g -fsanitize=address,undefined -Wall -Wextra ../host/curl.c drive.c -o "$out/drive" -lpthread -ldl
 timeout 120 "$out/drive" "$out/ports"
+# A program may end at any moment of a call.
+for i in $(seq 60); do timeout 20 "$out/drive" "$out/ports" $((i / 3)); done
+echo "60 programs ended while they were loading"
 
 (cd ../.. && blood build net_checks.main -o "$out/checks")
 timeout 120 "$out/checks" "$out/ports"

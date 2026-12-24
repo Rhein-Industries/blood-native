@@ -27,7 +27,7 @@ pub struct Rule {
     /// `https`, `http`. `wss` and `ws` count as these, and can be named themselves.
     pub schemes: Vec<str> = []
     pub port: Option<u16> = .None
-    /// Exactly these paths, without the query, in the form they are sent: `/my%20notes`.
+    /// Exactly these paths, without the query: `/v1/notes`.
     pub paths: Vec<str> = []
     /// What is below these paths: `/v1` covers `/v1` and `/v1/x` but not `/v10`.
     pub below: Vec<str> = []
@@ -66,11 +66,50 @@ priv fn tidy_socket(entry: str) -> str {
 priv fn is_host(pattern: str, host: str) -> bool {
     let p = std.text.lower(pattern.trim())
     if p == "*" { return true }
+    if !is_ascii(p) { p = plain_host(p) }
     if p.starts_with("*.") {
         let end = p[1..p.len()].clone()
         return host.len() > end.len() && end.len() > 1 && host.ends_with(end)
     }
     p != "" && p == host
+}
+
+/// The form that a host with other letters is sent in: `xn--…`. As it was if it can have none.
+priv fn plain_host(p: str) -> str {
+    let (front, name) = if p.starts_with("*.") { ("*.", p[2..p.len()].clone()) } else { ("", p.clone()) }
+    try { "$front${std.url.domain_to_ascii(name)?}" } catch { std.Malformed { .. } => p.clone() }
+}
+
+/// Whether an entry of `Hosts.hosts` can mean a host at all. One with a scheme, a port or a path cannot.
+priv fn names_host(pattern: str) -> bool {
+    let p = std.text.lower(pattern.trim())
+    if p == "*" { return true }
+    if p.starts_with("*.") { p = p[2..p.len()].clone() }
+    if p == "" || p.contains("*") || p.contains("/") || p.contains("@") { return false }
+    let u = std.url.parse("http://$p/") catch { std.Malformed { .. } => return false }
+    u.port.is_none() && !p.ends_with(":") && !p.ends_with(":80") && u.path == "/" && u.query.is_none() && u.fragment.is_none()
+}
+
+/// The first entry that can never mean anything, in words. Without this the app would only hear that it may
+/// not reach a host that seems to be on the list.
+priv fn Hosts.mistake(h: Hosts) -> Option<str> {
+    for p in h.hosts { if !names_host(p) { return .Some("${std.text.fmt_quoted(p)} in the list of hosts is not the name of a host, such as api.example.com or *.example.com") } }
+    for r in h.rules { if !names_host(r.host) { return .Some("${std.text.fmt_quoted(r.host)} in a rule for hosts is not the name of a host") } }
+    for s in h.sockets {
+        let at = s.rfind(":") ?? 0
+        let port = std.num.parse_u64(s[std.num.min<u64>(at + 1, s.len())..s.len()].trim()) ?? 0
+        if at == 0 || port == 0 || port > 65535 || !names_host(s[0..at]) { return .Some("${std.text.fmt_quoted(s)} in the list of sockets is not a host with its port, such as example.com:9000") }
+    }
+    .None
+}
+
+/// A path of a rule as requests send it: `/my notes` is `/my%20notes`. Empty if none is ever sent like it.
+priv fn sent_path(path: str) -> str {
+    if !path.starts_with("/") || path.contains("?") || path.contains("#") { return "" }
+    let u = std.url.parse("http://h$path") catch { std.Malformed { .. } => return "" }
+    // One with `..` in it would come out as something wider.
+    for part in std.text.lower(path).replace("\\", "/").replace("%2e", ".").split("/") { if part.trim() == "." || part.trim() == ".." { return "" } }
+    u.path.clone()
 }
 
 priv fn Rule.allows(r: Rule, method: str, u: std.url.Url) -> bool {
@@ -81,9 +120,12 @@ priv fn Rule.allows(r: Rule, method: str, u: std.url.Url) -> bool {
     if r.port is .Some(p) && p != port_of(u) { return false }
     if r.paths.is_empty() && r.below.is_empty() { return true }
     let path = if u.path.is_empty() { "/" } else { u.path.clone() }
-    r.paths.any({ p => p == path }) || r.below.any({ p =>
-        path.starts_with(p) && (path.len() == p.len() || p.ends_with("/") || path.byte(p.len()) == '/')
-    })
+    for own in r.paths { if sent_path(own) == path { return true } }
+    for own in r.below {
+        let p = sent_path(own)
+        if p != "" && path.starts_with(p) && (path.len() == p.len() || p.ends_with("/") || path.byte(p.len()) == '/') { return true }
+    }
+    false
 }
 
 /// The port that is asked, also if the address does not name it.
@@ -103,9 +145,11 @@ pub layer Only(move hosts: Hosts): Net needs { Net } {
 
 priv fn check_call(hosts: Hosts, call: Call) fails { Failure } {
     if call.kind != .Connection {
-        if !hosts.allows(call.method, call.url) { fail Failure { of: host_of(call.url), why: .NotAllowed(call.url.clone()) } }
+        if !hosts.allows(call.method, call.url) { fail Failure { of: host_of(call.url), why: hosts.refusal(call.url) } }
         return
     }
     let u = web_address(call.url)?
-    if !hosts.allows_socket(u.host, port_of(u)) { fail Failure { of: u.host.clone(), why: .NotAllowed("${u.host}:${port_of(u)}") } }
+    if !hosts.allows_socket(u.host, port_of(u)) { fail Failure { of: u.host.clone(), why: hosts.refusal("${u.host}:${port_of(u)}") } }
 }
+
+priv fn Hosts.refusal(h: Hosts, what: str) -> Why { if h.mistake() is .Some(words) { .Wrong(words.clone()) } else { .NotAllowed(what.clone()) } }

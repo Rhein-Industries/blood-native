@@ -78,8 +78,8 @@ pub fn ask(question: str, mut t: work.Task<Msg>) -> Msg needs { net.Net } {
 }
 ```
 
-If the app is slow, `tell` waits, and then the server waits as well: at most 1 MiB is kept, more only where HTTP/2 lets
-the library hold some. `false` from the function ends the request. If the status is an error, the function is not
+If the app is slow, `tell` waits, and then the server waits as well: at most 1 MiB is kept. With HTTP/2 libcurl may
+hold about 15 MiB more. `false` from the function ends the request. If the status is an error, the function is not
 called, and the answer has the body.
 
 `save` writes an answer into a file, which appears when all of it is there.
@@ -101,7 +101,7 @@ The same way you set `redirects`, `cookies`, `proxy` and `most`, the size that a
 
 ## WebSocket
 
-`net.talk` holds a connection until one side closes it. The app speaks with `net.say` and `net.hang_up`, by the name of the
+`net.talk` holds a connection until one side closes it, or fails if it breaks off. The app speaks with `net.say` and `net.hang_up`, by the name of the
 work:
 
 <!-- blood: new room -->
@@ -147,7 +147,8 @@ assert !mine.allows("GET", "https://not-on-the-list.invalid/")
 provide { std.sys.Host, net.Live, net.Only(move mine) } { run_app() }
 ```
 
-`Hosts.rules` allows only some methods or paths of a host. TCP connections have a list of their own, `Hosts.sockets`.
+`Hosts.rules` allows only some methods or paths of a host. An entry that cannot be a host, such as `https://a.example`, is
+named in the failure. TCP connections have a list of their own, `Hosts.sockets`.
 
 ## Tests
 

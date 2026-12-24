@@ -189,6 +189,13 @@ class Proxy(http.server.BaseHTTPRequestHandler):
                 (far if s is near else near).sendall(data)
 
 
+class Modern(Web):
+    """As most servers on the web: it would rather speak HTTP/2. Here that ends the talk."""
+    def handle(self):
+        if self.connection.selected_alpn_protocol() != "h2":
+            super().handle()
+
+
 class Lines(socketserver.StreamRequestHandler):
     """Sends each line back, and `bye` once the other side has said all."""
     def handle(self):
@@ -210,11 +217,13 @@ class Server6(Server):
     address_family = socket.AF_INET6
 
 
-def serve(what, cert=None, most=None, kind=Server, host="127.0.0.1"):
+def serve(what, cert=None, most=None, kind=Server, host="127.0.0.1", speaks=None):
     s = kind((host, 0), what)
     if cert:
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         c.load_cert_chain(f"{folder}/{cert}.pem", f"{folder}/{cert}.key")
+        if speaks:
+            c.set_alpn_protocols(speaks)
         if most:
             c.maximum_version = most
         s.socket = c.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
@@ -226,6 +235,7 @@ certificates()
 ports = {
     "HTTP": serve(Web), "TLS": serve(Web, "good"),
     "TLS12": serve(Web, "good", ssl.TLSVersion.TLSv1_2), "WRONG": serve(Web, "other"), "PROXY": serve(Proxy), "LINES": serve(Lines),
+    "MODERN": serve(Modern, "good", speaks=["h2", "http/1.1"]),
 }
 try:
     ports["HTTP6"] = serve(Web, kind=Server6, host="::1")

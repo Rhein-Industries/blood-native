@@ -1,0 +1,195 @@
+// Ported from nsh crates/nsh-base/src/toggle.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Buttons that stay pressed: bold in a text toolbar, a favorite, a way to view a list. A group of
+/// them is one stop of Tab, with the arrows, Home and End moving between them.
+namespace base
+
+pub struct ToggleOptions {
+    pub icon: Option<icons.Icon> = .None
+    /// Draws a line around it.
+    pub outline: bool = false
+    pub size: Size = .Medium
+    pub enabled: bool = true
+    /// What a screen reader says instead of the text. A toggle with an icon alone needs one.
+    pub label: str = ""
+    /// How far around it presses still count, in points, without a change to the layout. `style` is
+    /// then the style of the box inside.
+    pub slop: f64 = 0.0
+    /// Turn it off inside something that works the keyboard itself, such as a toolbar.
+    pub tab_stop: bool = true
+    pub style: style.Style = style.Style {}
+}
+
+/// `text` may be empty for a square toggle with an icon. `send` gets the state that a press asks
+/// for, the opposite of `pressed`. The toggle shows what the app passes.
+pub fn toggle<Msg>(mut v: native.View<Msg>, key: str, text: str, pressed: bool, move o: ToggleOptions = ToggleOptions {}, send: (bool) -> Msg) {
+    let ToggleOptions { icon: sign, outline, size, enabled, label, slop, tab_stop, style: own } = move o
+    let c = v.colors()
+    let at = touching(v, key)
+    let look = dimmed(ring(toggle_look(size, text.is_empty(), pressed, outline, enabled, at, v.env(), c), at, c), enabled).with(own)
+    let wants = press_wants(enabled, tab_stop)
+    let access = toggle_access(first_of(label, text), pressed, enabled)
+    // With a slop what is pressed is a larger box around the toggle, which takes its room back outside.
+    let id = if slop > 0.0 { v.open(key, style.new().pad(slop).margin(-slop).cursor(if enabled { .Pointer } else { .Default }), wants, move access) } else { v.open(key, look.clone(), wants, move access) }
+    if slop > 0.0 { let _ = v.open("face", move look) }
+    let hit = v.take(id) is .Some(.Press { .. }) && enabled
+    toggle_words(mut v, sign, text)
+    if slop > 0.0 { v.close() }
+    v.close()
+    if hit { v.send(send(!pressed)) }
+}
+
+priv fn toggle_access(move label: str, pressed: bool, enabled: bool) -> native.Access {
+    native.Access { role: .Button, label: move label, pressed: checked_as(pressed), disabled: !enabled }
+}
+
+priv fn toggle_words<Msg>(mut v: native.View<Msg>, sign: Option<icons.Icon>, text: str) {
+    if sign is .Some(i) { icon(mut v, "icon", i) }
+    if !text.is_empty() { v.text("text", text, style.new().truncate()) }
+}
+
+/// Pressed, it has a deeper fill and stronger words than under the pointer.
+priv fn toggle_look(size: Size, square: bool, on: bool, outline: bool, enabled: bool, at: native.State, env: native.Env, c: style.Palette) -> style.Style {
+    let h = control_height(size, env)
+    let over = at.hovered && enabled
+    let fill = (if on { 0.12 } else { 0.0 }) + (if over { 0.05 } else { 0.0 }) + (if at.pressed && enabled { 0.05 } else { 0.0 })
+    let s = style.new().row().center().gap(6.0).h(h).shrink(0.0).rounded(control_radius(c)).font_size(14.0).weight(500).cursor(.Pointer)
+        .bg(c.foreground.opacity(fill)).color(if on || over { c.foreground } else { c.muted_foreground })
+        .transition(style.Transition { ms: 100.0, props: style.TRANSITION_COLORS })
+    s = if square { (move s).w(h) } else { (move s).pad_x(if size == .Small { 10.0 } else if size == .Large { 14.0 } else { 12.0 }) }
+    if outline { (move s).border(1.0, c.input) } else { move s }
+}
+
+/// How many toggles of a group can be pressed.
+@derive(Copy, Eq, Show) pub enum Picks {
+    Any
+    /// Always one: a press on another lets go of it, a press on itself does nothing.
+    One
+    /// One, or none after a press on it.
+    OneOrNone
+}
+
+pub struct ToggleGroupOptions {
+    pub picks: Picks = .Any
+    /// One below the other rather than side by side.
+    pub column: bool = false
+    /// Only the arrows of this direction move the focus, and the other two are left to the page.
+    /// Without it all four do.
+    pub axis: Option<choices.Axis> = .None
+    /// The toggles touch and share one line around them, as a segmented control.
+    pub joined: bool = false
+    pub outline: bool = false
+    pub size: Size = .Medium
+    pub enabled: bool = true
+    /// What a screen reader calls the group.
+    pub label: str = ""
+    /// The style of each toggle.
+    pub item: style.Style = style.Style {}
+    pub style: style.Style = style.Style {}
+}
+
+/// `pressed` has the values of the pressed toggles. `send` gets what they should be after a press,
+/// in the order of the items; values that no item has stay, unless only one can be pressed.
+pub fn toggle_group<Msg>(
+    mut v: native.View<Msg>, key: str, items: [Choice], pressed: [str], move o: ToggleGroupOptions = ToggleGroupOptions {}, send: (move Vec<str>) -> Msg,
+) {
+    let g = open_toggles(mut v, key, items, pressed, move o)
+    for i in 0..items.len() {
+        g.open_item(mut v, i)
+        toggle_words(mut v, items[i].icon, items[i].title)
+        v.close()
+    }
+    if Toggles.close(move g, mut v) is .Some(next) { v.send(send(next.clone())) }
+}
+
+/// A toggle group with a layout of your own, from `open_toggles`: `open_item` for each toggle with
+/// what is in it and `v.close()` after it, and anything else between them. `close` ends it.
+pub struct Toggles {
+    priv id: u64
+    priv model: choices.ToggleGroup
+    priv items: Vec<Choice>
+    priv pressed: Vec<str>
+    /// The same, to look one up in a long group.
+    priv on: Set<str>
+    /// The one that Tab stops at.
+    priv stop: Option<u64>
+    priv options: ToggleGroupOptions
+    priv events: Vec<choices.ToggleGroup.Event>
+}
+
+pub fn open_toggles<Msg>(mut v: native.View<Msg>, key: str, items: [Choice], pressed: [str], move o: ToggleGroupOptions = ToggleGroupOptions {}) -> Toggles {
+    // Joined ones below each other are as wide as the widest, or their edges would not meet.
+    let look = if !o.column { style.new().row().items(.Center) } else if o.joined { style.new() } else { style.new().items(.Start) }
+    if !o.joined { look = (move look).gap(4.0) }
+    if !o.joined && !o.column { look = (move look).wrap() }
+    let id = v.open(key, (move look).with(o.style.clone()), native.WANTS_KEYS, native.Access { role: .Toolbar, label: o.label.clone(), orientation: runs_along(o.axis), disabled: !o.enabled })
+    let m = match v.model(id) { .Some(.Toggles(m)) => move m, _ => choices.ToggleGroup.new(choices.ToggleGroup.Props {}) }
+    let on = values_of(pressed)
+    // `press_of` turns the arrows around already where the text runs from right to left.
+    m.update(choices.ToggleGroup.Props {
+        toggles: [choices.Toggle { key: i.value.clone(), pressed: on.contains(i.value), disabled: i.disabled } for i in items], axis: o.axis, disabled: !o.enabled,
+    })
+    let stop = m.stop()
+    Toggles { id, model: move m, items: items.to_vec(), pressed: pressed.to_vec(), on: move on, stop, options: move o, events: [] }
+}
+
+/// Opens the toggle of item `i`, to be filled until `v.close()`. The title of the item is only for
+/// screen readers then.
+pub fn Toggles.open_item<Msg>(mut g: Toggles, mut v: native.View<Msg>, i: u64) {
+    let item = g.items[i].clone()
+    let o = g.options
+    let env = v.env()
+    let c = v.colors()
+    let key = "item-${item.value}"
+    let at = touching(v, key)
+    let enabled = o.enabled && !item.disabled
+    let on = g.on.contains(item.value)
+    let look = toggle_look(o.size, item.title.is_empty(), on, o.outline || o.joined, enabled, at, env, c)
+    if o.joined { look = joined_look(move look, i == 0, i + 1 == g.items.len(), o.column, v.is_rtl()) }
+    // Its ring lies over its neighbors.
+    if at.focus_visible { look = (move look).z(1) }
+    let wants = press_wants(enabled, g.stop == Option.Some(i)) | native.WANTS_KEYS
+    let id = v.open(key, dimmed(ring(move look, at, c), enabled).with(o.item.clone()), wants, toggle_access(first_of(item.label, item.title), on, enabled))
+    match v.take(id) {
+        .Some(.Press { .. }) => g.events.append_move(g.model.press(item.value))
+        .Some(.Focus { on, .. }) => if on { g.model.focus(item.value) } else { g.model.blur(item.value) }
+        _ => ()
+    }
+}
+
+/// Ends the group. Returns the values that should be pressed after the event on its way, if it asks
+/// for others.
+pub fn Toggles.close<Msg>(move g: Toggles, mut v: native.View<Msg>) -> Option<Vec<str>> {
+    let Toggles { id, model: m, items, pressed: had, options, events, .. } = move g
+    if v.key_at(id) is .Some(k) {
+        let reply = m.key(press_of(k, env_here(v)))
+        if reply.used { v.stop() }
+        events.append_move(move reply.events)
+    }
+    v.close()
+    let next: Option<Vec<str>> = .None
+    for e in events {
+        match e {
+            .Change { key, pressed } => next = match options.picks {
+                .Any => .Some(choose(items, had, .Some(key.clone()), pressed))
+                .One => if pressed { .Some([key.clone()]) } else { .None }
+                .OneOrNone => .Some(if pressed { [key.clone()] } else { [] })
+            }
+            .Focus(value) => v.ask(.Focus(native.child_id(id, "item-$value", 0)))
+        }
+    }
+    v.keep(id, .Model(.Toggles(move m)))
+    move next
+}
+
+/// Rounds only the outer corners of toggles that touch, and draws one line between two.
+priv fn joined_look(move s: style.Style, first: bool, last: bool, column: bool, rtl: bool) -> style.Style {
+    let r = s.look.radius.tl
+    // In a row from right to left the first one stands on the right.
+    let start = if !column && rtl { last } else { first }
+    let end = if !column && rtl { first } else { last }
+    let a = if start { r } else { 0.0 }
+    let b = if end { r } else { 0.0 }
+    s.look.radius = if column { style.Corners { tl: a, tr: a, br: b, bl: b } } else { style.Corners { tl: a, bl: a, tr: b, br: b } }
+    if !start { if column { s.box.border.top = .Px(0.0) } else { s.box.border.left = .Px(0.0) } }
+    move s
+}

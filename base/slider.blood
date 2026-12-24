@@ -1,0 +1,374 @@
+// Ported from nsh crates/nsh-base/src/slider.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Values picked along a track, drawn from the theme: one, a range of two, or more. The platform's
+/// own slider is `View.slider`.
+namespace base
+
+/// When a thumb carries its value in a bubble. The bubble covers what is above a horizontal slider and
+/// what is left of a vertical one, or right of it where text runs from right to left.
+@derive(Copy, Eq, Show) pub enum SliderBubble {
+    Never
+    /// While the thumb is dragged, under the pointer, or moved with the keyboard.
+    Auto
+    Always
+}
+
+pub struct SliderOptions {
+    pub min: f64 = 0.0
+    pub max: f64 = 100.0
+    /// The user picks whole steps from `min`, and `max`. 0 takes any value.
+    pub step: f64 = 1.0
+    /// `.Logarithmic` spreads the values by orders of magnitude, for a `min` above 0.
+    pub scale: numbers.Scale = .Linear
+    /// `min` at the bottom, 160 points high unless `style` says otherwise.
+    pub vertical: bool = false
+    pub size: Size = .Medium
+    pub enabled: bool = true
+    /// How far apart the user can bring two thumbs. At 0 they can meet, but never cross.
+    pub min_distance: f64 = 0.0
+    /// Values with a dot on the track and, if they have one, a label beside it, in the middle of its dot.
+    /// Labels do not make room for each other: on a short slider give only some marks one. The outer ones
+    /// reach past the slider, so leave room there.
+    pub marks: Vec<numbers.Slider.Mark> = []
+    /// The user picks marks, not steps.
+    pub marks_only: bool = false
+    pub bubble: SliderBubble = .Never
+    /// What the bubbles and screen readers say of each thumb in place of its number, as `$800`. Without
+    /// it a thumb that only goes to marks is called by the label of its mark.
+    pub texts: Vec<str> = []
+    /// What a screen reader calls it.
+    pub label: str = ""
+    /// What a screen reader calls each thumb, where there are several.
+    pub labels: Vec<str> = []
+    /// What a screen reader adds to the name: a help line, an error.
+    pub hint: str = ""
+    /// The node whose text says more about it, such as a mistake shown below.
+    pub described_by: u64 = 0
+    /// A slider that is not about text, such as the position in a song, keeps its direction with
+    /// `style.new().ltr()` where text runs from right to left.
+    pub style: style.Style = style.Style {}
+    /// The whole track. Its height, or its width in a vertical slider, is how thick it is.
+    pub rail: style.Style = style.Style {}
+    /// The part of the track up to the thumb, or between the first thumb and the last.
+    pub range: style.Style = style.Style {}
+    /// Each thumb. A width and a height make it a pill.
+    pub thumb: style.Style = style.Style {}
+}
+
+/// `send` gets each new value: on a press on the track, at each step of a drag, for each key. While a
+/// thumb is dragged it follows the pointer; after that it stands where the app's `value` is.
+pub fn slider<Msg>(mut v: native.View<Msg>, key: str, value: f64, move o: SliderOptions = SliderOptions {}, send: (f64) -> Msg) {
+    if draw_slider(mut v, key, [value], move o) is .Some(values) { v.send(send(values[0])) }
+}
+
+/// A slider with a thumb for each of `values`: `[200.0, 800.0]` is a range. Without any it is a track
+/// that cannot be used.
+pub fn range_slider<Msg>(mut v: native.View<Msg>, key: str, values: [f64], move o: SliderOptions = SliderOptions {}, send: (Vec<f64>) -> Msg) {
+    if draw_slider(mut v, key, values.to_vec(), move o) is .Some(next) { v.send(send(next)) }
+}
+
+/// Sends a message when a change of the slider `key`, declared just before, is over: the pointer or the
+/// key came up. That is the time to save the values. A drag that ends because the slider was disabled or
+/// got another number of thumbs is dropped without a word.
+pub fn on_slider_end<Msg>(mut v: native.View<Msg>, key: str, send: (Vec<f64>) -> Msg) {
+    let .Some(id) = v.latest(key) else { return }
+    let ended = v.beside(id, "ended")
+    let last = v.numbers(ended)
+    if !last.is_empty() { v.send(send(last)) }
+}
+
+/// The path of a thumb, to give it the focus: `cx.focus(base.thumb_path(["form", "volume"]))`.
+pub fn thumb_path(slider: [str], thumb: u64 = 0) -> Vec<str> {
+    let path = slider.to_vec()
+    path.append_move(["track", "line", "thumb-$thumb"])
+    move path
+}
+
+/// Sizes in points. `along` and `across` are the thumb's; `band` is the strip that takes presses.
+@derive(Copy) priv struct SliderGroove { rail: f64, along: f64, across: f64, band: f64, vertical: bool, rtl: bool, reach: f64 }
+
+priv fn slider_track(slider: u64) -> u64 { native.child_id(slider, "track", 0) }
+priv fn slider_line(slider: u64) -> u64 { native.child_id(slider_track(slider), "line", 0) }
+priv fn slider_thumb(slider: u64, thumb: u64) -> u64 { native.child_id(slider_line(slider), "thumb-$thumb", 0) }
+
+/// Declares the slider and returns the values the user asks for, if the event on its way changes them.
+priv fn draw_slider<Msg>(mut v: native.View<Msg>, key: str, move values: Vec<f64>, move o: SliderOptions) -> Option<Vec<f64>> {
+    let SliderOptions {
+        min, max, step, scale, vertical, size, enabled, min_distance, marks, marks_only, bubble, texts, label, labels, hint, described_by,
+        style: own, rail: rail_own, range: range_own, thumb: thumb_own,
+    } = move o
+    let env = v.env()
+    let c = v.colors()
+    let bare = values.is_empty()
+    if bare { enabled = false }
+
+    let thick: f64 = match size { .Small => 4.0, .Medium => 6.0, .Large => 8.0 }
+    let knob: f64 = (match size { .Small => 14.0, .Medium => 16.0, .Large => 20.0 }) + (if env.touch { 6.0 } else { 0.0 })
+    let rail_look = style.new().bg(c.primary.opacity(0.2)).rounded(999.0).clip().h(thick).w(thick).with(rail_own)
+    let thumb_look = style.new().size(knob, knob).shrink(0.0).rounded(999.0).bg(c.background).border(1.5, c.primary)
+        .shadow(style.Shadow { y: 1.0, blur: 2.0, color: style.rgba(0x0000001a) })
+        .transition(style.Transition { ms: 100.0, props: style.TRANSITION_COLORS }).with(thumb_own)
+    let wide = slider_points(thumb_look.box.width, knob)
+    let high = slider_points(thumb_look.box.height, knob)
+    let across = if vertical { wide } else { high }
+
+    let access = if values.len() > 1 { native.Access { role: .Group, label: label.clone(), disabled: !enabled } } else { native.Access {} }
+    let look = if vertical { style.new().h(160.0).self_align(.Start) } else { style.new().w_full() }
+    let id = v.open(key, dimmed(move look, enabled).with(own), 0, move access)
+    // Rows turn by themselves where text runs from right to left. What is placed by its left and right
+    // edges does not.
+    let rtl = v.is_rtl()
+    let g = SliderGroove {
+        rail: slider_points(if vertical { rail_look.box.width } else { rail_look.box.height }, thick), along: if vertical { high } else { wide }, across,
+        band: across.max(if env.touch { 44.0 } else { 20.0 }), vertical, rtl, reach: if env.touch { 22.0 } else { 0.0 },
+    }
+
+    let options = numbers.Slider.Options {
+        min, max, step, scale, vertical, mirrored: rtl, disabled: !enabled, min_distance, marks: move marks, marks_only,
+        key_releases: env.os != .Terminal,
+    }
+    let m = match v.model(id) {
+        // With another number of thumbs it is another slider.
+        .Some(.Slider(m)) if bare || m.values().len() == values.len() => move m
+        _ => numbers.Slider.new(options.clone(), values)
+    }
+    // Disabling ends the change of a key that is still down.
+    let events = m.set_options(move options)
+    m.follow(.Some(move values))
+    slider_pointer(mut v, mut m, id, g, mut events)
+    slider_keys(mut v, mut m, id, mut events)
+
+    let shown = m.values()
+    let several = shown.len() > 1
+    let hand: style.Cursor = if !enabled { .Default } else if m.dragging().is_some() { .Grabbing } else { .Pointer }
+    let track = style.new().cursor(hand)
+    let track_look = if vertical { (move track).row().h_full() } else { move track }
+    let _ = v.open("track", move track_look, if enabled { native.WANTS_POINTER } else { 0 })
+    let line_look = slider_along(style.new().items(.Center), g)
+    let _ = v.open("line", if vertical { (move line_look).w(g.band) } else { (move line_look).h(g.band) })
+
+    // The rail, with the part that is filled. Half a thumb is left at each end, so that thumbs stay on it.
+    let (low, high_end) = m.span()
+    let half = g.along / 2.0
+    let edge = (g.band - g.rail) / 2.0
+    let place = if vertical { (move rail_look).col().absolute().top(0.0).bottom(0.0).left(edge) } else { (move rail_look).row().absolute().left(0.0).right(0.0).top(edge) }
+    if vertical { place.box.height = .Auto } else { place.box.width = .Auto }
+    place.box.dir = slider_dir(g)
+    let _ = v.open("rail", move place, 0, native.Access { hidden: true })
+    if several { slider_stretch(mut v, "before", half, low) }
+    let fill = style.new().bg(c.primary).rounded(999.0).shrink(0.0).grow(high_end - low).with(range_own)
+    fill.box.basis = .Px(if several || bare { 0.0 } else { half })
+    let _ = v.add("range", .View, move fill)
+    slider_stretch(mut v, "after", half, 1.0 - high_end)
+    v.close()
+
+    let ticks = m.ticks()
+    if !ticks.is_empty() {
+        let _ = v.open("dots", slider_along(style.new().fill().items(.Center), g), 0, native.Access { hidden: true })
+        let at = 0.0
+        for i in 0..ticks.len() {
+            slider_stretch(mut v, "room-$i", 0.0, ticks[i].at - at)
+            at = ticks[i].at
+            let ink = if ticks[i].filled { c.primary_foreground } else { c.primary }
+            let dot = style.new().size(4.0, 4.0).shrink(0.0).rounded(2.0).bg(ink.opacity(0.6))
+            let _ = v.add("dot-$i", .View, slider_pulled(move dot, 4.0, vertical))
+        }
+        slider_stretch(mut v, "room", 0.0, 1.0 - at)
+        v.close()
+    }
+
+    let at = 0.0
+    for i in 0..(if bare { 0 } else { shown.len() }) {
+        let spot = m.range().fraction(shown[i])
+        slider_stretch(mut v, "room-$i", 0.0, spot - at)
+        at = spot
+        let name = labels.get(i) ?? ""
+        let spoken = m.spoken(i)
+        let now = shown[i]
+        let said = texts.get(i) ?? slider_said(spoken, spot, if marks_only { ticks } else { [] })
+        let state = v.mem.state(slider_thumb(id, i))
+        // A thumb that was pressed shows its focus once a key moves it.
+        if state.focused && v.flag(slider_thumb(id, i)) { state.focus_visible = true }
+        let held = m.dragging() == Option.Some(i)
+        let over = state.hovered && enabled && !env.touch
+        let face = thumb_look.clone()
+        if (held || over) && !state.focus_visible { face = (move face).outline(4.0, 0.0, c.ring.opacity(0.3)) }
+        if held { face = (move face).cursor(.Grabbing) } else if enabled { face = (move face).cursor(.Grab) }
+        let wants = native.FOCUSABLE | native.TAB_STOP | native.WANTS_FOCUS | native.WANTS_KEYS | native.WANTS_HOVER | (if enabled { 0 } else { native.DISABLED })
+        let _ = v.open("thumb-$i", slider_pulled(ring(move face, state, c), g.along, vertical), wants, native.Access {
+            role: .Slider, label: if name.is_empty() { label.clone() } else { move name }, hint: hint.clone(), value: said.clone(),
+            range: .Some(native.ValueRange { now, min: spoken.min ?? now, max: spoken.max ?? now }), orientation: if vertical { .Vertical } else { .Horizontal },
+            disabled: !enabled, described_by,
+        })
+        if bubble != .Never { slider_bubble(mut v, said, bubble == .Always || held || over || state.focus_visible, wide, high, g) }
+        v.close()
+    }
+    slider_stretch(mut v, "room", 0.0, 1.0 - at)
+    v.close()
+
+    slider_labels(mut v, ticks, g)
+    v.close()
+    v.close()
+
+    let change: Option<Vec<f64>> = .None
+    let last: Vec<f64> = []
+    for e in move events {
+        match e {
+            .Change(next) => change = .Some(next.clone())
+            .ChangeEnd(next) => last = next.clone()
+        }
+    }
+    let ended = v.beside(id, "ended")
+    v.keep(ended, .Numbers(move last))
+    v.keep(id, .Model(.Slider(move m)))
+    move change
+}
+
+/// A press on the track, the drag that goes on from it, and its end.
+priv fn slider_pointer<Msg>(mut v: native.View<Msg>, mut m: numbers.Slider, id: u64, g: SliderGroove, mut events: Vec<numbers.Slider.Event>) {
+    let track = slider_track(id)
+    let .Some(.Pointer(p)) = v.take(track) else { return }
+    let was = m.dragging()
+    let around = v.bounds_of(track) ?? layout.Rect {}
+    let line = v.bounds_of(slider_line(id)) ?? layout.Rect {}
+    let half = g.along / 2.0
+    let rail = if g.vertical {
+        layout.Rect { x: line.x - around.x, y: line.y - around.y + half, w: line.w, h: line.h - g.along }
+    } else {
+        layout.Rect { x: line.x - around.x + half, y: line.y - around.y, w: line.w - g.along, h: line.h }
+    }
+    match p.phase {
+        .Down => if p.button == 0 {
+            v.keep(track, .Numbers([p.at.x, p.at.y]))
+            for i in 0..m.values().len() { v.keep(slider_thumb(id, i), .Flag(false)) }
+            match slider_thumb_under(m, p.at, rail, g) {
+                .Some(i) => events.append_move(m.press_thumb(i, rail))
+                .None => events.append_move(m.press_track(p.at, rail))
+            }
+        }
+        .Move => {
+            let from = v.numbers(track)
+            if from.len() == 2 { events.append_move(m.drag_to(layout.Point { x: p.at.x - from[0], y: p.at.y - from[1] }, rail)) }
+        }
+        // Native Shell reports a drag that the system took over as ended, too.
+        .Up | .Cancel => events.append_move(m.release())
+        .Hover => ()
+    }
+    if m.dragging() is .Some(i) && m.dragging() != was { v.ask(.Focus(slider_thumb(id, i))) }
+}
+
+/// The thumb that a press at `at` is on, the nearest one if they overlap. Fingers may miss it a bit.
+priv fn slider_thumb_under(m: numbers.Slider, at: layout.Point, rail: layout.Rect, g: SliderGroove) -> Option<u64> {
+    let best: Option<u64> = .None
+    let nearest = (g.along / 2.0).max(g.reach)
+    for i in 0..m.values().len() {
+        let c = m.thumb_at(i, rail)
+        let dx = std.f64.abs(at.x - c.x)
+        let dy = std.f64.abs(at.y - c.y)
+        let off = if g.vertical { dy } else { dx }
+        let aside = if g.vertical { dx } else { dy }
+        if off <= nearest && aside <= (g.across / 2.0).max(g.reach) {
+            best = .Some(i)
+            nearest = off
+        }
+    }
+    best
+}
+
+priv fn slider_keys<Msg>(mut v: native.View<Msg>, mut m: numbers.Slider, id: u64, mut events: Vec<numbers.Slider.Event>) {
+    for i in 0..m.values().len() {
+        let thumb = slider_thumb(id, i)
+        if v.key_at(thumb) is .Some(k) {
+            if m.focused() != Option.Some(i) { events.append_move(m.focus(.Some(i))) }
+            let mods = numbers.Mods { shift: k.mods & native.SHIFT != 0, ctrl: k.mods & native.CTRL != 0, alt: k.mods & native.ALT != 0, cmd: k.mods & native.SUPER != 0 }
+            if m.key(slider_key(k.key), mods) is .Some(more) {
+                v.stop()
+                v.keep(thumb, .Flag(true))
+                events.append_move(more.clone())
+            }
+        }
+        if v.key_up_at(thumb).is_some() { events.append_move(m.key_up()) }
+        if m.focused() == Option.Some(i) && !v.mem.state(thumb).focused { events.append_move(m.blur()) }
+    }
+}
+
+/// A key by the name that `numbers` gives it.
+priv fn slider_key(key: str) -> str {
+    match key {
+        "ArrowUp" => "up", "ArrowDown" => "down", "ArrowLeft" => "left", "ArrowRight" => "right"
+        "PageUp" => "pageup", "PageDown" => "pagedown", "Home" => "home", "End" => "end"
+        _ => ""
+    }
+}
+
+priv fn slider_said(spoken: numbers.Spoken, spot: f64, marks: Vec<numbers.Slider.Tick>) -> str {
+    for t in marks { if t.at == spot && !t.label.is_empty() { return t.label.clone() } }
+    spoken.text.clone() ?? ""
+}
+
+priv fn slider_points(l: layout.Length, otherwise: f64) -> f64 { if l is .Px(x) { x } else { otherwise } }
+
+/// Which way the values run.
+priv fn slider_dir(g: SliderGroove) -> layout.Dir { if g.vertical { .ColumnReverse } else { .Row } }
+
+/// A line for things that stand at a share of the way, with `slider_stretch` between them.
+priv fn slider_along(move s: style.Style, g: SliderGroove) -> style.Style {
+    s.box.dir = slider_dir(g)
+    if g.vertical { (move s).pad_y(g.along / 2.0) } else { (move s).pad_x(g.along / 2.0) }
+}
+
+/// Takes no room of its own in such a line, and stands with its middle where it is.
+priv fn slider_pulled(move s: style.Style, length: f64, vertical: bool) -> style.Style {
+    let off: layout.Length = .Px(-length / 2.0)
+    if vertical { s.box.margin.top = off; s.box.margin.bottom = off } else { s.box.margin.left = off; s.box.margin.right = off }
+    move s
+}
+
+priv fn slider_stretch<Msg>(mut v: native.View<Msg>, key: str, least: f64, share: f64) {
+    let s = style.new().grow(share.max(0.0)).shrink(0.0)
+    // It runs over half of the thumb before it. Without a height it would still take the pointer there,
+    // on the line in the middle.
+    s.look.inert = true
+    s.box.basis = .Px(least)
+    let _ = v.add(key, .View, move s)
+}
+
+/// The value over a thumb, or beside it. It fades, so it is always there; presses go through it.
+priv fn slider_bubble<Msg>(mut v: native.View<Msg>, text: str, shown: bool, wide: f64, high: f64, g: SliderGroove) {
+    let c = v.colors()
+    let room = 200.0
+    let around = style.new().absolute().row().opacity(if shown { 1.0 } else { 0.0 }).transition(style.Transition { ms: 120.0, props: style.TRANSITION_OPACITY })
+    around.look.inert = true
+    let look = if g.vertical {
+        let beside = (move around).top(high / 2.0 - 20.0).size(room, 40.0).items(.Center).justify(.End)
+        if g.rtl { (move beside).left(wide + 8.0) } else { (move beside).right(wide + 8.0) }
+    } else {
+        (move around).bottom(high + 8.0).left((wide - room) / 2.0).w(room).justify(.Center)
+    }
+    let _ = v.open("bubble", move look, 0, native.Access { hidden: true })
+    let _ = v.open("panel", panel(c).pad_x(6.0).pad_y(2.0).rounded(small_radius(c)))
+    v.text("text", text, style.new().font_size(12.0).truncate())
+    v.close()
+    v.close()
+}
+
+/// The labels of the marks beside the track, each in the middle of its mark. A press on one is a press
+/// on the track there. The boxes of the outer ones reach past the slider, so they leave presses alone.
+/// Screen readers hear the value from the thumb.
+priv fn slider_labels<Msg>(mut v: native.View<Msg>, ticks: Vec<numbers.Slider.Tick>, g: SliderGroove) {
+    if !ticks.any({ t => !t.label.is_empty() }) { return }
+    let room = if g.vertical { 20.0 } else { 120.0 }
+    let _ = v.open("labels", slider_along(if g.vertical { style.new().items(.Start) } else { style.new() }, g), 0, native.Access { hidden: true })
+    let at = 0.0
+    for i in 0..ticks.len() {
+        if ticks[i].label.is_empty() { continue }
+        slider_stretch(mut v, "room-$i", 0.0, ticks[i].at - at)
+        at = ticks[i].at
+        let box = if g.vertical { style.new().h(room).pad_x(4.0).justify(.Center) } else { style.new().w(room).items(.Center) }
+        box.look.inert = true
+        let _ = v.open("label-$i", slider_pulled((move box).shrink(0.0), room, g.vertical))
+        v.text("text", ticks[i].label, style.new().font_size(12.0).truncate().color(if ticks[i].filled { v.colors().foreground } else { v.colors().muted_foreground }))
+        v.close()
+    }
+    slider_stretch(mut v, "room", 0.0, 1.0 - at)
+    v.close()
+}

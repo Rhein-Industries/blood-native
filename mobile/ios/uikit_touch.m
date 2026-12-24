@@ -215,7 +215,7 @@ static void long_pressed(BNFinger *f) {
     if (!v && !w && !types(to)) return;
     give_up(f);
     f->spent = YES;
-    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+    bn_haptic(BN_TAP_MEDIUM);
     if (w) {
         f->words = w;
         f->picks = YES;
@@ -239,6 +239,7 @@ static void finger_down(BNFinger *f, UITouch *t, UIEvent *e) {
     read_mods(f, e);
     bn_by_keys = NO;
     bn_choice_ends();
+    bn_haptics_ready();
     BNView *hit = bn_hit(p);
     f->hit = hit;
     if (picked && hit != picked) select_in(nil, NSMakeRange(0, 0));
@@ -461,10 +462,11 @@ static NSURL *keep_file(NSURL *from) {
     return [files copyItemAtURL:from toURL:to error:NULL] ? to : nil;
 }
 
-static BOOL is_text(id<UIDropSession> s) {
-    for (UIDragItem *i in s.items) if (i.itemProvider.suggestedName.length) return NO;
-    return [s canLoadObjectsOfClass:[NSString class]];
+static BOOL has_name(id<UIDropSession> s) {
+    for (UIDragItem *i in s.items) if (i.itemProvider.suggestedName.length) return YES;
+    return NO;
 }
+static BOOL is_text(id<UIDropSession> s) { return !has_name(s) && [s canLoadObjectsOfClass:[NSString class]]; }
 
 static void drop(BNView *v, id<UIDropSession> s) {
     CGPoint p = [v convertPoint:[s locationInView:bn_stage] fromView:bn_stage];
@@ -472,6 +474,15 @@ static void drop(BNView *v, id<UIDropSession> s) {
     if (is_text(s)) {
         [s loadObjectsOfClass:[NSString class] completion:^(NSArray *all) {
             if (all.count) bn_say(to, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = p.x, .b = p.y, .text = [all componentsJoinedByString:@"\n"].UTF8String});
+        }];
+        return;
+    }
+    /* A link: files have a name. */
+    if (!has_name(s) && [s canLoadObjectsOfClass:[NSURL class]]) {
+        [s loadObjectsOfClass:[NSURL class] completion:^(NSArray *all) {
+            NSMutableArray<NSString *> *links = [NSMutableArray array];
+            for (NSURL *u in all) if (u.absoluteString.length) [links addObject:u.absoluteString];
+            if (links.count) bn_say(to, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = p.x, .b = p.y, .text = [links componentsJoinedByString:@"\n"].UTF8String});
         }];
         return;
     }
@@ -499,6 +510,8 @@ static void drop(BNView *v, id<UIDropSession> s) {
 
 /* ---- the stage ---- */
 
+static BOOL backs; /* the app has something to go back to; it says so once, whatever stage there is */
+
 @interface BNStage () <UIGestureRecognizerDelegate, UIDropInteractionDelegate, UIEditMenuInteractionDelegate>
 @end
 
@@ -507,6 +520,7 @@ static void drop(BNView *v, id<UIDropSession> s) {
 @public
     UIEditMenuInteraction *_menus;
     UIPanGestureRecognizer *_wheel;
+    UIScreenEdgePanGestureRecognizer *_back[2]; /* from the left and from the right */
     CGPoint _turned;
     __weak BNView *_wheel_on;
 }
@@ -574,17 +588,41 @@ static void drop(BNView *v, id<UIDropSession> s) {
     BNView *v = _wheel_on;
     if (v && (dx != 0 || dy != 0)) bn_say(v, (BnEvent){.kind = BN_EV_WHEEL, .a = dx, .b = dy, .c = 1, .mods = mods_of(g.modifierFlags)});
 }
-- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g { return g != _wheel || [self wheelAt:[g locationInView:self]] != nil; }
-/* A view around that scrolls waits until it is clear that nobody else takes the wheel. */
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (g == _back[0] || g == _back[1]) return backs && g == _back[bn_is_rtl()];
+    return g != _wheel || [self wheelAt:[g locationInView:self]] != nil;
+}
+/* A view that scrolls waits until it is clear that nobody else takes the wheel, or goes back. */
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
-    return g == _wheel && [other.view isKindOfClass:[BNScroll class]];
+    return (g == _wheel || (backs && g == _back[bn_is_rtl()])) && [other.view isKindOfClass:[BNScroll class]];
+}
+
+/* ---- going back ---- */
+
+- (void)goesBack:(UIScreenEdgePanGestureRecognizer *)g {
+    BOOL right = g == _back[1];
+    double wide = MAX(self.bounds.size.width, 1), way = [g translationInView:self].x * (right ? -1 : 1), fast = [g velocityInView:self].x * (right ? -1 : 1);
+    uint32_t phase;
+    switch (g.state) {
+    case UIGestureRecognizerStateBegan:
+        /* What else the finger was about to do ends here. */
+        bn_let_go();
+        phase = BN_BACK_START;
+        break;
+    case UIGestureRecognizerStateChanged: phase = BN_BACK_MOVE; break;
+    /* Past the middle, or thrown there; a finger that goes the other way at the end has changed its mind. */
+    case UIGestureRecognizerStateEnded: phase = fast > 300 || (way > wide / 2 && fast > -300) ? BN_BACK_COMMIT : BN_BACK_CANCEL; break;
+    case UIGestureRecognizerStateCancelled: phase = BN_BACK_CANCEL; break;
+    default: return;
+    }
+    bn_push((BnEvent){.kind = BN_EV_BACK, .a = MAX(0, MIN(way / wide, 1)), .b = right ? 2 : 1, .code = phase});
 }
 
 /* ---- drops ---- */
 
 - (BOOL)dropInteraction:(UIDropInteraction *)i canHandleSession:(id<UIDropSession>)s {
     (void)i;
-    return [s hasItemsConformingToTypeIdentifiers:@[UTTypeData.identifier]] || [s canLoadObjectsOfClass:[NSString class]];
+    return [s hasItemsConformingToTypeIdentifiers:@[UTTypeData.identifier]] || [s canLoadObjectsOfClass:[NSString class]] || [s canLoadObjectsOfClass:[NSURL class]];
 }
 - (UIDropProposal *)dropInteraction:(UIDropInteraction *)i sessionDidUpdate:(id<UIDropSession>)s {
     (void)i;
@@ -645,6 +683,17 @@ void bn_show_menu(CGPoint p) {
     [((BNStage *)bn_stage)->_menus presentEditMenuWithConfiguration:[UIEditMenuConfiguration configurationWithIdentifier:nil sourcePoint:p]];
 }
 
+void bn_want_back(BOOL on) {
+    backs = on;
+    for (int i = 0; i < 2 && bn_stage; i++) ((BNStage *)bn_stage)->_back[i].enabled = on;
+}
+
+BOOL bn_go_back(void) {
+    if (!bn_stage || !backs) return NO;
+    bn_push((BnEvent){.kind = BN_EV_BACK, .a = 1, .code = BN_BACK_COMMIT});
+    return YES;
+}
+
 void bn_attach_touch(BNStage *stage) {
     fingers = [NSMapTable strongToStrongObjectsMapTable];
     under = nil;
@@ -660,6 +709,14 @@ void bn_attach_touch(BNStage *stage) {
     wheel.delegate = stage;
     stage->_wheel = wheel;
     [stage addGestureRecognizer:wheel];
+    for (int i = 0; i < 2; i++) {
+        UIScreenEdgePanGestureRecognizer *edge = [[UIScreenEdgePanGestureRecognizer alloc] initWithTarget:stage action:@selector(goesBack:)];
+        edge.edges = i ? UIRectEdgeRight : UIRectEdgeLeft;
+        edge.delegate = stage;
+        edge.enabled = backs;
+        stage->_back[i] = edge;
+        [stage addGestureRecognizer:edge];
+    }
     [stage addInteraction:[[UIDropInteraction alloc] initWithDelegate:stage]];
     stage->_menus = [[UIEditMenuInteraction alloc] initWithDelegate:stage];
     [stage addInteraction:stage->_menus];

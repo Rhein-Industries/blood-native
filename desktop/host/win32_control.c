@@ -70,7 +70,7 @@ BOOL bn_control_start(void) {
 static void changed(BnView *v) {
     BnControlBox *c = v->control;
     c->picture_old = TRUE;
-    if (c->own || !c->window) bn_dirty();
+    if (c->own || !c->window) bn_redraw(v);
 }
 
 static BOOL relayed; /* the press comes from the main window, which has looked at it already */
@@ -135,7 +135,7 @@ void bn_controls_settings(void) {
     memset(&m, 0, sizeof m);
     m.cbSize = sizeof m;
     HFONT old = font;
-    font = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof m, &m, 0, GetDpiForWindow(bn_host.window)) ? CreateFontIndirectW(&m.lfMessageFont) : NULL;
+    font = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof m, &m, 0, bn_host.dpi) ? CreateFontIndirectW(&m.lfMessageFont) : NULL;
     for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) if (v->control) { dress(v->control); changed(v); }
     if (old) DeleteObject(old);
 }
@@ -349,7 +349,7 @@ static void take_picture(BnControlBox *c, int w, int h) {
 
 static uint32_t accent(void) {
     DWORD v = 0, size = sizeof v;
-    if (bn_host.contrast) { COLORREF c = GetSysColor(COLOR_HIGHLIGHT); return (uint32_t)GetRValue(c) << 24 | (uint32_t)GetGValue(c) << 16 | (uint32_t)GetBValue(c) << 8 | 0xff; }
+    if (bn_host.contrast) return bn_system_color(COLOR_HIGHLIGHT);
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\DWM", L"AccentColor", RRF_RT_REG_DWORD, NULL, &v, &size) != ERROR_SUCCESS) return 0x0067c0ff;
     return (v & 0xff) << 24 | (v & 0xff00) << 8 | (v & 0xff0000) >> 8 | 0xff;
 }
@@ -370,25 +370,32 @@ static void draw_switch(BnView *v, BnBox b) {
     c->dark = dark_on(c->behind);
     uint32_t ink = ink_of(c) & 0xffffff00;
     BOOL on = c->value != 0, enabled = bn_enabled(v);
+    uint32_t edge = ink | (enabled ? 0x9c : 0x5c), off = ink | 0x5c, dot = 0xffffffff;
+    if (bn_host.contrast) {
+        /* Full colors only, those that the user has chosen. */
+        off = bn_system_color(COLOR_GRAYTEXT);
+        edge = enabled ? bn_ink() : off;
+        dot = bn_system_color(enabled ? COLOR_HIGHLIGHTTEXT : COLOR_WINDOW);
+    }
     float knob = v->hovered && enabled ? 7 : 6;
     if (on) {
         uint32_t a = accent();
-        fill_round(x, y, x + w, y + h, r, enabled ? a : ink | 0x5c);
-        fill_round(x + w - r - knob, y + r - knob, x + w - r + knob, y + r + knob, knob, 0xffffffff);
+        fill_round(x, y, x + w, y + h, r, enabled ? a : off);
+        fill_round(x + w - r - knob, y + r - knob, x + w - r + knob, y + r + knob, knob, dot);
     } else {
         BnSides by = {1, 1, 1, 1};
         BnRound out = {{x, y, x + w, y + h}, {r, r, r, r}, {r, r, r, r}}, in = bn_round_in(out, by);
-        fill_round(x, y, x + w, y + h, r, ink | 0x0a);
+        if (!bn_host.contrast) fill_round(x, y, x + w, y + h, r, ink | 0x0a);
         BnGeometry *g = bn_round_shape(&out, &in);
-        bn_fill_shape(g, bn_solid(ink | (enabled ? 0x9c : 0x5c)));
+        bn_fill_shape(g, bn_solid(edge));
         BN_FREE(g);
-        fill_round(x + r - knob, y + r - knob, x + r + knob, y + r + knob, knob, ink | (enabled ? 0x9c : 0x5c));
+        fill_round(x + r - knob, y + r - knob, x + r + knob, y + r + knob, knob, edge);
     }
     if (v->focused && bn_host.focus_visible) {
         BnSides by = {2, 2, 2, 2};
         BnRound out = {{x - 3, y - 3, x + w + 3, y + h + 3}, {r + 3, r + 3, r + 3, r + 3}, {r + 3, r + 3, r + 3, r + 3}}, in = bn_round_in(out, by);
         BnGeometry *g = bn_round_shape(&out, &in);
-        bn_fill_shape(g, bn_solid(ink | 0xe4));
+        bn_fill_shape(g, bn_solid(bn_host.contrast ? bn_ink() : ink | 0xe4));
         BN_FREE(g);
     }
 }
@@ -428,7 +435,7 @@ void bn_control_draw(BnView *v, BnBox in) {
     BnControlBox *c = v->control;
     if (!c) return;
     if (c->kind == BN_SWITCH) { draw_switch(v, in); return; }
-    if (c->kind == BN_SPINNER) { draw_ring(in); return; }
+    if (c->kind == BN_SPINNER) { if (bn_control_moves(v)) bn_want_tick(); draw_ring(in); return; }
     if (!c->window) return;
     /* These keep their height in a larger or smaller place. */
     float tall = c->kind == BN_SLIDER ? SLIDER_H : c->kind == BN_PROGRESS ? min(PROGRESS_H, in.bottom - in.top) : 0;

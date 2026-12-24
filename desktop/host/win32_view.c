@@ -6,7 +6,8 @@
 #include "win32_host.h"
 #include <math.h>
 
-static UINT32 picture_no;
+static UINT32 picture_no; /* counts those that were painted whole */
+float bn_painted;
 
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role) {
     BnView *v = bn_alloc(sizeof *v);
@@ -18,7 +19,10 @@ BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role) {
     return v;
 }
 
+static void uncover(BnView *v, BOOL window);
+
 void bn_view_free(BnView *v) {
+    BOOL window = v->control && v->control->window;
     bn_look_free(&v->look);
     bn_look_free(&v->from);
     bn_para_free(v->para);
@@ -30,6 +34,7 @@ void bn_view_free(BnView *v) {
     free(v->label);
     free(v->hint);
     free(v->value);
+    uncover(v, window);
     free(v);
 }
 
@@ -98,7 +103,7 @@ BOOL bn_view_step(BnView *v, double now) {
         v->progress = bn_ease(v->look.easing, (float)t);
         if (t >= 1) rest(v);
         more |= v->easing;
-        bn_dirty();
+        bn_redraw(v);
     }
     if (v->gliding) {
         double t = min(max((now - v->glide.since) / v->glide.ms, 0), 1), left = 1 - t, k = 1 - left * left * left;
@@ -116,7 +121,7 @@ void bn_view_set_look(BnView *v, BnLook look) {
     if (look.animated && can_ease(v)) ease_from(v, at, frame);
     else rest(v);
     bn_look_free(&old);
-    bn_dirty();
+    bn_redraw(v);
 }
 
 void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad) {
@@ -126,7 +131,7 @@ void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad) {
     v->frame = frame;
     v->pad = pad;
     if (ease) ease_from(v, look, at);
-    bn_dirty();
+    bn_redraw(v);
 }
 
 /* ---- content ---- */
@@ -166,7 +171,7 @@ void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len) {
     } else if (v->kind == BN_KIND_CANVAS) {
         BN_FREE(v->drawing);
     }
-    bn_dirty();
+    bn_redraw(v);
 }
 
 /* ---- places ---- */
@@ -281,7 +286,7 @@ static void put_scroll(BnView *v, double x, double y) {
     if (x == v->at_x && y == v->at_y) return;
     v->at_x = x;
     v->at_y = y;
-    bn_dirty();
+    bn_redraw(v);
     if (v->wants & BN_WANTS_SCROLL) {
         BnEvent e = {.kind = BN_EV_SCROLL, .id = v->id, .a = x, .b = y};
         bn_push(e);
@@ -304,11 +309,17 @@ void bn_scroll_settle(BnView *v) {
 }
 
 void bn_reveal(BnView *v) {
+    BnRect f = bn_view_frame(v);
+    BnBox own = {0, 0, f.w, f.h};
+    bn_reveal_part(v, own);
+}
+
+void bn_reveal_part(BnView *v, BnBox part) {
     for (BnView *s = v->parent; s; s = s->parent) {
         BnMatrix back;
         if (s->kind != BN_KIND_SCROLL || !bn_invert(bn_view_world(s), &back)) continue;
-        BnRect f = bn_view_frame(v), sf = bn_view_frame(s);
-        BnBox own = {0, 0, f.w, f.h}, b = bn_box_of(bn_mul(bn_view_world(v), back), own);
+        BnRect sf = bn_view_frame(s);
+        BnBox b = bn_box_of(bn_mul(bn_view_world(v), back), part);
         const BnSides *e = &s->look.border;
         BnBox see = {e->left, e->top, sf.w - e->right, sf.h - e->bottom};
         double dx = 0, dy = 0;
@@ -537,15 +548,22 @@ static void draw_bars(BnView *v) {
         float r = min(t.right - t.left, t.bottom - t.top) / 2;
         BnRound shape = {t, {r, r, r, r}, {r, r, r, r}};
         BnGeometry *g = bn_round_shape(&shape, NULL);
-        bn_fill_shape(g, bn_solid((ink & 0xffffff00) | (busy ? 0x99 : 0x55)));
+        bn_fill_shape(g, bn_solid((ink & 0xffffff00) | (bn_host.contrast ? 0xff : busy ? 0x99 : 0x55)));
         BN_FREE(g);
         bn_control_cover(bn_box_of(bn_gfx.world, t));
     }
 }
 
-/* The area that a view and what it holds can draw to, in the view. */
-static BnBox reach(const BnView *v) {
-    BnLook l = current_look(v);
+static BnBox unite(BnBox a, BnBox b) {
+    if (bn_empty(a)) return b;
+    if (bn_empty(b)) return a;
+    BnBox r = {min(a.left, b.left), min(a.top, b.top), max(a.right, b.right), max(a.bottom, b.bottom)};
+    return r;
+}
+
+/* The area that a view can draw to by itself, in the view, but for the blur of all of it. */
+static BnBox own_reach(const BnView *v, const BnLook *look) {
+    const BnLook l = *look;
     BnRect f = bn_view_frame(v);
     BnBox r = {0, 0, f.w, f.h};
     for (int i = 0; i < l.n_shadows; i++) {
@@ -569,16 +587,14 @@ static BnBox reach(const BnView *v) {
         bn_para_measure(v->para, in.right - in.left + 0.6f, &w, &h, &base);
         r.bottom = max(r.bottom, in.top + (float)h);
     }
-    if (!clips(v)) {
-        for (const BnView *c = v->first; c; c = c->next) {
-            if (c->look.hidden) continue;
-            BnBox b = bn_box_of(to_parent(c), reach(c));
-            r.left = min(r.left, b.left);
-            r.top = min(r.top, b.top);
-            r.right = max(r.right, b.right);
-            r.bottom = max(r.bottom, b.bottom);
-        }
-    }
+    return r;
+}
+
+/* The area that a view and what it holds can draw to, in the view. */
+static BnBox reach(const BnView *v) {
+    BnLook l = current_look(v);
+    BnBox r = own_reach(v, &l);
+    if (!clips(v)) for (const BnView *c = v->first; c; c = c->next) if (!c->look.hidden) r = unite(r, bn_box_of(to_parent(c), reach(c)));
     float blur = l.blur * 3;
     r.left -= blur;
     r.top -= blur;
@@ -587,15 +603,181 @@ static BnBox reach(const BnView *v) {
     return r;
 }
 
+/* Around the link that Tab went to. */
+static void draw_link_ring(BnView *v, BnBox inside) {
+    int n;
+    UINT32 from = 0, to = 0;
+    if (!bn_host.has_keys || !bn_host.focus_visible || bn_link_focus(&n) != v) return;
+    if (bn_para_links(v->para, n, &from, &to) < n) return;
+    BnBox b = bn_para_box(v->para, inside.right - inside.left, from, to);
+    BnRound out = {{inside.left + b.left - 3, inside.top + b.top - 1, inside.left + b.right + 3, inside.top + b.bottom + 1}, {4, 4, 4, 4}, {4, 4, 4, 4}};
+    BnSides by = {2, 2, 2, 2};
+    BnRound in = bn_round_in(out, by);
+    BnGeometry *g = bn_round_shape(&out, &in);
+    bn_fill_shape(g, bn_solid(bn_ink()));
+    BN_FREE(g);
+}
+
+/* ---- what has to be painted ---- */
+
+enum { MOST_PARTS = 8, MOST_STALE = 256 };
+
+/* Parts of the window that are far apart are painted one by one. They do not overlap. */
+typedef struct { BnBox box[MOST_PARTS]; int n; BOOL all; } Parts;
+static Parts damage = {.all = TRUE}; /* since the last picture */
+static Parts before;                 /* what that one changed: the one that is painted next lacks it */
+static BnView *stale[MOST_STALE];    /* the views in `damage` whose new places are not in it yet */
+static int n_stale;
+static BnBox doing;                  /* the part that is being painted */
+
+static float size_of(BnBox b) { return bn_empty(b) ? 0 : (b.right - b.left) * (b.bottom - b.top); }
+
+static BnBox window_box(void) {
+    BnBox b = {0, 0, (float)bn_host.width / bn_host.scale, (float)bn_host.height / bn_host.scale};
+    return b;
+}
+
+static void add_part(Parts *p, BnBox b) {
+    float s = bn_host.scale;
+    if (p->all || bn_empty(b)) return;
+    /* Whole pixels, and one more for what is rounded on the way there. */
+    b.left = (floorf(b.left * s) - 1) / s;
+    b.top = (floorf(b.top * s) - 1) / s;
+    b.right = (ceilf(b.right * s) + 1) / s;
+    b.bottom = (ceilf(b.bottom * s) + 1) / s;
+    b = bn_overlap(b, window_box());
+    if (bn_empty(b)) return;
+    for (;;) {
+        int with = -1;
+        float least = 0;
+        for (int i = 0; i < p->n; i++) {
+            BOOL meet = !bn_empty(bn_overlap(b, p->box[i]));
+            float more = size_of(unite(b, p->box[i])) - size_of(b) - size_of(p->box[i]);
+            if (!meet && p->n < MOST_PARTS) continue;
+            if (with >= 0 && more >= least) continue;
+            with = i;
+            least = more;
+        }
+        if (with < 0) break;
+        b = unite(b, p->box[with]);
+        p->box[with] = p->box[--p->n];
+    }
+    p->box[p->n++] = b;
+}
+
+static void damage_is_all(void) {
+    damage.all = TRUE;
+    damage.n = 0;
+    for (int i = 0; i < n_stale; i++) stale[i]->stale = FALSE;
+    n_stale = 0;
+}
+
+void bn_damage(BnBox part) { add_part(&damage, part); }
+void bn_damage_all(void) { damage_is_all(); }
+
+void bn_redraw(BnView *v) {
+    if (!damage.all && !v->stale) {
+        bn_damage(v->area);
+        if (n_stale == MOST_STALE) {
+            damage_is_all();
+        } else {
+            v->stale = TRUE;
+            stale[n_stale++] = v;
+        }
+    }
+    bn_ask_paint();
+}
+
+/* A view leaves the tree, and what it covered shows. */
+static void uncover(BnView *v, BOOL window) {
+    bn_damage(v->area);
+    if (window) damage_is_all();
+    if (!v->stale) return;
+    v->stale = FALSE;
+    for (int i = 0; i < n_stale; i++) if (stale[i] == v) { stale[i] = stale[--n_stale]; return; }
+}
+
+/* The part of `b`, which lies in the window, that the views around `v` let through. */
+static BnBox let_through(const BnView *v, BnBox b) {
+    for (const BnView *p = v->parent; p && p != bn_host.stage && !bn_empty(b); p = p->parent) {
+        if (!clips(p)) continue;
+        BnRect f = bn_view_frame(p);
+        BnBox room = {0, 0, f.w, f.h};
+        b = bn_overlap(b, bn_box_of(bn_view_world(p), room));
+    }
+    return b;
+}
+
+static BOOL is_shown(const BnView *v) {
+    for (; v; v = v->parent) if (v->look.hidden || current_look(v).opacity <= 0) return FALSE;
+    return TRUE;
+}
+
+BOOL bn_in_sight(const BnView *v) { return is_shown(v) && !bn_empty(bn_overlap(v->area, window_box())); }
+
+/* Where the stale views are by now has to be painted as well. */
+static void find_damage(void) {
+    for (int i = 0; i < n_stale; i++) {
+        BnView *v = stale[i];
+        if (!is_shown(v)) continue;
+        BnBox now = let_through(v, bn_box_of(bn_view_world(v), reach(v)));
+        for (BnView *p = v->parent; p && p != bn_host.stage; p = p->parent) {
+            /* A blur carries what changed in it to all sides. */
+            if (current_look(p).blur > 0) now = unite(unite(now, p->area), let_through(p, bn_box_of(bn_view_world(p), reach(p))));
+            p->area = unite(p->area, now);
+        }
+        bn_damage(now);
+    }
+}
+
+/* A view that is blurred can only be painted as a whole. Returns FALSE if the whole window has to be,
+ * too: what covers the window of a control is known only then. */
+static BOOL complete(Parts *todo) {
+    BOOL more = TRUE;
+    for (int turn = 0; more; turn++) {
+        if (turn == 4) return FALSE;
+        more = FALSE;
+        for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) {
+            BOOL window = v->control && v->control->window;
+            if (!window && current_look(v).blur <= 0) continue;
+            BnRect f = bn_view_frame(v);
+            BnBox own = {0, 0, f.w, f.h}, now = bn_overlap(window ? bn_box_of(bn_view_world(v), own) : v->area, window_box());
+            BOOL meets = FALSE, within = FALSE;
+            for (int i = 0; i < todo->n; i++) {
+                BnBox a = bn_overlap(now, todo->box[i]);
+                meets |= !bn_empty(a) || (window && !bn_empty(bn_overlap(v->area, todo->box[i])));
+                within |= size_of(now) <= size_of(a);
+            }
+            if (meets && window) return FALSE;
+            if (!meets || within) continue;
+            add_part(todo, now);
+            more = TRUE;
+        }
+    }
+    return TRUE;
+}
+
 static BOOL straight(BnMatrix m) { return m.b == 0 && m.c == 0; }
 
-static void paint(BnView *v, BnMatrix around) {
-    if (v->look.hidden) return;
+/* A box that is about to be drawn to, in the window. */
+static BnBox in_window(BnBox b) {
+    b.left += bn_gfx.origin.x;
+    b.right += bn_gfx.origin.x;
+    b.top += bn_gfx.origin.y;
+    b.bottom += bn_gfx.origin.y;
+    return b;
+}
+
+/* `anew`: something around it has changed, so its place is not known. */
+static void paint(BnView *v, BnMatrix around, BOOL anew) {
+    BnBox none = {0, 0, 0, 0};
+    anew |= v->stale;
+    if (v->look.hidden) { v->area = none; return; }
+    if (!anew && bn_empty(bn_overlap(v->area, doing))) return;
     BnLook l = current_look(v);
     BnMatrix m = bn_mul(to_parent(v), around);
-    v->world = m;
     v->seen = picture_no;
-    if (l.opacity <= 0) return;
+    if (l.opacity <= 0) { v->area = none; return; }
     BnRect f = bn_view_frame(v);
     BnMatrix was = bn_gfx.world;
     bn_set_world(m);
@@ -605,6 +787,7 @@ static void paint(BnView *v, BnMatrix around) {
     float opacity = bn_gfx.opacity;
     if (l.opacity < 1 || l.blur > 0) {
         all = reach(v);
+        v->area = in_window(bn_box_of(m, all));
         if (!bn_shows(all)) { bn_set_world(was); return; }
         whole = bn_group_begin(all);
         /* With too many inside of each other, each part of it is faded by itself. */
@@ -613,7 +796,7 @@ static void paint(BnView *v, BnMatrix around) {
         bn_control_apart(1);
     }
 
-    BnBox box = {0, 0, f.w, f.h}, seen = bn_box_of(m, box);
+    BnBox box = {0, 0, f.w, f.h}, seen = bn_box_of(m, box), area = in_window(bn_box_of(m, own_reach(v, &l)));
     BOOL shown = !bn_empty(bn_overlap(seen, bn_gfx.clip));
     BnRound shape = outline_of(&l, f, 0), inner = bn_round_in(shape, l.border);
     BOOL opaque = (l.bg & 0xff) == 0xff;
@@ -661,6 +844,7 @@ static void paint(BnView *v, BnMatrix around) {
             /* The size was rounded to pixels after measuring; the lines must still break alike. */
             bn_para_draw(v->para, inside.left, inside.top, inside.right - inside.left + 0.6f, bn_ink());
             if (shown) bn_control_cover(seen);
+            draw_link_ring(v, inside);
         }
         if (shown) {
             if (v->kind == BN_KIND_IMAGE) {
@@ -676,7 +860,11 @@ static void paint(BnView *v, BnMatrix around) {
                 bn_control_draw(v, inside);
             }
         }
-        for (BnView *c = v->first; c; c = c->next) paint(c, here);
+        BnBox room = in_window(bn_box_of(here, inner.box));
+        for (BnView *c = v->first; c; c = c->next) {
+            paint(c, here, anew);
+            area = unite(area, clips(v) ? bn_overlap(c->area, room) : c->area);
+        }
         bn_set_world(here);
         if (v->kind == BN_KIND_SCROLL && shown) draw_bars(v);
     }
@@ -691,28 +879,67 @@ static void paint(BnView *v, BnMatrix around) {
         uint32_t c[4] = {l.outline_color, l.outline_color, l.outline_color, l.outline_color};
         draw_border(r, l.outline_style, by, c);
     }
+    if (l.opacity >= 1 && l.blur <= 0) v->area = area;
     if (whole) bn_group_end(whole, l.opacity, NULL, l.blur);
     if (l.opacity < 1 || l.blur > 0) bn_control_apart(-1);
     bn_gfx.opacity = opacity;
     bn_set_world(was);
 }
 
-BOOL bn_paint(void) {
+static void paint_part(BnBox part, BOOL anew) {
     BnMatrix unit = {1, 0, 0, 1, 0, 0};
-    if (!bn_host.stage) return TRUE;
+    doing = part;
+    bn_set_clip(part);
+    bn_fill_box(part, bn_ground() | 0xff);
+    for (BnView *c = bn_host.stage->first; c; c = c->next) paint(c, unit, anew);
+}
+
+static BOOL paint_all(const RECT *changed, int n) {
     /* What covers a control is known only after everything is drawn, so a change of that is drawn
      * again. */
     for (int turn = 0; turn < 3; turn++) {
-        if (!bn_gfx_begin(bn_host.window, bn_host.width, bn_host.height, bn_host.scale, bn_ground())) return FALSE;
+        if (turn && !bn_gfx_begin(bn_host.window, bn_host.width, bn_host.height, bn_host.scale)) return FALSE;
         picture_no++;
         bn_controls_begin();
-        for (BnView *c = bn_host.stage->first; c; c = c->next) paint(c, unit);
+        paint_part(window_box(), TRUE);
         BOOL again = bn_controls_settle() && turn < 2;
-        if (!bn_gfx_end(!again)) return FALSE;
+        if (!bn_gfx_end(!again, changed, n)) return FALSE;
         if (!again) break;
     }
     bn_controls_place();
     return TRUE;
+}
+
+/* Paints what has changed. The window has two pictures, one that shows and one to paint on, so what
+ * changed the time before is missing there, too. */
+BOOL bn_paint(void) {
+    RECT changed[MOST_PARTS];
+    float s = bn_host.scale, much = 0;
+    if (!bn_host.stage) return TRUE;
+    BOOL ok = bn_gfx_begin(bn_host.window, bn_host.width, bn_host.height, s);
+    if (!ok) { damage_is_all(); return FALSE; }
+    if (!damage.all) find_damage();
+    Parts now = damage, todo = damage;
+    todo.all |= before.all || !bn_gfx_holds();
+    for (int i = 0; i < before.n; i++) add_part(&todo, before.box[i]);
+    if (!todo.all && !complete(&todo)) todo.all = TRUE;
+    for (int i = 0; i < todo.n; i++) much += size_of(todo.box[i]) / size_of(window_box());
+    for (int i = 0; i < now.n; i++) {
+        const BnBox *b = &now.box[i];
+        SetRect(&changed[i], (int)lroundf(b->left * s), (int)lroundf(b->top * s), (int)lroundf(b->right * s), (int)lroundf(b->bottom * s));
+    }
+    if (todo.all || much > 0.7f) {
+        bn_painted = 1;
+        ok = paint_all(changed, now.n);
+    } else {
+        bn_painted = much;
+        for (int i = 0; i < todo.n; i++) paint_part(todo.box[i], FALSE);
+        ok = bn_gfx_end(TRUE, changed, now.n);
+    }
+    damage_is_all(); /* clears what it knows of the views */
+    damage.all = !ok;
+    before = now;
+    return ok;
 }
 
 UINT32 bn_picture_no(void) { return picture_no; }

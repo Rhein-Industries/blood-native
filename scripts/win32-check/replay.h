@@ -54,7 +54,8 @@ BOOL xdotool(const WCHAR *what);
 
 const char *field_text(const char *path);
 const char *clipboard(void);
-BnPixmap shot(double x, double y, double w, double h);
+BnPixmap shot(double x, double y, double w, double h); /* after all of it is painted anew */
+BnPixmap on_window(double x, double y, double w, double h);
 
 /* replay_wire.c: a change buffer made here. begin(), what is to change, end(). */
 void begin(void);
@@ -90,6 +91,18 @@ void page_rules(void);
 void page_attack(void);
 void page_leaks(void);
 extern uint32_t rounds; /* how much of it */
+
+/* replay_window.c */
+extern const char *records; /* the folder that the program was given */
+void page_window(void); /* with a window manager, where there are any */
+void page_hebrew(void); /* with that language */
+void page_hand(void);   /* without one */
+void page_start(void); /* opens a window itself */
+#define OPENED "--opened"
+int was_opened(const char *address); /* the program was started to open an address */
+
+/* replay_parts.c */
+void page_parts(void);
 
 /* replay_pages.c */
 void page_controls(void);

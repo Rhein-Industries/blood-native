@@ -504,6 +504,14 @@ void said_links(void) {
     check("beside it the text is", hit == text, "it is not");
     IRawElementProviderFragment *manual = text_link(31, 1);
     was_told();
+    type(VK_TAB);
+    said(0);
+    same("Tab goes to the first one, and that is told", was_told(), "manual focus");
+    root->lpVtbl->GetFocus(root, &hit);
+    check("it has the focus then", hit == manual && is_true(manual, UIA_HasKeyboardFocusPropertyId) && !is_true(ask, UIA_HasKeyboardFocusPropertyId), "it has not");
+    check("a screen reader can send it to another one", ask->lpVtbl->SetFocus(ask) == S_OK && is_true(ask, UIA_HasKeyboardFocusPropertyId), "it cannot");
+    said(0);
+    was_told();
     begin(); linked(31, changed); end();
     same("one that is called something else says so", was_told(), "See the book or ask us. name=See the book or ask us.; book name=book");
     begin(); linked(31, one); end();

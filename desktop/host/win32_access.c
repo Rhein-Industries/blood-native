@@ -606,7 +606,8 @@ static VARIANT link_property(BnView *v, int n, PROPERTYID id) {
     case IS_NAME: return words_of(link_name(v, n));
     case IS_ID: _ui64tow(v->id, text, 10); wcscat(text, L"."); _itow(n, text + wcslen(text), 10); return words(text);
     case IS_ENABLED: return truth(enabled(v));
-    case IS_FOCUSABLE: case IS_FOCUSED: return truth(FALSE);
+    case IS_FOCUSABLE: return truth(enabled(v));
+    case IS_FOCUSED: { int at; return truth(bn_host.has_keys && bn_link_focus(&at) == v && at == n); }
     case IS_OFFSCREEN: return truth(bn_empty(showing(v, n)));
     case IS_CONTROL: case IS_CONTENT: return truth(TRUE);
     case IS_FRAMEWORK: return words(L"BloodNative");
@@ -698,6 +699,7 @@ static HRESULT STDMETHODCALLTYPE set_focus(IRawElementProviderFragment *i) {
     BnProvider *p = SELF(fragment, i);
     if (gone(p)) return BN_E_NOT_AVAILABLE;
     if (p->window) { SetFocus(bn_host.window); return S_OK; }
+    if (p->link && bn_focus_link(p->view, p->link)) return S_OK;
     if (p->link || !bn_can_focus(p->view)) return enabled(p->view) ? BN_E_NOT_SUPPORTED : BN_E_NOT_ENABLED;
     bn_reveal(p->view);
     bn_focus(p->view, BN_BY_KEY);
@@ -733,7 +735,10 @@ static HRESULT STDMETHODCALLTYPE at_point(IRawElementProviderFragmentRoot *i, do
 static HRESULT STDMETHODCALLTYPE get_focus(IRawElementProviderFragmentRoot *i, IRawElementProviderFragment **out) {
     *out = NULL;
     if (gone(SELF(root, i))) return BN_E_NOT_AVAILABLE;
-    BnView *v = focused_element();
+    int n;
+    BnView *v = bn_link_focus(&n);
+    if (v && element_of(v) == v && n <= links_of(v)) return give(link_of(v, n), out);
+    v = focused_element();
     return v ? give(provider_of(v), out) : S_OK;
 }
 
@@ -982,12 +987,18 @@ static BnProvider *make(BnView *v) {
 /* ---- telling of changes ---- */
 
 static BOOL pending, primed;
-static uint64_t in_focus; /* the element that was last told to have the focus, by when it was born */
+/* The element that was last told to have the focus, by when it was born, and which link in it. */
+static uint64_t in_focus;
+static int link_focus;
 
 static void tell_focus(void) {
-    BnView *v = bn_host.has_keys ? focused_element() : NULL;
-    if ((v ? v->born : 0) == in_focus) return;
+    int n = 0;
+    BnView *v = bn_host.has_keys ? bn_link_focus(&n) : NULL;
+    if (!v || element_of(v) != v || n > links_of(v)) { n = 0; v = bn_host.has_keys ? focused_element() : NULL; }
+    if ((v ? v->born : 0) == in_focus && n == link_focus) return;
     in_focus = v ? v->born : 0;
+    link_focus = n;
+    if (n) { bn_uia.raise(&link_of(v, n)->simple, DID_FOCUS); return; }
     /* Windows itself tells of a window that gets the focus. */
     if (v && !window_shown(v)) bn_uia.raise(&provider_of(v)->simple, DID_FOCUS);
 }
@@ -1137,6 +1148,7 @@ LRESULT bn_access_object(HWND window, WPARAM w, LPARAM l) {
 void bn_access_focus(void) {
     if (!bn_uia.answer || !bn_uia.listening()) return;
     in_focus = 0;
+    link_focus = 0;
     tell_focus();
 }
 

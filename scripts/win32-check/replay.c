@@ -2,7 +2,7 @@
  * core made for a page of `pages` (FOLDER/PAGE.wire), compares where the views and the native
  * controls stand with the core's own numbers (FOLDER/PAGE.frames), and then uses the page as a
  * person would, with the mouse, the wheel and the keyboard, and looks at the events that come out.
- * `replay.exe FOLDER rules`, `attack` and `leaks` need no files: they make their own changes, as the
+ * `replay.exe FOLDER rules`, `window`, `parts`, `start`, `attack` and `leaks` need no such files: they make their own changes, as the
  * core would and as it never would.
  * Runs on Windows as well as under Wine. With xdotool in reach the keys go through a German layout. */
 #include "replay.h"
@@ -13,6 +13,7 @@ int n_frames;
 static int passed, failed;
 BOOL whole_keys;
 char said_text[8192];
+const char *records;
 
 void check(const char *name, BOOL ok, const char *more, ...) {
     if (ok) { passed++; printf("ok    %s\n", name); fflush(stdout); return; }
@@ -361,12 +362,9 @@ static void check_places(void) {
     check(name, !astray, "%d are not: %s", astray, stray);
 }
 
-BnPixmap shot(double x, double y, double w, double h) {
+static BnPixmap copy_window(double x, double y, double w, double h) {
     BnPixmap p = {NULL, 0, 0};
     RECT r = {(LONG)floor(x * bn_host.scale), (LONG)floor(y * bn_host.scale), (LONG)ceil((x + w) * bn_host.scale), (LONG)ceil((y + h) * bn_host.scale)};
-    bn_dirty();
-    bn_next(0);
-    /* What the window shows, as anyone else sees it. */
     HDC from = GetDC(bn_host.window), to = CreateCompatibleDC(from);
     BITMAPINFO i;
     memset(&i, 0, sizeof i);
@@ -393,14 +391,41 @@ BnPixmap shot(double x, double y, double w, double h) {
     return p;
 }
 
+/* What the window shows by now, as anyone else sees it. A picture is on its way for a moment. */
+BnPixmap on_window(double x, double y, double w, double h) {
+    BnPixmap was = copy_window(x, y, w, h);
+    for (int i = 0; i < 20; i++) {
+        Sleep(12);
+        BnPixmap now = copy_window(x, y, w, h);
+        BOOL same = was.bits && now.bits && was.w == now.w && was.h == now.h && memcmp(was.bits, now.bits, (size_t)now.w * (size_t)now.h * 4) == 0;
+        free(was.bits);
+        was = now;
+        if (same) break;
+    }
+    return was;
+}
+
+BnPixmap shot(double x, double y, double w, double h) {
+    bn_dirty();
+    while (bn_next(0)) {}
+    return on_window(x, y, w, h);
+}
+
 int main(int argc, char **argv) {
     static const struct { const char *page; void (*check)(void); } pages[] = {
         {"controls", page_controls}, {"controls-open", page_open}, {"input", page_input}, {"roles", page_roles}, {"looks", page_looks}, {"images", page_images}, {"text", page_text}, {"canvas", page_canvas}};
-    static const struct { const char *page; void (*check)(void); } alone[] = {{"rules", page_rules}, {"attack", page_attack}, {"leaks", page_leaks}};
+    static const struct { const char *page; void (*check)(void); } alone[] = {{"rules", page_rules}, {"attack", page_attack}, {"leaks", page_leaks}, {"window", page_window}, {"hand", page_hand}, {"hebrew", page_hebrew}, {"parts", page_parts}};
+    if (argc == 3 && strcmp(argv[1], OPENED) == 0) return was_opened(argv[2]);
     if (argc < 3) return 2;
     const char *page = argv[2];
     begin_watch();
     if (argc > 3) rounds = (uint32_t)atoi(argv[3]);
+    records = argv[1];
+    if (strcmp(page, "start") == 0) {
+        page_start();
+        printf("%d passed, %d failed\n", passed, failed);
+        return failed != 0;
+    }
     for (size_t i = 0; i < ARRAYSIZE(alone); i++) {
         if (strcmp(alone[i].page, page) != 0) continue;
         if (!bn_open((const uint8_t *)"Replay", 6, 540, 640)) { printf("FAIL  no window\n"); return 2; }

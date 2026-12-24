@@ -81,8 +81,9 @@ struct BnView {
 
     BOOL hovered, active, focused;
     BOOL hover_told;    /* what the app knows of `hovered` */
-    BnMatrix world;     /* to the window, as last painted */
     UINT32 seen;        /* the number of the picture it was last part of, 0 for none */
+    BnBox area;         /* what it and all that is in it covered in the window when it was last painted */
+    BOOL stale;         /* it looks different by now, or is somewhere else */
 
     /* Accessibility, as in BnAccess. */
     uint8_t checked, selected, expanded, pressed, disabled, hidden, read_only, required, invalid, busy, orientation, ranged;
@@ -107,6 +108,7 @@ typedef struct {
 typedef struct {
     HWND window;
     BnView *stage;
+    UINT dpi;              /* of the screen it is on */
     float scale;           /* pixels per point */
     int width, height;     /* pixels */
     BOOL dark, contrast, still, rtl, active;
@@ -121,11 +123,14 @@ extern BnHost bn_host;
 void bn_push(BnEvent ev);
 BOOL bn_is_waiting(const BnView *v, uint8_t kind); /* whether the app has yet to hear of such an event */
 BnView *bn_find(uint64_t id);
-void bn_dirty(void);
+void bn_dirty(void);           /* everything has to be painted again */
+void bn_redraw(BnView *v);     /* only this view, with all that is in it, and what it leaves uncovered */
+void bn_ask_paint(void);       /* a picture, of what is damaged */
 void bn_want_tick(void);
 void bn_yield(void);
 uint32_t bn_ink(void);     /* the color of text that has none */
 uint32_t bn_ground(void);  /* the color of the window */
+uint32_t bn_system_color(int which); /* COLOR_* */
 BOOL bn_enabled(const BnView *v);
 BnView *bn_next_in_tree(BnView *v, const BnView *root);
 BOOL bn_within(const BnView *v, const BnView *root);
@@ -133,6 +138,8 @@ WCHAR *bn_wide(const char *utf8, size_t len);
 char *bn_narrow(const WCHAR *text, int len);
 void *bn_alloc(size_t n);
 void bn_blink_after(double ms); /* below 0: no more */
+void bn_fullscreen(BOOL on);
+extern BOOL bn_focus_given; /* these changes give the focus to a view */
 
 /* ---- win32_gfx.c: Direct2D and pictures ---- */
 
@@ -153,11 +160,16 @@ extern BnGfx bn_gfx;
 
 BOOL bn_gfx_start(void);
 void bn_gfx_stop(void);
-BOOL bn_gfx_begin(HWND window, int width, int height, float scale, uint32_t ground);
-BOOL bn_gfx_end(BOOL show); /* FALSE if the picture was lost */
+BOOL bn_gfx_begin(HWND window, int width, int height, float scale);
+/* Whether what it draws on still holds the picture before the last one, and shows the last one. */
+BOOL bn_gfx_holds(void);
+/* Shows only the `n` parts, in pixels, as changed; all of it with 0. FALSE if the picture was lost. */
+BOOL bn_gfx_end(BOOL show, const RECT *parts, int n);
 /* Forgets the device after an error, so that the next picture starts with a new one. */
 void bn_gfx_lost(void);
 UINT32 bn_gfx_age(void);
+/* Gives back everything that can be made again, and returns how many bytes of pictures that were. */
+size_t bn_gfx_trim(void);
 
 BnMatrix bn_mul(BnMatrix first, BnMatrix then);
 BOOL bn_invert(BnMatrix m, BnMatrix *out);
@@ -264,12 +276,17 @@ BnMatrix bn_view_world(const BnView *v); /* from the view to the window, at this
 BnBox bn_view_inside(const BnView *v);   /* where its content goes, in the view */
 BOOL bn_view_step(BnView *v, double now); /* returns whether there is more to come */
 BOOL bn_paint(void); /* FALSE if there is no picture */
+void bn_damage(BnBox part); /* of the window; bn_ask_paint asks for the picture */
+void bn_damage_all(void);
+extern float bn_painted; /* for tests: how much of the window the last picture was made anew, from 0 to 1 */
+BOOL bn_in_sight(const BnView *v);
 /* What is under a point: past what is disabled, or if that is so, with it. */
 BnView *bn_pick(float x, float y, BOOL disabled);
 BOOL bn_to_view(const BnView *v, float x, float y, BnPoint *out);
 void bn_scroll_to(BnView *v, double x, double y, double ms);
 void bn_scroll_room(const BnView *v, double *x, double *y); /* how far it scrolls */
 void bn_reveal(BnView *v);
+void bn_reveal_part(BnView *v, BnBox part); /* of the view */
 void bn_scroll_settle(BnView *v); /* after the size of the view or its content changed */
 BnBox bn_bar(const BnView *v, BOOL across, BnBox *track); /* the thumb of a scroll bar */
 UINT32 bn_picture_no(void);
@@ -293,6 +310,13 @@ void bn_recheck_pointer(void);
 void bn_check_focus(void); /* after changes: the focus cannot stay on what is hidden by now */
 BOOL bn_press(BnView *v); /* as by a key or a screen reader; whether it can be pressed */
 BOOL bn_press_link(BnView *v, const char *address);
+/* The link that Tab went to, if any: its text and, from 1 on, its number. Then no view has the focus. */
+BnView *bn_link_focus(int *n);
+BOOL bn_focus_link(BnView *v, int n);
+/* The core moves the focus on Tab and knows of no links, so the host goes to those on the way. It has
+ * to know when the app has the key, when it answers with changes, and when it has no more to say. */
+enum { BN_TAB_TAKEN, BN_TAB_ANSWERED, BN_TAB_OVER };
+void bn_tab(int phase, const char *key, uint32_t mods);
 BnView *bn_modal(void); /* the topmost overlay that lets nobody past, or NULL */
 BOOL bn_is_reached(const BnView *v); /* no such overlay is in front of it */
 BOOL bn_set_cursor(void);

@@ -22,6 +22,7 @@ static BnView *table[BUCKETS];
 static LARGE_INTEGER clock_start, clock_rate;
 static uint64_t births;
 static BOOL removed;  /* some view went during these changes */
+BOOL bn_focus_given;
 
 /* ---- small things ---- */
 
@@ -185,6 +186,7 @@ static BOOL take(void) {
         {&q->ev.mods, 4}, {&q->ev.code, 4}, {&len, 4}, {q->text ? q->text : "", len}};
     for (size_t i = 0; i < ARRAYSIZE(parts); i++) { memcpy(p, parts[i].from, parts[i].n); p += parts[i].n; }
     current_len = (size_t)(p - current);
+    if (q->ev.kind == BN_EV_KEY && q->ev.a != 0) bn_tab(BN_TAB_TAKEN, q->text, q->ev.mods);
     free(q->text);
     free(q);
     return TRUE;
@@ -202,10 +204,19 @@ static BOOL grown;  /* the window is to be shown as large as the screen */
 static double last_tick, frame_ms = 1000.0 / 60;
 static BOOL drawn_since_tick;
 
-void bn_dirty(void) {
+/* One dot of the window is enough to be asked for a picture, and tells such a request from one of
+ * Windows, which names what it has uncovered. */
+static const RECT one_dot = {0, 0, 1, 1};
+
+void bn_ask_paint(void) {
     if (bn_host.dirty) return;
     bn_host.dirty = TRUE;
-    if (bn_host.window) InvalidateRect(bn_host.window, NULL, FALSE);
+    if (bn_host.window) InvalidateRect(bn_host.window, &one_dot, FALSE);
+}
+
+void bn_dirty(void) {
+    bn_damage_all();
+    bn_ask_paint();
 }
 
 void bn_want_tick(void) { ticking = TRUE; }
@@ -233,7 +244,7 @@ static void tick(void) {
     ticking = FALSE;
     for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) {
         if (v->easing || v->gliding) more |= bn_view_step(v, now);
-        if (v->control && bn_control_moves(v) && v->seen == bn_picture_no()) { more = TRUE; bn_dirty(); }
+        if (v->control && bn_control_moves(v) && bn_in_sight(v)) { more = TRUE; bn_redraw(v); }
     }
     more |= bn_touch_step(now);
     if (more) ticking = TRUE;
@@ -261,9 +272,11 @@ static void paint_now(void) {
     if (bn_host.applying || (pump_fiber && GetCurrentFiber() != pump_fiber)) {
         /* Not now, so Windows has to ask again. */
         bn_host.dirty = FALSE;
-        bn_dirty();
+        bn_ask_paint();
         return;
     }
+    /* A window that is put away shows nothing, and is painted whole when it comes back. */
+    if (IsIconic(bn_host.window)) { bn_host.dirty = FALSE; return; }
     painting = TRUE;
     bn_host.dirty = FALSE;
     /* The graphics card can go away for a while, as when its driver is updated. */
@@ -295,7 +308,7 @@ static void show_window(void) {
     if (shown || !filled || !bn_host.window) return;
     shown = TRUE;
     /* The first picture is there before the window is. */
-    bn_host.dirty = TRUE;
+    bn_dirty();
     paint_now();
     ShowWindow(bn_host.window, grown ? SW_SHOWMAXIMIZED : SW_SHOWNORMAL);
     bn_dirty();
@@ -342,6 +355,7 @@ static void CALLBACK pump(void *arg) {
 }
 
 size_t bn_next(double ms) {
+    bn_tab(BN_TAB_OVER, NULL, 0);
     bn_access_tell();
     if (isnan(ms)) ms = 0;
     if (first) return take() ? current_len : 0;
@@ -376,10 +390,13 @@ static DWORD setting(const WCHAR *key, const WCHAR *name, DWORD otherwise) {
     return v;
 }
 
-static uint32_t color_of(COLORREF c) { return (uint32_t)GetRValue(c) << 24 | (uint32_t)GetGValue(c) << 16 | (uint32_t)GetBValue(c) << 8 | 0xff; }
+uint32_t bn_system_color(int which) {
+    COLORREF c = GetSysColor(which);
+    return (uint32_t)GetRValue(c) << 24 | (uint32_t)GetGValue(c) << 16 | (uint32_t)GetBValue(c) << 8 | 0xff;
+}
 
-uint32_t bn_ink(void) { return bn_host.contrast ? color_of(GetSysColor(COLOR_WINDOWTEXT)) : bn_host.dark ? 0xffffffff : 0x1a1a1aff; }
-uint32_t bn_ground(void) { return bn_host.contrast ? color_of(GetSysColor(COLOR_WINDOW)) : bn_host.dark ? 0x202020ff : 0xffffffff; }
+uint32_t bn_ink(void) { return bn_host.contrast ? bn_system_color(COLOR_WINDOWTEXT) : bn_host.dark ? 0xffffffff : 0x1a1a1aff; }
+uint32_t bn_ground(void) { return bn_host.contrast ? bn_system_color(COLOR_WINDOW) : bn_host.dark ? 0x202020ff : 0xffffffff; }
 
 static void read_settings(void) {
     HIGHCONTRASTW c;
@@ -468,11 +485,52 @@ static void settings_changed(BOOL fonts) {
 
 /* ---- the window ---- */
 
+/* A program that has no icon of its own takes the one in `icon.ico` beside it, for the title, the
+ * taskbar and Alt+Tab. */
+static void set_icon(HWND w) {
+    static HICON icons[2];
+    static UINT made_for;
+    WCHAR path[MAX_PATH + 16];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    if (LoadIconW(GetModuleHandleW(NULL), MAKEINTRESOURCEW(1)) || !n || n >= MAX_PATH) return;
+    if (made_for != bn_host.dpi) {
+        PathRemoveFileSpecW(path);
+        wcscat(path, L"\\icon.ico");
+        for (int big = 0; big < 2; big++) {
+            int side = GetSystemMetricsForDpi(big ? SM_CXICON : SM_CXSMICON, bn_host.dpi);
+            HICON was = icons[big];
+            icons[big] = LoadImageW(NULL, path, IMAGE_ICON, side, side, LR_LOADFROMFILE);
+            SendMessageW(w, WM_SETICON, (WPARAM)(big ? ICON_BIG : ICON_SMALL), (LPARAM)icons[big]);
+            if (was) DestroyIcon(was);
+        }
+        made_for = bn_host.dpi;
+        return;
+    }
+    for (int big = 0; big < 2; big++) SendMessageW(w, WM_SETICON, (WPARAM)(big ? ICON_BIG : ICON_SMALL), (LPARAM)icons[big]);
+}
+
+/* Nobody sees the window: what can be made again is given back, and so is the memory that the program
+ * does not touch until then. */
+static void rest(void) {
+    bn_gfx_trim();
+    for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) BN_FREE(v->drawing);
+    HeapCompact(GetProcessHeap(), 0);
+    SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T)-1, (SIZE_T)-1);
+}
+
+/* A program for the desktop has no other way to say why it ends. */
+static void say_why(const WCHAR *title, const WCHAR *text) {
+    USEROBJECTFLAGS f = {FALSE, FALSE, 0};
+    DWORD n;
+    if (!GetUserObjectInformationW(GetProcessWindowStation(), UOI_FLAGS, &f, sizeof f, &n) || !(f.dwFlags & WSF_VISIBLE)) return; /* nobody would ever close it */
+    MessageBoxW(NULL, text, *title ? title : L"Error", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
+}
+
 static void resized(HWND w) {
     RECT r;
     GetClientRect(w, &r);
     if (IsIconic(w) || r.right <= 0 || r.bottom <= 0) return;
-    float scale = (float)GetDpiForWindow(w) / 96;
+    float scale = (float)bn_host.dpi / 96;
     if (bn_host.width == r.right && bn_host.height == r.bottom && bn_host.scale == scale) return;
     if (bn_host.scale != scale) bn_controls_settings();
     bn_host.width = r.right;
@@ -485,6 +543,8 @@ static void resized(HWND w) {
     push_env();
     bn_dirty();
 }
+
+static BOOL away; /* the window was put away */
 
 static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT out = 0;
@@ -502,13 +562,19 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         BeginPaint(w, &ps);
         EndPaint(w, &ps);
         /* Another window may have been over it, so it is drawn even if nothing changed. */
-        bn_host.dirty = TRUE;
+        if (!EqualRect(&ps.rcPaint, &one_dot)) {
+            BnBox bare = {(float)ps.rcPaint.left / s, (float)ps.rcPaint.top / s, (float)ps.rcPaint.right / s, (float)ps.rcPaint.bottom / s};
+            bn_damage(bare);
+            bn_host.dirty = TRUE;
+        }
         paint_now();
         break;
     }
     case WM_SIZE:
         resized(w);
-        if (wp == SIZE_MINIMIZED) break;
+        if (wp == SIZE_MINIMIZED) { away = TRUE; rest(); break; }
+        if (away) bn_dirty();
+        away = FALSE;
         push_env();
         /* The app lays out for the new size before the window shows it. */
         bn_yield();
@@ -516,6 +582,8 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_DPICHANGED: {
         const RECT *r = (const RECT *)lp;
+        bn_host.dpi = max(HIWORD(wp), 48);
+        set_icon(w);
         SetWindowPos(w, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         resized(w);
         break;
@@ -609,7 +677,7 @@ static LRESULT CALLBACK window_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 
 /* Makes the client area this large, in points, and keeps the window on its screen. */
 static void size_window(HWND w, double width, double height) {
-    UINT dpi = GetDpiForWindow(w);
+    UINT dpi = bn_host.dpi;
     width = min(max(width, 1), 30000);
     height = min(max(height, 1), 30000);
     RECT r = {0, 0, (LONG)round(width * dpi / 96), (LONG)round(height * dpi / 96)}, at;
@@ -649,18 +717,23 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
         made = RegisterClassExW(&c);
     }
     HWND w = NULL;
-    if (made && bn_gfx_start() && bn_text_start()) {
-        WCHAR *t = bn_wide((const char *)title, title_len);
+    WCHAR *t = bn_wide((const char *)title, title_len);
+    BOOL draws = bn_gfx_start() && bn_text_start();
+    if (made && draws) {
         w = CreateWindowExW(0, name, t, WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN, CW_USEDEFAULT, CW_USEDEFAULT, 640, 480, NULL, NULL, me, NULL);
-        free(t);
     }
     if (!w) {
+        say_why(t, draws ? L"The app cannot start: Windows did not open a window for it." : L"The app cannot start: Direct2D, which it draws with, is missing here.");
+        free(t);
         bn_text_stop();
         bn_gfx_stop();
         OleUninitialize();
         return 0;
     }
+    free(t);
+    bn_host.dpi = GetDpiForWindow(w);
     size_window(w, width, height);
+    set_icon(w);
     shown = FALSE;
     bn_host.window = w;
     bn_host.stage = bn_view_make(0, BN_KIND_VIEW, 0);
@@ -712,7 +785,7 @@ static void create(BnIn *in) {
     v->hash_next = *bucket(id);
     *bucket(id) = v;
     link_view(v, p, s);
-    bn_dirty();
+    bn_redraw(v);
 }
 
 static void move_view(BnView *v, uint64_t after) {
@@ -721,7 +794,7 @@ static void move_view(BnView *v, uint64_t after) {
     BnView *p = v->parent;
     unlink_view(v);
     link_view(v, p, s);
-    bn_dirty();
+    bn_redraw(v);
 }
 
 static DWORD WINAPI open_thread(void *arg) {
@@ -733,19 +806,32 @@ static DWORD WINAPI open_thread(void *arg) {
     return 0;
 }
 
+/* Whether opening a file of this kind can start something. What Windows says of it depends on its
+ * version, so the usual ones are here as well. */
+static BOOL is_program(const WCHAR *path) {
+    static const WCHAR *const kinds[] = {L"exe", L"com", L"bat", L"cmd", L"scr", L"pif", L"cpl", L"msi", L"msp", L"msc", L"ps1", L"vbs", L"vbe", L"js", L"jse", L"wsf", L"wsh", L"hta", L"jar", L"lnk", L"url", L"reg", L"application", L"appref-ms"};
+    const WCHAR *kind = PathFindExtensionW(path);
+    if (*kind != L'.') return FALSE;
+    /* Dots and spaces at the end of a name count for nothing. */
+    size_t n = wcslen(++kind);
+    while (n && (kind[n - 1] == L'.' || kind[n - 1] == L' ')) n--;
+    for (size_t i = 0; i < ARRAYSIZE(kinds); i++) if (wcslen(kinds[i]) == n && _wcsnicmp(kinds[i], kind, n) == 0) return TRUE;
+    return AssocIsDangerous(kind - 1);
+}
+
 /* Opens an address, or the file at a whole path. What would start a program is left alone. */
 static void open_url(BnStr url) {
     WCHAR *u = bn_wide(url.p, url.len);
     size_t n = 0;
     while (IsCharAlphaNumericW(u[n]) || u[n] == L'+' || u[n] == L'-' || u[n] == L'.') n++;
     BOOL ok = n >= 2 && u[n] == L':', file = (ok && n == 4 && _wcsnicmp(u, L"file", 4) == 0) || (n == 1 && u[1] == L':' && u[2] == L'\\') || (u[0] == L'\\' && u[1] == L'\\');
-    if (file) ok = !AssocIsDangerous(PathFindExtensionW(u));
+    if (file) ok = !is_program(u);
     /* Finding the program for an address can take long and runs a loop of its own. */
     HANDLE t = ok ? CreateThread(NULL, 0, open_thread, u, 0, NULL) : NULL;
     if (t) CloseHandle(t); else free(u);
 }
 
-static void fullscreen(BOOL on) {
+void bn_fullscreen(BOOL on) {
     static WINDOWPLACEMENT was;
     static BOOL full;
     HWND w = bn_host.window;
@@ -777,7 +863,7 @@ static BOOL apply(const uint8_t *bytes, size_t len) {
         if ((op >= BN_OP_REMOVE && op <= BN_OP_EXTENT) || op == BN_OP_FOCUS || (op >= BN_OP_REVEAL && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(&in));
         switch (op) {
         case BN_OP_CREATE: create(&in); break;
-        case BN_OP_REMOVE: remove_view(v); bn_dirty(); break;
+        case BN_OP_REMOVE: remove_view(v); bn_ask_paint(); break;
         case BN_OP_MOVE: { uint64_t after = bn_u64(&in); if (!in.bad) move_view(v, after); break; }
         case BN_OP_FRAME: {
             BnRect r; BnSides s;
@@ -799,8 +885,8 @@ static BOOL apply(const uint8_t *bytes, size_t len) {
         }
         case BN_OP_WANTS: { uint32_t w = bn_u32(&in); if (v && !in.bad) bn_set_wants(v, w); break; }
         case BN_OP_ACCESS: { BnAccess a = bn_access(&in); if (v && !in.bad) bn_access_set(v, a); break; }
-        case BN_OP_EXTENT: { float w = bn_f32(&in), h = bn_f32(&in); if (v && !in.bad) { v->extent_w = w; v->extent_h = h; bn_dirty(); } break; }
-        case BN_OP_FOCUS: if (v && bn_can_focus(v)) { bn_reveal(v); bn_focus(v, BN_BY_APP); } break;
+        case BN_OP_EXTENT: { float w = bn_f32(&in), h = bn_f32(&in); if (v && !in.bad) { v->extent_w = w; v->extent_h = h; bn_redraw(v); } break; }
+        case BN_OP_FOCUS: if (v && bn_can_focus(v)) { bn_reveal(v); bn_focus(v, BN_BY_APP); bn_focus_given = TRUE; } break;
         case BN_OP_BLUR: bn_focus(NULL, BN_BY_APP); break;
         case BN_OP_REVEAL: if (v) bn_reveal(v); break;
         case BN_OP_SCROLL_TO: { float x = bn_f32(&in), y = bn_f32(&in); uint8_t smooth = bn_u8(&in); if (v && !in.bad && v->kind == BN_KIND_SCROLL) bn_scroll_to(v, x, y, smooth ? 250 : 0); break; }
@@ -814,7 +900,7 @@ static BOOL apply(const uint8_t *bytes, size_t len) {
             if (!shown) grown = !grown;
             else ShowWindow(bn_host.window, IsZoomed(bn_host.window) ? SW_RESTORE : SW_MAXIMIZE);
             break;
-        case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(&in); if (!in.bad) fullscreen(on != 0); break; }
+        case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(&in); if (!in.bad) bn_fullscreen(on != 0); break; }
         case BN_OP_PASTE: if (v && !in.bad) bn_paste(v); break;
         case BN_OP_TYPE_AT: {
             BnRect r;
@@ -831,12 +917,13 @@ static BOOL apply(const uint8_t *bytes, size_t len) {
 uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     if (!bn_host.window) return 0;
     bn_host.applying++;
-    removed = FALSE;
+    removed = bn_focus_given = FALSE;
     BOOL whole = apply(bytes, len);
     filled |= whole;
     /* Content that became smaller cannot stay scrolled past its end. */
     if (bn_host.stage) for (BnView *v = bn_host.stage; v; v = bn_next_in_tree(v, bn_host.stage)) bn_scroll_settle(v);
     bn_check_focus();
+    bn_tab(BN_TAB_ANSWERED, NULL, 0);
     bn_host.applying--;
     bn_focus_moved();
     if (removed) sweep();
@@ -967,6 +1054,8 @@ static void dump(BnView *v, int depth, Text *out) {
             add(out, line);
         }
         if (v->focused) add(out, " [focus]");
+        int link;
+        if (bn_link_focus(&link) == v) { snprintf(line, sizeof line, " [link %d]", link); add(out, line); }
         add(out, "\n");
         dump(v->first, depth + 1, out);
     }

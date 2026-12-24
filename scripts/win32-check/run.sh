@@ -8,7 +8,7 @@
 # random trees to try (400), ROUNDS how long to go on with random and broken changes (60).
 #
 # Needs, on Ubuntu: gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 wine xvfb xauth x11-xkb-utils
-# xdotool imagemagick, and clang, no older than the one that Blood uses (CLANG if it has another name),
+# xdotool imagemagick openbox locales, and clang, no older than the one that Blood uses (CLANG if it has another name),
 # for a second opinion on the sources and for a program that is for Windows altogether.
 set -euo pipefail
 
@@ -79,8 +79,13 @@ export BN_HOST_EXE="exec wine $out/host.exe 2>/dev/null"
 # A picture with transparent corners, for the page with pictures.
 convert -size 40x30 gradient:red-blue \( -size 40x30 xc:black -fill white -draw 'roundrectangle 0,0,39,29,8,8' \) -alpha off -compose CopyOpacity -composite "$out/picture.png"
 export PAGES_PICTURE="Z:${out//\//\\}\\picture.png"
+# A photo with another color in each corner, and an icon for a program that has none.
+convert \( -size 20x15 xc:red xc:lime +append \) \( -size 20x15 xc:blue xc:white +append \) -append -quality 95 -sampling-factor 1x1 "$out/record/photo.jpg"
+convert -size 48x48 gradient:red-blue -define icon:auto-resize=48,32,16 "$out/icon.ico"
 # A German keyboard, for dead keys and AltGr.
 screen() { timeout "$1" xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" bash -c 'setxkbmap de; "$@" 2>/dev/null' _ "${@:2}"; }
+# The same with a window manager, which sizes windows, and does it in place of Windows.
+managed() { screen "$1" bash -c 'openbox >/dev/null 2>&1 & sleep 1; "$@"' _ "${@:2}"; }
 # Wine takes one program after another here; two X servers at once confuse it.
 scale() { screen 120 wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$1" /f >/dev/null; }
 
@@ -122,8 +127,34 @@ for dpi in 96 144; do
     say "What holds on every page, at $dpi dots an inch"
     code=0; screen 180 wine "$out/replay.exe" "$out/record" rules >"$out/rules-$dpi.log" || code=$?
     result "$out/rules-$dpi.log" $code
+    say "The window, at $dpi dots an inch"
+    code=0; managed 300 wine "$out/replay.exe" "$out/record" window >"$out/window-$dpi.log" || code=$?
+    result "$out/window-$dpi.log" $code
+    say "The window moved and sized by hand, at $dpi dots an inch"
+    code=0; screen 180 wine "$out/replay.exe" "$out/record" hand >"$out/hand-$dpi.log" || code=$?
+    result "$out/hand-$dpi.log" $code
+    say "Only what changed is painted, at $dpi dots an inch"
+    code=0; managed 1800 wine "$out/replay.exe" "$out/record" parts "${ROUNDS:-60}" >"$out/parts-$dpi.log" || code=$?
+    grep '^      ' "$out/parts-$dpi.log" || true
+    result "$out/parts-$dpi.log" $code
 done
 scale 96
+
+say "A start that fails"
+code=0; screen 120 wine "$out/replay.exe" "$out/record" start >"$out/start.log" || code=$?
+result "$out/start.log" $code
+
+if localedef -i he_IL -f UTF-8 "$out/he_IL.UTF-8" 2>/dev/null; then
+    say "A user who reads from the right"
+    code=0; LOCPATH=$out LC_ALL=he_IL.UTF-8 screen 120 wine "$out/replay.exe" "$out/record" hebrew >"$out/hebrew.log" || code=$?
+    result "$out/hebrew.log" $code
+else
+    echo "skip  no Hebrew here for right to left"
+fi
+
+say "Tab through a page with links, with the core"
+code=0; timeout 300 xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" "$out/bin/pages" walk >"$out/walk.log" 2>&1 || code=$?
+result "$out/walk.log" $code
 
 for p in attack leaks; do
     say "$([ $p = attack ] && echo "Random, broken and huge changes" || echo "Thousands of changes")"

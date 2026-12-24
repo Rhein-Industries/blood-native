@@ -1,7 +1,8 @@
 /// Pages that use everything a host draws and handles, to look at and to record.
 ///
 /// `pages PAGE` shows a page. `pages PAGE record` prints where the core puts each view instead,
-/// for `../replay.c`, and ends.
+/// for `../replay.c`, and ends. `pages walk` goes through a page with links by keyboard and says how
+/// that went.
 namespace pages
 
 pub enum Msg { Press, Tick(bool), On(bool), Level(f64), Name(str), Note(str), Secret(str), Open, Close, Submit }
@@ -388,6 +389,90 @@ fn record(s: State) -> u8 needs { desktop.Host, native.Gauge, std.sys.Stdio } {
     }
 }
 
+/// A page whose links lie between views that take the focus, one of which wants Tab for itself.
+fn draw_walk(s: State, mut v: native.View<Msg>) {
+    let stop = native.WANTS_PRESS | native.WANTS_KEYS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP
+    v.view("page", style.new().pad(16.0).gap(8.0)) { mut v =>
+        linked(mut v, "top", "One", "https://example.org/1")
+        v.button("first", "First", Msg.Press)
+        let list = v.open("list", card(), stop | native.WANTS_TEXT)
+        if v.key_at(list) is .Some(k) && k.key == "Tab" && k.mods == 0 && s.presses == 0 { v.send(.Press) }
+        v.close()
+        linked(mut v, "middle", "Two", "https://example.org/2")
+        v.scroll("rest", style.new().h(80.0)) { mut v =>
+            v.view("far", style.new().h(300.0)) { mut _v => () }
+            linked(mut v, "end", "Three", "https://example.org/3")
+        }
+        v.button("last", "Last", Msg.Press)
+    }
+}
+
+fn linked(mut v: native.View<Msg>, key: str, text: str, url: str) {
+    v.rich(key, native.Text { spans: [native.Span { text: "Go to " }, native.Span { text: text.clone(), link: url.clone() }] })
+}
+
+/// The key of what the keyboard is at, with a link's number.
+fn at(scene: native.Scene) -> str needs { desktop.Probe } {
+    let none: [u8; 1] = [0]
+    let bytes: Vec<u8> = [0 for _ in 0..desktop.Probe.dump(mut none).to_u64()]
+    let _ = desktop.Probe.dump(mut bytes)
+    let text = std.text.from_utf8_lossy(bytes)
+    for line in text.split("\n") {
+        if !line.ends_with("[focus]") && !line.contains(" [link ") { continue }
+        let f = line.split(" ")
+        for n in scene.nodes { if f[1] == "${n.id}" { return if line.ends_with("[focus]") { n.key.clone() } else { "${n.key}*" } } }
+    }
+    "nothing"
+}
+
+fn walk() -> u8 needs { desktop.Host, desktop.Probe, native.Gauge, std.sys.Stdio } {
+    if desktop.Host.open("Walk", 540.0, 640.0) == 0 { return 2 }
+    let env = native.Env { width: 540.0, height: 640.0 }
+    while true { if desktop.next_signal(2000.0) is .Env(e) && e.width > 0.0 { env = e; break } }
+    let s = State {}
+    let scene = native.Scene.new(env)
+    let ops = scene.render<State, Msg>(s, draw_walk)
+    desktop.show(scene.nodes, native.Update { ops: move ops, commands: [] })
+    let later: Vec<native.Later<Msg>> = []
+    let failed: u8 = 0
+    let opened = ""
+    // The key, its modifiers, and where it leads. A star stands for a link.
+    let steps: Vec<(str, f64, str)> = [
+        ("Tab", 0.0, "top*"), ("Tab", 0.0, "first"), ("Tab", 0.0, "list"), ("Tab", 0.0, "list"), ("Tab", 0.0, "middle*"),
+        ("Enter", 0.0, "middle*"), ("Tab", 0.0, "end*"), ("Tab", 0.0, "last"), ("Tab", 0.0, "top*"), ("Tab", 1.0, "last"),
+        ("Tab", 1.0, "end*"), ("Enter", 0.0, "end*"), ("Tab", 1.0, "middle*"), ("Tab", 1.0, "list"), ("Tab", 1.0, "first"), ("Tab", 1.0, "top*"),
+    ]
+    for step in steps {
+        let (key, mods, want) = step
+        let _ = desktop.Probe.act(6, 0, mods, 0.0, key)
+        for _ in 0..3u64 {
+            while true {
+                match desktop.next_signal(5.0) {
+                    .Input(event) => {
+                        if event.input is .Link(url) { opened.push("$url ") }
+                        let u = scene.send(move event, mut s, draw_walk, on, mut later)
+                        scene.add_asked(mut u)
+                        // The links are not for the browser here.
+                        let kept: Vec<native.Command> = [c.clone() for c in u.commands if !(c is .OpenUrl(_))]
+                        u.commands = move kept
+                        desktop.show(scene.nodes, u)
+                    }
+                    .Env(_) | .Frame => {}
+                    _ => break
+                }
+            }
+        }
+        let got = at(scene)
+        let name = if mods == 0.0 { key } else { "Shift+$key" }
+        if got == want { std.sys.Stdio.eprintln("ok    $name leads to $want") } else { failed = 1; std.sys.Stdio.eprintln("FAIL  $name leads to $got, not to $want") }
+    }
+    let y = scene.mem.scroll(native.id(["page", "rest"])).y
+    if y > 100.0 { std.sys.Stdio.eprintln("ok    a link further down is brought into sight") } else { failed = 1; std.sys.Stdio.eprintln("FAIL  the area is scrolled to $y") }
+    if opened == "https://example.org/2 https://example.org/3 " { std.sys.Stdio.eprintln("ok    Enter opens the link it is at") } else { failed = 1; std.sys.Stdio.eprintln("FAIL  opened: $opened") }
+    desktop.Host.close()
+    failed
+}
+
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     let s = State { page: (args.get(0) ?? "looks").clone(), picture: std.sys.Env.var("PAGES_PICTURE") ?? "" }
@@ -395,5 +480,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
     if (args.get(1) ?? "") == "record" {
         provide { desktop.Host, desktop.Sizes } { return record(s) }
     }
+    if s.page == "walk" { provide { desktop.Host, desktop.Probe, desktop.Sizes } { return walk() } }
     provide { desktop.Host } { desktop.run("Pages", 540.0, 640.0, move s, draw_page, on) }
 }

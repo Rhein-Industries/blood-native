@@ -848,8 +848,7 @@ void bn_para_draw(BnPara *p, float x, float y, float width, uint32_t ink) {
         if (s->bg & 0xff) fill_behind(p, shown_from(p, s->from), shown_from(p, s->to), x, y, &s->font, s->bg);
     }
     if (p->sel_to > p->sel_from) {
-        COLORREF c = GetSysColor(COLOR_HIGHLIGHT);
-        fill_behind(p, shown_from(p, p->sel_from), shown_from(p, p->sel_to), x, y, NULL, (uint32_t)GetRValue(c) << 24 | (uint32_t)GetGValue(c) << 16 | (uint32_t)GetBValue(c) << 8 | 0x66);
+        fill_behind(p, shown_from(p, p->sel_from), shown_from(p, p->sel_to), x, y, NULL, (bn_system_color(COLOR_HIGHLIGHT) & 0xffffff00) | 0x66);
     }
     Drawer d = {{&drawer_vtbl}, p, x, y, -1e9f, 1e9f, ink, NULL, NULL};
     BnMatrix back;

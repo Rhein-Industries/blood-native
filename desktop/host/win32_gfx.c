@@ -24,6 +24,7 @@ static BnD2dDevice *device;
 static IDXGISwapChain1 *swap;
 static BnBitmap *screen, *target;
 static int screen_w, screen_h;
+static int shown; /* how many pictures the two buffers of the screen have had, up to 2 */
 static UINT32 frame, age = 1;
 static BOOL clipped;
 static IWICImagingFactory *wic;
@@ -152,6 +153,7 @@ static BOOL open_screen(HWND window, int w, int h) {
     if (swap && (w != screen_w || h != screen_h)) {
         bn_gfx.dc->v->SetTarget(bn_gfx.dc, NULL);
         BN_FREE(screen);
+        shown = 0;
         if (FAILED(IDXGISwapChain1_ResizeBuffers(swap, 0, (UINT)w, (UINT)h, DXGI_FORMAT_UNKNOWN, 0))) return FALSE;
     }
     if (!swap) {
@@ -172,6 +174,7 @@ static BOOL open_screen(HWND window, int w, int h) {
         if (SUCCEEDED(hr)) IDXGIFactory2_MakeWindowAssociation(factory, window, DXGI_MWA_NO_ALT_ENTER | DXGI_MWA_NO_WINDOW_CHANGES);
         IDXGIFactory2_Release(factory);
         if (FAILED(hr)) return FALSE;
+        shown = 0;
     }
     screen_w = w;
     screen_h = h;
@@ -186,7 +189,9 @@ static BOOL open_screen(HWND window, int w, int h) {
     return TRUE;
 }
 
-BOOL bn_gfx_begin(HWND window, int width, int height, float scale, uint32_t ground) {
+BOOL bn_gfx_holds(void) { return shown >= 2; }
+
+BOOL bn_gfx_begin(HWND window, int width, int height, float scale) {
     if (bn_gfx.scale != scale) BN_FREE(screen);
     bn_gfx.scale = scale;
     if (!bn_gfx_start() || !open_device()) return FALSE;
@@ -198,9 +203,6 @@ BOOL bn_gfx_begin(HWND window, int width, int height, float scale, uint32_t grou
     dc->v->SetDpi(dc, 96 * scale, 96 * scale);
     dc->v->BeginDraw(dc);
     dc->v->SetTextAntialiasMode(dc, BN_TEXT_AA_GRAY);
-    BnRgba c = bn_rgba(ground);
-    c.a = 1;
-    dc->v->Clear(dc, &c);
     bn_gfx.opacity = 1;
     bn_gfx.origin.x = bn_gfx.origin.y = 0;
     bn_set_world(unit);
@@ -441,19 +443,20 @@ void bn_group_end(BnGroup *g, float opacity, BnGeometry *shape, float blur) {
     BnBitmap *what = mixed ? mixed : made ? made : from;
     opacity *= g->opacity;
     if (shape) {
+        /* The shape goes to where the bitmap is, not the bitmap to the shape: Wine turns those wrongly. */
         BnBitmapBrushProps bp = {0, 0, BN_INTERPOLATE_NEAREST};
         BnBrushProps b = {opacity, unit};
-        BnMatrix back, place = unit;
-        place.e = (float)g->px / s;
-        place.f = (float)g->py / s;
+        b.transform.e = (float)g->px / s;
+        b.transform.f = (float)g->py / s;
         BnBrush *brush = NULL;
-        if (bn_invert(g->world, &back)) {
-            b.transform = bn_mul(place, back);
+        BnGeometry *there = NULL;
+        if (SUCCEEDED(bn_gfx.factory->v->CreateTransformedGeometry(bn_gfx.factory, shape, &g->world, &there))) {
             if (SUCCEEDED(dc->v->CreateBitmapBrush1(dc, what, &bp, &b, &brush))) {
-                bn_set_world(g->world);
-                dc->v->FillGeometry(dc, shape, brush, NULL);
+                bn_set_world(unit);
+                dc->v->FillGeometry(dc, there, brush, NULL);
                 brush->v->Release(brush);
             }
+            BN_FREE(there);
         }
         BN_FREE(shape);
     } else {
@@ -468,10 +471,14 @@ void bn_group_end(BnGroup *g, float opacity, BnGeometry *shape, float blur) {
     free(g);
 }
 
-BOOL bn_gfx_end(BOOL show) {
+BOOL bn_gfx_end(BOOL show, const RECT *parts, int n) {
     clip_off();
     HRESULT hr = bn_gfx.dc->v->EndDraw(bn_gfx.dc, NULL, NULL);
-    if (SUCCEEDED(hr) && show) hr = IDXGISwapChain1_Present(swap, 1, 0);
+    if (SUCCEEDED(hr) && show) {
+        DXGI_PRESENT_PARAMETERS what = {(UINT)n, (RECT *)(uintptr_t)parts, NULL, NULL};
+        hr = IDXGISwapChain1_Present1(swap, 1, 0, &what);
+        shown = min(shown + 1, 2);
+    }
     if (FAILED(hr)) {
         bn_gfx_lost();
         return FALSE;
@@ -1099,6 +1106,80 @@ static IWICBitmapFrameDecode *open_frame(const WCHAR *path) {
     return f;
 }
 
+static BOOL read_bytes(IStream *s, BYTE *to, ULONG n) {
+    ULONG got = 0;
+    return SUCCEEDED(IStream_Read(s, to, n, &got)) && got == n;
+}
+
+/* The orientation that EXIF data tells, or 0: a small TIFF file whose first list has it under 0x0112. */
+static int find_orientation(const BYTE *t, size_t len) {
+    if (len < 8 || (memcmp(t, "II*\0", 4) != 0 && memcmp(t, "MM\0*", 4) != 0)) return 0;
+    BOOL little = t[0] == 'I';
+#define TWO(at) (little ? (UINT)t[at] | (UINT)t[(at) + 1] << 8 : (UINT)t[at] << 8 | (UINT)t[(at) + 1])
+    size_t at = little ? (size_t)TWO(4) | (size_t)TWO(6) << 16 : (size_t)TWO(4) << 16 | (size_t)TWO(6);
+    if (at > len - 2) return 0;
+    UINT n = TWO(at);
+    for (at += 2; n-- && at + 12 <= len; at += 12) if (TWO(at) == 0x0112) return (int)TWO(at + 8);
+#undef TWO
+    return 0;
+}
+
+/* The same for a JPEG file, whose EXIF data is in a part of its own before the picture. */
+static int jpeg_orientation(const WCHAR *path) {
+    IStream *s = is_data(path) ? read_address(path) : NULL;
+    BYTE head[4];
+    int found = 0;
+    if (!s && (is_data(path) || FAILED(SHCreateStreamOnFileEx(path, STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, NULL, &s)))) return 0;
+    BOOL more = read_bytes(s, head, 2) && head[0] == 0xff && head[1] == 0xd8;
+    while (more && !found && read_bytes(s, head, 4) && head[0] == 0xff && head[1] != 0xda) {
+        ULONG len = (ULONG)head[2] << 8 | head[3];
+        BYTE *part = bn_alloc(len);
+        more = len >= 2 && read_bytes(s, part, len - 2);
+        if (more && head[1] == 0xe1 && len > 8 && memcmp(part, "Exif\0", 6) == 0) found = find_orientation(part + 6, len - 8);
+        free(part);
+    }
+    IStream_Release(s);
+    return found;
+}
+
+/* How a camera was held, from 1 (upright) to 8, as EXIF has it. */
+static int orientation_of(const WCHAR *path, IWICBitmapFrameDecode *f) {
+    static const WCHAR *const names[] = {L"System.Photo.Orientation", L"/app1/ifd/{ushort=274}", L"/ifd/{ushort=274}"};
+    IWICMetadataQueryReader *r = NULL;
+    int found = 0;
+    if (SUCCEEDED(IWICBitmapFrameDecode_GetMetadataQueryReader(f, &r)) && r) {
+        for (size_t i = 0; i < ARRAYSIZE(names) && !found; i++) {
+            PROPVARIANT v;
+            PropVariantInit(&v);
+            if (FAILED(IWICMetadataQueryReader_GetMetadataByName(r, names[i], &v))) continue;
+            if (v.vt == VT_UI2) found = v.uiVal;
+            else if (v.vt == VT_UI1) found = v.bVal;
+            else if (v.vt == VT_I2) found = v.iVal;
+            else if (v.vt == VT_UI4 || v.vt == VT_I4) found = (int)v.ulVal;
+            PropVariantClear(&v);
+        }
+        IWICMetadataQueryReader_Release(r);
+    }
+    if (!found) found = jpeg_orientation(path);
+    return found >= 1 && found <= 8 ? found : 1;
+}
+
+/* Turns a picture upright. */
+static void set_upright(BnPixmap *p, int orientation) {
+    int w = p->w, h = p->h;
+    if (orientation < 2) return;
+    BOOL lies = orientation > 4;
+    BnPixmap to = {bn_alloc((size_t)w * (size_t)h * 4), lies ? h : w, lies ? w : h};
+    for (int y = 0; y < to.h; y++) for (int x = 0; x < to.w; x++) {
+        int sx = lies ? y : x, sy = lies ? x : y;
+        if (orientation == 2 || orientation == 3 || orientation == 7 || orientation == 8) sx = w - 1 - sx;
+        if (orientation == 3 || orientation == 4 || orientation == 6 || orientation == 7) sy = h - 1 - sy;
+        to.bits[(size_t)y * (size_t)to.w + (size_t)x] = p->bits[(size_t)sy * (size_t)w + (size_t)sx];
+    }
+    free(p->bits);
+    *p = to;
+}
+
 static BOOL decode(const WCHAR *path, UINT most, BnPixmap *out) {
     IWICBitmapFrameDecode *f = open_frame(path);
     IWICFormatConverter *c = NULL;
@@ -1120,7 +1201,8 @@ static BOOL decode(const WCHAR *path, UINT most, BnPixmap *out) {
         out->w = (int)w;
         out->h = (int)h;
         ok = SUCCEEDED(IWICFormatConverter_CopyPixels(c, NULL, w * 4, w * 4 * h, (BYTE *)out->bits));
-        if (!ok) { free(out->bits); out->bits = NULL; }
+        if (ok) set_upright(out, orientation_of(path, f));
+        else { free(out->bits); out->bits = NULL; }
     }
     if (c) IWICFormatConverter_Release(c);
     if (z) IWICBitmapScaler_Release(z);
@@ -1158,7 +1240,9 @@ BnPicture *bn_picture(BnStr uri) {
     IWICBitmapFrameDecode *f = open_frame(path);
     if (f) {
         IWICBitmapFrameDecode_GetSize(f, &w, &h);
+        BOOL lies = orientation_of(path, f) > 4;
         IWICBitmapFrameDecode_Release(f);
+        if (lies) { UINT was = w; w = h; h = was; }
     }
     p->w = (int)w;
     p->h = (int)h;
@@ -1242,12 +1326,38 @@ BnBitmap *bn_picture_bitmap(BnPicture *p, uint32_t tint, int *w, int *h) {
 
 /* ---- the end ---- */
 
+static size_t drop_kept(void) {
+    size_t bytes = (size_t)made_bytes;
+    for (int i = 0; i < (int)ARRAYSIZE(spares); i++) {
+        if (spares[i].bitmap) bytes += (size_t)spares[i].w * (size_t)spares[i].h * 4;
+        BN_FREE(spares[i].bitmap);
+        spares[i].busy = FALSE;
+    }
+    for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) drop_made(&made_list[i]);
+    for (BnPicture *p = pictures; p; p = p->next) {
+        if (p->bitmap) bytes += (size_t)p->w * (size_t)p->h * 4;
+        BN_FREE(p->bitmap);
+    }
+    return bytes;
+}
+
+size_t bn_gfx_trim(void) {
+    size_t bytes = drop_kept();
+    IDXGIDevice3 *dxgi = NULL;
+    if (!d3d) return bytes;
+    /* What the driver keeps for later. */
+    if (SUCCEEDED(ID3D11Device_QueryInterface(d3d, &IID_IDXGIDevice3, (void **)&dxgi))) {
+        IDXGIDevice3_Trim(dxgi);
+        IDXGIDevice3_Release(dxgi);
+    }
+    return bytes;
+}
+
 void bn_gfx_lost(void) {
     age++;
     clipped = FALSE;
-    for (int i = 0; i < (int)ARRAYSIZE(spares); i++) { BN_FREE(spares[i].bitmap); spares[i].busy = FALSE; }
-    for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) drop_made(&made_list[i]);
-    for (BnPicture *p = pictures; p; p = p->next) BN_FREE(p->bitmap);
+    shown = 0;
+    drop_kept();
     BN_FREE(blur_effect);
     BN_FREE(bn_gfx.brush);
     if (bn_gfx.dc) bn_gfx.dc->v->SetTarget(bn_gfx.dc, NULL);

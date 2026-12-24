@@ -109,7 +109,7 @@ static BnEdit *of(BnTextHost *h) { return (BnEdit *)h; }
 
 static void redraw(BnEdit *e) {
     e->stale = TRUE;
-    if (e->view && !e->busy) bn_dirty();
+    if (e->view && !e->busy) bn_redraw(e->view);
 }
 
 static HRESULT BN_CALL host_query(BnTextHost *h, REFIID id, void **out) {
@@ -680,7 +680,7 @@ BOOL bn_edit_blink(BnView *v) {
     BnEdit *e = v->edit;
     if (!e || !e->focused || e->field.read_only) return FALSE;
     e->lit = !e->lit;
-    bn_dirty();
+    bn_redraw(v);
     return TRUE;
 }
 
@@ -732,7 +732,7 @@ static void put(BnEdit *e, const WCHAR *text) {
     free(e->text);
     e->text = own;
     note_selection(e, FALSE);
-    bn_dirty();
+    if (e->view) bn_redraw(e->view);
 }
 
 /* Takes out what the last change put in beyond the field's length. */
@@ -767,7 +767,7 @@ static void settle(BnEdit *e) {
     int len;
     WCHAR *t = text_of(e, &len);
     wake(e);
-    bn_dirty();
+    bn_redraw(e->view);
     /* What an input method composes is not part of the text yet. */
     if (composing(e)) {
         e->empty = len == 0;
@@ -889,7 +889,7 @@ void bn_edit_set(BnView *v, BnIn *in) {
     }
     if (had_focus) bn_edit_focus(v, TRUE);
     e->stale = TRUE;
-    bn_dirty();
+    bn_redraw(v);
 }
 
 /* ---- size ---- */

@@ -147,9 +147,9 @@ def sample_package(page, known):
             todo = sorted(used)
             seen = set(todo)
             while todo:
-                at = known[todo.pop()]
-                if not any(re.fullmatch(m.replace("*", "[^/]+"), at) for m in given): problem(page, line, f"{at} is needed, and no member")
-                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / at / "package.blood").read_text()):
+                folder = known[todo.pop()]
+                if not any(re.fullmatch(m.replace("*", "[^/]+"), folder) for m in given): problem(page, line, f"{folder} is needed, and no member")
+                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / folder / "package.blood").read_text()):
                     if d in known and d not in seen:
                         seen.add(d)
                         todo.append(d)
@@ -242,7 +242,8 @@ def anchors_of(page):
 def check_links(pages, files):
     """Checks the links inside the repository and returns those that lead out of it."""
     folders = {"/".join(f.split("/")[:n]) for f in files for n in range(1, f.count("/") + 1)}
-    tops = {f.split("/")[0] for f in files if "/" in f}
+    # The folder of the package `app` has the name that the guides give to the reader's own.
+    tops = {f.split("/")[0] for f in files if "/" in f} - {"app"}
     web, count = {}, 0
     for page in pages:
         for n, line in prose_of(page):

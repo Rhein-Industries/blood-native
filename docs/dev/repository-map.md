@@ -48,6 +48,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 |---|---|
 | `packages/animate` | Easing, springs, decay, keyframes and style transitions as plain state stepped in ms |
 | `packages/appdata` | App services that are mostly data: stored values, folders, links, file types, and what an app and its host say to each other about dialogs, notifications, the clipboard, media and drags |
+| `packages/cli` | The tool to start, run, test and ship apps made with `native` |
 | `packages/bundler` | Turns a built program into something people can install, on macOS, Linux and Windows |
 | `packages/charts` | The charts of `plot` in an app: the theme's colors, what a chart keeps from one update to the next, moves to new data, charts from plain lists, and the words for a screen reader |
 | `packages/choices` | Choosing from options with the keyboard, the pointer or a query |
@@ -85,7 +86,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/surfaces` | Dialogs, sheets, alerts and toasts as plain state and geometry |
 | `packages/tables` | A data table's model: columns, sorting, selection, scrolling, editing and copying, without drawing |
 | `packages/termview` | The model of a terminal view |
-| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, search matches, formulas as readable text, and parts of a document written as Markdown and HTML |
+| `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, and what an update leaves as it was |
 | `packages/theme` | Design tokens with a light and a dark value, themes in shadcn's format, Tailwind's scales, and the ready-made look of the base controls |
 | `packages/updater` | Signed self-updates for packaged apps: feeds, downloads, patches, installation, the prompt |
 

@@ -250,6 +250,7 @@ int bn_table_allows(BNView *v, SEL s); /* whether that is asked of it, or -1 if 
 /* appkit_access.m */
 void bn_view_set_access(BNView *v, BnAccess a);
 void bn_view_flush_access(BNView *v); /* onto a new `inner` */
+Class bn_field_cell(BOOL secret);     /* of a field, for what assistive tools are told of it */
 void bn_text_changed(BNView *v);      /* a status or an alert around it is read out ... */
 BOOL bn_act(BNView *v, NSString *name); /* has the app do one of its own actions, if there is this one */
 BOOL bn_ask_for_more(BNView *v, BOOL more); /* an assistive tool does, of a number */

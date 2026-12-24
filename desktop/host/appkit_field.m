@@ -85,11 +85,13 @@ static void selection_changed(BNView *v);
 @interface BNField : NSTextField
 @end
 @implementation BNField
++ (Class)cellClass { return bn_field_cell(NO); }
 FIELD_BODY
 @end
 @interface BNSecret : NSSecureTextField
 @end
 @implementation BNSecret
++ (Class)cellClass { return bn_field_cell(YES); }
 FIELD_BODY
 @end
 

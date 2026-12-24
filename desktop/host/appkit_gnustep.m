@@ -1022,8 +1022,10 @@ void bn_gnustep_with_context(CGContextRef c, void (^draw)(void)) {
 }
 @end
 
+NSMutableArray<NSString *> *bn_heard;
 void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSDictionary *info) {
     (void)element;
+    if (info[NSAccessibilityAnnouncementKey]) [bn_heard addObject:info[NSAccessibilityAnnouncementKey]];
     fprintf(stderr, "%s: %s\n", name.UTF8String, [info description].UTF8String);
 }
 

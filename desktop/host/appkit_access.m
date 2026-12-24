@@ -34,15 +34,33 @@ static NSString *name_of(BNView *v) {
     return parts.count ? [parts componentsJoinedByString:@" "] : nil;
 }
 
-/* What explains a node: its own hint, more about it, and the text of the node that describes it. */
+/* What explains a node: its own hint, more about it, and the text of the node that describes it, each a
+ * sentence of its own, so that it is read with a pause between them. */
+static NSString *sentences(NSArray<NSString *> *parts) {
+    NSMutableString *all = [NSMutableString string];
+    for (NSString *part in parts) {
+        if (!part.length) continue;
+        if (all.length) {
+            unichar end = [all characterAtIndex:all.length - 1];
+            /* A full-width mark needs no space after it. */
+            if (end == '.' || end == '!' || end == '?' || end == 0x2026) [all appendString:@" "];
+            else if (end != 0x3002 && end != 0xff01 && end != 0xff1f) [all appendString:@". "];
+        }
+        [all appendString:part];
+    }
+    return all.length ? all : nil;
+}
 static NSString *help_of(BNView *v) {
     BNView *by = v->access.described_by ? bn_find(v->access.described_by) : nil;
     NSMutableArray *parts = [NSMutableArray array];
     if (v->access_hint.length) [parts addObject:v->access_hint];
     if (v->access_more.length) [parts addObject:v->access_more];
-    if (by) collect_text(by, parts);
-    NSString *all = [parts componentsJoinedByString:@" "];
-    return all.length ? all : nil;
+    if (by) {
+        NSMutableArray *told = [NSMutableArray array];
+        collect_text(by, told);
+        [parts addObject:[told componentsJoinedByString:@" "]];
+    }
+    return sentences(parts);
 }
 
 /* Numbers of a control that AppKit has none for; an end that is open is not told. */
@@ -133,6 +151,8 @@ static void set_text(BNView *v, BnAccess a) {
     if (!NSEqualRanges(was_selected, v->told_selected)) NSAccessibilityPostNotification(v, NSAccessibilitySelectedTextChangedNotification);
 }
 
+static void label_changed(BNView *v);
+
 void bn_view_set_access(BNView *v, BnAccess a) {
     NSMutableArray *actions = [NSMutableArray array];
     BnIn in = a.actions;
@@ -141,6 +161,7 @@ void bn_view_set_access(BNView *v, BnAccess a) {
     set_text(v, a);
     NSString *label = bn_string(a.label), *value = bn_string(a.value);
     BOOL new_name = v->access_label && ![label isEqual:v->access_label];
+    BOOL new_words = ![label isEqual:v->access_label ?: @""], new_alert = a.role == BN_ROLE_ALERT && v->access.role != BN_ROLE_ALERT;
     BOOL new_value = ![value isEqual:v->access_value ?: @""] || a.checked != v->access.checked || a.pressed != v->access.pressed || (a.ranged && a.now != v->access.now);
     BOOL new_active = a.active && a.active != v->access.active;
     v->access = a;
@@ -158,6 +179,8 @@ void bn_view_set_access(BNView *v, BnAccess a) {
     if (!explained) explained = [NSHashTable weakObjectsHashTable];
     if (a.described_by && (v->edit || v->kind == BN_KIND_CONTROL)) [explained addObject:v]; else [explained removeObject:v];
     bn_view_flush_access(v);
+    /* A text is told as content; a label that is new or has changed is told here. */
+    if ((new_words && label.length && !v->text) || new_alert) label_changed(v);
     if (!v->shown) return;
     if (new_value) NSAccessibilityPostNotification(v, NSAccessibilityValueChangedNotification);
     if (new_active) {
@@ -184,6 +207,12 @@ void bn_text_changed(BNView *v) {
         [news addObject:v];
         return;
     }
+}
+
+/* In an alert the whole alert is read again, and a live node by itself. */
+static void label_changed(BNView *v) {
+    for (BNView *u = v; u; u = bn_parent(u)) if (u->access.role == BN_ROLE_ALERT) { bn_text_changed(u); return; }
+    if (v->access.live) bn_text_changed(v);
 }
 
 /* What was there from the start is not news, but an alert is, whenever it appears. */
@@ -431,7 +460,12 @@ static BOOL is_about_text(SEL s) {
 - (NSAccessibilityRole)accessibilityRole { return kind_of(self).role; }
 - (NSAccessibilitySubrole)accessibilitySubrole { return kind_of(self).subrole; }
 - (NSString *)accessibilityRoleDescription { Kind k = kind_of(self); return NSAccessibilityRoleDescription(k.role, k.subrole); }
-- (NSString *)accessibilityLabel { return name_of(self); }
+/* VoiceOver reads static text by its value. A label or a value of the app's own goes there, and then
+ * there is no label beside it, which would be read as well. */
+- (BOOL)saysByValue {
+    return (access_label.length || access_value.length) && [self.accessibilityRole isEqual:NSAccessibilityStaticTextRole] && !access.checked && !access.ranged && !told_text;
+}
+- (NSString *)accessibilityLabel { return self.saysByValue ? nil : name_of(self); }
 - (NSString *)accessibilityIdentifier { return access_id.length ? access_id : nil; }
 - (NSString *)accessibilityHelp { return help_of(self); }
 - (id)accessibilityValue {
@@ -441,6 +475,10 @@ static BOOL is_about_text(SEL s) {
     if (access.role == BN_ROLE_HEADING) return @(MAX(access.level, 1));
     if (access.ranged) return number_in(self, access.now);
     if (told_text) return told_text;
+    if (self.saysByValue) {
+        NSString *name = name_of(self) ?: (text ? text->plain : nil);
+        return !access_value.length ? name : name.length ? [NSString stringWithFormat:@"%@, %@", name, access_value] : access_value;
+    }
     if (access_value.length) return access_value;
     if ([self.accessibilityRole isEqual:NSAccessibilityStaticTextRole]) return text ? text->plain : name_of(self);
     return nil;
@@ -592,4 +630,74 @@ static BOOL is_about_text(SEL s) {
     }
     return bn_on_screen(self, all);
 }
+@end
+
+/* ---- AppKit's own fields ---- */
+
+/* The cell of a field is the element that clients read. A combo box keeps the keyboard while its list
+ * is open, so its cell says that it is open, which row is lit and which list that is in. */
+static BNView *node_of(NSCell *c) { return bn_owner(c.controlView); }
+
+/* AppKit offers a field no way to say that it is wrong. */
+static NSArray *with_invalid(NSArray *names, BNView *v) { return v && v->access.invalid ? [names ?: @[] arrayByAddingObject:@"AXInvalid"] : names; }
+
+#define SAYS_INVALID(Super, node) \
+    - (NSArray *)accessibilityAttributeNames { \
+        return with_invalid([Super instancesRespondToSelector:_cmd] ? [super accessibilityAttributeNames] : @[], node); \
+    } \
+    - (id)accessibilityAttributeValue:(NSString *)name { \
+        BNView *of = node; \
+        if (of && of->access.invalid && [name isEqual:@"AXInvalid"]) return @"true"; \
+        return [Super instancesRespondToSelector:_cmd] ? [super accessibilityAttributeValue:name] : nil; \
+    }
+
+#define CELL_BODY(Super) \
+    - (NSAccessibilityRole)accessibilityRole { \
+        BNView *v = node_of(self); \
+        if (v && v->access.role == BN_ROLE_COMBOBOX) return NSAccessibilityComboBoxRole; \
+        return [Super instancesRespondToSelector:_cmd] ? [super accessibilityRole] : NSAccessibilityTextFieldRole; \
+    } \
+    - (BOOL)isAccessibilityExpanded { \
+        BNView *v = node_of(self); \
+        if (v && v->access.expanded) return v->access.expanded == 2; \
+        return [Super instancesRespondToSelector:_cmd] && [super isAccessibilityExpanded]; \
+    } \
+    - (NSArray *)accessibilitySelectedChildren { \
+        BNView *v = node_of(self); \
+        if (v && v->access.active) return v.accessibilitySelectedChildren; \
+        return [Super instancesRespondToSelector:_cmd] ? [super accessibilitySelectedChildren] : nil; \
+    } \
+    - (NSArray *)accessibilityLinkedUIElements { \
+        BNView *v = node_of(self); \
+        if (v && v->access.controls) return v.accessibilityLinkedUIElements; \
+        return [Super instancesRespondToSelector:_cmd] ? [super accessibilityLinkedUIElements] : nil; \
+    } \
+    /* A plain field is not to be announced as collapsed. */ \
+    - (BOOL)isAccessibilitySelectorAllowed:(SEL)s { \
+        BNView *v = node_of(self); \
+        if (sel_isEqual(s, @selector(isAccessibilityExpanded))) return v && v->access.expanded; \
+        return [Super instancesRespondToSelector:_cmd] && [super isAccessibilitySelectorAllowed:s]; \
+    } \
+    SAYS_INVALID(Super, node_of(self))
+
+@interface BNFieldCell : NSTextFieldCell
+@end
+@implementation BNFieldCell
+CELL_BODY(NSTextFieldCell)
+@end
+@interface BNSecretCell : NSSecureTextFieldCell
+@end
+@implementation BNSecretCell
+CELL_BODY(NSSecureTextFieldCell)
+@end
+
+Class bn_field_cell(BOOL secret) { return secret ? [BNSecretCell class] : [BNFieldCell class]; }
+
+/* A field of several lines, and the editor that a window lends to a field, answer for themselves. */
+@interface BNArea : NSTextView
+@end
+@interface BNArea (Access)
+@end
+@implementation BNArea (Access)
+SAYS_INVALID(NSTextView, bn_owner(self))
 @end

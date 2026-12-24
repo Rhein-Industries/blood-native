@@ -3,12 +3,11 @@
 # system/checks. Each further start hands its arguments to the one that runs, which asks Windows for what they say and writes
 # down what it hears. Needs WINEPREFIX, a display and a window manager. Prints `ok` or `FAIL` for each thing.
 set -uo pipefail
-# Without letters beyond ASCII Wine loses those of the arguments.
-export LC_ALL=C.UTF-8
 app=$1 log=$2/steered.log
 mkdir -p "$2"
 home=$WINEPREFIX/drive_c/steered
-rm -rf "$home"; mkdir -p "$home"
+# Neither the files nor the place of the window of an earlier run.
+rm -rf "$home" "$WINEPREFIX"/drive_c/users/*/AppData/*/org.example.Checks; mkdir -p "$home"
 : >"$log"
 
 start() { wine "$app" "$@" 2>>"$log" & running=$!; }
@@ -40,10 +39,11 @@ ask 'a b.note'
 hears "also by its name in the folder" 'Event.Open { 0: C:\steered\a b.note }'
 ask 'file:///C:/steered/a%20b.note'
 hears "and by its address" 'Event.Open { 0: C:\steered\a b.note }'
-ask copy c 'Grüße' '<b>Grüße</b>'
+# Only ASCII: Blood reads all of the arguments with the C library of Visual Studio alone, which MinGW-w64 is not.
+ask copy c 'Hello, you' '<b>Hello</b>'
 hears "a text is copied" 'Done { tag: c }'
 ask paste p
-hears "and pasted" 'Text { tag: p' 'text: Grüße' '<b>Grüße</b>'
+hears "and pasted" 'Text { tag: p' 'text: Hello, you' '<b>Hello</b>'
 ask copy-image i
 hears "a picture is copied" 'Done { tag: i }'
 ask paste-image j

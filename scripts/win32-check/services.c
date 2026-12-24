@@ -50,6 +50,8 @@ static void hear_events(size_t n) {
     free(e);
 }
 
+static BOOL thinking; /* the app has not yet done what the last post is about */
+
 /* Lets it all go on for `ms`, as the loop of an app does. */
 static void go_on(double ms) {
     double until = bn_now() + ms;
@@ -71,7 +73,7 @@ static void go_on(double ms) {
             posts_end = &p->next;
             free(b);
         }
-        bn_sys_settled(0);
+        if (!thinking) bn_sys_settled(0);
     } while (bn_now() < until);
 }
 
@@ -729,15 +731,19 @@ static void page_tray(void) {
 
     tray("Tip", FALSE, TRUE, "Old");
     forget_posts();
+    thinking = TRUE;
     act(NIN_SELECT);
     In in;
-    BOOL told = answer(BN_TELL_TRAY_OPENS, "icon", 100, &in, NULL);
+    BOOL told = answer(BN_TELL_TRAY_OPENS, "icon", 1000, &in, NULL);
+    go_on(300);
+    told &= FindWindowW(L"#32768", NULL) == NULL;
     /* The menu waits for this. */
     Out o = event(BN_ASK_TRAY, "icon");
     out_text(&o, ""), out_text(&o, ""), out_text(&o, "Title"), out_u8(&o, 0), out_u8(&o, 1), out_u32(&o, 1);
     entry(&o, 11, 0, 0, "New", "new", "", 0, "");
     bn_sys_ask(o.p, o.len);
     free(o.p);
+    thinking = FALSE;
     m = window_like(L"#32768", NULL, 3000);
     go_on(200);
     menu_text(m, text, sizeof text);

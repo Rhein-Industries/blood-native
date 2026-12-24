@@ -26,16 +26,18 @@ static void add_news(const char *name, const char *value) {
     news_len += (size_t)sprintf(news + news_len, "%s%s\x1f%s", news_len ? "\x1f" : "", name, value);
 }
 
-static void fact(const char *name, const char *value) {
+/* Notes the value, and whether it is another one. */
+static BOOL learn(const char *name, const char *value) {
     int i = 0;
     while (i < MOST_FACTS - 1 && known[i].name && strcmp(known[i].name, name) != 0) i++;
-    if (known[i].name && strcmp(known[i].value, value) == 0) return;
+    if (known[i].name && strcmp(known[i].value, value) == 0) return FALSE;
     free(known[i].value);
     known[i].name = name;
     known[i].value = bn_alloc(strlen(value) + 1);
     strcpy(known[i].value, value);
-    add_news(name, value);
+    return TRUE;
 }
+static void fact(const char *name, const char *value) { if (learn(name, value)) add_news(name, value); }
 static void fact_wide(const char *name, const WCHAR *value) {
     char *s = bn_narrow(value, -1);
     fact(name, s);
@@ -470,6 +472,8 @@ void bn_facts_start(HWND w) {
     network();
     watch(w);
     ending = FALSE;
+    /* What an app goes by until it hears otherwise. */
+    learn("background", "0");
     bn_facts_settings(TRUE);
     if (!asked) {
         asked = TRUE;

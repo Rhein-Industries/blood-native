@@ -671,6 +671,7 @@ void bn_mouse_down(int button, float x, float y) {
     last_y = y;
     inside = TRUE;
     bn_by_pointer();
+    bn_type_end();
     BnView *hit = bn_pick(x, y, TRUE);
     set_over(bn_pick(x, y, FALSE));
     int clicks = count_clicks(x, y, button);

@@ -344,6 +344,7 @@ BOOL bn_copy(const WCHAR *text, int len);
 /* ---- win32_type.c ---- */
 
 void bn_type_into(BnView *v); /* the view that has the keys by now, or NULL */
+void bn_type_end(void);       /* what is composed is written down where it was begun */
 BOOL bn_is_typing(void);      /* what the keyboard writes comes as text */
 void bn_type_at(BnView *v, BnRect caret);
 /* Whether they were used. */

@@ -410,11 +410,14 @@ static Place place_of(float x, float y) {
     return p;
 }
 
+static BOOL by_finger; /* the pointer events are those of a finger */
+
 /* code: the phase in the low byte (0 down, 1 move, 2 up, 3 cancel, 4 hover), then the button. */
 static void push_pointer(BnView *v, uint32_t phase, float x, float y, int clicks) {
     BnPoint p = local(v, x, y);
     Place at = place_of(x, y);
     BnEvent e = {.kind = BN_EV_POINTER, .id = v->id, .a = p.x, .b = p.y, .c = clicks, .mods = bn_mods(), .code = phase, .text = at.text};
+    if (by_finger) { e.code |= BN_POINTS_TOUCH << 16; e.d = 1; }
     bn_push(e);
 }
 
@@ -893,8 +896,15 @@ static BnView *pannable(BnView *v, double dx, double dy) {
 }
 
 static BOOL wants_finger(BnView *v) {
-    for (; v && v != bn_host.stage && v->kind != BN_KIND_SCROLL; v = v->parent) if (v->wants & BN_WANTS_POINTER || v->edit || v->control) return TRUE;
+    for (; v && v != bn_host.stage && v->kind != BN_KIND_SCROLL; v = v->parent) if ((v->wants & BN_WANTS_POINTER && !v->shares) || v->edit || v->control) return TRUE;
     return FALSE;
+}
+
+/* The view around `v` whose drag begins with a finger that goes this way. */
+static BnView *dragged(BnView *v, double dx, double dy) {
+    uint8_t way = fabs(dx) > fabs(dy) ? (dx < 0 ? BN_WAY_LEFT : BN_WAY_RIGHT) : dy < 0 ? BN_WAY_UP : BN_WAY_DOWN;
+    for (; v && v != bn_host.stage; v = v->parent) if (v->wants & BN_WANTS_POINTER && v->shares && v->ways & way) return v;
+    return NULL;
 }
 
 void bn_touched(int phase, float x, float y) {
@@ -902,6 +912,7 @@ void bn_touched(int phase, float x, float y) {
     if (phase == 0) {
         BnView *hit = bn_pick(x, y, FALSE);
         memset(&finger, 0, sizeof finger);
+        by_finger = FALSE;
         finger.x = finger.from_x = x;
         finger.y = finger.from_y = y;
         finger.since = finger.at = now;
@@ -919,7 +930,14 @@ void bn_touched(int phase, float x, float y) {
         if (finger.state == AS_MOUSE) { bn_mouse_move(x, y); return; }
         if (finger.state == WAITING && hypotf(x - finger.from_x, y - finger.from_y) >= SLOP) {
             BnView *hit = bn_pick(finger.from_x, finger.from_y, FALSE), *pan = pannable(hit, finger.from_x - x, finger.from_y - y);
-            if (pan) {
+            BnView *drag = held.from ? NULL : dragged(hit, x - finger.from_x, y - finger.from_y);
+            if (drag) {
+                finger.state = AS_MOUSE;
+                by_finger = TRUE;
+                held.from = held.drag = drag;
+                push_pointer(drag, 0, finger.from_x, finger.from_y, 1);
+                bn_mouse_move(x, y);
+            } else if (pan) {
                 finger.state = PANNING;
                 finger.pan = pan->id;
                 finger.x = x; /* what the slop took is not made up for */
@@ -944,6 +962,7 @@ void bn_touched(int phase, float x, float y) {
     }
     if (finger.state == AS_MOUSE) {
         if (phase == 2) bn_mouse_up(0, x, y); else bn_mouse_lost();
+        by_finger = FALSE;
         bn_mouse_leave();
     } else if (finger.state == WAITING && phase == 2) {
         bn_mouse_down(0, finger.from_x, finger.from_y);

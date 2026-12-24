@@ -49,6 +49,8 @@ struct BnView {
     uint64_t id, born;  /* no other view was ever born with the same number */
     uint32_t kind, layer, wants, depth;
     uint8_t role;
+    BOOL shares;        /* a finger on it may still press and scroll what is there */
+    uint8_t ways;       /* BN_WAY_*: where a finger goes that is for the app all the same */
     BnView *parent, *first, *last, *prev, *next;
     BnView *hash_next;
     BnRect frame;

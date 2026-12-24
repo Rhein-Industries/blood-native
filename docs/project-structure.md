@@ -55,6 +55,8 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 |---|---|
 | `native` | The view, its widgets, events, `cx` |
 | `desktop` | Running an app in a window |
+| `console` | Running an app in a terminal |
+| `system` | What an app asks of the desktop: dialogs for files, notifications, a tray icon. Answers on Linux only so far. |
 | `base` | Components |
 | `work` | Jobs on other threads, files, programs, values that load |
 | `net` | Requests, streams, WebSockets and TCP |
@@ -68,6 +70,23 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 | `rig` | Tests without a window |
 
 The [repository map](dev/repository-map.md) lists all of them.
+
+## Running in a terminal
+
+State, messages, `draw` and `on` do not know where they run. Put them into a package of their own, and give each place a
+small package with a `main`. `examples/terminal_tasks` shows the task list of `examples/tasks` in a terminal this way:
+
+<!-- blood: needs Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true } -->
+<!-- blood: needs Dep { name: "console", caps: [.Env, .Fs, .Process, .Stdio], allow_ffi: true } -->
+<!-- blood: needs Dep { name: "tasks", allow_ffi: true } -->
+<!-- blood: in pub fn main() -> u8 -->
+```blood
+provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, console.ErrorPipe } {
+    console.run<tasks.State, tasks.Msg>("Tasks", tasks.State {}, tasks.draw, tasks.on)
+}
+```
+
+Its `package.blood` lists what a terminal needs. An app that wants to look different there asks `v.env().is_terminal()`.
 
 ## Pictures and other files
 

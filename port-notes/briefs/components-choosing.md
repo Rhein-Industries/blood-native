@@ -374,3 +374,79 @@ Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobo
 
 - **Pagination items cannot be drawn by the app** (marginal, missing). There is no renderItem, so for instance no menu at the gap.
   nsh: crates/nsh-base/src/pagination.rs:189. Ours: base/pagination.blood (PaginationOptions).
+
+### No other package covers these 24: repair them first
+
+A test that fails first, then the repair at its cause; essential ones land before the rest of the package. If one is wrong or ours is better on purpose, say so in the report.
+
+- **Terminal paints stacked gradients upside down, so the color area shows wrong colors** (essential, defect). The area stacks two gradients: black first (clear at top, black at bottom), then white (white at the left, clear at the right) (base/color_parts.blood:159-160). GTK adds them last to first, so the first one is on top (desktop/host/gtk_look.c:267). The terminal tints them first to last (console/paint.blood:217 and 245), so white lands on top of black. Input: a red hue, left-to-right, look at the bottom left cells. nsh and our GTK window: black. Our terminal: close to white down the whole left column, while a press there still sets brightness near 0. shade() at paint.blood:215 has the same order. This affects every node with two or more gradients. Read from the code, not run.
+  nsh: crates/nsh-base/src/color_picker/tui.rs:227. Ours: console/paint.blood:217.
+
+- **A sheet menu with stays_open cannot be closed by tapping its backdrop** (essential, defect). Phone (env.touch, 400 points wide): a context_menu on list rows with stays_open: true (the documented use for rows) or a menu_button with stays_open. Hold a row, the sheet opens, tap the dimmed backdrop. nsh closes the sheet. Ours only reports Cancelled and keeps the modal sheet open. The only ways out are choosing an item or a system back or Escape, which iOS does not have.
+  nsh: crates/nsh-base/src/menu.rs:2172 (and 2374: a sheet's backdrop closes it whatever close_on_press_outside says; website/elements/menu.md:477). Ours: packages/menus/menu.blood:396 (stays includes .BackdropPress); base/menu_panel.blood:160 sends .BackdropPress for a sheet.
+
+- **A press outside an open select is swallowed** (useful, behaves differently). Select open, user clicks a 'Save' button or a text field elsewhere. nsh: the list closes and the press also reaches what is under the pointer. Ours: the popup is opened without press_through (only the combobox sets it), and native/scene.blood:775 holds the press, so the list only closes and a second click is needed. Adding press_through also needs an inside-the-trigger check as base/combobox.blood has, or a press on the trigger would close and reopen.
+  nsh: crates/nsh-base/src/select.rs:43 (with popup.rs:1203). Ours: base/select.blood:66.
+
+- **Searchable select on a touch screen focuses the search field as the sheet opens** (useful, behaves differently). Env touch, select with searchable: true, tap the trigger. nsh: the field has auto_focus(!sheet), the keyboard stays down until the user taps the field. Ours: the sheet is a MODAL overlay, so the core focuses its first stop, the search field, and the software keyboard comes up over the list at once.
+  nsh: crates/nsh-base/src/listbox.rs:1291. Ours: base/select.blood:66-71, native/scene.blood:756.
+
+- **Free combobox with multiple: after a press on a row, the typed query is later added as a value** (useful, defect). combobox_many with free: true. Type 'ru', click the 'Rust' row, then click elsewhere. Keyboard choice (Enter) empties the text after choosing (combobox.blood:142), but press_item does not, so typed stays set with query 'ru'; dismiss(.PressOutside), or Tab, calls take_text and adds 'ru' as a second value. Expected values [rust], result [rust, ru].
+  nsh: crates/nsh-base/src/combobox.rs:391 (our addition; nsh has no free text). Ours: packages/choices/combobox.blood:188 and :240, base/combobox.blood:263.
+
+- **The terminal form of the picker's parts is modelled but no view uses it** (useful, missing). nsh in a terminal draws a slider as one row of color cells with a bar on the value and the area as a cell grid with a diamond on the picked cell; a press takes exactly that cell's color. Ours has ColorCell, SLIDER_MARK, AREA_MARK and press_cell (packages/pickers/color_cells.blood), used only by their own tests. A terminal user gets the screen version: color_thumb is a 16-point box filled with the picked color, on the same color, with no mark glyph.
+  nsh: crates/nsh-base/src/color_picker/tui.rs:81. Ours: base/color_parts.blood:89.
+
+- **Right to left with a 12-hour clock: AM/PM is first in the keyboard order and initially selected** (useful, behaves differently). period_first is flipped in an RTL window to keep AM/PM visually on the left of the forced-LTR field, but it also reorders the logical segments. An en-US or ar-EG (falls back to en-US) app with env.rtl gets [Period, Hour, Minute]. TimeField.new selects Period, Tab and Left/Right start there, typed digits on it change nothing, and finishing the minute never reaches Period. nsh always selects the hour first and has Period last. The existing RTL test checks only hour before minute.
+  nsh: crates/nsh-base/src/time_field.rs:224-232. Ours: base/time_field.blood:34; base/date_picker.blood:130; packages/dates/time_field.blood:68-71,112-121.
+
+- **Date field with min/max rewrites parts while the user is still typing a new date** (useful, defect). German order, min 2026-03-10, value 2026-03-15; the user types 05 02 2027. After '05' the date 05.03.2026 is below min, so commit holds it and show_date overwrites all three parts (day becomes 10). '02' gives 10.02, held to 10.03. '2027' then yields 10.03.2027. The valid date typed was 05.02.2027. Each held date is also sent to the app.
+  nsh: crates/nsh-base/src/time_field.rs:344 (the per-segment editing rule it was modeled on; nsh has no date field). Ours: packages/dates/date_field.blood:261-296,353-354.
+
+- **A menu without items does not open, so items loaded on opening never arrive** (useful, behaves differently). base.menu with items = [] until the app loads them on Opened of level 0 ('Recent files'). The user presses the trigger. nsh opens the popup, reports the opening and shows the items as they arrive. Ours does nothing and reports no Opened, so the app never loads and the menu can never be opened. The components-choosing brief (line 291) only notes the app-opened case as a test idea.
+  nsh: crates/nsh-base/src/menu.rs:2448-2450 (children made on each opening; the popup opens whatever it holds). Ours: packages/menus/menu.blood:165 (empty items: return without an event).
+
+- **An open menu closes silently when its items become empty** (useful, behaves differently). A menu is open and the app reloads its list, passing [] for one update and then the new items. nsh keeps the menu open and fills it again. Ours closes it for good with no Closed event. An app that tracks the open state from the events still thinks it is open.
+  nsh: crates/nsh-base/src/menu.rs:2339-2450 (open state is separate from the items; nothing closes a menu that has none). Ours: packages/menus/menu.blood:498 (follow: items.is_empty() closes, no events).
+
+- **A context menu comes back by itself after its area left the tree and returned** (useful, defect). A window with one context_menu area (a panel, or one row of a windowed list). Its menu is open. The app hides the area (a timer or incoming data switches the view), or the list stops declaring the row, then shows it again. The kept window model still has menu.is_open() with about equal to the area's id, so mine is true and the menu reappears at the old point without anyone asking. In nsh the area comes back with no menu.
+  nsh: crates/nsh-base/src/menu.rs:2870 (the open state lives in the ContextMenu component and goes with it). Ours: base/context_menu.blood:82-84 (the window-wide model is closed for a gone area only when another area is drawn).
+
+- **List width is taken from one title chosen by column count, not the widest of the eight longest** (marginal, untrue claim). A list of more than 60 rows (drawn in part) with 'WWWWWWWWWWWW' (12 columns) and 'iiii iiii iiii iiii' (19 columns). nsh measures the 8 longest titles and the longest group header and is as wide as the widest, so the W row fits. Ours measures only widest() (the first of longest_titles), so the popup can be too narrow and cut the W row, or change width as it scrolls; a group header longer than every title is not held either (longest_groups is never used). The doc on MEASURED says a list measures these and is as wide as the widest.
+  nsh: crates/nsh-base/src/listbox.rs:1451. Ours: base/option_rows.blood:298, packages/choices/items.blood:92-116.
+
+- **Combobox sheet search field ignores the label** (marginal, behaves differently). On a touch screen with label: "Fruit", placeholder: "Search", the field in the sheet, which has the focus, is announced as 'Search', without label, hint or invalid state. nsh's field keeps the accessibility label 'Fruit' on every device.
+  nsh: crates/nsh-base/src/combobox.rs:767. Ours: base/combobox.blood:227.
+
+- **Palette arrows cannot pass a command whose id appears twice** (marginal, defect). Commands with ids [a, x, x, b]. Down onto the second x: the next update runs aim(), which looks the id up with position_of and moves the highlight back to the first x, so further Down presses alternate and never reach b. nsh looks ids up again only when the query or items change, so Down reaches b (ids are meant to be unique there too).
+  nsh: crates/nsh-base/src/command.rs:671. Ours: packages/choices/palette.blood:206-215.
+
+- **A color field cannot be described by a help or error line** (marginal, missing). nsh ColorField takes accessibilityDescribedBy (test a_fields_help_line_is_read_on_the_field): with the line 'Hex, RGB or HSL.' below the field, a screen reader reads name then that line. ColorFieldOptions has only placeholder, enabled, label and style, and color_input sets no described_by (base/color_parts.blood:327), so only the name is read.
+  nsh: crates/nsh-base/src/color_picker/mod.rs:1043. Ours: base/color_parts.blood:280.
+
+- **Field doc says any CSS color is read, but color-mix() and others are not** (marginal, untrue claim). ColorValue.Whole says the color is 'read in any that CSS knows'. Type color-mix(in srgb, red, blue) and press Enter: nsh sets #800080; ours drops the text and shows the old color, since css_color has no color-mix (packages/pickers/color_parse.blood:33-34 says so). hwb(), lab() and lch() are not read either (nsh does not read those).
+  nsh: crates/nsh-core/src/css.rs:226. Ours: base/color_parts.blood:274.
+
+- **A min after today+49 or a max before today-50 makes the year view fall back to today's +-50 years** (marginal, defect). Today 2026, max 1945-05-08 and no min (also in date_picker): the derived range is start 1976, end 1946. It counts as empty, so the calendar uses 1976-2076. The calendar opens on May 1945, but pressing the year toggle offers only 1976 and later, all disabled, and no earlier year. min 2080-01-01 with no max gives {2080, 2076} and likewise offers 1976-2075. Expected: years around the bound. The fallback is nsh's; the derivation from min/max is ours.
+  nsh: crates/nsh-base/src/calendar.rs:997-1006. Ours: base/calendar.blood:143-148; packages/dates/calendar.blood:727-733.
+
+- **A preset can set a date outside min and max** (marginal, defect). date_picker with min = today and a preset 'Yesterday': the day is disabled in the calendar and a typed one is refused, but pressing the preset sends it to the app. nsh likewise does not check disabled_matcher for presets.
+  nsh: crates/nsh-base/src/date_picker.rs:946-952. Ours: packages/dates/date_picker.blood:337-351.
+
+- **The clear button of a picker that cannot be typed in sits inside the combobox node** (marginal, behaves differently). With typed: false (and always on touch) and clearable: true, the Clear button is a child of the node with role Combobox. nsh puts it beside the trigger as a sibling. A screen reader meets a button nested in a combobox, and may fold it into the combobox.
+  nsh: crates/nsh-base/src/date_picker.rs:1081-1113. Ours: base/date_picker.blood:204,212.
+
+- **Menu bar keys and shortcuts work underneath a modal dialog** (marginal, defect). A menu_bar plus an open modal dialog with the focus inside it. Press F10 or Alt+F: a bar menu opens over the dialog, although the pointer cannot reach the bar there. Press Ctrl+N (an item's shortcut): the item is chosen and the app gets 'new' while the dialog still asks its question. Expected: nothing behind a modal reacts. Read from the key path, not run.
+  nsh: crates/nsh-base/src/menu_bar.rs:66-94 (the bar is a Toolbar of Menus and binds no window-wide F10, Alt or item shortcuts itself). Ours: base/menu_bar.blood:180 (key_at(native.ROOT)) and 204 (find_shortcut); native/scene.blood:997-1005 puts ROOT on every key path, also from inside a modal overlay.
+
+- **Menu sheet decision ignores Env.device and the system's size classes** (marginal, behaves differently). iPad with a Stage Manager window of 800 by 500: nsh shows a popup (iPad, regular width), ours a bottom sheet (not tall, so taken for a phone). iPad in a 320 wide Slide Over used with a trackpad (touch false): nsh shows a sheet, ours a popup (taken for a desktop). Env.device and width_class() exist (native/surroundings.blood:175-205) but are not read.
+  nsh: crates/nsh-base/src/menu.rs:1791-1812 (as_sheet by idiom and size class). Ours: base/menu_panel.blood:390-393 (width and height against 600, device from env.touch).
+
+- **A long menu's width is measured from the row with the most bytes** (marginal, defect). A menu of over 100 rows with one title of 14 CJK characters (42 bytes, about 200 points) and one Latin title of 38 characters (38 bytes, about 260 points). Ours takes the CJK row as the widest, so the panel is narrower than the Latin row needs, and the Latin title is cut or changes the width as it scrolls into the declared window. nsh is as wide as the longest row.
+  nsh: crates/nsh-base/src/menu.rs:1606 (items_scroll lays out all items, so the widest row sets the width; only an app's MenuList is windowed). Ours: base/menu_panel.blood:251-265 (menu_width picks by len() of title or second line plus shortcut).
+
+- **MenuButton has no accessibility hint** (marginal, missing). An app cannot tell a screen reader what an icon-only menu button offers beyond its name ('More', hint 'Share, rename and delete'). nsh reads the hint after the label.
+  nsh: crates/nsh-base/src/menu_button.rs:190. Ours: base/menu.blood:11-35 (MenuButtonOptions) and 132-135 (trigger Access without hint).
+
+- **Menu has no default_open** (marginal, missing). A menu that should be open at first and then keep its own state cannot be said: open: .Some(true) makes the app own it from then on.
+  nsh: crates/nsh-base/src/menu.rs:2345. Ours: base/menu.blood:62-85 (MenuOptions has only open).

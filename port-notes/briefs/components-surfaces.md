@@ -399,3 +399,88 @@ Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobo
 
 - **Tabs have no own description per tab and no orientation-free mode where all four arrows move** (marginal, missing). In a default row, Down and Up do nothing, while nsh without an orientation moves with them.
   nsh: crates/nsh-base/src/tabs.rs:92,113. Ours: base/tabs.blood (axis defaults to Horizontal).
+
+### No other package covers these 27: repair them first
+
+A test that fails first, then the repair at its cause; essential ones land before the rest of the package. If one is wrong or ours is better on purpose, say so in the report.
+
+- **An action sheet (or an alert with only destructive actions) puts the focus on the destructive action** (essential, defect). surfaces.alert().action_sheet().destructive("delete","Delete").cancel("no","Cancel"): alert_sheet takes the first non-cancel action as `first` whatever its role, and line 89 focuses it, so Return (e.g. the Return that opened it, pressed again or repeating) deletes. Expected, as the alert form states at line 189, that Return destroys nothing: focus on Cancel or a harmless action. The alert form has the same hole with only .destructive("delete","Delete"): `first` stays None (line 190), and the overlay then focuses its first stop (native/scene.blood:757), which is Delete. nsh leaves this to the platform's alert, not to such a rule.
+  nsh: crates/nsh-base/src/alert_dialog.rs:268. Ours: base/alert_dialog.blood:220.
+
+- **A list shown as a bottom sheet is squashed while the on-screen keyboard is up (keyboard counted twice)** (essential, defect). On a phone, take window height 800, top inset 40, bottom inset 34, keyboard 340 (combobox sheet with its search field focused, or a searchable select). Ours sets max_h = 800-40-340-48 = 372 on the panel, which also has bottom padding 8+340 = 348 and top padding 8 inside that height (border-box). About 14 points remain for the title, search field and list. nsh puts the panel on top of the keyboard (bottom = keyboard - safe.bottom = 306), with max height 800-40-306 = 454, padded only by the safe area: about 420 points remain. packages/placement already has keyboard_lift and bottom_panel_height, which popup.blood does not use.
+  nsh: crates/nsh-base/src/popup.rs:598 (and :592, :1124). Ours: base/popup.blood:58-61.
+
+- **On a phone, opening a dialog, sheet or drawer focuses its first field and raises the keyboard** (useful, behaves differently). A drawer or dialog whose first control is a text field, opened on a touch device: follow_overlays focuses the first stop with no look at the device, so the keyboard comes up at once (and a drawer then stands at its tallest height). nsh moves focus into an opening modal on desktops and web only, for this reason; our surfaces.focus_trap says the same (packages/surfaces/focus.blood) but the base components do not use it.
+  nsh: crates/nsh-core/src/core/focus.rs:323. Ours: native/scene.blood:757.
+
+- **Dragging a drawer leaves the software keyboard up, and the drawer springs back to the top** (useful, behaves differently). Phone, drawer with detents [.Medium, .Large], a field focused, keyboard up; the user pulls the panel down to Medium. nsh dismisses the keyboard when the pan starts, so it rests at Medium. Ours calls drag_begin and asks for no Blur (although the model's doc at packages/surfaces/sheet.blood says the keyboard should then go): the keyboard stays, the detent changes, and Sheet.target keeps the panel at the tallest while the keyboard is up, so it jumps back up under the finger's release.
+  nsh: crates/nsh-base/src/sheet.rs:397. Ours: base/sheet.blood:274.
+
+- **A drawer forgets the height the user chose once it closes** (useful, behaves differently). Uncontrolled drawer (no `detent`) with [.Medium, .Large]: drag to Large, close, open again. nsh keeps its own detent in the component, so it opens at Large. Ours takes the model out (line 199) and returns without keeping it once the sheet is gone (lines 218-220), so the next opening builds a new Sheet and opens at `first`/Medium.
+  nsh: crates/nsh-base/src/sheet.rs:543. Ours: base/sheet.blood:218.
+
+- **The update prompt runs numbered lists, code blocks and links into plain paragraphs** (useful, behaves differently). notes "1. Faster start\n2. Fixed a crash": nsh renders Markdown (selectable) and shows a numbered list; ours knows only '#', '- ' and '* ' and joins the rest, showing '1. Faster start 2. Fixed a crash' as one line. Links show as [text](url), '#42 is fixed' becomes a heading '42 is fixed', and the text cannot be selected. base.text_view is not used.
+  nsh: crates/nsh-base/src/updater_prompt.rs:389. Ours: base/updater_prompt.blood:107.
+
+- **A popover takes the focus when it opens; in nsh the focus stays on the trigger** (useful, behaves differently). Tab to the trigger of a popover holding a button 'Delete', press Enter. In nsh the focus stays on the trigger: a second Enter closes the popover, and the app moves the focus in on Open if it wants that. Ours defaults to takes_focus = true, so the focus jumps to 'Delete' and the second Enter deletes. A popover with starts_open also takes the focus at startup. The option's doc does not say that this differs from nsh.
+  nsh: website/elements/popover.md:89 (src/popover.rs:176 only gives focus back). Ours: base/popover.blood:24 and :74.
+
+- **Clicking a tooltip's node does not hide the tooltip unless the node itself takes presses** (useful, behaves differently). Put a tooltip on a plain status icon or label, a platform control, or a text field, rest until it shows, then click the node. nsh hides it on any press on its anchor, until the pointer comes anew. Ours learns of a press only through is_pressing or state.pressed. GTK returns without any event for a node without WANTS_PRESS, for BN_KIND_CONTROL and for a field, so the tooltip stays over what is being used. tooltip() adds only WANTS_HOVER to the node.
+  nsh: crates/nsh-core/src/core/overlay.rs:2203 (hint_touches) and :2033. Ours: base/tooltip.blood:143; desktop/host/gtk_input.c on_pressed.
+
+- **The popover trigger does not tell screen readers that it opens a popup** (useful, missing). For base.trigger("more") plus base.popover("more"), nsh announces a button with a popup, collapsed. Ours sets only access.expanded and access.controls, never access.popup = .Dialog (the color picker sets it for its own). The reader hears a plain expandable button. The same holds for a hover card's trigger on touch.
+  nsh: crates/nsh-base/src/popover.rs:208 (has_popup: true); hover_card.rs on touch also sets has_popup. Ours: base/popover.blood:102-106; base/hover_card.blood (touch amend of expanded only).
+
+- **System back does not dismiss the drawer or sheet of a compact dock** (useful, defect). Narrow dock with Area.presented = .Some(.Left), the user presses Android back or browser Back (or a GoBack key). nsh: the drawer is an overlay with on_cancel, so it closes. Ours: the dock only looks at v.key_here() == "Escape" (GoBack does not match), never calls v.on_back, and the drawer is a plain node (dock.blood:520), not an overlay that back dismisses (native/back.blood). Back goes to something behind, and if nothing wants it the app is left. The split view drawer is a MODAL overlay and is not affected. The back note in for-others.md names sheets, wizards and split views, not the dock.
+  nsh: crates/nsh-base/src/dock/compact.rs:264. Ours: base/dock.blood:132.
+
+- **Toolbar groups and separators do not take the toolbar's axis** (useful, behaves differently). Take toolbar(axis: .Vertical) holding toolbar_group("g") with two buttons and toolbar_separator(mut v, "line"), with no axis on the inner calls. In nsh the group reads the toolbar's axis, so the buttons stack in a column, and the separator knows the toolbar is vertical. Ours both default to .Horizontal: the group puts its buttons side by side inside the column, and the separator is a 1x20 upright stroke instead of a line across. The app has to repeat the axis on every group and separator.
+  nsh: crates/nsh-base/src/toolbar.rs:97-103,121. Ours: base/toolbar.blood:100-102,122.
+
+- **A sidebar item or group the user opened closes when the app sets open = true** (useful, defect). Visibility is `it.open != folds.contains(id)`. An item starts with open: false and the user opens it, so folds holds its id. The app then passes open: true, for example because the current page is now inside it. The result is true != true, so the item closes. A collapsible group behaves the same way the other way round (app sets open: false after the user closed it, and it opens). The doc says open is only how the items show at first and the user controls it afterwards, so the expected result is that the item stays as the user left it.
+  nsh: none (nsh has no sidebar). Ours: base/sidebar.blood:164 (groups: 150); doc at 18-19.
+
+- **Picking the selected tab from the All tabs menu sends nothing and does not bring it into view** (useful, defect). Take 30 tabs with tab 1 selected, scroll the row to the end, open the list and choose tab 1. The menu's Select model has value = selected, so choosing it yields no .Change and tabs_menu returns .None. No .Select is sent, and tab_follow does not scroll because selected is unchanged, so the row stays at the end. The doc of tabs() says send gets the picked id also when it is the selected one, and a direct press on the tab does that.
+  nsh: none (nsh has no overflow menu; its Tab reports a press on the selected tab too, tabs.rs:99). Ours: base/tabs.blood:679,711; claim at 86.
+
+- **Content that arrives after the dialog opened never gets the focus** (marginal, behaves differently). A dialog that first shows a spinner and on the next update a form: nsh waits up to 2 more commits and focuses the first field. Ours decides once, at the first picture: the dialog itself keeps the focus, or, when base.dialog has its cross, the cross is the only stop and gets it, so Return closes the dialog.
+  nsh: crates/nsh-core/src/core/mod.rs:155. Ours: native/scene.blood:757.
+
+- **The drawer's handle comes last in Tab and reading order** (marginal, behaves differently). nsh declares the grabber before the content; ours declares it after the body (drawn on top by absolute position), so a screen reader reaches 'Resize' only after all of the drawer's content and footer, and opening focus goes to a body control instead of the handle at the top.
+  nsh: crates/nsh-base/src/sheet.rs:369. Ours: base/sheet.blood:251.
+
+- **More than 64 toast orders before a draw silently drop dismiss and settle orders** (marginal, defect). In one update: toasts.dismiss(loading_id) (a toast with infinite duration), then 64 toasts.show(..). The oldest order is removed from the queue, so the loading toast never goes. The same for a settle() whose order is dropped: its task entry is already removed, so the spinner stays for good. nsh's manager applies every call at once.
+  nsh: crates/nsh-base/src/toast/manager.rs:171. Ours: base/toast.blood:47.
+
+- **On macOS a popover that was open before any input leaves the focus nowhere instead of on its trigger** (marginal, defect). On a Mac, a popover with starts_open: true (or opened by the app before the user did anything), then Escape. nsh gives the focus to the trigger. The model has Host.untouched for exactly this, but the component never sets it, so it answers ToOrigin. With takes_focus the window then returns the focus to what had it at opening, which was nothing.
+  nsh: crates/nsh-core/src/core/focus.rs:249-257 (an origin is noted only for pointer input). Ours: base/float.blood:72 (host_of never sets Host.untouched); packages/placement/popover.blood:61; base/popover.blood:95-97.
+
+- **Buttons in a hover card are dead when its trigger sits in a disabled container** (marginal, behaves differently). A disabled toolbar holds a mention with a hover card containing 'Apply'. In nsh the card's button still works. In ours the overlay is declared inside the DISABLED container, so is_shut and View.shut reach it: the card opens on hover (if the trigger is not itself disabled) but 'Apply' is disabled.
+  nsh: crates/nsh-base/tests/base/hover_card.rs:546. Ours: native/scene.blood:692-699 (is_shut follows the declaring parent); base/toolbar.blood:38.
+
+- **A tooltip's shortcut is not part of what a screen reader is told about the node** (marginal, defect). base.tooltip("save", "Save the document", shortcut: "Ctrl+S") shows both, but the label defaults to the text alone, so the node's hint is 'Save the document' and Ctrl+S is missing from it. The shortcut option is our own addition.
+  nsh: crates/nsh-base/src/tooltip.rs (shortcuts are children of the bubble; website/elements/tooltip.md, a shortcut's Kbd is shown as content). Ours: base/tooltip.blood:38-39 and :74.
+
+- **A compact dock whose panels are all hidden stays presented** (marginal, defect). Compact, left dock with the one panel 'files', drawer shown, then the app sets files visible: false. nsh dismisses the presented drawer (the check uses visibility), so the next toggle presents and the drawer does not return by itself. Ours: the drawer slides away (arrange.blood:327 checks hidden) but Area.presented stays .Some(.Left) (tidy and present use Set.new()). The next toggle_dock(.Left, true) sets .None and nothing is seen to happen; making 'files' visible again instead brings the drawer back unasked.
+  nsh: crates/nsh-base/src/dock/dock_area.rs:1181. Ours: packages/docks/area.blood:198.
+
+- **A dock size under 100 points is stored and shown as is in the compact drawer** (marginal, behaves differently). area.set_dock_size(.Left, 1.0), or a stored layout with "size": 1. nsh raises it to 100 (Dock::new and set_size). Ours keeps 1 (area.blood:335 takes any positive number); the full form clamps what is drawn, but lay_compact uses d.size with only an upper bound, so the drawer is 1 point wide, and to_json writes 1.
+  nsh: crates/nsh-base/src/dock/dock_placement.rs:163. Ours: packages/docks/arrange.blood:308.
+
+- **No per-panel zoomable option** (marginal, missing). nsh panels: [{id: 'terminal', zoomable: false}] makes toggleZoom do nothing while that panel is displayed. Ours DockPanel (base/dock.blood:8) has no such field and Area.zoom(id) zooms any group, so the app has to check this itself.
+  nsh: crates/nsh-base/src/dock/dock_area.rs:1124. Ours: packages/docks/area.blood:343.
+
+- **DropOutside is reported on every platform, not only desktops** (marginal, behaves differently). On a web page or a phone, drag a tab and let go past the edge of the app's surface. nsh reports nothing outside desktop systems (and nothing in a terminal). Ours sends Edit.DropOutside wherever the point is outside env width and height, so an app that opens a window for it does so also where nsh apps never would.
+  nsh: crates/nsh-base/src/dock/tab_group.rs:896. Ours: base/dock.blood:301.
+
+- **sidebar_button is wrong in a narrow split view that shows one column** (marginal, defect). narrow: .OneColumn, window 400 wide, visibility .Automatic: the sidebar is the column on screen (split_view.blood:112 uses compact_column), but the button reports expanded: No, because it takes narrow to mean drawer and asks visibility == .All. Pressing it sends .All (split_view.blood:68) and nothing on screen changes; pressing again sends .Automatic, again with no change. nsh has no such button, so this is a fault of our own addition. The nsh line is where the compact column is chosen.
+  nsh: crates/nsh-base/src/split_view.rs:738. Ours: base/split_view.blood:400.
+
+- **Window buttons: the Restore button does nothing in full screen, and on a maximized Mac window it goes full screen** (marginal, defect). With window_buttons placed by the app, or controls: .Always, in a full screen window on Linux, the middle button is labelled Restore. Pressing it asks .Maximize, and the GTK host's toggle_maximized returns early when the window is full screen, so nothing happens. With os MacOs and a window that is maximized but not full screen, the label is also Restore, but the press asks Fullscreen(true).
+  nsh: none (nsh draws no window buttons; title_bar.rs keeps clear of the system's). Ours: base/title_bar.blood:194,208; desktop/host/gtk_window.c:73.
+
+- **A bottom bar's dot badge is silent for screen readers** (marginal, defect). Destination badge: " " is documented as a dot alone, and the badge node is hidden from screen readers. The place's value is badge.trim(), which is empty here. A sighted user sees a red dot, while a screen reader hears only the title, the same as with no badge. With badge: "3" it hears 3.
+  nsh: none (nsh's bar is the system's own). Ours: base/bottom_bar.blood:72-73.
+
+- **Pagination's left-out pages are hidden from screen readers** (marginal, behaves differently). On page 50 of 100, a screen reader in nsh reads 1, …, 49, 50, 51, …, 100. Ours reads 1, 49, 50, 51, 100 with nothing to say that pages are left out.
+  nsh: crates/nsh-base/src/pagination.rs (place(): the ellipsis view carries the text "…" and is not hidden). Ours: base/pagination.blood (page_row, gap-$i opened with Access { hidden: true }).

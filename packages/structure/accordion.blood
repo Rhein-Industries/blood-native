@@ -36,28 +36,33 @@ pub struct Accordion {
     /// Panels keep their content, and its state, while they are closed.
     pub keep_mounted: bool = false
     priv sections: Vec<Section> = []
+    /// The sections that are not disabled themselves, to look them up.
+    priv enabled: Set<str> = Set.new()
     /// The open sections, in the order they were opened. One that is not listed stays here for
     /// when it is again.
     priv open: Vec<str> = []
-    priv panels: Vec<Accordion.Panel> = []
+    /// The same as `open`, to look them up.
+    priv opened: Set<str> = Set.new()
+    /// The panels that are on their way.
+    priv panels: Map<str, Reveal> = Map.new()
 }
 
-/// The motion of one section's panel.
-priv struct Accordion.Panel {
-    id: str
-    reveal: Reveal
+pub fn Accordion.new(move sections: Vec<Section>) -> Accordion {
+    let a = Accordion {}
+    a.set_sections(sections)
+    a
 }
-
-pub fn Accordion.new(move sections: Vec<Section>) -> Accordion { Accordion { sections } }
 
 /// Takes the sections as they are now, in order. The open ones stay open.
 pub fn Accordion.set_sections(mut a: Accordion, move sections: Vec<Section>) {
-    a.sections = sections
-    let kept: Vec<Accordion.Panel> = []
-    for panel in a.panels {
-        if (a.sections.any { s => s.id == panel.id }) { kept.push(panel.clone()) }
+    a.enabled.clear()
+    let listed: Set<str> = Set.new()
+    for section in sections {
+        listed.insert(section.id.clone())
+        if !section.disabled { a.enabled.insert(section.id.clone()) }
     }
-    a.panels = kept
+    a.sections = sections
+    for id in a.panels.keys() { if !listed.contains(id) { a.panels.remove(id) } }
 }
 
 pub fn Accordion.sections(a: Accordion) -> Vec<Section> { a.sections.clone() }
@@ -65,23 +70,27 @@ pub fn Accordion.sections(a: Accordion) -> Vec<Section> { a.sections.clone() }
 /// The open sections, in the order they were opened.
 pub fn Accordion.open_ids(a: Accordion) -> Vec<str> { a.open.clone() }
 
-pub fn Accordion.is_open(a: Accordion, id: str) -> bool { a.open.contains(id) }
+pub fn Accordion.is_open(a: Accordion, id: str) -> bool { a.opened.contains(id) }
 
 /// Opens these sections and closes the others at `now`, as the app says: nothing is reported.
 pub fn Accordion.set_open(mut a: Accordion, move ids: Vec<str>, now: f64) {
-    a.follow(ids, now)
+    if ids == a.open { return }
+    let opened: Set<str> = Set.new()
+    for id in ids { opened.insert(id.clone()) }
+    a.follow(opened, now)
     a.open = ids
+    a.opened = opened
 }
 
 /// Whether the header of `id` can be pressed.
-pub fn Accordion.is_enabled(a: Accordion, id: str) -> bool { !a.disabled && a.sections.any { s => s.id == id && !s.disabled } }
+pub fn Accordion.is_enabled(a: Accordion, id: str) -> bool { !a.disabled && a.enabled.contains(id) }
 
 /// A press on the header of `id` at `now`: opens its section or closes it. Where nsh reports the
 /// next value and waits for the app to set it, the section changes here; an app that wants
 /// something else calls `set_open`.
 pub fn Accordion.press(mut a: Accordion, id: str, now: f64) -> Vec<Accordion.Event> {
     if !a.is_enabled(id) { return [] }
-    let closes = a.open.contains(id)
+    let closes = a.is_open(id)
     let next: Vec<str> = if closes {
         [open.clone() for open in a.open if open != id]
     } else if a.multiple {
@@ -95,9 +104,7 @@ pub fn Accordion.press(mut a: Accordion, id: str, now: f64) -> Vec<Accordion.Eve
     if closes {
         events.push(.Close(id.clone()))
     } else {
-        for open in a.open {
-            if !next.contains(open) { events.push(.Close(open.clone())) }
-        }
+        if !a.multiple { for open in a.open { events.push(.Close(open.clone())) } }
         events.push(.Open(id.clone()))
     }
     a.set_open(next, now)
@@ -118,49 +125,45 @@ pub fn Accordion.mark(a: Accordion, id: str) -> str { if a.is_open(id) { "▾ " 
 
 /// The panel of `id` as it is: how much of it shows and whether it is in the tree.
 pub fn Accordion.reveal(a: Accordion, id: str) -> Reveal {
-    for panel in a.panels {
-        if panel.id == id { return panel.reveal.clone() }
-    }
-    Reveal { motion: a.motion, keep_mounted: a.keep_mounted, ..Reveal.new(a.is_open(id)) }
+    let base = if a.panels.get_cloned(id) is .Some(reveal) { reveal } else { Reveal.new(a.is_open(id)) }
+    Reveal { motion: a.motion, keep_mounted: a.keep_mounted, ..base }
 }
 
 /// Starts the motions that lead to these sections being the open ones.
-priv fn Accordion.follow(mut a: Accordion, ids: Vec<str>, now: f64) {
-    let motion = a.motion
-    let keep_mounted = a.keep_mounted
+priv fn Accordion.follow(mut a: Accordion, opened: Set<str>, now: f64) {
     for section in a.sections {
-        let was = a.open.contains(section.id)
-        let will = ids.contains(section.id)
-        if was == will { continue }
-        let found = a.panels.find_index { p => p.id == section.id }
-        if found is .Some(i) {
-            a.panels[i].reveal.motion = motion
-            a.panels[i].reveal.keep_mounted = keep_mounted
-            a.panels[i].reveal.set_open(will, now)
-        } else {
-            let reveal = Reveal { motion, keep_mounted, ..Reveal.new(was) }
-            reveal.set_open(will, now)
-            a.panels.push(Accordion.Panel { id: section.id.clone(), reveal })
-        }
+        let will = opened.contains(section.id)
+        if a.opened.contains(section.id) == will { continue }
+        let reveal = a.reveal(section.id)
+        reveal.set_open(will, now)
+        // One that opens or closes at once is no panel on its way.
+        if reveal.is_moving(now) { a.panels.insert(section.id.clone(), reveal) } else { a.panels.remove(section.id) }
     }
 }
 
 /// When a panel that is closing leaves the tree next: `tick` is due then.
 pub fn Accordion.next_tick(a: Accordion) -> Option<f64> {
     let soonest: Option<f64> = .None
-    for panel in a.panels {
-        if panel.reveal.next_tick() is .Some(at) { soonest = .Some(std.f64.min(at, soonest ?? at)) }
+    for reveal in a.panels.values_view() {
+        if reveal.next_tick() is .Some(at) { soonest = .Some(std.f64.min(at, soonest ?? at)) }
     }
     soonest
 }
 
 /// Whether any panel is still on its way at `now`.
-pub fn Accordion.is_moving(a: Accordion, now: f64) -> bool { a.panels.any { p => p.reveal.is_moving(now) } }
+pub fn Accordion.is_moving(a: Accordion, now: f64) -> bool {
+    for reveal in a.panels.values_view() { if reveal.is_moving(now) { return true } }
+    false
+}
 
 /// Ends the motions that are over at `now`. True when that took a panel out of the tree.
 pub fn Accordion.tick(mut a: Accordion, now: f64) -> bool {
     let gone = false
-    for panel in mut a.panels { if panel.reveal.tick(now) { gone = true } }
-    a.panels.retain { p => p.reveal.is_moving(now) || p.reveal.next_tick().is_some() }
+    for id in a.panels.keys() {
+        let reveal = a.reveal(id)
+        if reveal.is_moving(now) { continue }
+        if reveal.tick(now) { gone = true }
+        a.panels.remove(id)
+    }
     gone
 }

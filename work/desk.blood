@@ -47,17 +47,21 @@ priv struct Line {
     over: std.sync.Atomic<bool>
     /// Carries nothing. It closes when the work is over or done.
     stop: std.sync.Channel<u8>
-    /// One for each message that may still wait for the app.
+    /// Holds one for each message of `Task.tell` that waits for the app, and takes no more than may wait.
     room: std.sync.Channel<u8>
     input: std.sync.Channel<Vec<u8>>
+    /// Holds one while no program runs for the work.
+    calm: std.sync.Channel<u8>
+    /// Whether `Task.latest` ever said something, which then may still wait.
+    progress: std.sync.Atomic<bool>
 }
 
 priv fn new_line(room: u64) -> std.sync.Shared<Line> {
     let l = Line {
-        over: std.sync.Atomic.new(false), stop: std.sync.Channel.new(1), room: std.sync.Channel.new(room),
-        input: std.sync.Channel.unbounded(),
+        over: std.sync.Atomic.new(false), stop: std.sync.Channel.new(1), room: std.sync.Channel.new(std.num.max<u64>(room, 1)),
+        input: std.sync.Channel.unbounded(), calm: std.sync.Channel.new(1), progress: std.sync.Atomic.new(false),
     }
-    for _ in 0..room { let _ = l.room.try_send(1) }
+    let _ = l.calm.try_send(1)
     std.sync.Shared.new(move l)
 }
 
@@ -75,18 +79,19 @@ priv fn halt(line: std.sync.Shared<Line>) {
 
 priv fn drop_line(move line: std.sync.Shared<Line>) {
     std.sync.Shared.release_with(move line) { move l =>
-        let Line { stop, room, input, .. } = move l
+        let Line { stop, room, input, calm, .. } = move l
         std.sync.Channel.release(move stop)
         std.sync.Channel.release(move room)
         std.sync.Channel.release(move input)
+        std.sync.Channel.release(move calm)
     }
 }
 
 /// Work that is not done yet.
 priv struct Entry {
     who: Who
-    /// The box of the job. Gone once a thread took it.
-    job: Option<u64>
+    /// The box of the job, until a thread takes it.
+    job: u64
     line: std.sync.Shared<Line>
     /// When its time is over, in milliseconds of the clock.
     until: Option<f64>
@@ -100,6 +105,31 @@ priv struct Entry {
 priv fn drop_entry(move e: Entry) {
     let Entry { line, .. } = move e
     drop_line(move line)
+}
+
+/// Work that no thread took yet, in two parts, so that neither end moves the others.
+priv struct Queue {
+    /// The oldest last.
+    older: Vec<Entry> = []
+    /// The newest last. All of it is newer than `older`.
+    newer: Vec<Entry> = []
+}
+
+priv fn Queue.len(q: Queue) -> u64 { q.older.len() + q.newer.len() }
+
+priv fn Queue.any(q: Queue, holds: (Entry) -> bool) -> bool { q.older.any({ e => holds(e) }) || q.newer.any({ e => holds(e) }) }
+
+/// Takes out the oldest.
+priv fn Queue.next(mut q: Queue) -> Option<Entry> {
+    if q.older.is_empty() { while true { match move (try q.newer.pop()) { .Ok(e) => q.older.push(move e), .Err(_) => break } } }
+    match move (try q.older.pop()) { .Ok(e) => .Some(move e), .Err(_) => .None }
+}
+
+/// Takes out all, the oldest first.
+priv fn Queue.take_all(mut q: Queue) -> Vec<Entry> {
+    let all: Vec<Entry> = []
+    while true { match move q.next() { .Some(e) => all.push(move e), .None => break } }
+    all
 }
 
 /// How a message stands to the others of the same work.
@@ -118,7 +148,7 @@ priv struct Mail { who: Who, kind: Kind, post: native.Post }
 /// What all work of an app shares.
 struct Mailbox {
     /// The oldest first.
-    mail: std.sync.Mutex<Vec<Mail>>
+    mail: std.sync.Mutex<std.VecDeque<Mail>>
     /// Rings when there is mail where there was none.
     bell: std.sync.Channel<u8>
     /// How many programs run.
@@ -131,15 +161,22 @@ struct Mailbox {
 priv struct Trash { letters: Vec<native.Post> = [], jobs: Vec<u64> = [] }
 
 priv struct Table {
-    entries: Vec<Entry> = []
+    /// What no thread took yet.
+    waiting: Queue = Queue {}
+    /// What threads do now, the oldest first: never more than there are threads.
+    running: Vec<Entry> = []
+    /// The ticket of the work with each name that is not done.
+    names: Map<str, u64>
+    /// No limit ends before this. After it `check_time` looks through all of them.
+    first_limit: f64 = std.f64.INFINITY
     trash: Trash = Trash {}
     tickets: u64 = 0
     /// How many threads there are for the work, and how many of them have nothing to do. The first is
     /// there from the start.
     hands: u64 = 1
     idle: u64 = 1
-    /// How many tickets no thread took yet.
-    waiting: u64 = 0
+    /// How many orders no thread took yet.
+    orders: u64 = 0
     /// How many threads `begin` has to wait for: at first those of `toll` and `serve`.
     fresh: u64 = 2
 }
@@ -150,8 +187,8 @@ priv struct Table {
 pub struct Desk {
     priv table: std.sync.Mutex<Table>
     priv box: std.sync.Shared<Mailbox>
-    /// The tickets that a thread may take.
-    priv orders: std.sync.Channel<u64>
+    /// One for each piece of work that waited. A thread that takes one does the oldest that still does.
+    priv orders: std.sync.Channel<u8>
     /// One from each thread as soon as it is there.
     priv ready: std.sync.Channel<u8>
 }
@@ -164,10 +201,10 @@ pub fn variables() -> Vec<str> needs { std.sys.Env } {
 /// An empty desk. `variables` are for the programs that the work runs.
 pub fn Desk.new(variables: Vec<str> = []) -> Desk {
     let box = Mailbox {
-        mail: std.sync.Mutex.new([]), bell: std.sync.Channel.new(1), programs: std.sync.Atomic.new(0), variables: variables.clone(),
+        mail: std.sync.Mutex.new(std.VecDeque.new()), bell: std.sync.Channel.new(1), programs: std.sync.Atomic.new(0), variables: variables.clone(),
     }
     Desk {
-        table: std.sync.Mutex.new(Table {}), box: std.sync.Shared.new(move box),
+        table: std.sync.Mutex.new(Table { names: Map.new() }), box: std.sync.Shared.new(move box),
         orders: std.sync.Channel.unbounded(), ready: std.sync.Channel.unbounded(),
     }
 }
@@ -177,8 +214,11 @@ pub fn Desk.close<Job: Storable, Msg: Storable>(move d: Desk) {
     d.drop_work(.All)
     d.sweep<Job, Msg>()
     let Desk { table, box, orders, ready } = move d
-    let Table { entries, .. } = std.sync.Mutex.into_inner(move table)
-    for e in move entries { drop_entry(move e) }
+    let Table { waiting, running, .. } = std.sync.Mutex.into_inner(move table)
+    let Queue { older, newer } = move waiting
+    for e in move older { drop_entry(move e) }
+    for e in move newer { drop_entry(move e) }
+    for e in move running { drop_entry(move e) }
     drop_box(move box)
     std.sync.Channel.release(move orders)
     std.sync.Channel.release(move ready)
@@ -193,7 +233,7 @@ priv fn drop_box(move box: std.sync.Shared<Mailbox>) {
 }
 
 /// How many pieces of work are not done yet, even if nobody waits for them any more.
-pub fn Desk.busy(d: Desk) -> u64 { d.table.with { mut t => t.entries.len() } }
+pub fn Desk.busy(d: Desk) -> u64 { d.table.with { mut t => t.waiting.len() + t.running.len() } }
 
 /// Which work is meant.
 priv enum Pick {
@@ -221,10 +261,39 @@ priv fn Pick.takes(p: Pick, who: Who, kind: Kind) -> bool {
 /// Ends the work that `p` picks, along with everything it had to say.
 priv fn Desk.drop_work(d: Desk, p: Pick) {
     d.table.with { mut t =>
-        let all = std.mem.replace(mut t.entries, [])
-        for e in move all { if e.over || !p.takes(e.who, .Last) { t.entries.push(move e) } else { t.end(move e) } }
+        // What is done may still have something to say.
+        if !(p is .Name(name)) || t.names.contains(name) { t.end_all { e => p.takes(e.who, .Last) } }
         t.trash.letters.append_move(d.take_mail(p))
     }
+}
+
+/// Ends all work for which `is_over` holds. What a thread does stays until that thread knows.
+priv fn Table.end_all(mut t: Table, is_over: (Entry) -> bool) {
+    for i in 0..t.running.len() { if !t.running[i].over && is_over(t.running[i]) { t.end_running(i) } }
+    if !t.waiting.any({ e => is_over(e) }) { return }
+    let all = t.waiting.take_all()
+    for e in move all { if is_over(e) { t.end_waiting(move e) } else { t.waiting.newer.push(move e) } }
+}
+
+priv fn Table.end_running(mut t: Table, i: u64) {
+    halt(t.running[i].line)
+    t.running[i].over = true
+    if std.mem.replace(mut t.running[i].late, .None) is .Some(p) { t.trash.letters.push(move p) }
+    let who = t.running[i].who.clone()
+    t.forget(who)
+}
+
+priv fn Table.end_waiting(mut t: Table, move e: Entry) {
+    halt(e.line)
+    if std.mem.replace(mut e.late, .None) is .Some(p) { t.trash.letters.push(move p) }
+    t.trash.jobs.push(e.job)
+    t.forget(e.who)
+    drop_entry(move e)
+}
+
+/// The name is free again, unless newer work has it.
+priv fn Table.forget(mut t: Table, who: Who) {
+    if who.name != "" && (t.names.get(who.name) ?? 0) == who.ticket { let _ = t.names.remove(who.name) }
 }
 
 /// Takes away the letters that `p` picks.
@@ -232,32 +301,23 @@ priv fn Desk.take_mail(d: Desk, p: Pick) -> Vec<native.Post> { d.box.with { b =>
 
 priv fn Mailbox.take(b: Mailbox, p: Pick) -> Vec<native.Post> { b.mail.with { mut mail => sort_out(mut mail, p) } }
 
-fn sort_out(mut mail: Vec<Mail>, p: Pick) -> Vec<native.Post> {
+fn sort_out(mut mail: std.VecDeque<Mail>, p: Pick) -> Vec<native.Post> {
     let out: Vec<native.Post> = []
-    if !mail.any({ m => p.takes(m.who, m.kind) }) { return out }
-    let all = std.mem.replace(mut mail, [])
-    for m in move all {
-        if p.takes(m.who, m.kind) {
-            let Mail { post, .. } = move m
-            out.push(move post)
-        } else {
-            mail.push(move m)
+    let any = for i in 0..mail.len() { if mail.get(i) is .Some(m) && p.takes(m.who, m.kind) { break true } } else { false }
+    if !any { return out }
+    let all = std.mem.replace(mut mail, std.VecDeque.new())
+    while true {
+        match move all.pop_front() {
+            .Some(m) => if p.takes(m.who, m.kind) {
+                let Mail { post, .. } = move m
+                out.push(move post)
+            } else {
+                mail.push_back(move m)
+            }
+            .None => break
         }
     }
     out
-}
-
-/// Ends one piece of work. It stays until its thread knows, if it has one.
-priv fn Table.end(mut t: Table, move e: Entry) {
-    halt(e.line)
-    if std.mem.replace(mut e.late, .None) is .Some(p) { t.trash.letters.push(move p) }
-    if e.job is .Some(job) {
-        t.trash.jobs.push(job)
-        drop_entry(move e)
-    } else {
-        e.over = true
-        t.entries.push(move e)
-    }
 }
 
 /// Clears away what nobody wants any more. The loop does it now and then.
@@ -279,48 +339,75 @@ fn Desk.heed(d: Desk, bytes: Vec<u8>, now: f64) {
     }
     if x > bytes.len() - 9 { return }
     let name = std.text.from_utf8_lossy(bytes[9..9 + x])
+    // Work without a name, or in no group, is not all of one kind.
+    if name == "" { return }
     if bytes[0] == CANCEL { d.drop_work(.Name(name.clone())) }
-    if bytes[0] == CANCEL_GROUP && name != "" { d.drop_work(.Group(name.clone())) }
+    if bytes[0] == CANCEL_GROUP { d.drop_work(.Group(name.clone())) }
     if bytes[0] == INPUT { d.with_line(name) { l => let _ = l.input.try_send(std.slice.to_vec(bytes[9 + x..bytes.len()])) } }
     if bytes[0] == END_INPUT { d.with_line(name) { l => l.input.close() } }
 }
 
 priv fn Desk.with_line(d: Desk, name: str, f: Line -> ()) {
-    d.table.with { mut t => for e in t.entries { if !e.over && e.who.name == name { e.line.with { l => f(l) } } } }
+    d.table.with { mut t =>
+        let ticket = t.names.get(name) ?? return
+        for e in t.running { if e.who.ticket == ticket { return e.line.with { l => f(l) } } }
+        for e in t.waiting.older { if e.who.ticket == ticket { return e.line.with { l => f(l) } } }
+        for e in t.waiting.newer { if e.who.ticket == ticket { return e.line.with { l => f(l) } } }
+    }
 }
 
 priv fn Desk.add(d: Desk, move order: Order, now: f64) {
     if order.name != "" { d.drop_work(.Name(order.name.clone())) }
     let Order { name, group, within, limit, room, lasts, job, late } = move order
-    let ticket = d.table.with { mut t =>
+    d.table.with { mut t =>
         t.tickets += 1
-        t.entries.push(Entry {
-            who: Who { ticket: t.tickets, name: name.clone(), group: group.clone(), within: if within.is_empty() { 0 } else { native.id(within) } },
-            job: .Some(job), line: new_line(std.num.max<u64>(room, 1)), until: if limit > 0.0 { .Some(now + limit) } else { .None },
-            late: late.clone(), lasts,
-        })
-        t.waiting += 1
-        t.tickets
+        let who = Who { ticket: t.tickets, name: name.clone(), group: group.clone(), within: if within.is_empty() { 0 } else { native.id(within) } }
+        let until: Option<f64> = if limit > 0.0 && limit < std.f64.INFINITY { .Some(now + limit) } else { .None }
+        if until is .Some(u) { t.first_limit = std.f64.min(t.first_limit, u) }
+        if name != "" { t.names.insert(name.clone(), who.ticket) }
+        t.waiting.newer.push(Entry { who: move who, job, line: new_line(room), until, late: late.clone(), lasts })
+        t.orders += 1
     }
-    let _ = d.orders.try_send(ticket)
+    let _ = d.orders.try_send(1)
 }
 
 /// Ends the work whose time is over.
 priv fn Desk.check_time(d: Desk, now: f64) {
     d.table.with { mut t =>
-        if !t.entries.any({ e => e.is_late(now) }) { return }
-        let all = std.mem.replace(mut t.entries, [])
+        if t.first_limit > now { return }
+        t.first_limit = std.f64.INFINITY
+        for i in 0..t.running.len() {
+            if t.running[i].is_late(now) {
+                let who = t.running[i].who.clone()
+                halt(t.running[i].line)
+                t.trash.letters.append_move(d.take_mail(.Ticket(who.ticket)))
+                d.say_late(mut t.running[i])
+                t.end_running(i)
+            } else if !t.running[i].over && t.running[i].until is .Some(u) {
+                t.first_limit = std.f64.min(t.first_limit, u)
+            }
+        }
+        if !t.waiting.any({ e => e.is_late(now) }) {
+            for e in t.waiting.older { if e.until is .Some(u) { t.first_limit = std.f64.min(t.first_limit, u) } }
+            for e in t.waiting.newer { if e.until is .Some(u) { t.first_limit = std.f64.min(t.first_limit, u) } }
+            return
+        }
+        let all = t.waiting.take_all()
         for e in move all {
-            if !e.is_late(now) {
-                t.entries.push(move e)
+            if e.is_late(now) {
+                d.say_late(mut e)
+                t.end_waiting(move e)
                 continue
             }
-            halt(e.line)
-            t.trash.letters.append_move(d.take_mail(.Ticket(e.who.ticket)))
-            if std.mem.replace(mut e.late, .None) is .Some(post) { let _ = d.box.with { b => b.add(e.who, .Late, post, e.line) } }
-            t.end(move e)
+            if e.until is .Some(u) { t.first_limit = std.f64.min(t.first_limit, u) }
+            t.waiting.newer.push(move e)
         }
     }
+}
+
+/// Tells the app that the time of `e` was over, if it wants to know.
+priv fn Desk.say_late(d: Desk, mut e: Entry) {
+    if std.mem.replace(mut e.late, .None) is .Some(post) { d.box.with { b => let _ = b.add(e.who, .Late, post, e.line) } }
 }
 
 priv fn Entry.is_late(e: Entry, now: f64) -> bool { !e.over && (match e.until { .Some(t) => t <= now, .None => false }) }
@@ -332,8 +419,9 @@ fn Mailbox.add(b: Mailbox, who: Who, kind: Kind, post: native.Post, line: std.sy
     let (first, dropped): (bool, Vec<native.Post>) = b.mail.with { mut mail =>
         if kind != .Late && has_ended(line) { return (false, [post.clone()]) }
         let first = mail.is_empty()
-        let dropped = if kind == .Said { [] } else { sort_out(mut mail, .Progress(who.ticket)) }
-        mail.push(Mail { who: who.clone(), kind, post: post.clone() })
+        let dropped = if kind != .Said && line.with({ l => l.progress.load(.Acquire) }) { sort_out(mut mail, .Progress(who.ticket)) } else { [] }
+        if kind == .Latest { line.with { l => l.progress.store(true, .Release) } }
+        mail.push_back(Mail { who: who.clone(), kind, post: post.clone() })
         (first, move dropped)
     }
     // Otherwise the app has to look anyway.
@@ -341,39 +429,32 @@ fn Mailbox.add(b: Mailbox, who: Who, kind: Kind, post: native.Post, line: std.sy
     dropped
 }
 
-priv fn first_of(mut mail: Vec<Mail>) -> Option<Mail> { try { Option.Some(mail.remove(0)?) } catch { std.NotFound {} => .None } }
-
 /// The next letter for the app at the time `now`, in milliseconds, if one waits.
 pub fn Desk.next(d: Desk, now: f64) -> Option<native.Post> {
     d.check_time(now)
-    let mail: Option<Mail> = d.box.with { b => b.mail.with { mut mail => first_of(mut mail) } }
+    let mail: Option<Mail> = d.box.with { b => b.mail.with { mut mail => mail.pop_front() } }
     let .Some(m) = move mail else { return .None }
     let Mail { who, kind, post } = move m
     if kind == .Said {
-        d.table.with { mut t => for e in t.entries { if e.who.ticket == who.ticket { e.line.with { l => let _ = l.room.try_send(1) } } } }
+        d.table.with { mut t => for e in t.running { if e.who.ticket == who.ticket { e.line.with { l => let _ = l.room.try_recv() } } } }
     }
     .Some(move post)
 }
 
-/// In how many milliseconds `next` has something without anyone's doing: the next limit. Negative:
-/// never.
+/// In how many milliseconds `next` has something without anyone's doing: the next limit, or that of work
+/// which is over since. Negative: never.
 pub fn Desk.patience(d: Desk, now: f64) -> f64 {
-    let first: Option<f64> = d.table.with { mut t =>
-        let first: Option<f64> = .None
-        for e in t.entries {
-            if e.over { continue }
-            if e.until is .Some(u) { first = .Some(if first is .Some(f) { std.f64.min(f, u) } else { u }) }
-        }
-        first
-    }
-    match first { .Some(t) => std.f64.max(t - now, 0.0), .None => -1.0 }
+    let first = d.table.with { mut t => t.first_limit }
+    if first < std.f64.INFINITY { std.f64.max(first - now, 0.0) } else { -1.0 }
 }
 
 /// Ends the work that belongs to a view which `scene` does not show.
 pub fn Desk.look(d: Desk, scene: native.Scene) {
     let gone: Vec<u64> = d.table.with { mut t =>
         let gone: Vec<u64> = []
-        for e in t.entries { if e.who.within != 0 && scene.find(e.who.within).is_none() { gone.push(e.who.within) } }
+        for e in t.running { if e.who.within != 0 && scene.find(e.who.within).is_none() { gone.push(e.who.within) } }
+        for e in t.waiting.older { if e.who.within != 0 && scene.find(e.who.within).is_none() { gone.push(e.who.within) } }
+        for e in t.waiting.newer { if e.who.within != 0 && scene.find(e.who.within).is_none() { gone.push(e.who.within) } }
         gone
     }
     if !gone.is_empty() { d.drop_work(.Within(move gone)) }
@@ -404,7 +485,7 @@ pub fn sooner(a: f64, b: f64) -> f64 { if a < 0.0 { b } else if b < 0.0 { a } el
 /// nothing to do, so that new work begins at once even while the system holds up the loop.
 pub fn Desk.wants_hand(d: Desk) -> bool {
     d.table.with { mut t =>
-        if t.waiting < t.idle || t.hands >= MOST_AT_ONCE { return false }
+        if t.orders < t.idle || t.hands >= MOST_AT_ONCE { return false }
         t.hands += 1
         t.idle += 1
         t.fresh += 1
@@ -423,12 +504,13 @@ pub fn Desk.begin(d: Desk) {
 /// return as soon as the last of the work has noticed.
 pub fn Desk.end(d: Desk) needs { std.sys.Clock } {
     d.table.with { mut t =>
-        let all = std.mem.replace(mut t.entries, [])
-        for e in move all { if e.over || e.lasts { t.entries.push(move e) } else { t.end(move e) } }
+        t.end_all { e => !e.lasts }
         // Nobody makes room any more.
-        for e in t.entries { e.line.with { l => l.room.close() } }
+        for e in t.running { e.line.with { l => l.room.close() } }
+        for e in t.waiting.older { e.line.with { l => l.room.close() } }
+        for e in t.waiting.newer { e.line.with { l => l.room.close() } }
     }
-    while d.table.with({ mut t => t.entries.any { e => !e.over } }) {
+    while d.table.with({ mut t => t.waiting.len() > 0 || t.running.any { e => !e.over } }) {
         std.sys.Clock.sleep(std.time.millis(5))
         d.check_time(now_ms())
     }
@@ -450,12 +532,12 @@ priv fn Desk.is_rung(d: Desk) -> bool {
 pub fn Desk.serve<Job: Portable + Storable, Msg: Portable + Storable>(d: Desk, work: (move Job, mut Task<Msg>) -> Msg) needs { std.tasks.Tasks } {
     let _ = d.ready.try_send(1)
     while true {
-        let ticket = try { d.orders.recv()? } catch { std.sync.ChannelClosed {} => return }
+        let _ = try { d.orders.recv()? } catch { std.sync.ChannelClosed {} => return }
         d.table.with { mut t =>
             t.idle -= 1
-            t.waiting -= 1
+            t.orders -= 1
         }
-        d.do_one<Job, Msg>(ticket, work, true)
+        d.do_one<Job, Msg>(work, true)
         d.table.with { mut t => t.idle += 1 }
     }
 }
@@ -465,9 +547,9 @@ pub fn Desk.serve<Job: Portable + Storable, Msg: Portable + Storable>(d: Desk, w
 pub fn Desk.step<Job: Portable + Storable, Msg: Portable + Storable>(d: Desk, work: (move Job, mut Task<Msg>) -> Msg) -> bool needs { std.tasks.Tasks } {
     d.sweep<Job, Msg>()
     match d.orders.try_recv() {
-        .Ok(ticket) => {
-            d.table.with { mut t => t.waiting -= 1 }
-            d.do_one<Job, Msg>(ticket, work, false)
+        .Ok(_) => {
+            d.table.with { mut t => t.orders -= 1 }
+            d.do_one<Job, Msg>(work, false)
             true
         }
         .Err(_) => false
@@ -494,16 +576,18 @@ priv struct Taken { who: Who, job: u64, line: std.sync.Shared<Line> }
 
 /// `apart`: on a thread of its own, while another one takes the messages.
 priv fn Desk.do_one<Job: Portable + Storable, Msg: Portable + Storable>(
-    d: Desk, ticket: u64, work: (move Job, mut Task<Msg>) -> Msg, apart: bool,
+    d: Desk, work: (move Job, mut Task<Msg>) -> Msg, apart: bool,
 ) needs { std.tasks.Tasks } {
     let taken: Option<Taken> = d.table.with { mut t =>
-        for e in mut t.entries {
-            if e.who.ticket != ticket { continue }
-            let .Some(job) = std.mem.replace(mut e.job, .None) else { break }
-            return .Some(Taken { who: e.who.clone(), job, line: e.line.share() })
+        match move t.waiting.next() {
+            .Some(e) => {
+                let taken = Taken { who: e.who.clone(), job: e.job, line: e.line.share() }
+                t.running.push(move e)
+                .Some(move taken)
+            }
+            // Somebody cancelled some before anyone took them.
+            .None => .None
         }
-        // Somebody cancelled it before anyone took it.
-        .None
     }
     let .Some(x) = move taken else { return }
     let Taken { who, job, line } = move x
@@ -535,29 +619,32 @@ priv fn Desk.do_one<Job: Portable + Storable, Msg: Portable + Storable>(
 }
 
 /// Waits for the end of a piece of work. If it was cancelled, whatever it waits for ends as well: time,
-/// a channel, a program, a server.
+/// a channel, a server. A program sees that for itself, and is given its time to end before that: nothing
+/// can wait for it afterwards.
 priv fn watch(line: std.sync.Shared<Line>, scoped: std.tasks.CancelToken) needs { std.tasks.Tasks } {
-    line.with { l => let _ = l.stop.recv() ?? 0 }
+    line.with { l =>
+        let _ = l.stop.recv() ?? 0
+        let _ = l.calm.recv_timeout(LAST_CALL)
+    }
     scoped.cancel()
 }
+
+/// More than a program is given to end, in nanoseconds.
+priv const LAST_CALL: u64 = 1000000000
 
 /// Brings the last message under way, unless nobody waits for it, and forgets the work.
 priv fn Desk.finish<Msg: Portable + Storable>(d: Desk, mut t: Task<Msg>, move msg: Msg) {
     let post = t.seal(.Last, move msg)
     // Both at once, or work that takes its place could miss a message that is not there yet.
     d.table.with { mut table =>
-        let all = std.mem.replace(mut table.entries, [])
-        for e in move all {
-            if e.who.ticket != t.who.ticket {
-                table.entries.push(move e)
-                continue
-            }
-            if post is .Some(p) {
-                // Of a limit nobody hears any more.
-                if e.late is .Some(late) { table.trash.letters.push(late.clone()) }
-                table.trash.letters.append_move(t.put(.Last, p.clone()))
-            }
-            drop_entry(move e)
+        let i = table.running.find_index({ e => e.who.ticket == t.who.ticket }) ?? return
+        let e = table.running.remove(i) ?? return
+        if post is .Some(p) {
+            // Of a limit nobody hears any more.
+            if std.mem.replace(mut e.late, .None) is .Some(late) { table.trash.letters.push(move late) }
+            table.trash.letters.append_move(t.put(.Last, p.clone()))
         }
+        table.forget(e.who)
+        drop_entry(move e)
     }
 }

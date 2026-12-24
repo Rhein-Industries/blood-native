@@ -1,0 +1,320 @@
+// Ported from nsh crates/nsh-base/src/diff/patch.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace diffview
+
+priv fn context(s: str) -> PatchLine { .Context(s.clone()) }
+priv fn added(s: str) -> PatchLine { .Added(s.clone()) }
+priv fn deleted(s: str) -> PatchLine { .Deleted(s.clone()) }
+priv fn at(old: u64, new: u64) -> Place { Place { old, new } }
+
+/// The only file of a patch.
+priv fn one(patch: str) -> FilePatch {
+    let files = (try parse_patch(patch)).ok() ?? []
+    assert files.len() == 1
+    files[0].clone()
+}
+
+priv fn why(patch: str) -> PatchError {
+    let r = try parse_patch(patch)
+    match r {
+        .Ok(_) => .TooShort { line: 0, hunk: 0 }
+        .Err(e) => e.clone()
+    }
+}
+
+priv fn assert_applies(f: FilePatch, old: str, want: str) { assert (try f.apply(old)).ok() == .Some(want.clone()) }
+
+priv fn refused(f: FilePatch, old: str) -> Option<ApplyError> {
+    let r = try f.apply(old)
+    match r {
+        .Ok(_) => .None
+        .Err(e) => .Some(e)
+    }
+}
+
+priv const MODIFIED: str = r#"diff --git a/src/lib.rs b/src/lib.rs
+index 3b18e51..a8c2f3d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,4 +1,5 @@ fn main() {
+ fn main() {
+-    let x = 1;
++    let x = 2;
++    let y = 3;
+     println!("{x}");
+ }
+@@ -10,2 +11,2 @@ fn other() {
+ a
+-b
++B
+"#
+
+priv const MODIFIED_OLD: str = "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\n5\n6\n7\n8\n9\na\nb\n"
+
+test "a modified file" {
+    let f = one(MODIFIED)
+    assert f.old_path == .Some("src/lib.rs")
+    assert f.new_path == .Some("src/lib.rs")
+    assert !f.binary && !f.renamed
+    assert f.index == .Some("3b18e51..a8c2f3d 100644")
+    assert f.hunks.len() == 2
+    assert f.hunks[0] == PatchHunk {
+        old_start: 1, old_count: 4, new_start: 1, new_count: 5, header: "fn main() {"
+        lines: [
+            context("fn main() {"), deleted("    let x = 1;"), added("    let x = 2;"), added("    let y = 3;")
+            context("    println!(\"{x}\");"), context("}")
+        ]
+    }
+    let t = f.texts()
+    assert t.old == "fn main() {\n    let x = 1;\n    println!(\"{x}\");\n}\na\nb\n"
+    assert t.new == "fn main() {\n    let x = 2;\n    let y = 3;\n    println!(\"{x}\");\n}\na\nB\n"
+    assert t.starts == [at(0, 0), at(9, 10)]
+    assert f.text_starts() == [at(0, 0), at(4, 5)]
+    assert_applies(f, MODIFIED_OLD, "fn main() {\n    let x = 2;\n    let y = 3;\n    println!(\"{x}\");\n}\n5\n6\n7\n8\n9\na\nB\n")
+}
+
+test "the texts of a patch differ as its hunks show" {
+    let t = one(MODIFIED).texts()
+    assert compare(t.old, t.new).stats() == Stats { added: 3, deleted: 2 }
+}
+
+test "blocks are the runs of changed lines" {
+    assert one(MODIFIED).blocks() == [hunk(1, 2, 1, 3), hunk(5, 6, 6, 7)]
+    // Hunks that touch make one block.
+    assert one("--- a/u\n+++ b/u\n@@ -2 +2 @@\n-b\n+B\n@@ -3 +3,2 @@\n-c\n+C\n+D\n").blocks() == [hunk(0, 2, 0, 3)]
+    // A one-sided block, and one without a final line break.
+    let ends = "--- a/e\n+++ b/e\n@@ -1,2 +1,2 @@\n-x\n a\n+y\n\\ No newline at end of file\n"
+    assert one(ends).blocks() == [hunk(0, 1, 0, 0), hunk(2, 2, 1, 2)]
+    // Lines skipped between two hunks part them.
+    let apart = "--- a/m\n+++ b/m\n@@ -2 +1,0 @@ head\n-move me\n@@ -5,0 +5 @@ anchor c\n+move me\n"
+    assert one(apart).blocks() == [hunk(0, 1, 0, 0), hunk(1, 1, 0, 1)]
+}
+
+test "new and deleted files" {
+    let patch = r"diff --git a/new.txt b/new.txt
+new file mode 100644
+index 0000000..e69de29
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,2 @@
++one
++two
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100755
+index e69de29..0000000
+--- a/gone.txt
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+"
+    let files = parse_patch(patch)?
+    assert files.len() == 2
+    assert files[0].old_path == .None && files[0].new_path == .Some("new.txt")
+    assert files[0].new_mode == .Some("100644")
+    assert_applies(files[0], "", "one\ntwo\n")
+    assert files[0].texts().starts == [at(0, 0)]
+    assert files[1].old_path == .Some("gone.txt") && files[1].new_path == .None
+    assert files[1].old_mode == .Some("100755")
+    assert files[1].hunks[0].old_count == 1
+    assert_applies(files[1], "bye\n", "")
+    assert files[1].texts() == PatchTexts { old: "bye\n", new: "", starts: [at(0, 0)] }
+}
+
+test "an empty new file and a change of mode" {
+    let patch = r"diff --git a/empty b/empty
+new file mode 100644
+index 0000000..e69de29
+diff --git a/run.sh b/run.sh
+old mode 100644
+new mode 100755
+"
+    let files = parse_patch(patch)?
+    assert files.len() == 2
+    assert files[0].old_path == .None && files[0].new_path == .Some("empty")
+    assert files[0].hunks.len() == 0
+    assert_applies(files[0], "", "")
+    assert files[1].old_path == .Some("run.sh")
+    assert files[1].old_mode == .Some("100644") && files[1].new_mode == .Some("100755")
+    assert_applies(files[1], "echo\n", "echo\n")
+}
+
+priv const RENAMED: str = r"diff --git a/old name.txt b/new name.txt
+similarity index 90%
+rename from old name.txt
+rename to new name.txt
+index 1111111..2222222 100644
+--- a/old name.txt
++++ b/new name.txt
+@@ -1 +1 @@
+-hello
++hello!
+diff --git a/a.txt b/c.txt
+similarity index 100%
+copy from a.txt
+copy to c.txt
+"
+
+test "renames and copies" {
+    let files = parse_patch(RENAMED)?
+    assert files.len() == 2
+    assert files[0].renamed && files[0].similarity == .Some(90)
+    assert files[0].old_path == .Some("old name.txt")
+    assert files[0].new_path == .Some("new name.txt")
+    assert files[0].hunks.len() == 1
+    assert_applies(files[0], "hello\n", "hello!\n")
+    assert files[1].copied && files[1].hunks.len() == 0
+    assert files[1].old_path == .Some("a.txt") && files[1].new_path == .Some("c.txt")
+    assert files[1].similarity == .Some(100)
+}
+
+priv const BINARY: str = r"diff --git a/logo.png b/logo.png
+index 1111111..2222222 100644
+Binary files a/logo.png and b/logo.png differ
+diff --git a/x.bin b/x.bin
+new file mode 100644
+index 0000000..1234567
+GIT binary patch
+literal 4
+LcmZQzWMT#Y01f~L
+
+literal 0
+HcmV?d00001
+
+"
+
+test "binary files" {
+    let files = parse_patch(BINARY)?
+    assert files.len() == 2
+    assert files[0].binary && files[1].binary
+    assert files[0].hunks.len() == 0 && files[1].hunks.len() == 0
+    assert files[0].old_path == .Some("logo.png")
+    assert refused(files[0], "") == .Some(.Binary)
+    assert files[0].texts() == PatchTexts {}
+    assert files[1].binary_data == "literal 4\nLcmZQzWMT#Y01f~L\n\nliteral 0\nHcmV?d00001\n\n"
+}
+
+priv const QUOTED: str = r#"diff --git "a/\346\226\207 \"q\".txt" "b/\346\226\207 \"q\".txt"
+index 1111111..2222222 100644
+--- "a/\346\226\207 \"q\".txt"
++++ "b/\346\226\207 \"q\".txt"
+@@ -1 +1 @@
+-a
++b
+"#
+
+test "quoted names" {
+    let f = one(QUOTED)
+    assert f.old_path == .Some("文 \"q\".txt")
+    assert f.new_path == .Some("文 \"q\".txt")
+    assert git_names("a/x \"b/y\\tz\"") == .Some(("x", "y\tz"))
+    assert git_names("a/x b/y") == .Some(("x", "y"))
+    assert git_names("a/a b c b/a b c") == .Some(("a b c", "a b c"))
+    // A backslash at the end, a byte past 255 and a missing quote are no C strings.
+    assert unquote("\"a\\") == .None
+    assert unquote("\"\\777\"") == .None
+    assert unquote("\"a") == .None
+}
+
+test "a missing line break at the end of a file" {
+    // The old file lacks it, the new one has it.
+    let f = one("--- a.txt\n+++ b.txt\n@@ -1,2 +1,2 @@\n a\n-b\n\\ No newline at end of file\n+b\n")
+    assert f.hunks[0].lines == [context("a"), deleted("b"), PatchLine.NoNewline, added("b")]
+    assert_applies(f, "a\nb", "a\nb\n")
+    assert f.texts() == PatchTexts { old: "a\nb", new: "a\nb\n", starts: [at(0, 0)] }
+    // The new one loses it.
+    f = one("--- a.txt\n+++ b.txt\n@@ -1,2 +1,2 @@\n a\n-b\n+b\n\\ No newline at end of file\n")
+    assert_applies(f, "a\nb\n", "a\nb")
+    assert f.texts() == PatchTexts { old: "a\nb\n", new: "a\nb", starts: [at(0, 0)] }
+    // Neither has it.
+    f = one("--- a.txt\n+++ b.txt\n@@ -1,2 +1,2 @@\n-x\n+y\n end\n\\ No newline at end of file\n")
+    assert_applies(f, "x\nend", "y\nend")
+    assert f.texts() == PatchTexts { old: "x\nend", new: "y\nend", starts: [at(0, 0)] }
+    // Lines deleted from the end of a file without one.
+    assert_applies(one("--- a.txt\n+++ b.txt\n@@ -2 +1,0 @@\n-b\n\\ No newline at end of file\n"), "a\nb", "a\n")
+}
+
+test "plain unified diffs" {
+    let patch = "--- old/notes.txt\t2024-01-02 10:00:00.000000000 +0800\n+++ new/notes.txt\t2024-01-02 10:05:00.000000000 +0800\n@@ -1,3 +1,3 @@\n one\n-two\n+deux\n three\n--- other.txt\n+++ other.txt\n@@ -1 +1 @@\n-x\n+y\n"
+    let files = parse_patch(patch)?
+    assert files.len() == 2
+    assert files[0].old_path == .Some("old/notes.txt")
+    assert files[0].new_path == .Some("new/notes.txt")
+    assert_applies(files[0], "one\ntwo\nthree\n", "one\ndeux\nthree\n")
+    assert_applies(files[1], "x\n", "y\n")
+}
+
+test "a mailed patch, and lines that look like headers" {
+    let patch = r"From 1234 Mon Sep 17 00:00:00 2001
+From: Someone <someone@example.com>
+Subject: [PATCH] Change things
+
+---
+ f | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/f b/f
+index 1..2 100644
+--- a/f
++++ b/f
+@@ -1,4 +1,4 @@
+ --- not a header
+--- deleted dashes
++++ added pluses
+
+ last
+--
+2.40.0
+"
+    let f = one(patch)
+    assert f.hunks[0].lines == [context("--- not a header"), deleted("-- deleted dashes"), added("++ added pluses"), context(""), context("last")]
+    assert_applies(f, "--- not a header\n-- deleted dashes\n\nlast\n", "--- not a header\n++ added pluses\n\nlast\n")
+}
+
+test "a blank context line that lost its space" {
+    let f = one("--- a\n+++ b\n@@ -1,3 +1,3 @@\n x\n\n-y\n+z\n")
+    assert f.hunks[0].lines == [context("x"), context(""), deleted("y"), added("z")]
+    assert_applies(f, "x\n\ny\n", "x\n\nz\n")
+}
+
+test "lines keep their carriage return" {
+    let f = one("diff --git a/w.txt b/w.txt\r\n--- a/w.txt\r\n+++ b/w.txt\r\n@@ -1,2 +1,2 @@\r\n one\r\n-two\r\n+TWO\r\n")
+    assert f.new_path == .Some("w.txt")
+    assert f.hunks[0].lines == [context("one\r"), deleted("two\r"), added("TWO\r")]
+    assert_applies(f, "one\r\ntwo\r\n", "one\r\nTWO\r\n")
+    assert f.texts() == PatchTexts { old: "one\r\ntwo\r\n", new: "one\r\nTWO\r\n", starts: [at(0, 0)] }
+    // A blank context line whose space was lost, in such a file.
+    assert one("--- a\n+++ b\n@@ -1,2 +1,2 @@\n\r\n-y\r\n+z\r\n").hunks[0].lines[0] == context("\r")
+}
+
+test "hunk headers" {
+    assert hunk_header("@@ -3 +4,0 @@") == .Some(PatchHunk { old_start: 3, old_count: 1, new_start: 4, new_count: 0 })
+    let named = hunk_header("@@ -1,2 +1,3 @@ impl Foo {") ?? PatchHunk {}
+    assert named.header == "impl Foo {"
+    assert hunk_header("@@ -1,2 @@") == .None
+    assert hunk_header("@@ -a +1 @@") == .None
+    assert hunk_header("@@ -1 +1") == .None
+    assert why("--- a\n+++ b\n@@ -x +1 @@\n") == .BadHeader { line: 3, text: "@@ -x +1 @@" }
+    assert why("--- a\n+++ b\n@@ -x +1 @@\n").message() == "line 3: malformed hunk header \"@@ -x +1 @@\""
+}
+
+test "malformed hunks" {
+    assert why("--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n") == .TooShort { line: 4, hunk: 3 }
+    assert why("--- a\n+++ b\n@@ -1,2 +1,2 @@\n a\n?b\n") == .Unexpected { line: 5, text: "?b" }
+    assert why("--- a\n+++ b\n@@ -1 +1 @@\n-a\n-b\n+c\n") == .TooLong { line: 5, hunk: 3 }
+    assert parse_patch("")?.len() == 0
+    assert parse_patch("just some text\n")?.len() == 0
+}
+
+test "applying checks the old lines" {
+    assert refused(one(MODIFIED), "fn main() {\n    let x = 5;\n") == .Some(.Mismatch { hunk: 1, line: 2 })
+    assert refused(one("--- a\n+++ b\n@@ -5 +5 @@\n-x\n+y\n"), "a\n") == .Some(.OutOfPlace { hunk: 5 })
+    assert_applies(one("--- a\n+++ b\n@@ -1 +1 @@\n-é日本\n+🎉\n"), "é日本\nrest", "🎉\nrest")
+}
+
+test "applying keeps how a file ends" {
+    // Adding after a last line without a line break changes that line.
+    assert_applies(one("--- a\n+++ b\n@@ -1 +1,2 @@\n-a\n\\ No newline at end of file\n+a\n+b\n"), "a", "a\nb\n")
+    // A hunk away from the end leaves the end alone.
+    let f = one("--- a\n+++ b\n@@ -1 +1 @@\n-a\n+A\n")
+    assert_applies(f, "a\nb", "A\nb")
+    assert_applies(f, "a\nb\n", "A\nb\n")
+}

@@ -1,0 +1,357 @@
+// Ported from nsh crates/nsh-js/src/web/format/number.rs and mod.rs (Apache-2.0, Copyright 2026
+// Longbridge), changed.
+namespace i18n
+
+/// How a number is written. The defaults are those of `Intl.NumberFormat`.
+@derive(Eq, Show) pub struct NumberOptions {
+    pub style: NumberStyle = .Decimal
+    pub notation: Notation = .Standard
+    pub sign: SignDisplay = .Auto
+    pub grouping: Grouping = .Auto
+    /// Zeros are put before a number with fewer digits.
+    pub min_integer: u64 = 1
+    /// `.None` is the style's: up to three fraction digits, a currency's own, none for a percent, and
+    /// two significant digits for a compact number below 100.
+    pub rounding: Option<Rounding> = .None
+    /// Leaves out a fraction of zeros only: `3` for 3.00, and still `3.50`.
+    pub strip_if_integer: bool = false
+}
+
+@derive(Eq, Show) pub enum NumberStyle {
+    Decimal
+    /// 0.5 is `50%`.
+    Percent
+    /// `code` is of ISO 4217: `EUR`.
+    Currency { code: str, display: CurrencyDisplay }
+    Unit { unit: Unit, length: Length }
+}
+
+/// `US$`, `$`, `USD`; `CodeAfter` puts the code after the number, which is what nsh writes for the
+/// name of a currency.
+@derive(Copy, Eq, Show) pub enum CurrencyDisplay { Symbol, NarrowSymbol, Code, CodeAfter }
+
+/// `12,345`, `1.235E4`, `12.345E3`, `12K` and `12 thousand`.
+@derive(Copy, Eq, Show) pub enum Notation { Standard, Scientific, Engineering, Compact, CompactLong }
+
+/// Which numbers have a sign. `Negative` is `Auto` without a sign for -0, and `ExceptZero` is
+/// `Always` without one for 0.
+@derive(Copy, Eq, Show) pub enum SignDisplay { Auto, Never, Always, ExceptZero, Negative }
+
+/// `Auto` is the language's: Spanish writes `1234` and `12.345`. `AtLeastTwo` does so in every
+/// language, as compact numbers do.
+@derive(Copy, Eq, Show) pub enum Grouping { Auto, Always, AtLeastTwo, Off }
+
+/// A piece of a formatted text, to style parts of it: `[$][1][,][234][.][50]`.
+@derive(Eq, Show) pub struct Part { pub kind: PartKind, pub text: str }
+
+@derive(Copy, Eq, Show) pub enum PartKind {
+    Literal
+    Integer, Group, Decimal, Fraction, MinusSign, PlusSign, PercentSign, Currency, Unit
+    Compact, ExponentSeparator, ExponentMinusSign, ExponentInteger, NotANumber, Infinity
+    Era, Year, Month, Weekday, Day, DayPeriod, Hour, Minute, Second, FractionalSecond, TimeZoneName
+    Element
+}
+
+/// The parts as one text.
+pub fn text_of(parts: Vec<Part>) -> str {
+    let out = ""
+    for part in parts { out.push(part.text) }
+    out
+}
+
+/// `x` in the default way: `1,234.568`.
+pub fn Formats.number(f: Formats, x: f64) -> str { f.format(Number.of_f64(x), NumberOptions {}) }
+
+pub fn Formats.integer(f: Formats, n: i64) -> str { f.format(Number.of_int(n), NumberOptions {}) }
+
+/// `f.percent(0.256)` is `26%`.
+pub fn Formats.percent(f: Formats, x: f64) -> str { f.format(Number.of_f64(x), NumberOptions { style: .Percent }) }
+
+/// `f.currency(3.0, "EUR")` is `€3.00`, with the fraction digits of the currency.
+pub fn Formats.currency(f: Formats, x: f64, code: str) -> str {
+    f.format(Number.of_f64(x), NumberOptions { style: .Currency { code: code.clone(), display: .Symbol } })
+}
+
+/// `f.unit(2.0, .Hour, .Long)` is `2 hours`.
+pub fn Formats.unit(f: Formats, x: f64, unit: Unit, length: Length) -> str {
+    f.format(Number.of_f64(x), NumberOptions { style: .Unit { unit, length } })
+}
+
+/// `f.compact(12345.0)` is `12K`.
+pub fn Formats.compact(f: Formats, x: f64) -> str { f.format(Number.of_f64(x), NumberOptions { notation: .Compact }) }
+
+/// `n` as the options say.
+pub fn Formats.format(f: Formats, n: Number, options: NumberOptions) -> str { text_of(f.number_parts(n, options)) }
+
+pub fn Formats.number_parts(f: Formats, n: Number, options: NumberOptions) -> Vec<Part> {
+    write_number(f.numbers, n, options).parts
+}
+
+/// The plural form of `x` as it is written with these options: `1.0 hours`, but `1 hour`.
+pub fn Formats.plural(f: Formats, n: Number, options: NumberOptions) -> Plural {
+    cardinal(f.numbers.plural_tag, write_number(f.numbers, n, options).operands)
+}
+
+/// The fraction digits of a currency by CLDR 49, which browsers follow: two, unless it has others.
+pub fn currency_digits(code: str) -> u64 {
+    for (digits, codes) in CURRENCY_DIGITS {
+        if has_name(codes, code) { return digits }
+    }
+    2
+}
+
+priv const CURRENCY_DIGITS: [(u64, str); 3] = [
+    (0, "JPY KRW VND CLP ISK UGX PYG XAF XOF RWF KMF GNF DJF VUV AFN ALL BIF COP HUF IDR IQD IRR KPW LAK LBP MGA MMK SOS SYP UYI XPF YER"),
+    (3, "BHD KWD OMR JOD LYD TND"),
+    (4, "CLF UYW"),
+]
+
+/// The rounding of options that ask for none.
+priv fn default_rounding(o: NumberOptions) -> Rounding {
+    if o.notation == .Compact || o.notation == .CompactLong {
+        return .Both { min_fraction: 0, max_fraction: 0, min_significant: 1, max_significant: 2, more: true }
+    }
+    match o.style {
+        .Percent => .Fraction { min: 0, max: 0 }
+        .Currency { code, .. } => {
+            let digits = currency_digits(code)
+            .Fraction { min: digits, max: digits }
+        }
+        _ => .Fraction { min: 0, max: 3 }
+    }
+}
+
+/// A formatted number and the number as it was written, for its plural form.
+priv struct Written { parts: Vec<Part>, operands: Operands }
+
+/// The digits of a number, without its sign, currency or unit.
+priv struct Body { parts: Vec<Part> = [], operands: Operands = Operands {}, zero: bool = false }
+
+priv fn put_part(mut parts: Vec<Part>, kind: PartKind, text: str) {
+    if !text.is_empty() { parts.push(Part { kind, text: text.clone() }) }
+}
+
+/// A sign, a suffix or a unit, with the white space around it as literals and, but for a unit's, the
+/// direction marks too.
+priv fn put_spaced(mut parts: Vec<Part>, kind: PartKind, text: str) {
+    let (start, core, end) = split_spaces(text, kind != .Unit)
+    put_part(mut parts, .Literal, start)
+    put_part(mut parts, kind, core)
+    put_part(mut parts, .Literal, end)
+}
+
+priv fn put_all(mut parts: Vec<Part>, more: Vec<Part>) {
+    for part in more { parts.push(part.clone()) }
+}
+
+priv fn write_number(n: Numbers, x: Number, o: NumberOptions) -> Written {
+    let body = Body {}
+    let negative = false
+    match x {
+        // It has no sign to show, so `ExceptZero` counts it as zero.
+        .NotANumber => {
+            body.zero = true
+            body.operands.finite = false
+            put_part(mut body.parts, .NotANumber, n.not_a_number)
+        }
+        .Infinite { negative: below } => {
+            negative = below
+            body.operands.finite = false
+            put_part(mut body.parts, .Infinity, "∞")
+        }
+        .Finite { value } => {
+            negative = value.negative
+            body = write_digits(n, if o.style is .Percent { shifted(value, 2) } else { value.clone() }, o)
+        }
+    }
+    let sign: Vec<Part> = []
+    let minus = negative && (o.sign == .Auto || o.sign == .Always || !body.zero && (o.sign == .ExceptZero || o.sign == .Negative))
+    let plus = !negative && (o.sign == .Always || o.sign == .ExceptZero && !body.zero)
+    if minus { put_spaced(mut sign, .MinusSign, n.minus) }
+    if plus { put_spaced(mut sign, .PlusSign, n.plus) }
+    let parts: Vec<Part> = []
+    match o.style {
+        .Decimal => {
+            put_all(mut parts, sign)
+            put_all(mut parts, body.parts)
+        }
+        .Percent => put_percent(mut parts, n, sign, body.parts, .PercentSign)
+        .Currency { code, display } => put_currency(mut parts, n, sign, body.parts, std.text.ascii_upper_str(code), display)
+        .Unit { unit, length } => {
+            if unit == .Percent && length != .Long {
+                put_percent(mut parts, n, sign, body.parts, .Unit)
+            } else {
+                // The number has its sign after the text before it: `攝氏 -5 度`.
+                let pattern = form_text(unit_forms(n, unit, length), cardinal(n.plural_tag, body.operands))
+                let start = before(pattern, "{0}")
+                put_spaced(mut parts, .Unit, start)
+                put_all(mut parts, sign)
+                put_all(mut parts, body.parts)
+                if start.len() < pattern.len() { put_spaced(mut parts, .Unit, pattern[start.len() + 3..]) }
+            }
+        }
+    }
+    if !n.numbering.is_latin() {
+        for part in mut parts { part.text = n.numbering.write(part.text) }
+    }
+    Written { parts, operands: body.operands }
+}
+
+priv fn put_percent(mut parts: Vec<Part>, n: Numbers, sign: Vec<Part>, body: Vec<Part>, kind: PartKind) {
+    put_all(mut parts, sign)
+    if n.percent_before { put_spaced(mut parts, kind, n.percent) }
+    put_all(mut parts, body)
+    if !n.percent_before { put_spaced(mut parts, kind, n.percent) }
+}
+
+priv fn put_currency(mut parts: Vec<Part>, n: Numbers, sign: Vec<Part>, body: Vec<Part>, code: str, display: CurrencyDisplay) {
+    let symbol = code.clone()
+    if n.currencies.get_view(code) is .Some(own) {
+        if display == .Symbol { symbol = own.symbol.clone() }
+        if display == .NarrowSymbol { symbol = own.narrow.clone() }
+    }
+    let amount = body.clone()
+    for i in 0..amount.len() {
+        if amount[i].kind == .Group && n.currency_group is .Some(own) { amount[i].text = own.clone() }
+        if amount[i].kind == .Decimal && n.currency_decimal is .Some(own) { amount[i].text = own.clone() }
+    }
+    put_all(mut parts, sign)
+    if n.currency_before && display != .CodeAfter {
+        put_part(mut parts, .Literal, n.currency_mark)
+        put_part(mut parts, .Currency, symbol)
+        put_part(mut parts, .Literal, if n.currency_space.is_empty() && spaced_from_digits(symbol) { "\u{a0}" } else { n.currency_space.clone() })
+        put_all(mut parts, amount)
+    } else {
+        put_all(mut parts, amount)
+        put_part(mut parts, .Literal, if n.currency_space.is_empty() { "\u{a0}" } else { n.currency_space.clone() })
+        put_part(mut parts, .Currency, symbol)
+    }
+}
+
+/// Whether a symbol before a number has a space after it although the language's pattern has none:
+/// one that ends in a letter or a dot has (`CHF 12`, `Fr. 12`), one that ends in a currency sign has
+/// not (`US$12`).
+priv fn spaced_from_digits(symbol: str) -> bool {
+    let codes = scalars(symbol)
+    if codes.is_empty() { return false }
+    let c = codes[codes.len() - 1]
+    for (first, last) in CURRENCY_SIGNS {
+        if c >= first && c <= last { return false }
+    }
+    !is_blank(c, false)
+}
+
+priv const CURRENCY_SIGNS: [(u32, u32); 12] = [
+    (0x24, 0x24), (0xa2, 0xa5), (0x58f, 0x58f), (0x60b, 0x60b), (0x9f2, 0x9f3), (0xe3f, 0xe3f),
+    (0x17db, 0x17db), (0x20a0, 0x20c0), (0xfdfc, 0xfdfc), (0xfe69, 0xfe69), (0xffe0, 0xffe1), (0xffe5, 0xffe6),
+]
+
+priv fn unit_forms(n: Numbers, unit: Unit, length: Length) -> Forms {
+    let at: u64 = 0
+    while at + 1 < UNITS.len() && UNITS[at].0 != unit { at += 1 }
+    match length { .Long => n.units_long[at].clone(), .Short => n.units_short[at].clone(), .Narrow => n.units_narrow[at].clone() }
+}
+
+priv fn write_digits(n: Numbers, d: Decimal, o: NumberOptions) -> Body {
+    let rounding = o.rounding ?? default_rounding(o)
+    match o.notation {
+        .Standard => {
+            let r = rounded(d, rounding)
+            let out = Body { operands: operands_of(r.number, r.min_fraction, o.strip_if_integer), zero: r.number.is_zero() }
+            put_digits(mut out.parts, n, r, o, o.grouping)
+            out
+        }
+        .Scientific => write_scientific(n, d, o, rounding, 1)
+        .Engineering => write_scientific(n, d, o, rounding, 3)
+        .Compact => write_compact(n, d, o, rounding, n.compact_short)
+        .CompactLong => write_compact(n, d, o, rounding, n.compact_long)
+    }
+}
+
+/// The power of ten of `d`, in steps.
+priv fn power_of(d: Decimal, step: i64) -> i64 { if d.is_zero() { 0 } else { std.i64.div_floor(magnitude(d), step) * step } }
+
+priv fn write_scientific(n: Numbers, d: Decimal, o: NumberOptions, rounding: Rounding, step: i64) -> Body {
+    let power = power_of(d, step)
+    let r = rounded(shifted(d, -power), rounding)
+    // Rounding can reach the next power: 9.9995 is 1E1.
+    let after = power_of(shifted(r.number, power), step)
+    if after != power {
+        power = after
+        r = rounded(shifted(d, -power), rounding)
+    }
+    // Plural rules read the number that is meant: 21 for `2.1E1`.
+    let out = Body { operands: operands_of(shifted(r.number, power), 0, true), zero: r.number.is_zero() }
+    put_digits(mut out.parts, n, r, o, .Off)
+    put_part(mut out.parts, .ExponentSeparator, n.exponential)
+    if power < 0 { put_spaced(mut out.parts, .ExponentMinusSign, n.minus) }
+    put_part(mut out.parts, .ExponentInteger, "${power.unsigned_abs()}")
+    out
+}
+
+priv fn write_compact(n: Numbers, d: Decimal, o: NumberOptions, rounding: Rounding, names: Vec<Power>) -> Body {
+    let at: Option<u64> = if d.is_zero() { .None } else { largest(names, magnitude(d)) }
+    let r = rounded(shifted(d, -exponent_of(names, at)), rounding)
+    // 999,999 rounds to 1000K, which is written 1M.
+    if !r.number.is_zero() {
+        let next = largest(names, magnitude(r.number) + exponent_of(names, at))
+        if next != at {
+            at = next
+            r = rounded(shifted(d, -exponent_of(names, at)), rounding)
+        }
+    }
+    let out = Body { zero: r.number.is_zero() }
+    put_digits(mut out.parts, n, r, o, if o.grouping == .Auto { .AtLeastTwo } else { o.grouping })
+    match at {
+        .Some(i) => {
+            // Plural rules read 2000 for `2 тысячи`.
+            out.operands = operands_of(shifted(r.number, names[i].exponent), 0, true)
+            out.operands.e = names[i].exponent.to_u64()
+            put_spaced(mut out.parts, .Compact, names[i].suffix)
+        }
+        .None => out.operands = operands_of(r.number, r.min_fraction, o.strip_if_integer)
+    }
+    out
+}
+
+/// The place of the largest named power that is not past `magnitude`.
+priv fn largest(names: Vec<Power>, magnitude: i64) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..names.len() {
+        if names[i].exponent <= magnitude { found = .Some(i) }
+    }
+    found
+}
+
+priv fn exponent_of(names: Vec<Power>, at: Option<u64>) -> i64 { match at { .Some(i) => names[i].exponent, .None => 0 } }
+
+priv fn put_digits(mut parts: Vec<Part>, n: Numbers, r: Rounded, o: NumberOptions, grouping: Grouping) {
+    let (whole, part) = split_digits(r.number, std.num.min<u64>(o.min_integer, MAX_DIGITS), r.min_fraction)
+    if o.strip_if_integer && trim_zeros(part).is_empty() { part = "" }
+    put_grouped(mut parts, n, whole, grouping)
+    if !part.is_empty() {
+        put_part(mut parts, .Decimal, n.decimal)
+        put_part(mut parts, .Fraction, part)
+    }
+}
+
+priv fn put_grouped(mut parts: Vec<Part>, n: Numbers, whole: str, grouping: Grouping) {
+    let min: u64 = match grouping { .Always => 1, .AtLeastTwo => 2, _ => n.min_grouping }
+    if grouping == .Off || whole.len() < 3 + min {
+        put_part(mut parts, .Integer, whole)
+        return
+    }
+    // Groups of three from the right; in India the first of three and the others of two.
+    let size: u64 = if n.indian { 2 } else { 3 }
+    let end = whole.len() - 3
+    let at: u64 = 0
+    let next = end % size
+    if next == 0 { next = std.num.min<u64>(size, end) }
+    while at < end {
+        put_part(mut parts, .Integer, whole[at..next].clone())
+        put_part(mut parts, .Group, n.group)
+        at = next
+        next += size
+    }
+    put_part(mut parts, .Integer, whole[end..].clone())
+}

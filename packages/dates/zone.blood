@@ -1,0 +1,521 @@
+// Ported from nsh crates/nsh-i18n/src/zones.rs, crates/nsh-js/src/web/format/zone.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Time zones: their offsets from UTC, from compiled zone files (TZif) and POSIX rules.
+///
+/// nsh bundles the IANA database and an app names the zones it ships. Here an app ships zone files
+/// itself and reads them with [`Zone.from_tzif`], reads the machine's with [`Zone.load`], or writes
+/// a zone's present rule with [`Zone.from_rule`].
+namespace dates
+
+/// Where most systems keep their zone files.
+pub const ZONEINFO_DIR: str = "/usr/share/zoneinfo"
+
+/// The largest zone file [`Zone.load`] reads.
+priv const MAX_ZONE_FILE: u64 = 1_048_576
+
+/// Why a zone could not be read.
+@derive(Copy, Eq, Show)
+pub enum ZoneError {
+    /// The data does not begin as a zone file does.
+    NotTzif
+    /// A file of version 1, which has no 64-bit times.
+    OldVersion
+    Truncated
+    /// A time that switches to an offset the file does not have, or no offset at all.
+    BadType
+    /// A rule after the last change that is not a POSIX TZ rule.
+    BadRule
+    /// A name that cannot be a zone's: empty, absolute, or with parts such as `..`.
+    BadName
+    /// The folder has no zone of this name.
+    Unknown
+}
+
+/// An offset a zone uses and its abbreviation.
+@derive(Eq, Show)
+pub struct ZoneOffset {
+    /// Seconds east of UTC.
+    pub seconds: i64
+    /// `EST`, or `+0530` where a zone has no letters.
+    pub abbreviation: str
+}
+
+@derive(Copy)
+priv struct ZoneChange {
+    /// Seconds since 1970 from which `kind` applies.
+    at: i64
+    kind: u64
+}
+
+/// A time zone. [`Zone.utc`] and [`Zone.fixed`] need no data.
+pub struct Zone {
+    /// `America/New_York`, `UTC`, or `+05:30`.
+    pub name: str
+    priv kinds: Vec<ZoneOffset>
+    priv changes: Vec<ZoneChange>
+    priv rule: Option<ZoneRule>
+}
+
+/// A local date and time and the zone it was read in.
+@derive(Eq, Show)
+pub struct ZonedTime {
+    pub local: DateTime
+    pub offset: ZoneOffset
+    /// The zone's long name where the app knows it (`Eastern Standard Time`), else empty.
+    pub long_name: str = ""
+    /// Whether the zone is UTC itself, which is written `UTC` rather than `GMT`.
+    pub utc: bool = false
+}
+
+/// The moments a local time stands for, in seconds since 1970.
+@derive(Copy, Eq, Show)
+pub enum LocalMatch {
+    Once(i64)
+    /// The clock was set back over this time: it was shown twice.
+    Twice { first: i64, second: i64 }
+    /// The clock was set forward over this time. `shifted` is the moment as if it had not been: the
+    /// time after the gap that is as long past it as this one is past its start.
+    Never { shifted: i64 }
+}
+
+pub fn Zone.utc() -> Zone {
+    let kinds: Vec<ZoneOffset> = [ZoneOffset { seconds: 0, abbreviation: "UTC" }]
+    Zone { name: "UTC", kinds, changes: [], rule: .None }
+}
+
+/// A zone `minutes` east of UTC the whole year, named `+08:00`. It is less than a day away.
+pub fn Zone.fixed(minutes: i64) -> Zone {
+    let east = clamp_i64(minutes, -1439, 1439)
+    let name = if east < 0 { "-" } else { "+" }
+    let size = if east < 0 { -east } else { east }
+    push_zeros(mut name, size / 60, 2)
+    name.push(":")
+    push_zeros(mut name, size % 60, 2)
+    let kinds: Vec<ZoneOffset> = [ZoneOffset { seconds: east * 60, abbreviation: "" }]
+    Zone { name, kinds, changes: [], rule: .None }
+}
+
+/// A zone that follows a POSIX TZ rule in every year, such as `EST5EDT,M3.2.0,M11.1.0`. `.None` when
+/// `rule` is not one. Past years that had other rules are not known to it.
+pub fn Zone.from_rule(name: str, rule: str) -> Option<Zone> {
+    let .Some(parsed) = parse_rule(rule) else { return .None }
+    let kinds: Vec<ZoneOffset> = [parsed.standard.clone()]
+    .Some(Zone { name: name.clone(), kinds, changes: [], rule: .Some(parsed) })
+}
+
+/// Reads a compiled zone file (TZif, RFC 8536) of version 2 or later.
+pub fn Zone.from_tzif(name: str, data: [u8]) -> Zone fails { ZoneError } {
+    let first = tzif_header(data, 0)?
+    if first.version < '2' {
+        fail ZoneError.OldVersion
+    }
+    let start = first.body + first.size(4)
+    let h = tzif_header(data, start)?
+    let end = h.body + h.size(8)
+    if end > data.len {
+        fail ZoneError.Truncated
+    }
+    let indices = h.body + h.times * 8
+    let infos = indices + h.times
+    let chars = infos + h.types * 6
+    let kinds: Vec<ZoneOffset> = []
+    for i in 0..h.types {
+        let at = infos + i * 6
+        let raw = big_endian(data, at, 4)
+        let seconds = if raw >= 0x8000_0000 { raw.to_i64() - 0x1_0000_0000 } else { raw.to_i64() }
+        let abbreviation = ""
+        let c = data[at + 5].to_u64()
+        while c < h.chars && data[chars + c] != 0 {
+            let b = data[chars + c]
+            if b < 128 {
+                abbreviation.push_byte(b)
+            }
+            c += 1
+        }
+        kinds.push(ZoneOffset { seconds, abbreviation })
+    }
+    let changes: Vec<ZoneChange> = []
+    for i in 0..h.times {
+        let kind = data[indices + i].to_u64()
+        if kind >= h.types {
+            fail ZoneError.BadType
+        }
+        changes.push(ZoneChange { at: big_endian(data, h.body + i * 8, 8).to_i64(), kind })
+    }
+    if kinds.is_empty() {
+        fail ZoneError.BadType
+    }
+    let rule: Option<ZoneRule> = .None
+    let text = tzif_footer(data, end)
+    if !text.is_empty() {
+        rule = parse_rule(text)
+        if rule is .None {
+            fail ZoneError.BadRule
+        }
+    }
+    Zone { name: name.clone(), kinds, changes, rule }
+}
+
+/// Reads the zone `name` from the system's zone files. See [`Zone.load_from`].
+pub fn Zone.load(name: str) -> Zone needs { std.sys.Fs } fails { ZoneError, std.sys.IoError } {
+    Zone.load_from(ZONEINFO_DIR, name)?
+}
+
+/// Reads the zone `name`, in any case, from a folder of zone files. Links such as `US/Eastern` are
+/// zones too; the zone is named as the folder writes it.
+pub fn Zone.load_from(dir: str, name: str) -> Zone needs { std.sys.Fs } fails { ZoneError, std.sys.IoError } {
+    if !is_zone_name(name) {
+        fail ZoneError.BadName
+    }
+    let found = ""
+    let path = dir.clone()
+    for part in name.split("/") {
+        let wanted = std.text.ascii_lower_str(part)
+        let hit = ""
+        for entry in std.sys.Fs.list(path)? {
+            if entry.name == part {
+                hit = part.clone()
+                break
+            }
+            if std.text.ascii_lower_str(entry.name) == wanted {
+                hit = entry.name.clone()
+            }
+        }
+        if hit.is_empty() {
+            fail ZoneError.Unknown
+        }
+        if !found.is_empty() {
+            found.push("/")
+        }
+        found.push(hit)
+        path.push("/")
+        path.push(hit)
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_ZONE_FILE)?
+    Zone.from_tzif(found, bytes.view_of())?
+}
+
+/// Whether `name` could be a zone's: ASCII letters, digits and `+-_/`, no empty part.
+priv fn is_zone_name(name: str) -> bool {
+    let start = true
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b == '/' {
+            if start {
+                return false
+            }
+            start = true
+        } else if std.text.is_ascii_alnum(b) || b == '+' || b == '-' || b == '_' {
+            start = false
+        } else {
+            return false
+        }
+    }
+    !start
+}
+
+/// The offset in use at `seconds` since 1970. Times before the first change use the zone's first
+/// offset, and times after the last one its rule.
+pub fn Zone.offset_at(z: Zone, seconds: i64) -> ZoneOffset {
+    let low: u64 = 0
+    let high = z.changes.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if z.changes[middle].at <= seconds {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low == z.changes.len() && z.rule is .Some(rule) {
+        return rule.offset_at(seconds)
+    }
+    if low == 0 { z.kinds[0].clone() } else { z.kinds[z.changes[low - 1].kind].clone() }
+}
+
+/// What clocks in the zone show at `t`.
+pub fn Zone.at(z: Zone, t: std.time.Timestamp) -> ZonedTime {
+    let offset = z.offset_at(floor_div(t.ns, 1_000_000_000))
+    let local = DateTime.from_std(std.time.at_offset(t, offset.seconds))
+    ZonedTime { local, offset, utc: z.is_utc() }
+}
+
+/// The moments at which the zone's clocks show `local`.
+pub fn Zone.resolve(z: Zone, local: DateTime) -> LocalMatch {
+    let wall = local.date.to_days() * 86_400 + local.time.to_seconds()
+    let before = z.offset_at(wall - 86_400).seconds
+    let after = z.offset_at(wall + 86_400).seconds
+    let first = wall - before
+    let second = wall - after
+    let first_holds = z.offset_at(first).seconds == before
+    let second_holds = z.offset_at(second).seconds == after
+    if first_holds && second_holds && first != second {
+        return if first < second { .Twice { first, second } } else { .Twice { first: second, second: first } }
+    }
+    if first_holds {
+        .Once(first)
+    } else if second_holds {
+        .Once(second)
+    } else {
+        .Never { shifted: first }
+    }
+}
+
+/// The moment at which the zone's clocks show `local`: the first of two, and the shifted one of none. A
+/// `Timestamp` holds the years 1677 to 2262; for a time beyond them this is its first or its last.
+pub fn Zone.timestamp(z: Zone, local: DateTime) -> std.time.Timestamp {
+    let seconds = match z.resolve(local) {
+        .Once(at) => at,
+        .Twice { first, .. } => first,
+        .Never { shifted } => shifted,
+    }
+    let whole = std.i64.saturating_mul(seconds, 1_000_000_000)
+    std.time.Timestamp { ns: std.i64.saturating_add(whole, local.time.nano.to_i64()) }
+}
+
+priv fn Zone.is_utc(z: Zone) -> bool {
+    z.changes.is_empty() && z.rule is .None && z.kinds[0].seconds == 0 && z.kinds[0].abbreviation == "UTC"
+}
+
+@derive(Copy)
+priv struct TzifHeader {
+    version: u8
+    ut_marks: u64
+    standard_marks: u64
+    leaps: u64
+    times: u64
+    types: u64
+    chars: u64
+    /// Where the data after the header begins.
+    body: u64
+}
+
+/// The length of the data after the header, with times of `width` bytes.
+priv fn TzifHeader.size(h: TzifHeader, width: u64) -> u64 {
+    h.times * width + h.times + h.types * 6 + h.chars + h.leaps * (width + 4) + h.standard_marks + h.ut_marks
+}
+
+priv fn tzif_header(data: [u8], at: u64) -> TzifHeader fails { ZoneError } {
+    if at > data.len || data.len - at < 44 {
+        fail if at == 0 { ZoneError.NotTzif } else { ZoneError.Truncated }
+    }
+    if big_endian(data, at, 4) != 0x545a_6966 {
+        fail ZoneError.NotTzif
+    }
+    TzifHeader {
+        version: data[at + 4],
+        ut_marks: big_endian(data, at + 20, 4),
+        standard_marks: big_endian(data, at + 24, 4),
+        leaps: big_endian(data, at + 28, 4),
+        times: big_endian(data, at + 32, 4),
+        types: big_endian(data, at + 36, 4),
+        chars: big_endian(data, at + 40, 4),
+        body: at + 44,
+    }
+}
+
+/// `count` bytes at `at`, the most significant first.
+priv fn big_endian(data: [u8], at: u64, count: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..count {
+        out = out << 8 | data[at + i].to_u64()
+    }
+    out
+}
+
+/// The line after the data, without its line breaks.
+priv fn tzif_footer(data: [u8], at: u64) -> str {
+    let out = ""
+    if at >= data.len || data[at] != '\n' {
+        return out
+    }
+    for i in at + 1..data.len {
+        let b = data[i]
+        if b == '\n' {
+            break
+        }
+        // No rule has other bytes: the text is refused.
+        out.push_byte(if b < 128 { b } else { '?' })
+    }
+    out
+}
+
+/// A POSIX TZ rule: standard time, and daylight saving time between two days of each year.
+priv struct ZoneRule {
+    standard: ZoneOffset
+    daylight: Option<Daylight>
+}
+
+priv struct Daylight {
+    offset: ZoneOffset
+    start: RuleDay
+    end: RuleDay
+}
+
+/// A day of the year and the time on it, in seconds of the clock in use before.
+@derive(Copy, Eq, Show)
+priv struct RuleDay {
+    day: YearDay
+    time: i64
+}
+
+@derive(Copy, Eq, Show)
+priv enum YearDay {
+    /// 1 to 365. The 29th of February is never counted.
+    Julian(i64)
+    /// 0 to 365, with the 29th of February.
+    Zero(i64)
+    /// The `week`th (5 is the last) `weekday` (0 is Sunday) of a month.
+    Month { month: u8, week: i64, weekday: i64 }
+}
+
+priv fn ZoneRule.offset_at(r: ZoneRule, seconds: i64) -> ZoneOffset {
+    let .Some(d) = r.daylight else { return r.standard.clone() }
+    let day = Date.from_days(floor_div(seconds + r.standard.seconds, 86_400)) ?? Date { year: 1970, month: 1, day: 1 }
+    let start = days_to(d.start.day, day.year) * 86_400 + d.start.time - r.standard.seconds
+    let end = days_to(d.end.day, day.year) * 86_400 + d.end.time - d.offset.seconds
+    let daylight = if start < end {
+        start <= seconds && seconds < end
+    } else {
+        // South of the equator, daylight saving time spans New Year.
+        !(end <= seconds && seconds < start)
+    }
+    if daylight { d.offset.clone() } else { r.standard.clone() }
+}
+
+/// Days from 1970 to this day in `year`.
+priv fn days_to(day: YearDay, year: i32) -> i64 {
+    let january = Date { year, month: 1, day: 1 }.to_days()
+    match day {
+        .Julian(n) => january + n - 1 + (if n >= 60 && days_in_month(year, 2) == 29 { 1 } else { 0 }),
+        .Zero(n) => january + n,
+        .Month { month, week, weekday } => {
+            let first = Date { year, month, day: 1 }
+            let start = floor_mod(weekday - first.weekday().to_i64(), 7)
+            let last = days_in_month(year, month).to_i64() - 1
+            let offset = start + (week - 1) * 7
+            first.to_days() + (if offset > last { offset - 7 } else { offset })
+        }
+    }
+}
+
+/// A place in a rule's text.
+priv struct Cursor {
+    text: str
+    at: u64
+}
+
+priv fn Cursor.done(c: Cursor) -> bool {
+    c.at >= c.text.len()
+}
+
+/// Whether the next byte is `b`, and past it when it is.
+priv fn Cursor.take(mut c: Cursor, b: u8) -> bool {
+    if c.done() || c.text.byte(c.at) != b {
+        return false
+    }
+    c.at += 1
+    true
+}
+
+priv fn Cursor.number(mut c: Cursor) -> Option<i64> {
+    let .Some(digits) = scan_digits(c.text, c.at, 9) else { return .None }
+    c.at = digits.end
+    .Some(digits.value)
+}
+
+priv fn parse_rule(text: str) -> Option<ZoneRule> {
+    let c = Cursor { text: text.clone(), at: 0 }
+    let .Some(standard) = c.abbreviation() else { return .None }
+    let .Some(west) = c.clock() else { return .None }
+    let base = ZoneOffset { seconds: -west, abbreviation: standard }
+    if c.done() {
+        return .Some(ZoneRule { standard: base, daylight: .None })
+    }
+    let .Some(name) = c.abbreviation() else { return .None }
+    let seconds = base.seconds + 3600
+    if !c.done() && c.text.byte(c.at) != ',' {
+        let .Some(given) = c.clock() else { return .None }
+        seconds = -given
+    }
+    // Without days, those of the United States are usual.
+    let start = RuleDay { day: .Month { month: 3, week: 2, weekday: 0 }, time: 7200 }
+    let end = RuleDay { day: .Month { month: 11, week: 1, weekday: 0 }, time: 7200 }
+    if !c.done() {
+        if !c.take(',') {
+            return .None
+        }
+        let .Some(from) = c.rule_day() else { return .None }
+        if !c.take(',') {
+            return .None
+        }
+        let .Some(until) = c.rule_day() else { return .None }
+        start = from
+        end = until
+    }
+    if !c.done() {
+        return .None
+    }
+    let daylight = Daylight { offset: ZoneOffset { seconds, abbreviation: name }, start, end }
+    .Some(ZoneRule { standard: base, daylight: .Some(daylight) })
+}
+
+/// Three or more letters, or anything between `<` and `>`.
+priv fn Cursor.abbreviation(mut c: Cursor) -> Option<str> {
+    let quoted = c.take('<')
+    let start = c.at
+    while !c.done() && (if quoted { c.text.byte(c.at) != '>' } else { std.text.is_ascii_alpha(c.text.byte(c.at)) }) {
+        c.at += 1
+    }
+    let name = c.text[start..c.at].clone()
+    if quoted && !c.take('>') || name.len() < 3 { .None } else { .Some(name) }
+}
+
+/// `[+-]hh[:mm[:ss]]` in seconds.
+priv fn Cursor.clock(mut c: Cursor) -> Option<i64> {
+    let negative = c.take('-')
+    if !negative {
+        let _ = c.take('+')
+    }
+    let total: i64 = 0
+    for scale in [3600i64, 60i64, 1i64] {
+        if scale != 3600 && !c.take(':') {
+            break
+        }
+        let .Some(n) = c.number() else { return .None }
+        total += n * scale
+    }
+    .Some(if negative { -total } else { total })
+}
+
+/// A day and an optional `/time`, 02:00 without it.
+priv fn Cursor.rule_day(mut c: Cursor) -> Option<RuleDay> {
+    let day: YearDay = .Zero(0)
+    if c.take('M') {
+        let .Some(month) = c.number() else { return .None }
+        if !c.take('.') {
+            return .None
+        }
+        let .Some(week) = c.number() else { return .None }
+        if !c.take('.') {
+            return .None
+        }
+        let .Some(weekday) = c.number() else { return .None }
+        if month < 1 || month > 12 || week < 1 || week > 5 || weekday > 6 {
+            return .None
+        }
+        day = .Month { month: month.to_u8(), week, weekday }
+    } else {
+        let julian = c.take('J')
+        let .Some(n) = c.number() else { return .None }
+        if n > 365 || julian && n < 1 {
+            return .None
+        }
+        day = if julian { .Julian(n) } else { .Zero(n) }
+    }
+    let time: i64 = 7200
+    if c.take('/') {
+        let .Some(given) = c.clock() else { return .None }
+        time = given
+    }
+    .Some(RuleDay { day, time })
+}

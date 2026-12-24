@@ -1,0 +1,158 @@
+// Ported from nsh crates/nsh-core/src/core/drag.rs and crates/nsh-core/src/scroll.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Reordering a list by dragging its rows. The drag knows the row it took and where the pointer is.
+/// The rest is asked of the list as it is now, so rows may scroll and change under a drag.
+namespace lists
+
+/// How far the pointer moves before a press becomes a drag.
+priv const DRAG_SLOP: f64 = 4.0
+/// How often a drag held near an edge scrolls, in milliseconds.
+priv const TICK: u64 = 16
+/// How far inside the edges of the viewport that starts, so that it works in a full screen too.
+priv const INNER: f64 = 16.0
+/// The points it scrolls each time at the edge and at the most, and how far out the most is.
+priv const SLOWEST: f64 = 12.0
+priv const FASTEST: f64 = 64.0
+priv const RAMP: f64 = 80.0
+
+/// A place in the viewport of a list: along it from the start of the viewport, and across it. A
+/// mirrored list starts at the right.
+@derive(Copy, Eq, Show) pub struct Spot { pub along: f64, pub across: f64 = 0.0 }
+
+/// A row under a press or a drag. Start it with `List.grab`.
+pub struct RowDrag {
+    /// The row that is dragged.
+    pub item: u64
+    /// The pointer moved far enough, so this is a drag and no press.
+    pub dragging: bool = false
+    pub pointer: Spot
+    /// Where in the row it was taken, to draw the row there under the pointer.
+    pub grip: Spot
+    priv pressed: Spot
+    /// How wide the list is across.
+    priv cross: f64
+    /// When it may scroll the list next.
+    priv next: u64 = 0
+}
+
+/// Where a dragged row would land: before or after another one.
+@derive(Copy, Eq, Show) pub struct Drop { pub item: u64, pub after: bool }
+
+/// The row at `spot` of a list that is `cross` wide across. The gap after a row counts as the row's.
+pub fn List.item_under(l: List, spot: Spot, cross: f64) -> Option<u64> {
+    if spot.along < 0.0 || spot.along > l.viewport || l.count == 0 { return .None }
+    let y = natural_at(l, spot.along) - l.blocks().body
+    if y < 0.0 || y >= items_len(l) { return .None }
+    let row = row_at(l, y)
+    let first = row * l.options.columns
+    for col in 0..std.num.min(l.options.columns, l.count - first) {
+        let c = l.column(cross, col, .None)
+        if spot.across >= c.at && spot.across < c.at + c.len + cross_gap(l) { return .Some(first + col) }
+    }
+    .None
+}
+
+/// Takes the row at `spot`. Call it on a press of a mouse or a pen. A finger scrolls the list, so for
+/// one call it after a long press. Keep the row drawn while it is dragged (`List.set_kept`): it may
+/// scroll out of sight.
+pub fn List.grab(l: List, spot: Spot, cross: f64) -> Option<RowDrag> {
+    let .Some(i) = l.item_under(spot, cross) else { return .None }
+    let r = l.item_rect(i, cross)
+    let (at, across) = if l.options.horizontal { (r.x, r.y) } else { (r.y, r.x) }
+    let grip = Spot { along: l.offset + spot.along - at, across: spot.across - across }
+    .Some(RowDrag { item: i, pointer: spot, grip, pressed: spot, cross })
+}
+
+/// The pointer moved. Returns whether the row is dragged now.
+pub fn RowDrag.move_to(mut d: RowDrag, spot: Spot) -> bool {
+    d.pointer = spot
+    let (x, y) = (spot.along - d.pressed.along, spot.across - d.pressed.across)
+    if x * x + y * y >= DRAG_SLOP * DRAG_SLOP { d.dragging = true }
+    d.dragging
+}
+
+/// Where the row would land if it were let go now. Nowhere over itself or outside the rows.
+pub fn RowDrag.target(d: RowDrag, l: List) -> Option<Drop> {
+    if !d.dragging { return .None }
+    let .Some(i) = l.item_under(d.pointer, d.cross) else { return .None }
+    if i == d.item { return .None }
+    // Side by side items are split along the row, others along the list.
+    let after = if l.options.columns > 1 {
+        let c = l.column(d.cross, i % l.options.columns, .None)
+        d.pointer.across > c.at + c.len / 2.0
+    } else {
+        natural_at(l, d.pointer.along) > l.item_at(i) + l.row_len(i) / 2.0
+    }
+    .Some(Drop { item: i, after })
+}
+
+/// The index that `item` has after it was dropped there.
+pub fn Drop.index_for(d: Drop, item: u64) -> u64 {
+    let to = if d.after { d.item + 1 } else { d.item }
+    if item < to { to - 1 } else { to }
+}
+
+/// Where to draw a line for the drop, in the content of a list that is `cross` wide across: in the
+/// middle of the gap, with no thickness.
+pub fn Drop.line(d: Drop, l: List, cross: f64) -> layout.Rect {
+    let r = l.item_rect(d.item, cross)
+    // In a list laid out from its end, what comes after an item is before it on the screen.
+    let far = d.after != (inverted(l) && l.options.columns == 1)
+    let along = l.options.columns == 1
+    let gap = if along { main_gap(l) } else { cross_gap(l) }
+    if along != l.options.horizontal {
+        layout.Rect { x: r.x, y: if far { r.y + r.h + gap / 2.0 } else { r.y - gap / 2.0 }, w: r.w, h: 0.0 }
+    } else {
+        layout.Rect { x: if far { r.x + r.w + gap / 2.0 } else { r.x - gap / 2.0 }, y: r.y, w: 0.0, h: r.h }
+    }
+}
+
+/// The change of the list when the row is let go now, for `List.reorder` and `Diff.apply`, or `None`
+/// when it stays where it is.
+pub fn RowDrag.release(d: RowDrag, l: List) -> Option<Diff> {
+    let .Some(drop) = d.target(l) else { return .None }
+    Diff.moved(l.count, d.item, 1, drop.index_for(d.item))
+}
+
+/// The list changed under the drag. Returns whether the dragged row is still there.
+pub fn RowDrag.follow(mut d: RowDrag, change: Diff) -> bool {
+    let .Some(i) = change.new_indices_of([d.item])[0] else { return false }
+    d.item = i
+    true
+}
+
+/// Scrolls the list towards an edge that the drag is held near, faster the nearer. Call it for each
+/// frame of a drag, also while the pointer rests. Returns whether it scrolled. A list laid out from
+/// its end does not scroll, nor does any while the pointer is outside of it.
+pub fn RowDrag.auto_scroll(mut d: RowDrag, mut l: List, now: u64) -> bool {
+    if !d.dragging || inverted(l) { return false }
+    let (along, across) = (d.pointer.along, d.pointer.across)
+    if !(along >= 0.0 && along <= l.viewport && across >= 0.0 && across <= d.cross) { return false }
+    if now < d.next { return false }
+    d.next = now + TICK
+    let to = l.clamped(l.offset + edge_speed(along, l.viewport, INNER))
+    if (to - l.offset).abs() < 0.5 { return false }
+    l.scroll_to(to, false)
+    true
+}
+
+/// How far a drag at `position` of a viewport of `len` points scrolls it each time: forward within
+/// `inner` points of the end, back within as many of the start, and not between them.
+pub fn edge_speed(position: f64, len: f64, inner: f64) -> f64 {
+    if len <= 0.0 { return 0.0 }
+    let zone = inner.min(len / 4.0)
+    let past = if position > len - zone { position - len + zone } else if position < zone { zone - position } else { return 0.0 }
+    let speed = SLOWEST + (past / (zone + RAMP)).min(1.0) * (FASTEST - SLOWEST)
+    if position > len - zone { speed } else { -speed }
+}
+
+/// The change when item `index` moves by `by` places, for the "move up" and "move down" that a list
+/// needs beside dragging, as a keyboard and a screen reader do not drag.
+pub fn List.moved_by(l: List, index: u64, by: i64) -> Option<Diff> {
+    if index >= l.count { return .None }
+    // The lowest number has no counterpart above zero.
+    let far = if by < 0 { (-(by + 1)).to_u64() + 1 } else { by.to_u64() }
+    Diff.moved(l.count, index, 1, if by < 0 { index.saturating_sub(far) } else { index + far })
+}
+
+/// Where `along` of the viewport is, counted from the side item 0 is on.
+priv fn natural_at(l: List, along: f64) -> f64 { natural_offset(l) + if inverted(l) { l.viewport - along } else { along } }

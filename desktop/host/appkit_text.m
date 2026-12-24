@@ -43,6 +43,25 @@ static NSFont *family(NSString *name, BOOL quoted, CGFloat size, NSFontWeight we
     return [f.familyName caseInsensitiveCompare:name] == NSOrderedSame ? f : nil;
 }
 
+/* Where the name in quotes that starts at `from` ends. A quote after a backslash is part of it. */
+static NSUInteger closing(NSString *s, NSUInteger from, unichar quote) {
+    for (NSUInteger i = from; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c == quote) return i;
+        if (c == '\\') i++;
+    }
+    return s.length;
+}
+
+static NSString *unescaped(NSString *s) {
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        if ([s characterAtIndex:i] == '\\' && ++i == s.length) break;
+        [out appendString:[s substringWithRange:NSMakeRange(i, 1)]];
+    }
+    return out;
+}
+
 /* All fonts of a list as in CSS: `"Avenir Next", Arial, sans-serif`. A name in quotes may hold a comma. */
 static NSArray<NSFont *> *families(NSString *list, CGFloat size, NSFontWeight weight) {
     NSMutableArray *out = [NSMutableArray array];
@@ -52,9 +71,11 @@ static NSArray<NSFont *> *families(NSString *list, CGFloat size, NSFontWeight we
         if (c == ',' || [space characterIsMember:c]) continue;
         BOOL quoted = c == '"' || c == '\'';
         NSRange rest = NSMakeRange(i + quoted, list.length - i - quoted);
-        NSUInteger end = [list rangeOfString:quoted ? [NSString stringWithCharacters:&c length:1] : @"," options:0 range:rest].location;
+        NSUInteger end = quoted ? closing(list, rest.location, c) : [list rangeOfString:@"," options:0 range:rest].location;
         if (end == NSNotFound) end = list.length;
-        NSString *name = [[list substringWithRange:NSMakeRange(rest.location, end - rest.location)] stringByTrimmingCharactersInSet:space];
+        NSString *name = [list substringWithRange:NSMakeRange(rest.location, end - rest.location)];
+        if (quoted) name = unescaped(name);
+        name = [name stringByTrimmingCharactersInSet:space];
         NSFont *f = name.length ? family(name, quoted, size, weight) : nil;
         if (f) [out addObject:f];
         /* What follows a closing quote is not part of the name. */
@@ -63,6 +84,8 @@ static NSArray<NSFont *> *families(NSString *list, CGFloat size, NSFontWeight we
     }
     return out;
 }
+
+static NSFont *slanted(NSFont *f) { return [[NSFontManager sharedFontManager] convertFont:f toHaveTrait:NSItalicFontMask] ?: f; }
 
 static NSCache<NSString *, NSFont *> *known;
 
@@ -77,9 +100,10 @@ NSFont *bn_font(BnTextStyle t) {
     /* As the GTK host, no larger than 10000 points; no font can be opened at nearly nothing. */
     CGFloat size = t.size > 0 ? MAX(0.1, MIN(t.size, 10000)) : NSFont.systemFontSize;
     NSFontWeight weight = weight_of(t.weight ? t.weight : 400);
-    NSArray<NSFont *> *all = families(names, size, weight);
-    f = all.firstObject ?: [NSFont systemFontOfSize:size weight:weight];
-    if (t.italic) f = [[NSFontManager sharedFontManager] convertFont:f toHaveTrait:NSItalicFontMask] ?: f;
+    NSMutableArray<NSFont *> *all = [NSMutableArray array];
+    for (NSFont *one in families(names, size, weight)) [all addObject:t.italic ? slanted(one) : one];
+    f = all.firstObject;
+    if (!f) { f = [NSFont systemFontOfSize:size weight:weight]; if (t.italic) f = slanted(f); }
 #ifndef GNUSTEP
     /* Letters that the first one lacks come from the others in the list, before the system's choice. */
     if (all.count > 1) {
@@ -226,6 +250,12 @@ static NSParagraphStyle *paragraph(uint8_t align) {
 
 - (void)dealloc { free(_lines); }
 - (NSString *)shown { return _store.string; }
+- (BOOL)hides {
+    NSString *s = _all.string;
+    NSUInteger n = s.length;
+    while (n > 0 && [NSCharacterSet.newlineCharacterSet characterIsMember:[s characterAtIndex:n - 1]]) n--;
+    return cut && n + 1 > _store.length; /* the last letter shown is the ellipsis */
+}
 - (NSUInteger)lines { return _count; }
 - (double)overhang { return _overhang; }
 
@@ -275,7 +305,7 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     _slack = slack;
     _para = NSMakeRange(0, 0);
     BOOL breaks = head.wrap && width >= 0;
-    double room = width >= 0 && width < 1e7 && (head.wrap || head.lines == 1) ? width : -1;
+    double room = width >= 0 && width < 1e7 ? width : -1;
     if (width >= 0) width += slack;
     double container = breaks ? MIN(width, 1e7) : 1e7;
     [self show:_all width:container];
@@ -293,12 +323,15 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     }
     [self placeLines];
     if (room < 0) room = w;
+    /* Where a line starts goes by the system's language, not by its letters. */
+    BOOL flip = bn_is_rtl();
+    /* What is too long goes on where its lines end: to the left, if it is written that way. */
+    BOOL right = head.align == BN_ALIGN_END ? !flip : head.align == BN_ALIGN_START && flip;
+    left = right && w > room && [self rightToLeft:0] ? room - w : 0;
     for (NSUInteger i = 0; i < _count; i++) {
         Line *l = &_lines[i];
-        /* Where a line starts goes by the system's language, not by its letters. */
-        BOOL flip = bn_is_rtl();
         double k = head.align == BN_ALIGN_CENTER ? 0.5 : head.align == BN_ALIGN_END ? !flip : head.align == BN_ALIGN_JUSTIFY ? 0 : flip;
-        l->x = (MAX(room, w) - l->w) * k;
+        l->x = left + (MAX(room, w) - l->w) * k;
     }
 }
 
@@ -494,6 +527,13 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     return end;
 }
 
+/* A very narrow line may break inside of a letter that is made of several. */
+static NSUInteger whole_letters(NSString *s, NSUInteger at, BOOL back) {
+    if (at >= s.length) return s.length;
+    NSRange r = [s rangeOfComposedCharacterSequenceAtIndex:at];
+    return back || r.location == at ? r.location : NSMaxRange(r);
+}
+
 - (NSUInteger)from:(NSUInteger)at by:(BnStep)step back:(BOOL)back across:(double *)x {
     NSString *s = _store.string;
     NSUInteger n = s.length;
@@ -516,7 +556,7 @@ static NSParagraphStyle *paragraph(uint8_t align) {
     }
     case BN_BY_LINE_END: {
         const Line *l = &_lines[[self lineOf:at]];
-        return back ? l->chars.location : [self endOf:l];
+        return whole_letters(s, back ? l->chars.location : [self endOf:l], back);
     }
     case BN_BY_LINE: {
         NSUInteger i = [self lineOf:at];
@@ -524,7 +564,7 @@ static NSParagraphStyle *paragraph(uint8_t align) {
         *x = from;
         if (back ? i == 0 : i + 1 >= _count) return back ? 0 : n;
         const Line *l = &_lines[back ? i - 1 : i + 1];
-        return [self indexAt:NSMakePoint(from, l->y + l->h / 2)];
+        return whole_letters(s, [self indexAt:NSMakePoint(from, l->y + l->h / 2)], back);
     }
     case BN_BY_PARAGRAPH: {
         if (back ? at == 0 : at == n) return at;

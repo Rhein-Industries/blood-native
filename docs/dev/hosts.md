@@ -28,6 +28,8 @@ A buffer comes from our own core, but treat it as foreign: check every length, a
 |---|---|---|
 | `scripts/check.sh` | builds `checks.main` and compares real widgets with the core, for 400 random trees and each kind of event | GTK 4, a display or Xvfb |
 | `checks/host.sh` | drives the GTK host from C with broken buffers, under the address and undefined-behavior sanitizers | Clang, GTK 4, Xvfb |
+| `scripts/check-gnustep.sh` | runs the AppKit host's own checks and `checks.main` on Linux; `--types` type-checks what only a Mac compiles | Clang, Xvfb, a GNUstep that it builds with `--build` |
+| `scripts/first-mac.sh` | compiles the AppKit host, runs all checks and says what to look at | a Mac |
 | `checks/access.py` | uses the task list as a screen reader does, through AT-SPI, then with real keys | D-Bus, AT-SPI, xdotool |
 
 A new host passes the same checks before it counts as working. Say plainly what has only been compiled, what ran

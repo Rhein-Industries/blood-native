@@ -46,9 +46,10 @@ macOS 15 or newer on Apple Silicon, with the Command Line Tools:
 xcode-select --install
 ```
 
-Install Blood with the same script as on Linux. You can then check and test everything that needs no window. An app
-does not link yet: `desktop/host/appkit.m` in the repository still speaks an older protocol, and a new host is on
-its way.
+Install Blood with the same script as on Linux. You can then check and test everything that needs no window. Apps with
+a window are untested: the AppKit host in `desktop/host/appkit*.m` has only run on Linux so far, with GNUstep in
+place of AppKit. `scripts/first-mac.sh` compiles it, runs its checks, builds the gallery and says what to look at.
+Please send us what it prints.
 
 ## Windows
 

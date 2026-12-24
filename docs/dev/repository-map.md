@@ -32,6 +32,8 @@
 | Script | What it does |
 |---|---|
 | `scripts/check.sh` | Everything: types, lint, docs, tests, real widgets |
+| `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
+| `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
 | `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |
 | `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it |
@@ -76,7 +78,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/plot` | Charts drawn into `draw.Drawing`: scales, axes, lines, areas, bars, rules, dots, cells, pies, radars, sankeys, treemaps, legends, and the row under the pointer |
 | `packages/prose` | A rich text document to write in |
 | `packages/prose_markup` | Markdown and HTML as documents to edit with `prose` |
-| `packages/richtext` | The core of a rich text editor: schemas, document trees, steps, transactions, selections and history, with commands, tables, input rules, links and suggestions on top |
+| `packages/richtext` | The core of a rich text editor: schemas, document trees, steps, transactions, selections and history, with commands, tables, input rules, links and suggestions on top, and reading and writing HTML, Markdown, JSON and text |
 | `packages/rig` | An app without a platform, for unit tests of components |
 | `packages/rows` | Choosing from a long list |
 | `packages/scrolling` | Scroll offsets and how they move, snapping, nested scrollers, anchors and scroll bars |

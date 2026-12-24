@@ -172,12 +172,66 @@ static void change(void) {
     }
 }
 
+/* Asks for all that an assistive tool can see from here on, and keeps some of it for later. */
+static NSMutableArray *kept_elements;
+static void hear_all(id e, int depth) {
+    if (depth > 40) return;
+    /* GNUstep's own views say nothing. */
+    if (![e respondsToSelector:@selector(accessibilityRole)]) {
+        if ([e isKindOfClass:[NSView class]]) for (id c in [(NSView *)e subviews]) hear_all(c, depth + 1);
+        return;
+    }
+    [e accessibilityRole]; [e accessibilityLabel]; [e accessibilityValue];
+    NSRect r = [e accessibilityFrame];
+    if (![e isKindOfClass:[BNView class]]) {
+        [e accessibilityURL]; [e accessibilityParent];
+        if (one_in(9)) [e accessibilityPerformPress];
+        if (one_in(9)) [kept_elements addObject:e];
+        return;
+    }
+    BNView *v = e;
+    [v accessibilityHelp]; [v accessibilityLinkedUIElements]; [v accessibilitySelectedChildren]; [v accessibilityAttributeNames];
+    [bn_stage accessibilityHitTest:NSMakePoint(NSMidX(r), NSMidY(r))];
+    if (one_in(20)) { [v accessibilityPerformIncrement]; [v accessibilityPerformShowMenu]; }
+    if (one_in(20)) [v accessibilityPerformPress];
+    for (id c in [v accessibilityChildren]) hear_all(c, depth + 1);
+}
+
+/* What an input method does with a node that takes text, in any order. */
+static void compose_any(BNView *v) {
+    if (!v || !(v->wants & BN_WANTS_TEXT) || v->edit) return;
+    NSView<NSTextInputClient> *t = (id)v;
+    NSString *s = @(words()) ?: @"\U0001f600";
+    switch (roll(6)) {
+    case 0: [t insertText:s replacementRange:NSMakeRange(NSNotFound, 0)]; break;
+    case 1: [t unmarkText]; break;
+    case 2: [t firstRectForCharacterRange:NSMakeRange(roll(9), roll(9)) actualRange:NULL]; [t selectedRange]; [t markedRange]; break;
+    default: [t setMarkedText:s selectedRange:NSMakeRange(roll(9), roll(9)) replacementRange:NSMakeRange(NSNotFound, 0)];
+    }
+    CHECK(!v->marked || NSMaxRange(v->marked_part) <= v->marked.length);
+}
+
 static void poke(void) {
     static const uint32_t what[] = {BN_EV_PRESS, BN_EV_TEXT, BN_EV_NUMBER, BN_EV_FOCUS, BN_EV_SCROLL, BN_EV_HOVER, BN_EV_LINK, BN_PROBE_COMPOSE, BN_EV_KEY_TEXT, BN_EV_COMPOSE, BN_EV_PASTE, BN_EV_DROP_TEXT};
     static const char *const keys[] = {"Tab", "Enter", " ", "Escape", "a", "ArrowDown", "ContextMenu"};
     static const unichar real[] = {'\t', 13, ' ', 0x1b, 'x', 0x7f, NSDownArrowFunctionKey, NSHomeFunctionKey, 0x4e2d};
+    static const unichar arrows[] = {NSLeftArrowFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSDownArrowFunctionKey, NSHomeFunctionKey, NSEndFunctionKey, 0x1b};
+    static const NSEventModifierFlags with[] = {0, NSEventModifierFlagOption, NSEventModifierFlagCommand, NSEventModifierFlagControl};
     double x = roll(420) - 10.0, y = roll(320) - 10.0;
-    switch (roll(6)) {
+    switch (roll(10)) {
+    case 6: for (uint32_t n = roll(6); n; n--) half_key(arrows[roll(COUNT(arrows))], with[roll(4)] | NSEventModifierFlagShift, YES); break;
+    case 7: compose_any(bn_find(roll(NODES))); break;
+    case 8:
+        if (!kept_elements) kept_elements = [NSMutableArray array];
+        for (id e in kept_elements.copy) hear_all(e, 0); /* their text may have changed, or be gone */
+        if (kept_elements.count > 20) [kept_elements removeAllObjects];
+        hear_all(bn_stage, 0);
+        break;
+    case 9: { /* a text with many letters is pressed, so that the keys have something to do */
+        BNView *v = bn_find(roll(NODES));
+        if (v && v->text && v->text->head.selectable) { NSPoint p = NSMakePoint(NSMidX(bn_on_stage(v)), NSMidY(bn_on_stage(v))); held_down = one_in(3) ? NSEventModifierFlagShift : 0; click(p.x, p.y, 1 + (int)roll(3)); held_down = 0; }
+        break;
+    }
     case 0: press_key(keys[roll(COUNT(keys))], one_in(3)); break;
     case 1: key(real[roll(COUNT(real))], one_in(4) ? NSEventModifierFlagShift : one_in(8) ? NSEventModifierFlagCommand : 0); break;
     case 2:

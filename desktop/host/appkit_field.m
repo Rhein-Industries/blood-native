@@ -93,18 +93,32 @@ FIELD_BODY
 FIELD_BODY
 @end
 
+/* The text view of a node, and the one that a window lends to its fields. */
 @interface BNArea : NSTextView
 @end
 @implementation BNArea
-#ifndef GNUSTEP
 /* AppKit does not see transforms: the window of an input method would open beside the text. */
 - (NSRect)firstRectForCharacterRange:(NSRange)r actualRange:(NSRangePointer)a {
+#ifdef GNUSTEP
+    if (a) *a = r;
+    /* It answers in its own space. */
+    NSRect at = [self.window convertRectToScreen:[self convertRect:[super firstRectForCharacterRange:r] toView:nil]];
+#else
     NSRect at = [super firstRectForCharacterRange:r actualRange:a];
+#endif
     BNView *v = bn_owner(self);
     return v && bn_is_bent(v) ? bn_on_screen(v, [v convertRect:[self.window convertRectFromScreen:at] fromView:nil]) : at;
 }
-#endif
 @end
+
+/* A password is edited in a view of AppKit's own. */
+NSText *bn_line_editor(NSText *made, id field) {
+    if (![field isKindOfClass:[BNField class]]) return nil;
+    if (made) return made;
+    BNArea *t = [[BNArea alloc] initWithFrame:NSZeroRect];
+    t.fieldEditor = YES;
+    return t;
+}
 
 /* Where the pointer is in a part of `v`, also if AppKit does not know. */
 static NSPoint point_in(NSView *part, BNView *v, NSEvent *e) { return v ? [part convertPoint:bn_local(v, e.locationInWindow) fromView:v] : [part convertPoint:e.locationInWindow fromView:nil]; }
@@ -238,7 +252,7 @@ void bn_edited(BNView *v) {
     v->known = s;
     /* What the app wanted before it hears of this is out of date. */
     v->held = nil;
-    bn_say(v, (BnEvent){.kind = BN_EV_TEXT, .text = s.UTF8String});
+    bn_say(v, (BnEvent){.kind = BN_EV_TEXT, .text = s});
     say_selection(v);
 }
 

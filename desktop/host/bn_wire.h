@@ -650,8 +650,9 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   BN_DOES_SEND_AND_LEAVE is BN_DOES_SEND: the core takes the focus away.
  * - BN_OP_TAKE_KEYS: hold these back from the field that has the focus, or its input method, and send them as
  *   BN_EV_KEY with c: 4. BN_OP_PASS_KEY answers each: with 1 the field gets it after all. Never hold back what
- *   is typed into a field with `secret`. The names are those of BN_EV_KEY. A letter means the key that types it, or, where
- *   the layout has none, the one at its place on a US keyboard: "c" with Ctrl is Ctrl and the Cyrillic letter there.
+ *   is typed into a field with `secret`, and nothing while an input method composes: the keys are its own then.
+ *   The names are those of BN_EV_KEY. A letter means the key that types it, or, where the layout has none, the
+ *   one at its place on a US keyboard: "c" with Ctrl is Ctrl and the Cyrillic letter there.
  * - BN_OP_TYPE_INTO: while no field has the focus, and input methods are off for that, give the focus to this
  *   one as soon as an input method begins to compose. Letters come by BN_OP_INSERT without that.
  * - BN_EV_KEY also when a key comes up, and for all that are down with c: 2 when the window loses the keyboard.

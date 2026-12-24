@@ -7,7 +7,7 @@
 #
 #   docs     samples, links and tables of the docs, and the files that scripts write
 #   types    types and ownership of everything
-#   lint     warnings of `blood lint` in our own code
+#   lint     what `blood lint` finds
 #   tests    all tests without a window, in parts, as all at once take more than 9 GB of memory
 #   widgets  the real widgets of this platform, work in the background, and real keys on a real window
 #   access   what a screen reader is told and can do: the task list and every page of the gallery (Linux)
@@ -45,8 +45,12 @@ python() { local p; for p in python3 /usr/bin/python3 python3.12; do "$p" -c "im
 
 docs() { scripts/docs_test.py && scripts/docs.py --check && scripts/gallery.py --check; }
 types() { blood check; }
-# `blood lint` looks at the fetched packages, too, and nobody can repair those here.
-lint() { scripts/lint.py; }
+# Named one by one, as it would find fault with the packages that are fetched, too.
+lint() {
+    local files
+    mapfile -t files < <(git ls-files '*.blood' ':!:*package.blood' ':!:docs/samples' ':!:scripts')
+    blood lint "${files[@]}"
+}
 tests() { scripts/test.py --timeout 120; }
 
 widgets_needs() { linux >/dev/null || return 0; [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || tools xvfb-run; }

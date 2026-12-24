@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Tests of scripts/docs.py, that each kind of mistake in a page is found and a page without one passes, and of scripts/lint.py."""
+"""Tests of scripts/docs.py, that each kind of mistake in a page is found and a page without one passes."""
 import contextlib, io, pathlib, subprocess, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import docs, lint
+import docs
 
 PAGE = """# A page
 
@@ -128,18 +128,6 @@ class Docs(unittest.TestCase):
     def test_it_writes_what_is_out_of_date(self):
         more = PAGE + "\n```blood\npub fn more() {}\n```\n"
         self.assertRegex(self.run_on({"README.md": more, "docs/a page.md": "[näher](<other.md>)\n", "docs/größe.md": "[hier](größe.md)\n"}, check=False), "^ok")
-
-
-class Lint(unittest.TestCase):
-    def test_only_our_own_code_counts(self):
-        said = """.blood/pkgs/0a1b/scan.blood:152:25: warning lint[one] (regex.x): text | fix: a: b
-math.tex.Row: warning lint[two] (math.tex.Row): text
-base/sheet.blood:34:13: warning lint[three] (base.shift): text
-base.Dice: advice lint[four] (base.Dice): text
-error: something else"""
-        found, others = lint.ours(said, {"base"})
-        self.assertEqual([(advice, line.split(":")[0]) for advice, line in found], [(False, "base/sheet.blood"), (True, "base.Dice")])
-        self.assertEqual(others, 2)
 
 
 if __name__ == "__main__":

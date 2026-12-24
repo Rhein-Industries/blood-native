@@ -1,0 +1,198 @@
+// Ported from nsh crates/nsh-base/src/plot/pie.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Rings around the middle of a plot and the sectors of them, which pies, gauges and radial bars
+/// are made of. Angles are radians, zero at 12 o'clock and growing clockwise.
+namespace plot
+
+/// A whole turn.
+pub const TURN: f64 = 6.283185307179586
+
+priv const HALF_TURN: f64 = 3.141592653589793
+priv const QUARTER_TURN: f64 = 1.5707963267948966
+
+/// A radius or an angle below this is none.
+priv const TINY: f64 = 0.000001
+
+/// A radius in points and as a share of the largest circle in the plot. One that moves from a
+/// share to points has some of both, and so fits every size on its way.
+@derive(Copy, Eq, Show) priv struct Radial { points: f64, share: f64 }
+
+priv fn radial_of(l: layout.Length, auto: f64) -> Radial {
+    match l {
+        .Px(x) => Radial { points: x, share: 0.0 }
+        .Percent(x) => Radial { points: 0.0, share: x }
+        .Auto => Radial { points: 0.0, share: auto }
+    }
+}
+
+priv fn Radial.at(r: Radial, half: f64) -> f64 { std.f64.max(r.points + r.share * half, 0.0) }
+
+priv fn Radial.mix(a: Radial, b: Radial, t: f64) -> Radial {
+    Radial { points: a.points + (b.points - a.points) * t, share: a.share + (b.share - a.share) * t }
+}
+
+/// A ring on its place: its middle and its two radii.
+@derive(Copy, Eq, Show) pub struct Ring {
+    pub x: f64
+    pub y: f64
+    pub inner: f64
+    pub outer: f64
+    /// What the radii were asked to be.
+    asked_inner: Radial
+    asked_outer: Radial
+}
+
+priv fn ring_in(size: layout.Size, inner: Radial, outer: Radial) -> Ring {
+    let half = std.f64.min(size.w, size.h) / 2.0
+    Ring { x: size.w / 2.0, y: size.h / 2.0, inner: inner.at(half), outer: outer.at(half), asked_inner: inner, asked_outer: outer }
+}
+
+/// The ring in the middle of a plot. A share is one of the largest circle that the plot holds,
+/// half its smaller side. `Auto` is nothing for the hole and all of that circle for the rim.
+pub fn Ring.of(size: layout.Size, inner: layout.Length, outer: layout.Length) -> Ring { ring_in(size, radial_of(inner, 0.0), radial_of(outer, 1.0)) }
+
+/// The ring `t` of the way (0 to 1) from one to another in a plot of `size`, whatever size the
+/// first one was laid out for.
+pub fn Ring.mix(from: Ring, to: Ring, size: layout.Size, t: f64) -> Ring {
+    ring_in(size, from.asked_inner.mix(to.asked_inner, t), from.asked_outer.mix(to.asked_outer, t))
+}
+
+/// The point at an angle and a distance from the middle.
+pub fn Ring.point(r: Ring, angle: f64, radius: f64) -> layout.Point {
+    layout.Point { x: r.x + radius * std.f64.sin(angle), y: r.y - radius * std.f64.cos(angle) }
+}
+
+/// The angle of a point seen from the middle, in the turn that starts at `from`, and how far away
+/// it is.
+pub fn Ring.angle_of(r: Ring, at: layout.Point, from: f64) -> (f64, f64) {
+    let (dx, dy) = (at.x - r.x, at.y - r.y)
+    let turned = std.f64.rem_euclid(std.f64.atan2(dy, dx) + QUARTER_TURN - from, TURN)
+    // A hair before the start is rounded to a whole turn, where no slice is.
+    (if turned >= TURN { from } else { from + turned }, std.f64.hypot(dx, dy))
+}
+
+/// The part of a ring between two angles, `lo` before `hi`.
+@derive(Copy, Eq, Show) pub struct Sector { pub inner: f64, pub outer: f64, pub lo: f64, pub hi: f64 }
+
+/// The sector of a ring from one angle to another, either way round.
+pub fn Ring.sector(r: Ring, start: f64, end: f64) -> Sector {
+    Sector { inner: std.f64.min(r.inner, r.outer), outer: std.f64.max(r.inner, r.outer), lo: std.f64.min(start, end), hi: std.f64.max(start, end) }
+}
+
+priv fn is_whole(span: f64) -> bool { std.f64.abs(span) >= TURN - TINY }
+
+/// Two corners of a sector, at its rim or at its hole: circles of `radius`, zero for sharp ones,
+/// with their middles `distance` from that of the ring and `angle` in from the sector's sides.
+@derive(Copy, Eq, Show) priv struct Corner { radius: f64, distance: f64, angle: f64 }
+
+@derive(Copy, Eq, Show) priv struct Outline { lo: f64, hi: f64, outer: Corner, inner: Corner }
+
+/// Where the sides of a sector end inside: how far from the middle, and how far in from its angles.
+/// The sides are `h` in from the radials, so that a gap is as wide at the hole as at the rim. A
+/// sector that is too narrow to reach the hole ends where its sides meet, and one of more than half
+/// a turn goes around the middle.
+priv fn inner_end(r0: f64, r1: f64, h: f64, span: f64) -> (f64, f64) {
+    if h <= 0.0 { return (r0, 0.0) }
+    if span < HALF_TURN {
+        let s = std.f64.sin(span / 2.0)
+        let meet = if s > TINY { h / s } else { std.f64.INFINITY }
+        if meet >= r1 { return (r1, span / 2.0) }
+        if meet > r0 { return (meet, span / 2.0) }
+    }
+    let r = std.f64.max(r0, h)
+    (r, std.f64.asin(std.f64.min(h / r, 1.0)))
+}
+
+/// The outline of a sector with `pad` between it and its neighbors, an angle at the rim, or none
+/// for one that is narrower than its pad. A corner is at most half as large as the ring is wide,
+/// and smaller where two of them would overlap. A whole turn has none.
+priv fn outline_of(s: Sector, pad: f64, corner: f64) -> Option<Outline> {
+    let span = s.hi - s.lo
+    let r0 = std.f64.max(s.inner, 0.0)
+    let r1 = s.outer
+    if !(r1 >= TINY && span >= TINY) { return .None }
+    let h = r1 * std.f64.sin(pad / 2.0)
+    let half = std.f64.sin(span / 2.0)
+    let narrow = span < HALF_TURN
+    if narrow && r1 * half <= h { return .None }
+    let most = if is_whole(span) { 0.0 } else { std.f64.max(std.f64.min(corner, std.f64.min((r1 - r0) / 2.0, (r1 - h) / 2.0)), 0.0) }
+    // The largest circle between the sides and the rim has its middle on that of the sector.
+    let rim = if narrow { std.f64.max(std.f64.min(most, (r1 * half - h) / (1.0 + half)), 0.0) } else { most }
+    let outer = Corner { radius: rim, distance: r1 - rim, angle: std.f64.min(std.f64.asin(std.f64.min((h + rim) / (r1 - rim), 1.0)), span / 2.0) }
+    let (distance, angle) = inner_end(r0, r1, h, span)
+    let inner = Corner { radius: 0.0, distance, angle }
+    if most > 0.0 && r0 > h && distance == r0 {
+        let hole = if narrow { std.f64.max(std.f64.min(most, (r0 * half - h) / (1.0 - half)), 0.0) } else { most }
+        inner = Corner { radius: hole, distance: r0 + hole, angle: std.f64.min(std.f64.asin(std.f64.min((h + hole) / (r0 + hole), 1.0)), span / 2.0) }
+    }
+    .Some(Outline { lo: s.lo, hi: s.hi, outer, inner })
+}
+
+/// An arc of `length` clockwise from an angle, or the other way.
+priv fn arc_op(x: f64, y: f64, radius: f64, start: f64, length: f64, ccw: bool) -> draw.PathOp {
+    let a = start - QUARTER_TURN
+    let n = std.f64.max(length, 0.0)
+    .Arc { x, y, radius: std.f64.max(radius, 0.0), start: a, end: if ccw { a - n } else { a + n }, ccw }
+}
+
+/// An arc of `length` around a corner at an angle of the ring, `lift` farther out than it says.
+priv fn corner_op(x: f64, y: f64, c: Corner, at: f64, lift: f64, start: f64, length: f64) -> draw.PathOp {
+    let d = c.distance + lift
+    arc_op(x + d * std.f64.sin(at), y - d * std.f64.cos(at), c.radius, start, length, false)
+}
+
+/// The path of a sector around (x, y), or nothing where there is none to draw. `pad` is the angle
+/// between it and its neighbors at the rim, and the gap is as wide everywhere. `corner` rounds its
+/// corners, and `lift` moves its rim out. A whole turn has neither gaps nor corners, and its hole is
+/// a circle of its own, where nsh joins it to the rim with a line that a stroke shows.
+pub fn sector_path(x: f64, y: f64, s: Sector, lift: f64, pad: f64, corner: f64) -> Vec<draw.PathOp> {
+    let out: Vec<draw.PathOp> = []
+    let span = s.hi - s.lo
+    if is_whole(span) {
+        if !(s.outer >= TINY) { return move out }
+        out.push(arc_op(x, y, s.outer + lift, s.lo, TURN, false))
+        out.push(.Close)
+        if s.inner > TINY {
+            out.push(.Move { x: x + s.inner * std.f64.sin(s.lo), y: y - s.inner * std.f64.cos(s.lo) })
+            out.push(arc_op(x, y, s.inner, s.lo, TURN, true))
+            out.push(.Close)
+        }
+        return move out
+    }
+    let .Some(o) = outline_of(s, std.f64.clamp(pad, 0.0, HALF_TURN), corner) else { return move out }
+    // Clockwise: the corner where it starts, the rim, the corner where it ends, and back along the
+    // hole. Each corner turns from the side to the circle that it meets.
+    let (a, b) = (o.outer, o.inner)
+    if a.radius > 0.0 { out.push(corner_op(x, y, a, o.lo + a.angle, lift, o.lo - QUARTER_TURN, QUARTER_TURN + a.angle)) }
+    out.push(arc_op(x, y, a.distance + a.radius + lift, o.lo + a.angle, span - 2.0 * a.angle, false))
+    if a.radius > 0.0 { out.push(corner_op(x, y, a, o.hi - a.angle, lift, o.hi - a.angle, QUARTER_TURN + a.angle)) }
+    if b.distance <= TINY {
+        out.push(.Line { x, y })
+    } else {
+        if b.radius > 0.0 { out.push(corner_op(x, y, b, o.hi - b.angle, 0.0, o.hi + QUARTER_TURN, QUARTER_TURN - b.angle)) }
+        out.push(arc_op(x, y, b.distance - b.radius, o.hi - b.angle, span - 2.0 * b.angle, true))
+        if b.radius > 0.0 { out.push(corner_op(x, y, b, o.lo + b.angle, 0.0, o.lo + b.angle + HALF_TURN, QUARTER_TURN - b.angle)) }
+    }
+    out.push(.Close)
+    move out
+}
+
+/// The box around a sector whose ring has its middle at (x, y).
+pub fn sector_box(x: f64, y: f64, s: Sector) -> layout.Rect {
+    let xs: Option<Domain> = .None
+    let ys: Option<Domain> = .None
+    let angles: Vec<f64> = [s.lo, s.hi]
+    // Where it goes farthest up, down and to the sides.
+    let k = std.f64.ceil(s.lo / QUARTER_TURN)
+    for _ in 0..5 {
+        if k * QUARTER_TURN < s.hi { angles.push(k * QUARTER_TURN) }
+        k += 1.0
+    }
+    for a in angles {
+        for r in [s.inner, s.outer] {
+            xs = Domain.with(xs, x + r * std.f64.sin(a))
+            ys = Domain.with(ys, y - r * std.f64.cos(a))
+        }
+    }
+    let (.Some(p), .Some(q)) = (xs, ys) else { return layout.Rect { x, y } }
+    layout.Rect { x: p.lo, y: q.lo, w: p.hi - p.lo, h: q.hi - q.lo }
+}

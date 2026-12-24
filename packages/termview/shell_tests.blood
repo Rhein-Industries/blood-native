@@ -1,0 +1,107 @@
+namespace termview
+
+/// Lets a program run until the view's text has `wanted` or `limit` milliseconds have passed.
+/// Answers the events for the app.
+priv fn run_until(mut s: Shell, mut v: View, wanted: str, limit: f64) -> Vec<Event>
+    needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError }
+{
+    let out: Vec<Event> = []
+    let start = std.perf.now_ns()
+    loop {
+        let now = (std.perf.now_ns() - start).to_f64() / 1000000.0
+        if now >= limit || !s.is_open() || v.text().contains(wanted) { break }
+        for e in move s.pump(mut v, std.num.min(limit - now, 100.0), now)? { out.push(e) }
+    }
+    out
+}
+
+priv fn sh(script: str) -> Command { Command { program: "/bin/sh", args: ["-c", script.clone()] } }
+
+test "a shell command runs in the view and ends" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v = view_of(30, 5)
+        let s = Shell.start(sh("printf '\\033]0;job\\007\\033[31mred\\033[0m %s\\n' \"$$TERM\"; stty size; exit 3"), v.size())?
+        errdefer Shell.stop(move s)
+        let events = run_until(mut s, mut v, "never", 10000.0)?
+        let open = s.is_open()
+        let status = Shell.finish(move s)
+        assert !open
+        assert status.code() == .Some(3)
+        assert events == [.Title("job")]
+        assert v.text() == "red xterm-256color\n5 30\n\n\n"
+        assert v.line(0).runs[0].style.fg == .Some(.Indexed(1))
+    }
+}
+
+test "what the user types reaches the program" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v = view_of(30, 5)
+        let s = Shell.start(sh("read line; echo \"got $$line\""), v.size())?
+        errdefer Shell.stop(move s)
+        let rest = s.take(v.input("hi 中", 0.0))?
+        for e in move s.take(tap(mut v, "Enter").events.clone())? { rest.push(e) }
+        let _ = run_until(mut s, mut v, "got hi 中", 10000.0)?
+        let _ = Shell.finish(move s)
+        // The app's part of Enter: emptying the hidden input.
+        assert rest == [.ClearInput(4)]
+        assert row_text(v, 1) == "got hi 中"
+    }
+}
+
+test "a program gets answers and hears of a new size" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v = view_of(30, 5)
+        let script = "stty raw -echo; printf '\\033[6n'; head -c 6 | od -An -c | tr -d ' \\n'; stty -raw; echo; trap 'stty size; exit' WINCH; echo ready; while :; do sleep 0.05; done"
+        let s = Shell.start(sh(script), v.size())?
+        errdefer Shell.stop(move s)
+        let _ = run_until(mut s, mut v, "ready", 10000.0)?
+        let answered = v.text().contains("033[1;1R")
+        let _ = v.fit(layout.Rect { w: 400.0, h: 140.0 }, layout.Size { w: 10.0, h: 20.0 }, 1000.0)
+        let _ = s.take(v.tick(2000.0))?
+        let _ = run_until(mut s, mut v, "7 40", 10000.0)?
+        let _ = Shell.stop(move s)
+        assert answered
+        assert v.text().contains("7 40")
+    }
+}
+
+test "a program that does not read holds up nothing" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v = view_of(30, 5)
+        let s = Shell.start(sh("stty raw -echo; echo ready; sleep 0.3; head -c 300000 | wc -c"), v.size())?
+        errdefer Shell.stop(move s)
+        let _ = run_until(mut s, mut v, "ready", 10000.0)?
+        // Far more than a terminal's buffer holds.
+        let _ = s.take(v.paste("0123456789".repeat(30000), 0.0))?
+        let _ = run_until(mut s, mut v, "300000", 20000.0)?
+        let _ = Shell.stop(move s)
+        assert v.text().contains("300000")
+    }
+}
+
+test "a program that is not there is an error" {
+    provide { pty.PtySys, std.os.Libc } {
+        let found = try {
+            let s = Shell.start(Command { program: "/nowhere/no-such-program" }, Size {})?
+            let _ = Shell.stop(move s)
+            true
+        } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false
+            _ => ?
+        }
+        assert !found
+    }
+}
+
+test "input after the end is no error" {
+    provide { pty.PtySys, std.os.Libc } {
+        let v = view_of(30, 5)
+        let s = Shell.start(sh("exit 4"), v.size())?
+        errdefer Shell.stop(move s)
+        let _ = run_until(mut s, mut v, "never", 10000.0)?
+        let _ = s.take(v.input("abc", 0.0))?
+        let _ = s.take([.Resize(Size { cols: 10, rows: 5 })])?
+        assert s.pump(mut v, 0.0, 0.0)?.is_empty()
+        assert Shell.finish(move s).code() == .Some(4)
+    }
+}

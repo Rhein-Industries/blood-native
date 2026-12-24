@@ -1,0 +1,205 @@
+// Ported from nsh crates/nsh-cli/src/package.rs and apple.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Names: what an app, its files and its languages are called on each system.
+namespace bundler
+
+/// Why something could not be packaged, in one sentence for the person who runs the build.
+@derive(Eq)
+pub struct Problem { pub message: str }
+
+impl std.Show for Problem {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+/// The app's name in one language, as in `names.de = "Bestellungen"`.
+@derive(Eq, Show)
+pub struct LocalName {
+    /// A language as Apple writes it: `en`, `pt-BR`, `zh-Hans`.
+    pub language: str
+    pub name: str
+}
+
+/// The text of one language or locale.
+@derive(Eq, Show)
+pub struct LocaleText { pub locale: str, pub text: str }
+
+/// A gettext locale. `implied` is true when only the script of the language stands for the region.
+@derive(Eq, Show)
+pub struct Locale { pub code: str, pub implied: bool }
+
+priv fn is_control(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c <= 0x9f) }
+
+priv fn has_control(s: str) -> bool {
+    for c: u32 in s.chars() {
+        if is_control(c) { return true }
+    }
+    false
+}
+
+/// The file name of a program: the letters and digits of the app's name, or `App`.
+pub fn program_name(name: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(name) {
+        if std.text.is_ascii_alnum(b) { out.push_scalar(b.to_u32()) }
+    }
+    if out.is_empty() { "App" } else { out }
+}
+
+/// The name of an app's output files without an extension: its name without what Windows refuses in a
+/// file name, so one app makes the same files on every system.
+pub fn file_stem(name: str) -> str {
+    let kept = ""
+    for c: u32 in name.chars() {
+        let bad = is_control(c)
+            || c == '<' || c == '>' || c == ':' || c == '"' || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*'
+        if !bad { kept.push_scalar(c) }
+    }
+    let end = kept.len
+    while end > 0 && (kept.byte(end - 1) == '.' || kept.byte(end - 1) == ' ') { end -= 1 }
+    let stem = kept[0..end].trim_start()
+    if stem.is_empty() { return "App" }
+    if is_device(stem) { return "_$stem" }
+    stem
+}
+
+/// Whether Windows takes `stem` for a device, whatever its extension, case or trailing spaces.
+priv fn is_device(stem: str) -> bool {
+    let base = stem.split(".")[0].clone()
+    let end = base.len
+    while end > 0 && base.byte(end - 1) == ' ' { end -= 1 }
+    let upper = base[0..end].clone().upper()
+    let whole: [str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$$", "CONOUT$$"]
+    for w in whole {
+        if upper == w { return true }
+    }
+    if !(upper.starts_with("COM") || upper.starts_with("LPT")) { return false }
+    let digit = upper[3..upper.len].clone()
+    (digit.len == 1 && digit.byte(0) >= '1' && digit.byte(0) <= '9')
+        || digit == "¹" || digit == "²" || digit == "³"
+}
+
+/// Whether `text` can name a file or a directory on every system: at most 255 bytes and no separator.
+pub fn is_file_name(text: str) -> bool {
+    !text.is_empty() && text.len <= 255 && text != "." && text != ".." && !text.contains("/") && !text.contains("\\")
+        && !has_control(text)
+}
+
+/// The id a development build uses when the app has none: `com.example.` and the letters and digits of
+/// its name.
+pub fn example_id(name: str) -> str {
+    let out = ""
+    for b in std.bytes.of_str(name) {
+        if std.text.is_ascii_alnum(b) { out.push_scalar(std.text.ascii_lower(b).to_u32()) }
+    }
+    if out.is_empty() { out.push("app") }
+    "com.example.$out"
+}
+
+priv fn all_bytes(s: str, ok: |u8| -> bool) -> bool {
+    for b in std.bytes.of_str(s) {
+        if !ok(b) { return false }
+    }
+    true
+}
+
+/// Whether `code` is a language as Apple's systems write it: a language, then a script or a region or
+/// both, joined with `-`. `en_US` is not one.
+pub fn is_language(code: str) -> bool {
+    let parts = code.split("-")
+    let first = parts[0]
+    if first.len < 2 || first.len > 3 || !all_bytes(first, std.text.is_ascii_lower) { return false }
+    let script = false
+    let area = false
+    for i in 1..parts.len() {
+        let p = parts[i]
+        if !script && !area && p.len == 4 && std.text.is_ascii_upper(p.byte(0))
+            && all_bytes(p[1..4], std.text.is_ascii_lower) {
+            script = true
+        } else if !area
+            && ((p.len == 2 && all_bytes(p, std.text.is_ascii_upper))
+                || (p.len == 3 && all_bytes(p, std.text.is_ascii_digit))) {
+            area = true
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_language(code: str) fails { Problem } {
+    if !is_language(code) {
+        fail Problem {
+            message: "\"$code\" is no language code; write a language, then a script or a region if needed, joined with `-`: \"en\", \"zh-Hans\", \"pt-BR\"",
+        }
+    }
+}
+
+/// Why `names.<language>` cannot be used, if it cannot.
+priv fn check_local_name(language: str, name: str) fails { Problem } {
+    check_language(language)?
+    if name.trim().is_empty() { fail Problem { message: "the name is empty" } }
+    if has_control(name) { fail Problem { message: "the name has a control character; it is one line of text" } }
+}
+
+/// The gettext locales of a language, for `Name[zh_CN]` in a `.desktop` entry. A Chinese script without
+/// a region stands for the regions that write it; Latin and Cyrillic are modifiers (`sr@latin`). Empty
+/// for a language these locales cannot name, such as `es-419`.
+pub fn locales_of(language: str) -> Vec<Locale> {
+    let parts = language.split("-")
+    let lang = parts[0].clone()
+    let script = ""
+    let area = ""
+    for i in 1..parts.len() {
+        if parts[i].len == 4 { script = parts[i].clone() } else { area = parts[i].clone() }
+    }
+    if !area.is_empty() && all_bytes(area, std.text.is_ascii_digit) { return [] }
+    let han = lang == "zh" && (script == "Hans" || script == "Hant")
+    let modifier = ""
+    if script == "Latn" {
+        modifier = "@latin"
+    } else if script == "Cyrl" {
+        modifier = "@cyrillic"
+    } else if !script.is_empty() && !han {
+        return []
+    }
+    if han && area.is_empty() {
+        let regions: Vec<str> = if script == "Hans" { ["CN", "SG"] } else { ["TW", "HK", "MO"] }
+        return regions.map { r => Locale { code: "zh_$r", implied: true } }
+    }
+    let code = lang
+    if !area.is_empty() { code.push("_$area") }
+    code.push(modifier)
+    [Locale { code, implied: false }]
+}
+
+/// `names` by gettext locale, sorted. Where two languages name one locale, a region given wins over one a
+/// script stands for; of two alike, the first language in order is kept.
+pub fn desktop_names(names: Vec<LocalName>) -> Vec<LocaleText> {
+    let sorted = names.clone()
+    sorted.sort_by { a, b => a.language.cmp(b.language) }
+    let found: std.Map<str, (bool, str)> = .new()
+    for n in sorted {
+        for l in locales_of(n.language) {
+            let keep = false
+            if found.get_view(l.code) is .Some(old) { keep = l.implied || !old.0 }
+            if !keep { found.put(l.code.clone(), (l.implied, n.name.clone())) }
+        }
+    }
+    let out: Vec<LocaleText> = []
+    for (code, text) in found.entries() { out.push(LocaleText { locale: code.clone(), text: text.1.clone() }) }
+    out.sort_by { a, b => a.locale.cmp(b.locale) }
+    out
+}
+
+/// The languages a macOS bundle says it has: none for an app without any, otherwise English first, then
+/// the app's `locales`, then those its translated `Info.plist` texts are in.
+pub fn bundle_languages(locales: Vec<str>, translated: Vec<str>) -> Vec<str> {
+    if locales.is_empty() && translated.is_empty() { return [] }
+    let out: Vec<str> = ["en"]
+    for l in locales {
+        if !out.contains(l) { out.push(l.clone()) }
+    }
+    for l in translated {
+        if !out.contains(l) { out.push(l.clone()) }
+    }
+    out
+}

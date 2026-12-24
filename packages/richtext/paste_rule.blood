@@ -1,0 +1,117 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/paste_rules.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Paste rules: what pasted text turns into, as input rules do for typed text.
+namespace richtext
+
+/// Something to do with every place in pasted text that a pattern finds.
+@derive(Eq) pub struct PasteRule {
+    /// A regular expression.
+    pub pattern: str
+    /// `Text`, `Mark` or `Node` with a node that is inline. The others do nothing.
+    pub action: RuleAction
+    /// Text that must not come right before what is found.
+    pub not_after: str = ""
+    /// Text that must not come right after it.
+    pub not_before: str = ""
+    /// Text that must not come after it and white space, where the pattern would end too early.
+    pub not_before_apart: str = ""
+}
+
+/// Paste rules that can be used: their patterns are read.
+pub struct PasteRules { priv rules: Vec<ReadPasteRule> = [] }
+
+priv struct ReadPasteRule { rule: PasteRule, pattern: regex.Pike }
+
+/// Reads the patterns. Fails when one is not a regular expression.
+pub fn PasteRules.new(rules: Vec<PasteRule>) -> PasteRules fails { Error } {
+    let out: Vec<ReadPasteRule> = []
+    for r in rules { out.push(ReadPasteRule { rule: r.clone(), pattern: read_pattern(r.pattern)? }) }
+    PasteRules { rules: out }
+}
+
+/// Pasted content after the rules, one after another. Text in blocks of code stays as it is.
+pub fn PasteRules.applied(rules: PasteRules, schema: Schema, slice: Slice) -> Slice {
+    let content = slice.content.clone()
+    for r in rules.rules { content = apply_paste_rule(schema, content, r, false) }
+    Slice.new(content, slice.open_start, slice.open_end)
+}
+
+priv fn apply_paste_rule(schema: Schema, f: Fragment, r: ReadPasteRule, in_code: bool) -> Fragment {
+    let out: Vec<Node> = []
+    for n in f.nodes {
+        if n.is_text() {
+            if in_code { out.push(n.clone()) } else { out.append_move(apply_to_text(schema, n, r)) }
+        } else if n.len() > 0 {
+            out.push(n.with_content(apply_paste_rule(schema, n.content, r, in_code || n.kind.is_code())))
+        } else { out.push(n.clone()) }
+    }
+    Fragment.of(out)
+}
+
+/// A place in a text that a rule changes, in bytes.
+priv struct Place { start: u64, end: u64, found: Found }
+
+priv fn places(r: ReadPasteRule, text: str) -> Vec<Place> {
+    let out: Vec<Place> = []
+    let work = r.pattern.work()
+    let last: u64 = 0
+    let all: buf<regex.Captures> = regex.captures_all_bytes(r.pattern, mut work, text)
+    for i in 0..all.len() {
+        let c = all.get(i)
+        let .Some(span) = c.group(0) else { continue }
+        let (start, end) = span
+        if start == end || start < last { continue }
+        if r.rule.not_after != "" && text[0..start].ends_with(r.rule.not_after) { continue }
+        let rest = text[end..text.len()]
+        if r.rule.not_before != "" && rest.starts_with(r.rule.not_before) { continue }
+        let next = rest.trim_start()
+        if r.rule.not_before_apart != "" && next.len() < rest.len() && next.starts_with(r.rule.not_before_apart) { continue }
+        let .Some(found) = read_found(text, c) else { continue }
+        out.push(Place { start, end, found })
+        last = end
+    }
+    out
+}
+
+/// A text node as the nodes that a rule makes of it.
+priv fn apply_to_text(schema: Schema, n: Node, r: ReadPasteRule) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let text = n.text
+    let last: u64 = 0
+    for p in places(r, text) {
+        match r.rule.action {
+            .Mark { mark, attrs, group } => {
+                let .Some(kind) = schema.mark_type(mark) else { return [n.clone()] }
+                let place = group ?? p.found.groups.len()
+                if place == 0 || place > p.found.groups.len() { continue }
+                let .Some(g) = p.found.groups[place - 1] else { continue }
+                if g.text.trim() == "" || n.marks.any({ m => m.kind != kind && m.kind.excludes(schema, kind) }) { continue }
+                let .Some(made) = (try kind.create(schema, rule_attrs(attrs, p.found))).ok() else { continue }
+                // White space before what is found stays.
+                push_text(mut out, schema, text[last..p.start + (p.end - p.start - text[p.start..p.end].trim_start().len())], n.marks)
+                push_text(mut out, schema, g.text, made.add_to_set(schema, n.marks))
+            }
+            .Node { node, attrs } => {
+                let .Some(kind) = schema.node_type(node) else { return [n.clone()] }
+                if !kind.is_inline() { return [n.clone()] }
+                let .Some(made) = (try kind.create(schema, rule_attrs(attrs, p.found), Fragment.new(), [])).ok() else { continue }
+                push_text(mut out, schema, text[last..p.start], n.marks)
+                out.push(made)
+            }
+            .Text { text: replacement } => {
+                let made = replacement.clone()
+                if p.found.groups.len() > 0 && p.found.groups[0] is .Some(g) && g.text != "" {
+                    let end = g.at + utf16_len(g.text)
+                    made = "${utf16_slice(p.found.text, 0, g.at)}$replacement${utf16_slice(p.found.text, end, utf16_len(p.found.text))}"
+                }
+                push_text(mut out, schema, "${text[last..p.start]}$made", n.marks)
+            }
+            .Wrap { .. } | .SetBlock { .. } => { return [n.clone()] }
+        }
+        last = p.end
+    }
+    if last == 0 { return [n.clone()] }
+    push_text(mut out, schema, text[last..text.len()], n.marks)
+    out
+}
+
+priv fn push_text(mut out: Vec<Node>, schema: Schema, text: str, marks: Vec<Mark>) { if text != "" { out.push(schema.text(text, marks.clone())) } }

@@ -5,6 +5,8 @@ namespace base
 priv struct PopupOptions {
     /// The node it opens at.
     to: u64
+    /// Opens at this point of the window instead of at `to`.
+    at: Option<layout.Point> = .None
     side: native.Side = .Bottom
     align: native.Across = .Start
     gap: f64 = 4.0
@@ -12,45 +14,81 @@ priv struct PopupOptions {
     match_width: bool = false
     /// Its largest height, where there is room for that.
     max_h: f64 = 320.0
+    /// The height of all that it may come to show. It decides on the side, which then stays while a
+    /// search makes the panel lower. `0` for a panel that moves to where it fits.
+    tallest: f64 = 0.0
     pad: f64 = 4.0
     /// The focus moves inside: for popups with something to type or press in them.
     takes_focus: bool = false
+    /// A press outside closes it and also reaches what was pressed.
+    press_through: bool = false
+    /// Whether it is a sheet. Unset, it is one on touch screens.
+    sheet: Option<bool> = .None
+    /// More flags for the overlay's node.
+    wants: u32 = 0
     role: native.Role = .None
     label: str = ""
     style: style.Style = style.Style {}
 }
 
 /// An open panel. What is declared next goes inside until `close_popup`.
-@derive(Copy) priv struct Popup { overlay: u64, panel: u64, sheet: bool, max_h: f64 }
+@derive(Copy) priv struct Popup { overlay: u64, panel: u64, sheet: bool, max_h: f64, leaving: bool = false }
 
 @derive(Copy, Eq) priv enum Away { Escape, Outside(u64) }
 
+/// Whether the popup has to be declared: while it is `open`, and on its way out.
+priv fn popup_shows<Msg>(mut v: native.View<Msg>, key: str, open: bool) -> bool {
+    let id = v.id_of(key)
+    stay(mut v, id, open, if v.env().touch { SLIDE_OUT_MS } else { OUT_MS }).shown
+}
+
+/// Declare it while `popup_shows` says so: `if popup_shows(mut v, "popup", open) { let p = open_popup(mut v, "popup", …) … }`.
 priv fn open_popup<Msg>(mut v: native.View<Msg>, key: str, move o: PopupOptions) -> Popup {
-    let PopupOptions { to, side, align, gap, match_width, max_h, pad, takes_focus, role, label, style: own } = move o
+    let PopupOptions { to, at: point, side, align, gap, match_width, max_h, tallest, pad, takes_focus, press_through, sheet, wants: more, role, label, style: own } = move o
     let env = v.env()
     let c = v.colors()
-    let access = native.Access { role, label: move label }
-    if env.touch {
-        let overlay = v.open_overlay(key, native.Anchor { side: .Center }, style.new().fill().justify(.End), native.MODAL)
-        let _ = v.add("shade", .View, style.new().absolute().top(0.0).left(0.0).right(0.0).bottom(0.0).bg(style.rgba(0x00000080)), .None, native.WANTS_PRESS)
+    let id = v.id_of(key)
+    let leaving = leaves(mut v, id)
+    let slides = sheet ?? env.touch
+    let at = stay(mut v, id, !leaving, if slides { SLIDE_OUT_MS } else { OUT_MS })
+    let access = native.Access { role, label: move label, hidden: leaving }
+    if slides {
+        let overlay = v.open_overlay(key, native.Anchor { side: .Center }, style.new().fill().justify(.End), wants_while(at, native.MODAL | more))
+        let _ = v.add("shade", .View, fading(at, shade_look()), .None, native.WANTS_PRESS)
         let room = env.height - env.insets.top - env.insets.keyboard - 48.0
         let look = panel(c).w_full().max_h(room).pad(8.0).with(own)
         look.look.radius = style.Corners { tl: 16.0, tr: 16.0 }
         look.box.padding.bottom = .Px(8.0 + env.insets.bottom.max(env.insets.keyboard))
-        let inner = v.open("panel", move look, 0, move access)
-        return Popup { overlay, panel: inner, sheet: true, max_h: room - 16.0 }
+        let height = match v.bounds_of(native.child_id(id, "panel", 0)) { .Some(b) => b.h, .None => room }
+        let inner = v.open("panel", sliding(at, move look, layout.Point { y: height }), 0, move access)
+        return Popup { overlay, panel: inner, sheet: true, max_h: room - 16.0, leaving }
     }
     // The room on the better side, so that a long list scrolls instead of leaving the window.
     let room = max_h
-    if v.bounds_of(to) is .Some(at) && side is .Bottom | .Top {
-        let below = env.height - at.y - at.h - gap - 8.0
-        let above = at.y - gap - 8.0
-        let best = below.max(above)
-        if best < room { room = best.max(80.0) }
+    let margin: f64 = 8.0
+    let from = if point is .Some(p) { Option.Some(layout.Rect { x: p.x, y: p.y }) } else { v.bounds_of(to) }
+    if from is .Some(r) {
+        // One as wide as what it opens at goes as near to the window's edges as that.
+        if match_width { margin = ((env.width - r.w) / 2.0).clamp(0.0, 8.0) }
+        if side is .Bottom | .Top {
+            let below = env.height - r.y - r.h - gap - 8.0
+            let above = r.y - gap - 8.0
+            let (here, there) = if side == .Bottom { (below, above) } else { (above, below) }
+            if tallest > 0.0 && here < tallest.min(max_h) && there > here { side = if side == .Bottom { .Top } else { .Bottom } }
+            let best = below.max(above)
+            if best < room { room = best.max(80.0) }
+        }
     }
-    let wants = if takes_focus { native.TAKES_FOCUS } else { 0 }
-    let overlay = v.open_overlay(key, native.Anchor { to, side, align, gap, match_width }, panel(c).pad(pad).max_h(room).with(own), wants, move access)
-    Popup { overlay, panel: overlay, sheet: false, max_h: room - 2.0 * pad - 2.0 }
+    let wants = more | (if takes_focus { native.TAKES_FOCUS } else { 0 }) | (if press_through { native.PRESS_THROUGH } else { 0 })
+    // It grows from what it opens at, on whichever side it went to.
+    let from_y = match v.spot_of(id) {
+        .Some(s) => match s.placed.side { .Bottom => 0.0, .Top => 1.0, _ => 0.5 }
+        .None => match side { .Bottom => 0.0, .Top => 1.0, _ => 0.5 }
+    }
+    let anchor = native.Anchor { to, side, align, gap, margin, match_width, at_point: point.is_some(), point: point ?? layout.Point {} }
+    let look = zooming(at, panel(c).pad(pad).max_h(room).with(own), from_y)
+    let overlay = v.open_overlay(key, anchor, move look, wants_while(at, wants), move access)
+    Popup { overlay, panel: overlay, sheet: false, max_h: room - 2.0 * pad - 2.0, leaving }
 }
 
 priv fn close_popup<Msg>(mut v: native.View<Msg>, p: Popup) {
@@ -66,6 +104,7 @@ priv fn panel_of(at: u64, key: str, env: native.Env) -> u64 {
 
 /// Whether the user wants the popup gone, by Escape or by a press outside it.
 priv fn popup_away<Msg>(mut v: native.View<Msg>, p: Popup) -> Option<Away> {
+    if p.leaving { return .None }
     if p.sheet && v.take(native.child_id(p.overlay, "shade", 0)) is .Some(.Press { .. }) { return .Some(.Outside(0)) }
     if v.take(p.overlay) is .Some(.Dismiss { outside, on }) { return .Some(if outside { .Outside(on) } else { .Escape }) }
     .None

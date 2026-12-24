@@ -21,19 +21,35 @@ pub struct Memory {
     pub locale: str = ""
     priv states: Map<u64, State>
     priv locals: Map<u64, Local>
-    /// The nodes that second places in `locals` belong to.
+    /// The nodes that second places in `locals` belong to: see `View.beside`.
     priv beside: Map<u64, u64>
-    /// Frames in the window as last laid out, with scrolling taken into account.
-    priv bounds: Map<u64, layout.Rect>
+    /// Where each node stands in the last tree, and in `places`.
+    priv index: Map<u64, u64>
+    priv places: Vec<Place> = []
     priv scrolls: Map<u64, layout.Point>
-    /// Scrolling nodes whose offset something was drawn from.
-    priv followed: Set<u64>
-    /// Nodes whose size something was drawn from, with the size they had then (negative: none yet).
-    priv measured: Map<u64, layout.Size>
-    /// Where the overlays went.
+    /// How large each scrolling node is with all its content.
+    priv extents: Map<u64, layout.Size>
+    /// Where the overlays went that stand beside something.
     priv spots: Map<u64, Spot>
-    /// Overlays whose place something was drawn from, with where they were then.
-    priv told: Map<u64, Option<Spot>>
+    /// Scrolling nodes whose offset something was drawn or placed from.
+    priv followed: Set<u64>
+    /// What was said about the last layout since the current draw began.
+    priv told: Vec<Told> = []
+    /// The sizes of texts that components place by themselves, as on a canvas.
+    pub texts: Texts = Texts {}
+    /// What drawing asked about places in texts, and what the last update found for that.
+    priv questions: Vec<Question> = []
+    priv answers: Vec<Question> = []
+    /// The node with the focus and everything around it, innermost first.
+    priv focus_path: Vec<u64> = []
+    /// The focus goes to the stop behind this node, or before it.
+    priv past: Option<(u64, bool)> = .None
+    /// The shortcuts.
+    priv keys: Keys = Keys {}
+    /// What nodes passed on to others while drawing.
+    priv passed: Vec<Event> = []
+    /// The node that gets every key, `0` for the one with the focus.
+    priv key_holder: u64 = 0
     /// What components asked the platform for while drawing.
     priv asked: Vec<Command>
     /// Something moves by itself: draw again on the next frame.
@@ -42,14 +58,50 @@ pub struct Memory {
     pub wake_at: Option<f64> = .None
 }
 
-pub fn Memory.new() -> Memory {
-    Memory { states: Map.new(), locals: Map.new(), beside: Map.new(), bounds: Map.new(), scrolls: Map.new(), followed: Set.new(), measured: Map.new(), spots: Map.new(), told: Map.new(), asked: [] }
+/// Where the layout put a node inside of the view that holds it, which is at `up` in the same list.
+@derive(Copy) priv struct Place {
+    id: u64
+    up: u64
+    frame: layout.Rect = layout.Rect {}
+    kind: Kind = .View
+    /// What it holds does not show beyond its edges.
+    clips: bool = false
+    /// Neither it nor what it holds can be pointed at.
+    out: bool = false
+    modal: bool = false
+    z: i32 = 0
 }
 
+/// Something that drawing asked about the last layout, with the answer it was drawn from.
+priv enum Told {
+    Bounds { id: u64, was: Option<layout.Rect> }
+    Size { id: u64, was: Option<layout.Size> }
+    Extent { id: u64, was: Option<layout.Size> }
+    Spot { id: u64, was: Option<Spot> }
+    Hits { at: layout.Point, was: Vec<u64> }
+}
+
+/// No index.
+priv const NONE: u64 = 0xffffffffffffffff
+
+/// Nothing remembered yet.
+pub fn Memory.new() -> Memory {
+    Memory {
+        states: Map.new(), locals: Map.new(), beside: Map.new(), index: Map.new(), scrolls: Map.new(), extents: Map.new(),
+        spots: Map.new(), followed: Set.new(), asked: [],
+    }
+}
+
+/// How the user is touching the node `id`.
 pub fn Memory.state(m: Memory, id: u64) -> State { m.states.get(id) ?? State {} }
+
+/// How far the node `id` is scrolled.
 pub fn Memory.scroll(m: Memory, id: u64) -> layout.Point { m.scrolls.get(id) ?? layout.Point {} }
 
+/// Whether something drawn depends on how far the node `id` is scrolled.
 pub fn Memory.follows_scroll(m: Memory, id: u64) -> bool { m.followed.contains(id) }
+
+/// Draws again whenever the node `id` scrolls, which else only the platform sees.
 pub fn Memory.follow_scroll(mut m: Memory, id: u64) { let _ = m.followed.insert(id) }
 
 /// The node with the keyboard focus.
@@ -58,39 +110,74 @@ pub fn Memory.focused(m: Memory) -> Option<u64> {
     .None
 }
 
-/// Where a node stands in the window, or `.None` before its first layout.
-pub fn Memory.bounds_of(m: Memory, id: u64) -> Option<layout.Rect> { m.bounds.lookup(id) }
+/// Whether the keyboard focus is on the node `id` or inside it.
+pub fn Memory.holds_focus(m: Memory, id: u64) -> bool { m.focus_path.contains(id) }
 
-priv fn Memory.size(m: Memory, id: u64) -> layout.Size {
-    match m.bounds_of(id) { .Some(r) => layout.Size { w: r.w, h: r.h }, .None => layout.Size { w: -1.0, h: -1.0 } }
+/// Takes the focus off every node, as a view that was removed could not say that it lost it.
+priv fn Memory.blur(mut m: Memory) {
+    let had: Vec<u64> = [id for id in m.states.keys_view() if m.state(id).focused]
+    for id in had { m.states.insert(id, State { focused: false, focus_visible: false, ..m.state(id) }) }
 }
 
-/// How large a node is, or `.None` before its first layout, for what is drawn to fit that.
-pub fn Memory.size_of(mut m: Memory, id: u64) -> Option<layout.Size> {
-    let now = m.size(id)
-    m.measured.insert(id, now)
-    if now.w < 0.0 { .None } else { .Some(now) }
+/// Where a node stands in the window as it is scrolled now, or `.None` before its first layout.
+pub fn Memory.bounds_of(m: Memory, id: u64) -> Option<layout.Rect> {
+    match m.index.lookup(id) { .Some(i) if i < m.places.len() && m.places[i].id == id => .Some(m.bounds_at(i)), _ => .None }
 }
 
-/// Where an overlay went, for what is drawn to match that.
-pub fn Memory.spot_of(mut m: Memory, id: u64) -> Option<Spot> {
-    let now = m.spots.lookup(id)
-    m.told.insert(id, now)
-    now
+/// How large the layout made a node, or `.None` before its first layout.
+pub fn Memory.size_of(m: Memory, id: u64) -> Option<layout.Size> {
+    match m.index.lookup(id) {
+        .Some(i) if i < m.places.len() && m.places[i].id == id => .Some(layout.Size { w: m.places[i].frame.w, h: m.places[i].frame.h })
+        _ => .None
+    }
 }
 
-/// Whether something was drawn to fit a size or a place that is another one by now.
-pub fn Memory.is_outgrown(m: Memory) -> bool {
-    for id in m.measured.keys_view() { if m.measured.lookup(id) != .Some(m.size(id)) { return true } }
-    for id in m.told.keys_view() {
-        let same = match (m.told.get(id) ?? .None, m.spots.lookup(id)) {
-            (.Some(was), .Some(now)) => was.equals(now)
-            (.None, .None) => true
-            _ => false
+/// How large a scrolling node would be if it showed all its content.
+pub fn Memory.extent_of(m: Memory, id: u64) -> Option<layout.Size> { m.extents.lookup(id) }
+
+/// Where an overlay went that stands beside something.
+pub fn Memory.spot_of(m: Memory, id: u64) -> Option<Spot> { m.spots.lookup(id) }
+
+/// Whether anything that was drawn from the layout before is outdated by the one that stands now.
+fn Memory.is_outdated(m: Memory) -> bool {
+    for t in m.told {
+        let same = match t {
+            .Bounds { id, was } => was == m.bounds_of(id)
+            .Size { id, was } => was == m.size_of(id)
+            .Extent { id, was } => was == m.extent_of(id)
+            .Spot { id, was } => match (was, m.spot_of(id)) {
+                (.Some(a), .Some(b)) => a.equals(b)
+                (.None, .None) => true
+                _ => false
+            }
+            .Hits { at, was } => was == [h.id for h in m.hits_at(at)]
         }
         if !same { return true }
     }
     false
+}
+
+/// The same for the place `i`.
+fn Memory.bounds_at(m: Memory, i: u64) -> layout.Rect {
+    let r = m.places[i].frame
+    let up = m.places[i].up
+    while up != NONE {
+        let p = m.places[up]
+        let off = m.scroll(p.id)
+        r.x += p.frame.x - off.x
+        r.y += p.frame.y - off.y
+        up = p.up
+    }
+    r
+}
+
+/// Has the app drawn again when a node around the place `i` scrolls.
+fn Memory.follow_around(mut m: Memory, i: u64) {
+    let up = m.places[i].up
+    while up != NONE {
+        if m.places[up].kind == .Scroll { m.follow_scroll(m.places[up].id) }
+        up = m.places[up].up
+    }
 }
 
 /// Notes the parts of an event that change how a node is touched.
@@ -99,27 +186,124 @@ pub fn Memory.note(mut m: Memory, event: Event) {
     match event.input {
         .Hover(on) => s.hovered = on
         .Active(on) => s.pressed = on
-        .Focus { on, visible } => { s.focused = on; s.focus_visible = on && visible }
+        .Focus { on, visible } => {
+            if on { m.blur() }
+            s.focused = on
+            s.focus_visible = on && visible
+        }
         .DragOver(on) => s.drag_over = on
-        .Drop(_) => s.drag_over = false
+        .Drop { .. } => s.drag_over = false
         .Scroll(at) => { m.scrolls.insert(event.id, at); return }
         _ => return
     }
     if s == (State {}) { let _ = m.states.remove(event.id) } else { m.states.insert(event.id, s) }
 }
 
-/// Drops what belongs to nodes that are gone. `live` holds the ids of the nodes that remain.
-pub fn Memory.forget(mut m: Memory, live: Set<u64>) {
+/// Drops what belongs to nodes that are gone, and what `nodes`, the ones that remain, can no longer
+/// be told the end of: a button that was disabled while it was held is not held any more. Asks for
+/// another frame if something was drawn from that.
+fn Memory.settle(mut m: Memory, nodes: Vec<Node>) {
     let gone: Vec<u64> = []
-    for id in m.states.keys_view() { if !live.contains(id) { gone.push(id) } }
-    for id in m.locals.keys_view() { if !live.contains(m.beside.get(id) ?? id) { gone.push(id) } }
-    for id in m.beside.keys_view() { if !live.contains(m.beside.get(id) ?? id) { gone.push(id) } }
-    for id in m.scrolls.keys_view() { if !live.contains(id) { gone.push(id) } }
-    for id in gone {
-        let _ = m.states.remove(id)
-        let _ = m.locals.remove(id)
-        let _ = m.beside.remove(id)
-        let _ = m.scrolls.remove(id)
-        let _ = m.followed.remove(id)
+    for id in m.states.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    for id in m.locals.keys_view() { if !m.index.contains(m.beside.lookup(id) ?? id) { gone.push(id) } }
+    for id in m.beside.keys_view() { if !m.index.contains(m.beside.lookup(id) ?? id) { gone.push(id) } }
+    for id in m.scrolls.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    for id in gone { m.drop(id) }
+    let ids = m.states.keys()
+    for id in ids {
+        let was = m.state(id)
+        let wants = nodes[m.index.lookup(id) ?? 0].wants
+        let told = if wants & DISABLED != 0 { 0 } else { wants }
+        let s = was
+        if told & WANTS_HOVER == 0 { s.hovered = false }
+        if told & WANTS_ACTIVE == 0 { s.pressed = false }
+        if told & WANTS_FOCUS == 0 { s.focused = false; s.focus_visible = false }
+        if told & WANTS_DROP == 0 { s.drag_over = false }
+        if s != was {
+            m.states.insert(id, s)
+            m.wants_frame = true
+        }
     }
+}
+
+/// Forgets how the user touched and scrolled the node `id`: its native view is a new one.
+fn Memory.renew(mut m: Memory, id: u64) {
+    if m.states.remove(id).is_some() || (m.scrolls.remove(id).is_some() && m.followed.contains(id)) { m.wants_frame = true }
+}
+
+priv fn Memory.drop(mut m: Memory, id: u64) {
+    let _ = m.states.remove(id)
+    let _ = m.locals.remove(id)
+    let _ = m.beside.remove(id)
+    let _ = m.scrolls.remove(id)
+}
+
+// ---- sizes of texts ----
+
+/// The sizes of texts on one line, for what places texts by itself. Only the platform can measure
+/// one, so a text that is new is asked for, and the view is drawn again right away with its size.
+pub struct Texts {
+    priv known: Map<u64, layout.Size> = Map.new()
+    priv asked: Vec<Span> = []
+    /// What the sizes were measured with: pixels to a point, and the system's fonts.
+    priv scale: f64 = 1.0
+    priv fonts: u32 = 0
+}
+
+/// None yet. What lays out many texts takes the view's out of `Memory.texts`, leaves this there and
+/// puts them back.
+pub fn Texts.new() -> Texts { Texts {} }
+
+/// Sizes are forgotten once there are this many.
+priv const MOST_TEXTS: u64 = 16384
+
+priv fn one_line(text: str, s: style.TextStyle) -> Content { .Text(Text { spans: [Span { text: text.clone(), style: s.clone() }], wrap: false }) }
+
+/// Stands for a text and what its size depends on: not for its colors, for one.
+priv fn text_key(text: str, s: style.TextStyle) -> u64 {
+    let flags = s.weight.to_u64() * 8 + (if s.italic { 4 } else { 0 }) + match s.case { .None => 0, .Upper => 1, .Lower => 2, .Capitalize => 3 }
+    let h = mix(mix(mix(s.size.to_bits(), s.line_height.to_bits()), s.spacing.to_bits()), flags)
+    if !s.family.is_empty() {
+        let family: [u8] = s.family
+        h = std.hash.wyhash(family, h)
+    }
+    let bytes: [u8] = text
+    std.hash.wyhash(bytes, h)
+}
+
+/// How large a text is, or `.None` if it was not measured yet: `ask` for it then.
+pub fn Texts.size_of(t: Texts, text: str, s: style.TextStyle) -> Option<layout.Size> { t.known.lookup(text_key(text, s)) }
+
+/// Has `text` measured for the next pass.
+pub fn Texts.ask(mut t: Texts, text: str, s: style.TextStyle) { t.asked.push(Span { text: text.clone(), style: s.clone() }) }
+
+/// About how large a text is, before anybody measured it.
+pub fn Texts.guess(text: str, s: style.TextStyle) -> layout.Size {
+    let size = if s.size > 0.0 { s.size } else { 14.0 }
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    layout.Size { w: n.to_f64() * size * 0.55, h: if s.line_height > 0.0 { s.line_height } else { size * 1.25 } }
+}
+
+/// Forgets the sizes when texts got other pixels or fonts, or when there are too many.
+fn Texts.settle(mut t: Texts, env: Env) {
+    t.asked.clear()
+    if t.scale == env.scale && t.fonts == env.fonts && t.known.len() <= MOST_TEXTS { return }
+    t.known.clear()
+    t.scale = env.scale
+    t.fonts = env.fonts
+}
+
+/// Measures what was asked for. Returns whether there was something new.
+fn Texts.measure(mut t: Texts) -> bool needs { Gauge } {
+    let any = false
+    for a in std.mem.take(mut t.asked) {
+        let key = text_key(a.text, a.style)
+        if t.known.contains(key) { continue }
+        let content = one_line(a.text, a.style)
+        let size = Gauge.size(content, encode_content(content).view_of(), UNKNOWN, UNKNOWN, 1.0e9)
+        t.known.insert(key, layout.Size { w: size.w, h: size.h })
+        any = true
+    }
+    any
 }

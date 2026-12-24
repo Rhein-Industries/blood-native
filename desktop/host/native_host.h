@@ -32,6 +32,16 @@ double bn_now(void);
 /* Makes bn_next return, from any thread. */
 void bn_wake(void);
 
+/* The rest is in post.c, the same for every platform. */
+
+/* Leaves `len` bytes for the app from the code named `of`, from any thread. The app hears of them in
+ * the order they came, once it has drawn for the first time. */
+void bn_post(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len);
+/* The size of the next post, or 0 if there is none: the length of `of` as u32, `of`, the bytes. */
+size_t bn_posted(void);
+/* Copies that post and forgets it. */
+void bn_read_post(uint8_t *out, size_t cap);
+
 /* For tests: acts on a node the way the user would (`what` is a BN_EV_*), and describes the views
  * that exist. bn_probe_dump returns the length of the description, whatever `cap` is. */
 uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t *text, size_t len);

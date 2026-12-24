@@ -14,6 +14,7 @@ pub struct View<Msg> {
     /// Text style handed down to the children, one for each open container.
     priv inherited: Vec<style.TextStyle>
     priv layers: u32
+    priv palette: style.Palette
     priv event: Option<Event>
     /// The addressed node and everything around it, innermost first.
     priv path: Vec<u64>
@@ -21,8 +22,9 @@ pub struct View<Msg> {
 }
 
 pub fn View.new<Msg>(move mem: Memory, move event: Option<Event>, move path: Vec<u64>) -> View<Msg> {
+    let palette = if mem.env.dark { style.Palette.dark() } else { style.Palette.light() }
     let v = View<Msg> {
-        mem: move mem, nodes: [], seen: Set.new(), open: [], inherited: [], layers: 0,
+        mem: move mem, nodes: [], seen: Set.new(), open: [], inherited: [], layers: 0, palette,
         event: move event, path: move path, sent: [],
     }
     v.nodes.push(Node { id: ROOT, parent: 0, owner: 0, kind: .View, box: style.new().fill().box })
@@ -73,6 +75,14 @@ priv fn View.claim<Msg>(mut v: View<Msg>, key: str) -> u64 {
 /// How the user is touching the node called `key` in this container.
 pub fn View.state<Msg>(v: View<Msg>, key: str) -> State { v.mem.state(v.id_of(key)) }
 pub fn View.env<Msg>(v: View<Msg>) -> Env { v.mem.env }
+/// The user's language, such as `de-AT`; `en` if the platform did not say.
+pub fn View.locale<Msg>(v: View<Msg>) -> str { if v.mem.locale.is_empty() { "en" } else { v.mem.locale.clone() } }
+
+/// The colors to draw with: the default theme's for the appearance of the system, or what
+/// `use_colors` set.
+pub fn View.colors<Msg>(v: View<Msg>) -> style.Palette { v.palette }
+/// Sets the colors for what is declared after this. An app with its own theme starts `draw` with it.
+pub fn View.use_colors<Msg>(mut v: View<Msg>, colors: style.Palette) { v.palette = colors }
 
 // ---- small state of components ----
 
@@ -81,6 +91,11 @@ pub fn View.flag<Msg>(v: View<Msg>, id: u64) -> bool {
 }
 pub fn View.number<Msg>(v: View<Msg>, id: u64, otherwise: f64 = 0.0) -> f64 {
     match v.mem.locals.get_view(id) { .Some(.Number(x)) => x, _ => otherwise }
+}
+/// Takes out the model that `keep` stored for the node `id`. Put it back with `keep` when done.
+pub fn View.model<Msg>(mut v: View<Msg>, id: u64) -> Option<kept.Model> {
+    let was = v.mem.locals.remove(id)
+    match move was { .Some(.Model(m)) => .Some(move m), _ => .None }
 }
 /// Remembers `value` for the node `id` until it is no longer declared.
 pub fn View.keep<Msg>(mut v: View<Msg>, id: u64, move value: Local) { v.mem.locals.insert(id, move value) }
@@ -108,6 +123,10 @@ pub fn View.bounds_of<Msg>(mut v: View<Msg>, id: u64) -> Option<layout.Rect> { v
 
 pub fn View.send<Msg>(mut v: View<Msg>, move msg: Msg) { v.sent.push(move msg) }
 
+/// Asks the platform for something, such as moving the focus into a popup that just opened. Apps use
+/// `cx` in `on` for that; this is for components, which have no part in `on`.
+pub fn View.ask<Msg>(mut v: View<Msg>, move c: Command) { v.mem.asked.push(move c) }
+
 /// Takes the pending event if it is addressed to the node `id` itself. Keys are left alone, as they
 /// go on to the containers around it: see `key_at`. So is Enter in a field: see `on_submit`.
 pub fn View.take<Msg>(mut v: View<Msg>, id: u64) -> Option<Input> {
@@ -124,7 +143,12 @@ pub fn View.key_at<Msg>(v: View<Msg>, id: u64) -> Option<Key> {
     for at in v.path { if at == id { around = true } }
     if !around { return .None }
     match v.event {
-        .Some(e) => match e.input { .Key(k) if k.down => .Some(k.clone()), _ => .None }
+        .Some(e) => match e.input {
+            .Key(k) if k.down => .Some(k.clone())
+            // Enter in a one-line field, for what is around the field.
+            .Submit => .Some(Key { key: "Enter" })
+            _ => .None
+        }
         .None => .None
     }
 }
@@ -256,12 +280,18 @@ pub fn View.pressable<Msg>(
     mut v: View<Msg>, key: str, move s: style.Style, move msg: Msg, move options: PressOptions = PressOptions {},
     body: (mut View<Msg>) -> (),
 ) {
+    if v.open_press(key, move s, move options) { v.send(move msg) }
+    body(mut v)
+    v.close()
+}
+
+/// `pressable` for components: opens the box, to be filled until `close`, and returns whether the
+/// event on its way is a press on it.
+pub fn View.open_press<Msg>(mut v: View<Msg>, key: str, move s: style.Style, move options: PressOptions = PressOptions {}) -> bool {
     let PressOptions { enabled, role, label } = move options
     let wants = WANTS_PRESS | WANTS_HOVER | WANTS_ACTIVE | WANTS_FOCUS | FOCUSABLE | TAB_STOP | (if enabled { 0 } else { DISABLED })
     let id = v.open(key, move s, wants, Access { role, disabled: !enabled, label: move label })
-    if v.take(id) is .Some(.Press { .. }) && enabled { v.send(move msg) }
-    body(mut v)
-    v.close()
+    v.take(id) is .Some(.Press { .. }) && enabled
 }
 
 /// `label` is what a screen reader says for a control without text of its own.
@@ -312,34 +342,51 @@ pub fn View.spinner<Msg>(mut v: View<Msg>, key: str, move s: style.Style = style
 /// Text the user edits. `send` turns each edit into a message that carries the whole new text; the
 /// app may turn an edit down by keeping its own. Set `purpose`, `multiline` and so on in `field`.
 pub fn View.field<Msg>(mut v: View<Msg>, key: str, move field: Field, move s: style.Style, send: (move str) -> Msg) {
+    if v.text_input(key, move field, move s) is .Some(next) { v.send(send(next.clone())) }
+}
+
+/// `field` for components: the new text, if the event on its way is an edit of it.
+pub fn View.text_input<Msg>(mut v: View<Msg>, key: str, move field: Field, move s: style.Style) -> Option<str> {
     let i = move field
     i.style = inherit(s.text, inherit(i.style, v.text_style()))
     if i.hint_color.is_clear() { i.hint_color = (if i.style.color.is_clear() { style.rgb(0x808080) } else { i.style.color }).opacity(0.55) }
     let access = Access { role: .TextField, label: i.hint.clone() }
     let id = v.add(key, .Input, move s, .Field(move i), WANTS_FOCUS | WANTS_KEYS | FOCUSABLE | TAB_STOP, move access)
-    if v.take(id) is .Some(.Text(next)) { v.send(send(next.clone())) }
+    match v.take(id) { .Some(.Text(next)) => .Some(next.clone()), _ => .None }
 }
 
 /// Sends `msg` when the user presses Enter in the one-line field `key`, declared just before.
 pub fn View.on_submit<Msg>(mut v: View<Msg>, key: str, move msg: Msg) {
     let id = v.id_of(key)
-    if v.event is .Some(e) && e.id == id && e.input is .Submit { v.send(move msg) }
+    if v.event is .Some(e) && e.id == id && e.input is .Submit {
+        v.stop()
+        v.send(move msg)
+    }
+}
+
+/// Opens a container above the rest of the window, placed by `anchor`; what is declared until
+/// `close_overlay` goes inside. A press outside or Escape comes as `.Dismiss` for its id.
+pub fn View.open_overlay<Msg>(mut v: View<Msg>, key: str, anchor: Anchor, move s: style.Style, wants: u32 = 0, move access: Access = Access {}) -> u64 {
+    v.layers += 1
+    let id = v.open(key, move s, wants, move access)
+    let at = v.nodes.len() - 1
+    v.nodes[at].parent = 0
+    v.nodes[at].anchor = .Some(anchor)
+    v.nodes[at].layer = v.layers
+    id
+}
+pub fn View.close_overlay<Msg>(mut v: View<Msg>) requires v.open.len() > 1 {
+    v.close()
+    v.layers -= 1
 }
 
 /// Holds what `body` declares above the rest of the window, placed by `anchor`. A press outside or
 /// Escape sends `dismiss`.
 pub fn View.overlay<Msg>(mut v: View<Msg>, key: str, anchor: Anchor, move s: style.Style, move dismiss: Msg, body: (mut View<Msg>) -> ()) {
-    let was = v.layers
-    v.layers += 1
-    let id = v.open(key, move s)
-    let at = v.nodes.len() - 1
-    v.nodes[at].parent = 0
-    v.nodes[at].anchor = .Some(anchor)
-    v.nodes[at].layer = v.layers
-    if v.take(id) is .Some(.Dismiss) { v.send(move dismiss) }
+    let id = v.open_overlay(key, anchor, move s)
+    if v.take(id) is .Some(.Dismiss { .. }) { v.send(move dismiss) }
     body(mut v)
-    v.close()
-    v.layers = was
+    v.close_overlay()
 }
 
 /// Ends the pass: the tree, the memory and the messages the event led to.

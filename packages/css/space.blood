@@ -1,0 +1,432 @@
+// Ported from nsh crates/nsh-core/src/color.rs and css.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace css
+
+/// A color space. Native Shell knows sRGB, its linear form, HSL, Oklab and Oklch; the others are
+/// those that CSS Color 4 adds.
+@derive(Copy, Eq, Show)
+pub enum Space {
+    Srgb, SrgbLinear, Hsl, Hwb, Lab, Lch, Oklab, Oklch, DisplayP3, A98Rgb, ProphotoRgb, Rec2020, XyzD50, XyzD65
+}
+
+/// A color as three coordinates of a space, in CSS's order and not limited to what a screen shows.
+///
+/// Channels, `s`, `l` (of HSL, Oklab and Oklch), `w` and `b` are 1 where CSS says 100%; `l` of Lab
+/// and Lch is 100. Hues are degrees.
+@derive(Copy, Eq, Show)
+pub struct Coords {
+    pub space: Space
+    pub v: [f64; 3]
+    pub alpha: f64 = 1.0
+}
+
+/// Which way around the circle hues are mixed.
+@derive(Copy, Eq, Show) pub enum Hue { Shorter, Longer, Increasing, Decreasing }
+
+/// How two colors are mixed: `in oklch longer hue`.
+@derive(Copy, Eq, Show)
+pub struct Mixing {
+    pub space: Space = .Oklab
+    /// Only spaces with a hue use it.
+    pub hue: Hue = .Shorter
+}
+
+// Conversions.
+
+/// A color's channels as fractions.
+pub fn coords(c: style.Color) -> Coords {
+    Coords { space: .Srgb, v: [channel(c, 24), channel(c, 16), channel(c, 8)], alpha: channel(c, 0) }
+}
+
+priv fn channel(c: style.Color, shift: u32) -> f64 { ((c.rgba >> shift) & 0xff).to_f64() / 255.0 }
+
+priv fn triple(f: |u64| -> f64) -> [f64; 3] { [f(0), f(1), f(2)] }
+
+/// The nearest value of 0 to 255, halves up.
+priv fn byte(x: f64) -> u32 { (x.clamp(0.0, 1.0) * 255.0).round().to_u32() }
+
+priv fn pack(rgb: [f64; 3], alpha: f64) -> style.Color {
+    style.rgba((byte(rgb[0]) << 24) | (byte(rgb[1]) << 16) | (byte(rgb[2]) << 8) | byte(alpha))
+}
+
+/// The color on an sRGB screen. Channels that are out of its range are cut off, as browsers do.
+pub fn Coords.to_color(c: Coords) -> style.Color { pack(c.to(.Srgb).v, c.alpha) }
+
+/// The same color in another space.
+pub fn Coords.to(c: Coords, space: Space) -> Coords {
+    if c.space == space { return c }
+    let v = if is_srgb_form(c.space) && is_srgb_form(space) {
+        from_srgb(to_srgb(c.v, c.space), space)
+    } else {
+        from_linear(to_linear(c.v, c.space), space)
+    }
+    Coords { space, v, alpha: c.alpha }
+}
+
+/// The spaces that are only another way to write sRGB.
+priv fn is_srgb_form(s: Space) -> bool { s is .Srgb | .Hsl | .Hwb }
+
+priv fn to_srgb(v: [f64; 3], space: Space) -> [f64; 3] {
+    match space {
+        .Hsl => hsl_to_rgb(v[0], v[1], v[2])
+        .Hwb => hwb_to_rgb(v[0], v[1], v[2])
+        _ => v
+    }
+}
+
+priv fn from_srgb(v: [f64; 3], space: Space) -> [f64; 3] {
+    match space {
+        .Hsl => rgb_to_hsl(v)
+        .Hwb => {
+            let max = v[0].max(v[1]).max(v[2])
+            let min = v[0].min(v[1]).min(v[2])
+            [rgb_to_hsl(v)[0], min, 1.0 - max]
+        }
+        _ => v
+    }
+}
+
+priv fn hsl_to_rgb(h: f64, s: f64, l: f64) -> [f64; 3] {
+    let q = s * l.min(1.0 - l)
+    // How far around the circle, in twelfths, each channel starts.
+    let starts: [f64; 3] = [0.0, 8.0, 4.0]
+    triple { i =>
+        let k = std.f64.rem_euclid(starts[i] + h / 30.0, 12.0)
+        l - q * (k - 3.0).min(9.0 - k).clamp(-1.0, 1.0)
+    }
+}
+
+priv fn rgb_to_hsl(v: [f64; 3]) -> [f64; 3] {
+    let (r, g, b) = (v[0], v[1], v[2])
+    let max = r.max(g).max(b)
+    let min = r.min(g).min(b)
+    let delta = max - min
+    let l = (max + min) / 2.0
+    let s = if l == 0.0 || l == 1.0 { 0.0 } else if l < 0.5 { delta / (2.0 * l) } else { delta / (2.0 - 2.0 * l) }
+    let sixths = if delta == 0.0 {
+        0.0
+    } else if max == r {
+        let x = (g - b) / delta
+        if x < 0.0 { x + 6.0 } else { x }
+    } else if max == g {
+        (b - r) / delta + 2.0
+    } else {
+        (r - g) / delta + 4.0
+    }
+    [sixths * 60.0, s, l]
+}
+
+/// Whiteness and blackness that sum to more than one leave a grey.
+priv fn hwb_to_rgb(h: f64, w: f64, b: f64) -> [f64; 3] {
+    if w + b >= 1.0 {
+        let grey = w / (w + b)
+        return [grey, grey, grey]
+    }
+    let pure = hsl_to_rgb(h, 1.0, 0.5)
+    let room = 1.0 - w - b
+    [pure[0] * room + w, pure[1] * room + w, pure[2] * room + w]
+}
+
+/// Applies a transfer function to the size of `x`, keeping its sign, so that colors outside of the
+/// space survive.
+priv fn with_sign(x: f64, f: |f64| -> f64) -> f64 { if x < 0.0 { -f(-x) } else { f(x) } }
+
+priv fn srgb_to_linear(c: f64) -> f64 {
+    with_sign(c) { x => if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) } }
+}
+
+priv fn linear_to_srgb(c: f64) -> f64 {
+    with_sign(c) { x => if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.pow(1.0 / 2.4) - 0.055 } }
+}
+
+priv const REC2020_ALPHA: f64 = 1.09929682680944
+priv const REC2020_BETA: f64 = 0.018053968510807
+
+priv fn decode(c: f64, space: Space) -> f64 {
+    match space {
+        .Srgb | .Hsl | .Hwb | .DisplayP3 => srgb_to_linear(c)
+        .A98Rgb => with_sign(c) { x => x.pow(563.0 / 256.0) }
+        .ProphotoRgb => with_sign(c) { x => if x <= 16.0 / 512.0 { x / 16.0 } else { x.pow(1.8) } }
+        .Rec2020 => with_sign(c) { x =>
+            if x < REC2020_BETA * 4.5 { x / 4.5 } else { ((x + REC2020_ALPHA - 1.0) / REC2020_ALPHA).pow(1.0 / 0.45) }
+        }
+        _ => c
+    }
+}
+
+priv fn encode(c: f64, space: Space) -> f64 {
+    match space {
+        .Srgb | .Hsl | .Hwb | .DisplayP3 => linear_to_srgb(c)
+        .A98Rgb => with_sign(c) { x => x.pow(256.0 / 563.0) }
+        .ProphotoRgb => with_sign(c) { x => if x >= 1.0 / 512.0 { x.pow(1.0 / 1.8) } else { 16.0 * x } }
+        .Rec2020 => with_sign(c) { x =>
+            if x > REC2020_BETA { REC2020_ALPHA * x.pow(0.45) - (REC2020_ALPHA - 1.0) } else { 4.5 * x }
+        }
+        _ => c
+    }
+}
+
+priv fn times_matrix(m: [[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
+    triple { i => m[i][0] * v[0] + m[i][1] * v[1] + m[i][2] * v[2] }
+}
+
+// Linear channels to XYZ (white D65) and back, as CSS Color 4 gives them.
+priv const SRGB_TO_XYZ: [[f64; 3]; 3] = [
+    [506752.0 / 1228815.0, 87881.0 / 245763.0, 12673.0 / 70218.0],
+    [87098.0 / 409605.0, 175762.0 / 245763.0, 12673.0 / 175545.0],
+    [7918.0 / 409605.0, 87881.0 / 737289.0, 1001167.0 / 1053270.0]
+]
+priv const XYZ_TO_SRGB: [[f64; 3]; 3] = [
+    [12831.0 / 3959.0, -329.0 / 214.0, -1974.0 / 3959.0],
+    [-851781.0 / 878810.0, 1648619.0 / 878810.0, 36519.0 / 878810.0],
+    [705.0 / 12673.0, -2585.0 / 12673.0, 705.0 / 667.0]
+]
+priv const P3_TO_XYZ: [[f64; 3]; 3] = [
+    [608311.0 / 1250200.0, 189793.0 / 714400.0, 198249.0 / 1000160.0],
+    [35783.0 / 156275.0, 247089.0 / 357200.0, 198249.0 / 2500400.0],
+    [0.0, 32229.0 / 714400.0, 5220557.0 / 5000800.0]
+]
+priv const XYZ_TO_P3: [[f64; 3]; 3] = [
+    [446124.0 / 178915.0, -333277.0 / 357830.0, -72051.0 / 178915.0],
+    [-14852.0 / 17905.0, 63121.0 / 35810.0, 423.0 / 17905.0],
+    [11844.0 / 330415.0, -50337.0 / 660830.0, 316169.0 / 330415.0]
+]
+priv const A98_TO_XYZ: [[f64; 3]; 3] = [
+    [573536.0 / 994567.0, 263643.0 / 1420810.0, 187206.0 / 994567.0],
+    [591459.0 / 1989134.0, 6239551.0 / 9945670.0, 374412.0 / 4972835.0],
+    [53769.0 / 1989134.0, 351524.0 / 4972835.0, 4929758.0 / 4972835.0]
+]
+priv const XYZ_TO_A98: [[f64; 3]; 3] = [
+    [1829569.0 / 896150.0, -506331.0 / 896150.0, -308931.0 / 896150.0],
+    [-851781.0 / 878810.0, 1648619.0 / 878810.0, 36519.0 / 878810.0],
+    [16779.0 / 1248040.0, -147721.0 / 1248040.0, 1266979.0 / 1248040.0]
+]
+priv const REC2020_TO_XYZ: [[f64; 3]; 3] = [
+    [63426534.0 / 99577255.0, 20160776.0 / 139408157.0, 47086771.0 / 278816314.0],
+    [26158966.0 / 99577255.0, 472592308.0 / 697040785.0, 8267143.0 / 139408157.0],
+    [0.0, 19567812.0 / 697040785.0, 295819943.0 / 278816314.0]
+]
+priv const XYZ_TO_REC2020: [[f64; 3]; 3] = [
+    [30757411.0 / 17917100.0, -6372589.0 / 17917100.0, -4539589.0 / 17917100.0],
+    [-19765991.0 / 29648200.0, 47925759.0 / 29648200.0, 467509.0 / 29648200.0],
+    [792561.0 / 44930125.0, -1921689.0 / 44930125.0, 42328811.0 / 44930125.0]
+]
+// ProPhoto RGB is defined for the white D50.
+priv const PROPHOTO_TO_XYZ50: [[f64; 3]; 3] = [
+    [0.7977666449006423, 0.13518129740053308, 0.0313477341283922],
+    [0.2880748288194013, 0.711835234241873, 0.00008993693872564],
+    [0.0, 0.0, 0.8251046025104602]
+]
+priv const XYZ50_TO_PROPHOTO: [[f64; 3]; 3] = [
+    [1.3457868816471583, -0.25557208737979464, -0.05110186497554526],
+    [-0.5446307051249019, 1.5082477428451468, 0.02052744743642139],
+    [0.0, 0.0, 1.2119675456389452]
+]
+// Bradford's adaptation between the two whites.
+priv const D65_TO_D50: [[f64; 3]; 3] = [
+    [1.0479297925449969, 0.022946870601609652, -0.05019226628920524],
+    [0.02962780877005599, 0.9904344267538799, -0.017073799063418826],
+    [-0.009243040646204504, 0.015055191490298152, 0.7518742814281371]
+]
+priv const D50_TO_D65: [[f64; 3]; 3] = [
+    [0.955473421488075, -0.02309845494876471, 0.06325924320057072],
+    [-0.0283697093338637, 1.0099953980813041, 0.021041441191917323],
+    [0.012314014864481998, -0.020507649298898964, 1.330365926242124]
+]
+priv const D50: [f64; 3] = [0.3457 / 0.3585, 1.0, 0.2958 / 0.3585]
+
+priv fn to_linear(v: [f64; 3], space: Space) -> [f64; 3] {
+    let plain = to_srgb(v, space)
+    let light: [f64; 3] = [decode(plain[0], space), decode(plain[1], space), decode(plain[2], space)]
+    let xyz = match space {
+        .Srgb | .SrgbLinear | .Hsl | .Hwb => { return light }
+        .Oklab => { return oklab_to_linear(v) }
+        .Oklch => { return oklab_to_linear(unrolled(v)) }
+        .Lab => times_matrix(D50_TO_D65, lab_to_xyz(v))
+        .Lch => times_matrix(D50_TO_D65, lab_to_xyz(unrolled(v)))
+        .DisplayP3 => times_matrix(P3_TO_XYZ, light)
+        .A98Rgb => times_matrix(A98_TO_XYZ, light)
+        .ProphotoRgb => times_matrix(D50_TO_D65, times_matrix(PROPHOTO_TO_XYZ50, light))
+        .Rec2020 => times_matrix(REC2020_TO_XYZ, light)
+        .XyzD50 => times_matrix(D50_TO_D65, v)
+        .XyzD65 => v
+    }
+    times_matrix(XYZ_TO_SRGB, xyz)
+}
+
+priv fn from_linear(light: [f64; 3], space: Space) -> [f64; 3] {
+    let xyz = times_matrix(SRGB_TO_XYZ, light)
+    let v = match space {
+        .Srgb | .SrgbLinear | .Hsl | .Hwb => light
+        .Oklab => { return linear_to_oklab(light) }
+        .Oklch => { return rolled(linear_to_oklab(light)) }
+        .Lab => { return xyz_to_lab(times_matrix(D65_TO_D50, xyz)) }
+        .Lch => { return rolled(xyz_to_lab(times_matrix(D65_TO_D50, xyz))) }
+        .DisplayP3 => times_matrix(XYZ_TO_P3, xyz)
+        .A98Rgb => times_matrix(XYZ_TO_A98, xyz)
+        .ProphotoRgb => times_matrix(XYZ50_TO_PROPHOTO, times_matrix(D65_TO_D50, xyz))
+        .Rec2020 => times_matrix(XYZ_TO_REC2020, xyz)
+        .XyzD50 => times_matrix(D65_TO_D50, xyz)
+        .XyzD65 => xyz
+    }
+    from_srgb([encode(v[0], space), encode(v[1], space), encode(v[2], space)], space)
+}
+
+/// Lightness, chroma and hue from lightness and two axes.
+priv fn rolled(v: [f64; 3]) -> [f64; 3] {
+    let hue = v[2].atan2(v[1]) * 180.0 / std.f64.PI
+    [v[0], v[1].hypot(v[2]), std.f64.rem_euclid(hue, 360.0)]
+}
+
+priv fn unrolled(v: [f64; 3]) -> [f64; 3] {
+    let h = v[2] * std.f64.PI / 180.0
+    [v[0], v[1] * h.cos(), v[1] * h.sin()]
+}
+
+priv fn linear_to_oklab(v: [f64; 3]) -> [f64; 3] {
+    let (r, g, b) = (v[0], v[1], v[2])
+    let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt()
+    let m = (0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b).cbrt()
+    let s = (0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b).cbrt()
+    [
+        0.2104542553 * l + 0.7936177850 * m - 0.0040720468 * s,
+        1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
+        0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s
+    ]
+}
+
+priv fn cube(x: f64) -> f64 { x * x * x }
+
+priv fn oklab_to_linear(v: [f64; 3]) -> [f64; 3] {
+    let l = cube(v[0] + 0.3963377774 * v[1] + 0.2158037573 * v[2])
+    let m = cube(v[0] - 0.1055613458 * v[1] - 0.0638541728 * v[2])
+    let s = cube(v[0] - 0.0894841775 * v[1] - 1.2914855480 * v[2])
+    [
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    ]
+}
+
+priv const LAB_EPSILON: f64 = 216.0 / 24389.0
+priv const LAB_KAPPA: f64 = 24389.0 / 27.0
+
+priv fn xyz_to_lab(v: [f64; 3]) -> [f64; 3] {
+    let f = triple { i =>
+        let x = v[i] / D50[i]
+        if x > LAB_EPSILON { x.cbrt() } else { (LAB_KAPPA * x + 16.0) / 116.0 }
+    }
+    [116.0 * f[1] - 16.0, 500.0 * (f[0] - f[1]), 200.0 * (f[1] - f[2])]
+}
+
+priv fn lab_to_xyz(v: [f64; 3]) -> [f64; 3] {
+    let y = (v[0] + 16.0) / 116.0
+    let f: [f64; 3] = [y + v[1] / 500.0, y, y - v[2] / 200.0]
+    triple { i =>
+        let x = cube(f[i])
+        D50[i] * (if x > LAB_EPSILON { x } else { (116.0 * f[i] - 16.0) / LAB_KAPPA })
+    }
+}
+
+// Mixing.
+
+/// Where the hue is among a space's coordinates.
+priv fn hue_at(s: Space) -> Option<u64> {
+    match s {
+        .Hsl | .Hwb => .Some(0)
+        .Lch | .Oklch => .Some(2)
+        _ => .None
+    }
+}
+
+/// A color this close to grey has no hue of its own.
+priv const ACHROMATIC: f64 = 1e-4
+
+priv fn hueless(c: Coords) -> bool {
+    match c.space {
+        .Hsl => c.v[1] < ACHROMATIC
+        .Hwb => c.v[1] + c.v[2] > 1.0 - ACHROMATIC
+        .Lch => c.v[1] < ACHROMATIC * 100.0
+        .Oklch => c.v[1] < ACHROMATIC
+        _ => false
+    }
+}
+
+/// Moves one of two hues by a turn, so that going straight from one to the other goes the asked way.
+priv fn fix_hues(h1: f64, h2: f64, way: Hue) -> (f64, f64) {
+    let d = h2 - h1
+    let (first, second) = match way {
+        .Shorter => (d > 180.0, d < -180.0)
+        .Longer => (d > 0.0 && d < 180.0, d > -180.0 && d <= 0.0)
+        .Increasing => (false, d < 0.0)
+        .Decreasing => (d > 0.0, false)
+    }
+    (if first { h1 + 360.0 } else { h1 }, if second { h2 + 360.0 } else { h2 })
+}
+
+/// `share` of `a` and the rest of `b`, weighed by their alpha.
+priv fn blend_coords(a: Coords, b: Coords, share: f64, way: Hue) -> Coords {
+    let rest = 1.0 - share
+    let alpha = a.alpha * share + b.alpha * rest
+    let hue = hue_at(a.space)
+    let v = triple { i =>
+        if hue is .Some(at) && at == i {
+            let h1 = if hueless(a) && !hueless(b) { b.v[i] } else { a.v[i] }
+            let h2 = if hueless(b) && !hueless(a) { a.v[i] } else { b.v[i] }
+            let (from, to) = fix_hues(h1, h2, way)
+            std.f64.rem_euclid(from * share + to * rest, 360.0)
+        } else if alpha > 0.0 {
+            (a.v[i] * a.alpha * share + b.v[i] * b.alpha * rest) / alpha
+        } else {
+            a.v[i] * share + b.v[i] * rest
+        }
+    }
+    Coords { space: a.space, v, alpha }
+}
+
+/// The color a part `t` of the way from `a` to `b`: 0 is `a`, 1 is `b`. Transparent colors weigh
+/// less, and a grey takes the hue of the other color.
+pub fn mix(a: style.Color, b: style.Color, t: f64, how: Mixing) -> style.Color {
+    blend_coords(coords(a).to(how.space), coords(b).to(how.space), 1.0 - t.clamp(0.0, 1.0), how.hue).to_color()
+}
+
+/// A space by its CSS name.
+priv fn space_named(name: str) -> Option<Space> {
+    match std.text.ascii_lower_str(name) {
+        "srgb" => .Some(.Srgb)
+        "srgb-linear" => .Some(.SrgbLinear)
+        "hsl" => .Some(.Hsl)
+        "hwb" => .Some(.Hwb)
+        "lab" => .Some(.Lab)
+        "lch" => .Some(.Lch)
+        "oklab" => .Some(.Oklab)
+        "oklch" => .Some(.Oklch)
+        "display-p3" => .Some(.DisplayP3)
+        "a98-rgb" => .Some(.A98Rgb)
+        "prophoto-rgb" => .Some(.ProphotoRgb)
+        "rec2020" => .Some(.Rec2020)
+        "xyz" | "xyz-d65" => .Some(.XyzD65)
+        "xyz-d50" => .Some(.XyzD50)
+        _ => .None
+    }
+}
+
+priv fn hue_named(name: str) -> Option<Hue> {
+    match std.text.ascii_lower_str(name) {
+        "shorter" => .Some(.Shorter)
+        "longer" => .Some(.Longer)
+        "increasing" => .Some(.Increasing)
+        "decreasing" => .Some(.Decreasing)
+        _ => .None
+    }
+}
+
+/// `in oklab`, `in oklch longer hue`. A hue may only be named for a space that has one.
+pub fn mixing(s: str) -> Option<Mixing> {
+    let w = words(s)
+    if w.len() != 2 && w.len() != 4 { return .None }
+    if !is_word(w[0], "in") { return .None }
+    let space = space_named(w[1])?
+    if w.len() == 2 { return .Some(Mixing { space }) }
+    if hue_at(space) is .None || !is_word(w[3], "hue") { return .None }
+    .Some(Mixing { space, hue: hue_named(w[2])? })
+}

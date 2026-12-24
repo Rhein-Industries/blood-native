@@ -102,6 +102,16 @@ void bn_want_frame(void) {
 
 /* ---- surroundings ---- */
 
+/* "de_AT.UTF-8" is written "de-AT". */
+static void push_locale(void) {
+    const char *name = g_get_language_names()[0];
+    char *tag = g_strdup(strcmp(name, "C") == 0 || strcmp(name, "POSIX") == 0 ? "en" : name);
+    tag[strcspn(tag, ".@")] = 0;
+    g_strdelimit(tag, "_", '-');
+    bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = tag});
+    g_free(tag);
+}
+
 static void push_env(void) {
     if (!stage) return;
     GtkSettings *s = gtk_widget_get_settings(GTK_WIDGET(stage));
@@ -110,11 +120,11 @@ static void push_env(void) {
     g_object_get(s, "gtk-application-prefer-dark-theme", &dark, "gtk-enable-animations", &moves, "gtk-theme-name", &theme, NULL);
     char *lower = theme ? g_ascii_strdown(theme, -1) : NULL;
     uint32_t flags = 0;
-    if (dark || (lower && strstr(lower, "dark"))) flags |= 1;
-    if (!moves) flags |= 2;
-    if (lower && strstr(lower, "contrast")) flags |= 4;
-    if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= 8;
-    if (gtk_window_is_active(GTK_WINDOW(window))) flags |= 16;
+    if (dark || (lower && strstr(lower, "dark"))) flags |= BN_ENV_DARK;
+    if (!moves) flags |= BN_ENV_LESS_MOTION;
+    if (lower && strstr(lower, "contrast")) flags |= BN_ENV_CONTRAST;
+    if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
+    if (gtk_window_is_active(GTK_WINDOW(window))) flags |= BN_ENV_ACTIVE;
     g_free(theme);
     g_free(lower);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(window));
@@ -354,7 +364,15 @@ static BnView *overlay_of(BnView *v) {
 
 static BnView *top_overlay(void) {
     GtkWidget *last = gtk_widget_get_last_child(GTK_WIDGET(stage));
+    while (last && BN_VIEW(last)->layer > 0 && BN_VIEW(last)->wants & BN_PASSIVE) last = gtk_widget_get_prev_sibling(last);
     return last && BN_VIEW(last)->layer > 0 ? BN_VIEW(last) : NULL;
+}
+
+/* Whether the page is out of reach. Then the app moves the focus on Tab. */
+static gboolean modal_open(void) {
+    for (GtkWidget *c = gtk_widget_get_last_child(GTK_WIDGET(stage)); c && BN_VIEW(c)->layer > 0; c = gtk_widget_get_prev_sibling(c))
+        if (BN_VIEW(c)->wants & BN_MODAL) return TRUE;
+    return FALSE;
 }
 
 /* A press beside the open overlays closes those above what was pressed and does nothing else. */
@@ -364,11 +382,13 @@ static void on_stage_pressed(GtkGestureClick *g, int n, double x, double y, gpoi
     BnView *in = hit ? overlay_of(bn_owner(hit)) : NULL;
     uint32_t layer = in ? in->layer : 0;
     gboolean any = FALSE;
+    char on[24];
+    g_snprintf(on, sizeof on, "%" G_GUINT64_FORMAT, hit && bn_owner(hit) ? bn_owner(hit)->id : (guint64)0);
     for (GtkWidget *c = gtk_widget_get_last_child(GTK_WIDGET(stage)); c; c = gtk_widget_get_prev_sibling(c)) {
         BnView *v = BN_VIEW(c);
-        if (v == in || v->layer <= layer) continue;
-        bn_push((BnEvent){.kind = BN_EV_DISMISS, .id = v->id});
-        any = TRUE;
+        if (v == in || v->layer <= layer || v->wants & BN_PASSIVE) continue;
+        bn_push((BnEvent){.kind = BN_EV_DISMISS, .id = v->id, .a = 1, .text = on});
+        if (!(v->wants & BN_PRESS_THROUGH)) any = TRUE;
     }
     if (any) gtk_gesture_set_state(GTK_GESTURE(g), GTK_EVENT_SEQUENCE_CLAIMED);
 }
@@ -407,7 +427,7 @@ static gboolean send_key(const char *name, uint32_t mods, gboolean down, gboolea
         bn_push((BnEvent){.kind = BN_EV_DISMISS, .id = top_overlay()->id});
         return TRUE;
     }
-    if (v && !v->edit && v->wants & BN_WANTS_PRESS && !(v->wants & BN_DISABLED) && !mods && (strcmp(name, "Enter") == 0 || strcmp(name, " ") == 0)) {
+    if (v && !v->edit && v->wants & BN_WANTS_PRESS && !(v->wants & (BN_DISABLED | BN_WANTS_KEYS)) && !mods && (strcmp(name, "Enter") == 0 || strcmp(name, " ") == 0)) {
         if (down && !repeat) bn_push((BnEvent){.kind = BN_EV_PRESS, .id = v->id, .a = 1});
         return TRUE;
     }
@@ -436,7 +456,7 @@ static gboolean on_key(GtkEventControllerKey *k, guint key, guint code, GdkModif
     held_key = key;
     if (send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), TRUE, repeat)) return TRUE;
     /* GTK would move the focus with the arrow keys, which here belong to the app. */
-    return strncmp(name, "Arrow", 5) == 0;
+    return strncmp(name, "Arrow", 5) == 0 || (strcmp(name, "Tab") == 0 && modal_open());
 }
 
 static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
@@ -488,6 +508,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     gtk_widget_add_controller(GTK_WIDGET(stage), GTK_EVENT_CONTROLLER(g));
     gtk_widget_add_controller(window, k);
     gtk_window_present(GTK_WINDOW(window));
+    push_locale();
     push_env();
     return 1;
 }

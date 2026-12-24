@@ -26,7 +26,9 @@ enum {
     BN_WANTS_PRESS = 1, BN_WANTS_HOVER = 2, BN_WANTS_ACTIVE = 4, BN_WANTS_FOCUS = 8, BN_WANTS_KEYS = 16,
     BN_WANTS_POINTER = 32, BN_WANTS_WHEEL = 64, BN_WANTS_CONTEXT = 128, BN_WANTS_DROP = 256,
     BN_WANTS_SCROLL = 512, BN_FOCUSABLE = 1024, BN_TAB_STOP = 2048, BN_DISABLED = 4096,
-    BN_WINDOW_DRAG = 8192
+    BN_WINDOW_DRAG = 8192,
+    /* Overlays: see native/node.blood. */
+    BN_MODAL = 0x4000, BN_TAKES_FOCUS = 0x8000, BN_PASSIVE = 0x10000, BN_PRESS_THROUGH = 0x20000, BN_NO_POINTER = 0x40000
 };
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
@@ -289,8 +291,15 @@ enum {
     BN_EV_NONE, BN_EV_PRESS, BN_EV_CONTEXT, BN_EV_HOVER, BN_EV_ACTIVE, BN_EV_FOCUS, BN_EV_KEY, BN_EV_POINTER,
     BN_EV_WHEEL, BN_EV_TEXT, BN_EV_SELECT, BN_EV_SUBMIT, BN_EV_NUMBER, BN_EV_TOGGLE, BN_EV_SCROLL,
     BN_EV_DRAG_OVER, BN_EV_DROP_FILES, BN_EV_DROP_TEXT, BN_EV_DISMISS, BN_EV_ENV, BN_EV_FRAME, BN_EV_CLOSE,
-    BN_EV_KEY_TEXT, BN_EV_OPEN_URL
+    BN_EV_KEY_TEXT, BN_EV_OPEN_URL,
+    /* The user's language, as text such as "de-AT". */
+    BN_EV_LOCALE
 };
+/* In BN_EV_ENV: a b c are the width, the height and the scale, `mods` holds these bits, `code` the
+ * system, and `text` the safe area as five numbers with \x1f between them (top, right, bottom,
+ * left, keyboard on screen), or nothing. */
+enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL = 8, BN_ENV_ACTIVE = 16, BN_ENV_TOUCH = 32, BN_ENV_APPLE = 64 };
+enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_WEB, BN_OS_TERMINAL };
 #define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
 
 #endif

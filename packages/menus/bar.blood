@@ -1,0 +1,364 @@
+// Ported from nsh crates/gpui/nsh-platform-gpui/src/chrome/menus.rs, crates/gpui/nsh-platform-gpui/src/chrome.rs, crates/nsh-platform-tui/src/menu.rs and crates/nsh-base/src/menu_bar.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The menu bar that an app draws in its window where the system has none, on Windows and Linux.
+///
+/// `titles` are the bar's menus as `bar_titles` returns them. The functions report what the open menu
+/// does as `Menu`'s do, with the title's id for the menu itself, and a `path` that starts at the title.
+namespace menus
+
+/// The application menu as a drawn bar shows it: completed for `os`, with every label, and without
+/// separators between the titles.
+pub fn bar_titles(items: Vec<Item>, os: Os, labels: Labels, app: str) -> Vec<Item> {
+    let bar = menu_bar(items, os)
+    labels.title_menus(mut bar)
+    let out = shown(bar, os, labels, app)
+    out.retain { x => !(x.kind is .Separator) }
+    out
+}
+
+pub struct Bar {
+    /// Hidden until Alt is pressed and released alone, which hides it again as well. It also shows
+    /// while it has the keys.
+    pub auto_hide: bool = false
+    /// The open menu. Its items are those of the title `active` returns.
+    pub menu: Menu = Menu {}
+    /// Where the titles are in the window, for the pointer.
+    pub rects: Vec<layout.Rect> = []
+    priv active: Option<u64> = .None
+    priv key: str = ""
+    priv revealed: bool = false
+    priv alt_down: bool = false
+    priv alt_armed: bool = false
+}
+
+pub fn Bar.is_shown(b: Bar) -> bool { !b.auto_hide || b.revealed || b.active is .Some(_) }
+
+/// The title that has the keys. Its menu may be open.
+pub fn Bar.active(b: Bar) -> Option<u64> { b.active }
+
+/// The items of an open level of the menu, for drawing. None are returned when no menu is open.
+pub fn Bar.items(b: Bar, titles: Vec<Item>, level: u64) -> view Vec<Item> from { titles } {
+    if b.active is .Some(i) && i < titles.len() && b.menu.is_open() { return b.menu.items(titles[i].items, level) }
+    titles
+}
+
+/// `Menu.update` for the bar: call it before drawing titles that changed.
+pub fn Bar.update(mut b: Bar, titles: Vec<Item>) {
+    follow_title(mut b, titles)
+    if b.active is .Some(i) { b.menu.update(titles[i].items) }
+}
+
+/// Titles from `x` on, one after the other, `BAR_HEIGHT` high.
+pub fn title_rects(titles: Vec<Item>, x: f64, y: f64, width: |str| -> f64) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    let at = x
+    for t in titles {
+        let w = width(t.label) + BAR_TITLE_PAD * 2.0
+        out.push(layout.Rect { x: at, y, w, h: BAR_HEIGHT })
+        at = at + w
+    }
+    out
+}
+
+/// Every key that goes down in the window, for as long as the app has a bar. F10 opens the first menu,
+/// Alt and a letter the menu whose title starts with it. Then the bar takes all keys: Left and Right go
+/// on to the menu beside, Escape closes the menu and leaves the keys to its title, from where Left,
+/// Right, Home, End and letters move on, Down, Enter and Space open it, and Escape leaves the bar. Tab
+/// in an open menu closes it and leaves with `Event.Focus`.
+pub fn Bar.key(mut b: Bar, titles: Vec<Item>, pressed: Shortcut, now: u64) -> Reply {
+    b.alt_armed = false
+    follow_title(mut b, titles)
+    let out: Vec<Event> = []
+    if pressed.alt && !pressed.ctrl && !pressed.meta && !pressed.primary && !pressed.shift && pressed.key is .Char(c) {
+        if lettered(titles, b.active, c, true) is .Some(i) {
+            show_menu(mut b, titles, i, .First, .Focus, .TriggerPress, mut out)
+            return Reply { used: true, events: out }
+        }
+    }
+    let plain_key = !is_modified(pressed)
+    let f10 = plain_key && !pressed.shift && pressed.key is .F(10)
+    let .Some(at) = b.active else {
+        if f10 && next_menu(titles, .None, false) is .Some(i) {
+            show_menu(mut b, titles, i, .First, .Focus, .TriggerPress, mut out)
+            return Reply { used: true, events: out }
+        }
+        return Reply {}
+    }
+    if f10 {
+        end(mut b, titles, .Cancel, mut out)
+        return Reply { used: true, events: out }
+    }
+    if !plain_key { return Reply { used: true } }
+    if !b.menu.is_open() {
+        title_key(mut b, titles, at, pressed, mut out)
+        return Reply { used: true, events: out }
+    }
+    let escapes = pressed.key is .Escape && b.menu.levels.len() == 1
+    let reply = b.menu.key(titles[at].items, pressed, now)
+    if !reply.used && !pressed.shift && pressed.key is .Left | .Right {
+        if next_menu(titles, .Some(at), pressed.key is .Left) is .Some(i) && i != at {
+            show_menu(mut b, titles, i, .First, .Focus, .Focus, mut out)
+        }
+        return Reply { used: true, events: out }
+    }
+    titled(titles[at].id, at, reply.events, mut out)
+    if !b.menu.is_open() && !escapes { b.active = .None }
+    Reply { used: true, events: out }
+}
+
+/// The modifiers that are down changed: `alt`, and whether any other is. Alt pressed and released alone
+/// shows or hides a bar with `auto_hide`, and closes its open menu.
+pub fn Bar.modifiers(mut b: Bar, titles: Vec<Item>, alt: bool, others: bool) -> Vec<Event> {
+    let out: Vec<Event> = []
+    let was = b.alt_down
+    b.alt_down = alt
+    if alt {
+        // Letting go of another modifier does not arm it again: that Alt was a shortcut's.
+        b.alt_armed = if was { b.alt_armed && !others } else { !others }
+        return out
+    }
+    let alone = was && b.alt_armed && !others
+    b.alt_armed = false
+    if !alone || !b.auto_hide { return out }
+    if b.active is .Some(_) {
+        end(mut b, titles, .Cancel, mut out)
+        b.revealed = false
+    } else {
+        b.revealed = !b.revealed
+    }
+    out
+}
+
+/// A press on a title: opens its menu, or closes it when it is open, or chooses a title without one.
+pub fn Bar.press_title(mut b: Bar, titles: Vec<Item>, i: u64) -> Vec<Event> {
+    b.alt_armed = false
+    follow_title(mut b, titles)
+    let out: Vec<Event> = []
+    if i >= titles.len() || !titles[i].is_enabled() { return out }
+    if b.menu.is_open() && b.active == Option.Some(i) {
+        close_menu(mut b, titles, .TriggerPress, mut out)
+        b.active = .None
+    } else if titles[i].kind is .Submenu {
+        show_menu(mut b, titles, i, .None, .TriggerPress, .TriggerPress, mut out)
+    } else {
+        choose_title(mut b, titles, i, mut out)
+    }
+    out
+}
+
+/// The pointer is over a title: while a menu is open, that title's opens in its place.
+pub fn Bar.hover_title(mut b: Bar, titles: Vec<Item>, i: u64) -> Vec<Event> {
+    follow_title(mut b, titles)
+    let out: Vec<Event> = []
+    if !b.menu.is_open() || b.active == Option.Some(i) || i >= titles.len() { return out }
+    if titles[i].is_enabled() && titles[i].kind is .Submenu {
+        show_menu(mut b, titles, i, .None, .Hover, .Hover, mut out)
+    }
+    out
+}
+
+/// `Menu.press` in the open menu.
+pub fn Bar.press(mut b: Bar, titles: Vec<Item>, at: Spot) -> Vec<Event> {
+    follow_title(mut b, titles)
+    let .Some(i) = b.active else { return [] }
+    let events = b.menu.press(titles[i].items, at)
+    settle(mut b, titles, i, events)
+}
+
+/// `Menu.hover` in the open menu.
+pub fn Bar.hover(mut b: Bar, titles: Vec<Item>, at: Spot, now: u64) {
+    follow_title(mut b, titles)
+    if b.active is .Some(i) { b.menu.hover(titles[i].items, at, now) }
+}
+
+/// `Menu.tick`, due at `menu.deadline()`.
+pub fn Bar.tick(mut b: Bar, titles: Vec<Item>, now: u64) -> Vec<Event> {
+    follow_title(mut b, titles)
+    let .Some(i) = b.active else { return [] }
+    let events = b.menu.tick(titles[i].items, now)
+    settle(mut b, titles, i, events)
+}
+
+/// `Menu.dismiss`, by a press outside or when the window loses the focus. The bar gives up the keys.
+pub fn Bar.dismiss(mut b: Bar, titles: Vec<Item>, reason: Reason) -> Vec<Event> {
+    follow_title(mut b, titles)
+    let .Some(i) = b.active else { return [] }
+    let events = b.menu.dismiss(reason)
+    if events.is_empty() { b.active = .None }
+    settle(mut b, titles, i, events)
+}
+
+/// Closes the menu and takes the keys from the bar because the app wants it.
+pub fn Bar.close(mut b: Bar) {
+    b.menu.close()
+    b.active = .None
+}
+
+/// The title at a point of the window.
+pub fn Bar.title_at(b: Bar, p: layout.Point) -> Option<u64> {
+    if !b.is_shown() { return .None }
+    b.rects.find_index { r => holds(r, p) }
+}
+
+/// The pointer moved in the window.
+pub fn Bar.pointer_moved(mut b: Bar, titles: Vec<Item>, p: layout.Point, now: u64) -> Vec<Event> {
+    follow_title(mut b, titles)
+    let .Some(i) = b.active else { return [] }
+    if !b.menu.is_open() { return [] }
+    b.menu.pointer_moved(titles[i].items, p, now)
+    if b.menu.hit(titles[i].items, p) is .Outside && b.title_at(p) is .Some(to) { return b.hover_title(titles, to) }
+    []
+}
+
+/// The main button went down in the window.
+pub fn Bar.pointer_pressed(mut b: Bar, titles: Vec<Item>, p: layout.Point) -> Vec<Event> {
+    follow_title(mut b, titles)
+    let over_menu = b.active is .Some(i) && !(b.menu.hit(titles[i].items, p) is .Outside)
+    if !over_menu && b.title_at(p) is .Some(to) { return b.press_title(titles, to) }
+    let .Some(i) = b.active else { return [] }
+    if !b.menu.is_open() {
+        b.active = .None
+        return []
+    }
+    let events = b.menu.pointer_pressed(titles[i].items, p)
+    settle(mut b, titles, i, events)
+}
+
+/// The button went up in the window. A press on a title that is dragged to an item chooses it.
+pub fn Bar.pointer_released(mut b: Bar, titles: Vec<Item>, p: layout.Point) -> Vec<Event> {
+    follow_title(mut b, titles)
+    let .Some(i) = b.active else { return [] }
+    let events = b.menu.pointer_released(titles[i].items, p)
+    settle(mut b, titles, i, events)
+}
+
+// --- Inside -----------------------------------------------------------------------------
+
+/// Finds the active title in `titles`, which the app may have made again.
+priv fn follow_title(mut b: Bar, titles: Vec<Item>) {
+    let .Some(at) = b.active else { return }
+    if row_of(titles, at, b.key) is .Some(i) && titles[i].is_enabled() {
+        b.active = .Some(i)
+        if b.menu.is_open() && !(titles[i].kind is .Submenu) { b.menu.close() }
+    } else {
+        b.close()
+    }
+}
+
+/// The events of the menu of title `i`, and the end of the bar's keys when the menu closed.
+priv fn settle(mut b: Bar, titles: Vec<Item>, i: u64, events: Vec<Event>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    titled(titles[i].id, i, events, mut out)
+    if !events.is_empty() && !b.menu.is_open() { b.active = .None }
+    out
+}
+
+/// Adds `events` with the title's id and place.
+priv fn titled(title: str, i: u64, events: Vec<Event>, mut out: Vec<Event>) {
+    for e in events {
+        out.push(match e {
+            .Opened { level: 0, reason, .. } => .Opened { level: 0, id: title.clone(), reason }
+            .Closed { level: 0, reason, .. } => .Closed { level: 0, id: title.clone(), reason }
+            .Chosen { id, role, path } => {
+                let whole: Vec<u64> = [i]
+                for row in path { whole.push(row) }
+                .Chosen { id: id.clone(), role, path: whole }
+            }
+            _ => e.clone()
+        })
+    }
+}
+
+priv fn close_menu(mut b: Bar, titles: Vec<Item>, reason: Reason, mut out: Vec<Event>) {
+    let .Some(i) = b.active else { return }
+    if !b.menu.is_open() { return }
+    let events: Vec<Event> = []
+    finish(mut b.menu, reason, .Trigger, mut events)
+    titled(titles[i].id, i, events, mut out)
+}
+
+/// The bar gives up the keys.
+priv fn end(mut b: Bar, titles: Vec<Item>, reason: Reason, mut out: Vec<Event>) {
+    if b.menu.is_open() { out.push(.Cancelled) }
+    close_menu(mut b, titles, reason, mut out)
+    b.active = .None
+}
+
+/// Opens the menu of title `i` in place of the one that is open.
+priv fn show_menu(mut b: Bar, titles: Vec<Item>, i: u64, start: Start, closing: Reason, opening: Reason, mut out: Vec<Event>) {
+    close_menu(mut b, titles, closing, mut out)
+    activate_title(mut b, titles, i)
+    let events = b.menu.open(titles[i].items, Opening { reason: opening, start })
+    titled(titles[i].id, i, events, mut out)
+}
+
+priv fn activate_title(mut b: Bar, titles: Vec<Item>, i: u64) {
+    b.active = .Some(i)
+    b.key = key_of(titles[i])
+}
+
+priv fn choose_title(mut b: Bar, titles: Vec<Item>, i: u64, mut out: Vec<Event>) {
+    close_menu(mut b, titles, .Select, mut out)
+    b.active = .None
+    out.push(.Chosen { id: titles[i].id.clone(), role: titles[i].role, path: [i] })
+}
+
+/// A key while the title `at` has the keys and its menu is closed.
+priv fn title_key(mut b: Bar, titles: Vec<Item>, at: u64, pressed: Shortcut, mut out: Vec<Event>) {
+    if pressed.shift && !(pressed.key is .Tab | .Char(_)) { return }
+    let to: Option<u64> = match pressed.key {
+        .Left => step(titles, .Some(at), true)
+        .Right => step(titles, .Some(at), false)
+        .Tab => step(titles, .Some(at), pressed.shift)
+        .Home => step(titles, .None, false)
+        .End => step(titles, .None, true)
+        .Escape => {
+            b.active = .None
+            return
+        }
+        .Down | .Enter | .Space => {
+            enter_title(mut b, titles, at, .First, mut out)
+            return
+        }
+        .Up => {
+            if titles[at].kind is .Submenu { enter_title(mut b, titles, at, .Last, mut out) }
+            return
+        }
+        .Char(c) => {
+            if lettered(titles, .Some(at), c, false) is .Some(i) { enter_title(mut b, titles, i, .First, mut out) }
+            return
+        }
+        _ => return
+    }
+    if to is .Some(i) { activate_title(mut b, titles, i) }
+}
+
+priv fn enter_title(mut b: Bar, titles: Vec<Item>, i: u64, start: Start, mut out: Vec<Event>) {
+    if titles[i].kind is .Submenu {
+        show_menu(mut b, titles, i, start, .Focus, .TriggerPress, mut out)
+    } else {
+        choose_title(mut b, titles, i, mut out)
+    }
+}
+
+/// The next title with a menu that opens, around the ends.
+priv fn next_menu(titles: Vec<Item>, from: Option<u64>, back: bool) -> Option<u64> {
+    let at = from
+    for _ in 0..titles.len() {
+        at = step(titles, at, back)
+        if at is .Some(i) && titles[i].kind is .Submenu { return at }
+    }
+    .None
+}
+
+/// The next enabled title after `from` that starts with `c`, only one with a menu for `menus_only`.
+priv fn lettered(titles: Vec<Item>, from: Option<u64>, c: u32, menus_only: bool) -> Option<u64> {
+    let n = titles.len()
+    let first = folded(std.text.from_scalar(c))
+    let start: u64 = if from is .Some(i) { i + 1 } else { 0 }
+    for k in 0..n {
+        let i = (start + k) % n
+        if menus_only && !(titles[i].kind is .Submenu) { continue }
+        if titles[i].is_enabled() && folded(titles[i].label).starts_with(first) { return .Some(i) }
+    }
+    .None
+}

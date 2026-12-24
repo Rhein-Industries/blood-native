@@ -1,0 +1,514 @@
+// Ported from nsh crates/nsh-core/src/css.rs and effects.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace css
+
+/// How far the ending shape of a radial gradient reaches.
+@derive(Copy, Eq, Show) pub enum Reach { ClosestSide, ClosestCorner, FarthestSide, FarthestCorner }
+
+/// The geometry of a gradient. Centers are fractions of the box.
+@derive(Copy, Eq, Show)
+pub enum GradientKind {
+    /// Degrees clockwise from "to top".
+    Linear { angle: f64 }
+    /// Toward a corner, such that the two corners beside it get the color of the middle. The angle
+    /// depends on the shape of the box.
+    Corner { right: bool, bottom: bool }
+    Radial { circle: bool, reach: Reach, x: f64, y: f64 }
+    /// `from` is in degrees.
+    Conic { from: f64, x: f64, y: f64 }
+}
+
+/// A color along a gradient. `at` is a part of the gradient line, a distance along it, or both; a stop
+/// without one is placed evenly between its neighbours.
+@derive(Copy, Eq)
+pub struct Stop {
+    pub color: style.Color
+    pub at: Option<Offset> = .None
+}
+
+/// A gradient as CSS writes it. `resolve` turns it into what is drawn over a box.
+@derive(Eq)
+pub struct Gradient {
+    pub kind: GradientKind
+    pub stops: Vec<Stop>
+    pub repeating: bool = false
+}
+
+/// A comma-separated list, topmost first; empty for `none`.
+pub fn gradients(s: str) -> Option<Vec<Gradient>> {
+    let t = s.trim()
+    let out: Vec<Gradient> = []
+    if t.len() == 0 || is_word(t, "none") { return .Some(out) }
+    for part in split(t, ',') { out.push(gradient(part)?) }
+    .Some(out)
+}
+
+/// `linear-gradient()`, `radial-gradient()`, `conic-gradient()` and their `repeating-` forms.
+///
+/// `in <space>` picks how colors are mixed. Without it, colors are mixed in sRGB if all are written
+/// in the old notations, and in Oklab otherwise. Mixing in another space than sRGB adds stops, close
+/// enough together that drawing them in sRGB looks the same. Color hints and explicit radii are not
+/// supported.
+pub fn gradient(s: str) -> Option<Gradient> {
+    let (name, args) = call(s.trim())?
+    let lower = std.text.ascii_lower_str(name.trim())
+    let repeating = lower.starts_with("repeating-")
+    let base = if repeating { lower[10..lower.len()].clone() } else { lower.clone() }
+    let kind: GradientKind = match base {
+        "linear-gradient" => .Linear { angle: 180.0 }
+        "radial-gradient" => .Radial { circle: false, reach: .FarthestCorner, x: 0.5, y: 0.5 }
+        "conic-gradient" => .Conic { from: 0.0, x: 0.5, y: 0.5 }
+        _ => { return .None }
+    }
+    let parts = split(args, ',')
+    let how: Option<Mixing> = .None
+    let first: u64 = 0
+    let head = words(parts[0])
+    let from = index_of_word(head, "in")
+    if from is .Some(i) {
+        let end = std.num.min(i + (if i + 3 < head.len() && is_word(head[i + 3], "hue") { 4 } else { 2 }), head.len())
+        how = .Some(mixing(join(head, i, end))?)
+        let rest = "${join(head, 0, i)} ${join(head, end, head.len())}"
+        kind = shaped(kind, words(rest))?
+        first = 1
+    } else if head.len() > 0 && shaped(kind, head) is .Some(k) {
+        kind = k
+        first = 1
+    }
+    let conic = kind is .Conic { .. }
+    let stops: Vec<Stop> = []
+    let modern = false
+    for i in first..parts.len() {
+        let w = words(parts[i])
+        if w.len() == 0 || w.len() > 3 { return .None }
+        let tint = color(w[0])?
+        modern = modern || !is_legacy_color(w[0])
+        if w.len() == 1 { stops.push(Stop { color: tint }) }
+        for j in 1..w.len() { stops.push(Stop { color: tint, at: .Some(stop_place(w[j], conic)?) }) }
+    }
+    if stops.len() == 0 { return .None }
+    if stops.len() == 1 {
+        let only = stops[0]
+        stops.push(only)
+        return Option.Some(Gradient { kind, stops, repeating })
+    }
+    let fallback = Mixing { space: if modern { .Oklab } else { .Srgb } }
+    .Some(Gradient { kind, stops: sampled(move stops, how ?? fallback), repeating })
+}
+
+priv fn index_of_word(words: Vec<str>, lower: str) -> Option<u64> {
+    for i in 0..words.len() { if is_word(words[i], lower) { return .Some(i) } }
+    .None
+}
+
+/// Whether a color is written in a notation from before CSS Color 4.
+priv fn is_legacy_color(s: str) -> bool {
+    let lower = std.text.ascii_lower_str(s)
+    for name in ["oklch(", "oklab(", "lab(", "lch(", "color(", "color-mix("] { if lower.starts_with(name) { return false } }
+    true
+}
+
+priv fn stop_place(s: str, conic: bool) -> Option<Offset> {
+    if !conic { return offset(s) }
+    if before_unit(s, "%") is .Some(p) { return Option.Some(Offset { fraction: number(p)? / 100.0 }) }
+    .Some(Offset { fraction: angle(s)? / 360.0 })
+}
+
+/// The geometry with what `w` says about it.
+priv fn shaped(kind: GradientKind, w: Vec<str>) -> Option<GradientKind> {
+    if w.len() == 0 { return .Some(kind) }
+    match kind {
+        .Linear { .. } | .Corner { .. } => linear_shape(w)
+        .Radial { .. } => radial_shape(w)
+        .Conic { .. } => conic_shape(w)
+    }
+}
+
+priv fn linear_shape(w: Vec<str>) -> Option<GradientKind> {
+    if !is_word(w[0], "to") {
+        if w.len() != 1 { return .None }
+        return Option.Some(.Linear { angle: angle(w[0])? })
+    }
+    // -1 is left or top, 1 is right or bottom.
+    let h: i64 = 0
+    let v: i64 = 0
+    for i in 1..w.len() {
+        match std.text.ascii_lower_str(w[i]) {
+            "left" if h == 0 => { h = -1 }
+            "right" if h == 0 => { h = 1 }
+            "top" if v == 0 => { v = -1 }
+            "bottom" if v == 0 => { v = 1 }
+            _ => { return .None }
+        }
+    }
+    match (h, v) {
+        (0, 0) => .None
+        (0, -1) => .Some(.Linear { angle: 0.0 })
+        (1, 0) => .Some(.Linear { angle: 90.0 })
+        (0, 1) => .Some(.Linear { angle: 180.0 })
+        (-1, 0) => .Some(.Linear { angle: 270.0 })
+        _ => .Some(.Corner { right: h > 0, bottom: v > 0 })
+    }
+}
+
+priv fn radial_shape(w: Vec<str>) -> Option<GradientKind> {
+    let circle: Option<bool> = .None
+    let reach: Option<Reach> = .None
+    let center: (f64, f64) = (0.5, 0.5)
+    for i in 0..w.len() {
+        match std.text.ascii_lower_str(w[i]) {
+            "circle" if circle is .None => { circle = .Some(true) }
+            "ellipse" if circle is .None => { circle = .Some(false) }
+            "closest-side" if reach is .None => { reach = .Some(.ClosestSide) }
+            "closest-corner" if reach is .None => { reach = .Some(.ClosestCorner) }
+            "farthest-side" if reach is .None => { reach = .Some(.FarthestSide) }
+            "farthest-corner" if reach is .None => { reach = .Some(.FarthestCorner) }
+            "at" => {
+                center = position(join(w, i + 1, w.len()))?
+                break
+            }
+            _ => { return .None }
+        }
+    }
+    .Some(.Radial { circle: circle ?? false, reach: reach ?? .FarthestCorner, x: center.0, y: center.1 })
+}
+
+priv fn conic_shape(w: Vec<str>) -> Option<GradientKind> {
+    let from: f64 = 0.0
+    let center: (f64, f64) = (0.5, 0.5)
+    let next: u64 = 0
+    if is_word(w[0], "from") {
+        if w.len() < 2 { return .None }
+        from = angle(w[1])?
+        next = 2
+    }
+    if next < w.len() {
+        if !is_word(w[next], "at") { return .None }
+        center = position(join(w, next + 1, w.len()))?
+    }
+    .Some(.Conic { from, x: center.0, y: center.1 })
+}
+
+/// A point as fractions of a box: `center`, `left 25%`, `top right`, `10% 90%`.
+pub fn position(s: str) -> Option<(f64, f64)> {
+    let w = [std.text.ascii_lower_str(x) for x in words(s)]
+    if w.len() == 1 {
+        if w[0] == "top" || w[0] == "bottom" { return Option.Some((0.5, down(w[0])?)) }
+        return Option.Some((across(w[0])?, 0.5))
+    }
+    if w.len() != 2 { return .None }
+    let turned = (w[0] == "top" || w[0] == "bottom" || w[0] == "center")
+        && (w[1] == "left" || w[1] == "right" || w[1] == "center")
+    if turned { .Some((across(w[1])?, down(w[0])?)) } else { .Some((across(w[0])?, down(w[1])?)) }
+}
+
+priv fn across(s: str) -> Option<f64> {
+    match s {
+        "left" => .Some(0.0)
+        "center" => .Some(0.5)
+        "right" => .Some(1.0)
+        _ => amount(s)
+    }
+}
+
+priv fn down(s: str) -> Option<f64> {
+    match s {
+        "top" => .Some(0.0)
+        "center" => .Some(0.5)
+        "bottom" => .Some(1.0)
+        _ => amount(s)
+    }
+}
+
+// Mixing between the stops.
+
+priv const SAMPLE_DEPTH: u32 = 5
+
+/// Whether the line between two stops has colors of its own. Going the long way around the hues also
+/// changes a color into itself.
+priv fn differs(a: style.Color, b: style.Color, how: Mixing) -> bool {
+    a != b || (how.hue is .Longer && mix(a, b, 0.5, how) != a)
+}
+
+/// Adds stops where mixing in `how` leaves the straight line that sRGB draws.
+priv fn sampled(move stops: Vec<Stop>, how: Mixing) -> Vec<Stop> {
+    if how.space is .Srgb { return move stops }
+    let plain = true
+    for i in 1..stops.len() { if differs(stops[i - 1].color, stops[i].color, how) { plain = false } }
+    if plain { return move stops }
+    spread(mut stops)
+    let out: Vec<Stop> = []
+    for i in 0..stops.len() {
+        let a = stops[i]
+        out.push(a)
+        if i + 1 == stops.len() { break }
+        let b = stops[i + 1]
+        if !differs(a.color, b.color, how) { continue }
+        if a.at is .Some(from) && b.at is .Some(to) && in_order(from, to) {
+            let span = Span { a: a.color, b: b.color, from, to, how }
+            subdivide(mut out, span, 0.0, a.color, 1.0, b.color, 0)
+        }
+    }
+    out
+}
+
+/// Whether `a` comes before `b` in a box of any size: both are fractions, or both are lengths.
+priv fn in_order(a: Offset, b: Offset) -> bool {
+    (a.px == 0.0 && b.px == 0.0 && b.fraction > a.fraction) || (a.fraction == 0.0 && b.fraction == 0.0 && b.px > a.px)
+}
+
+@derive(Copy) priv struct Span { a: style.Color, b: style.Color, from: Offset, to: Offset, how: Mixing }
+
+/// Adds the color halfway between `lo` and `hi`, and more on both sides of it, until the straight line
+/// is within one step of 255.
+priv fn subdivide(mut out: Vec<Stop>, s: Span, lo: f64, lo_color: style.Color, hi: f64, hi_color: style.Color, depth: u32) {
+    if depth >= SAMPLE_DEPTH { return }
+    let t = (lo + hi) / 2.0
+    let mid = mix(s.a, s.b, t, s.how)
+    // Hues that turn can pass through the straight line by chance.
+    let sure = hue_at(s.how.space) is .None || depth >= 2
+    if sure && distance(mid, lo_color, hi_color) * 255.0 <= 1.0 { return }
+    subdivide(mut out, s, lo, lo_color, t, mid, depth + 1)
+    let at = Offset { px: lerp(s.from.px, s.to.px, t), fraction: lerp(s.from.fraction, s.to.fraction, t) }
+    out.push(Stop { color: mid, at: .Some(at) })
+    subdivide(mut out, s, t, mid, hi, hi_color, depth + 1)
+}
+
+priv fn lerp(a: f64, b: f64, t: f64) -> f64 { a + (b - a) * t }
+
+/// How far `mid` is from halfway between two colors, in the channel that differs most.
+priv fn distance(mid: style.Color, a: style.Color, b: style.Color) -> f64 {
+    let (m, x, y) = (coords(mid), coords(a), coords(b))
+    let most = (m.alpha - (x.alpha + y.alpha) / 2.0).abs()
+    for i in 0..3 {
+        most = most.max((m.v[i] * m.alpha - (x.v[i] * x.alpha + y.v[i] * y.alpha) / 2.0).abs())
+    }
+    most
+}
+
+/// Places the stops that have no place, and moves back none: a stop is never before the one in front
+/// of it. Does nothing if a stop is placed by a length, which takes a box to compare.
+priv fn spread(mut stops: Vec<Stop>) {
+    for s in stops { if s.at is .Some(o) && o.px != 0.0 { return } }
+    let at: Vec<Option<f64>> = [if s.at is .Some(o) { .Some(o.fraction) } else { .None } for s in stops]
+    let placed = settled(at, false)
+    for i in 0..stops.len() { stops[i].at = .Some(Offset { fraction: placed[i] }) }
+}
+
+/// CSS's order of stops: the ends are at 0 and 1 unless they are placed, no stop goes back, and the ones
+/// without a place are spread evenly. With `from_zero`, a stop before the start moves to it.
+priv fn settled(at: Vec<Option<f64>>, from_zero: bool) -> Vec<f64> {
+    let n = at.len()
+    let out: Vec<f64> = []
+    if n == 0 { return out }
+    let max = at[0] ?? 0.0
+    if from_zero { max = max.max(0.0) }
+    out.push(max)
+    while out.len() < n {
+        // The next stop that is placed, or the last.
+        let start = out.len() - 1
+        let end = start + 1
+        while end + 1 < n && at[end] is .None { end += 1 }
+        let to = (at[end] ?? 1.0).max(max)
+        let steps = (end - start).to_f64()
+        for i in start + 1..end { out.push(lerp(max, to, (i - start).to_f64() / steps)) }
+        out.push(to)
+        max = to
+    }
+    out
+}
+
+// Over a box.
+
+priv fn diagonal(x: f64, y: f64) -> f64 { x.hypot(y) }
+
+/// The angle of a linear gradient over a box, in degrees.
+pub fn Gradient.angle(g: Gradient, size: layout.Size) -> Option<f64> {
+    match g.kind {
+        .Linear { angle } => .Some(angle)
+        .Corner { right, bottom } => {
+            let a = size.h.max(1e-7).atan2(size.w.max(1e-7)) * 180.0 / std.f64.PI
+            .Some(if right { if bottom { 180.0 - a } else { a } } else { if bottom { 180.0 + a } else { 360.0 - a } })
+        }
+        _ => .None
+    }
+}
+
+/// The radii of a radial gradient's ending shape over a box.
+pub fn Gradient.radii(g: Gradient, size: layout.Size) -> Option<layout.Size> {
+    let .Radial { circle, reach, x, y } = g.kind else { return .None }
+    let (cx, cy) = (x * size.w, y * size.h)
+    let near = layout.Size { w: cx.min(size.w - cx).abs(), h: cy.min(size.h - cy).abs() }
+    let far = layout.Size { w: cx.max(size.w - cx).abs(), h: cy.max(size.h - cy).abs() }
+    if circle {
+        let r = match reach {
+            .ClosestSide => near.w.min(near.h)
+            .FarthestSide => far.w.max(far.h)
+            .ClosestCorner => diagonal(near.w, near.h)
+            .FarthestCorner => diagonal(far.w, far.h)
+        }
+        return Option.Some(layout.Size { w: r, h: r })
+    }
+    // An ellipse to a corner has the proportions of the one to the sides.
+    let root: f64 = std.f64.sqrt(2.0)
+    .Some(match reach {
+        .ClosestSide => near
+        .FarthestSide => far
+        .ClosestCorner => layout.Size { w: near.w * root, h: near.h * root }
+        .FarthestCorner => layout.Size { w: far.w * root, h: far.h * root }
+    })
+}
+
+/// Whether the drawn gradient depends on the size of the box in more than its scale.
+pub fn Gradient.needs_size(g: Gradient) -> bool { g.kind is .Corner { .. } || g.has_lengths() }
+
+/// Whether a stop is placed in points.
+pub fn Gradient.has_lengths(g: Gradient) -> bool {
+    for s in g.stops { if s.at is .Some(o) && o.px != 0.0 { return true } }
+    false
+}
+
+/// How long the gradient line is over a box, in points: through the center of the box until the corners
+/// get the end colors, or from the center of a radial gradient to the right. Zero for a conic one.
+pub fn Gradient.line_length(g: Gradient, size: layout.Size) -> f64 {
+    if g.radii(size) is .Some(r) { return r.w }
+    let .Some(angle) = g.angle(size) else { return 0.0 }
+    let a = angle * std.f64.PI / 180.0
+    (size.w * a.sin()).abs() + (size.h * a.cos()).abs()
+}
+
+/// The stops over a box, as fractions of the gradient line in ascending order. Stops before the start
+/// move to it.
+pub fn Gradient.stops_over(g: Gradient, size: layout.Size) -> Vec<style.Stop> {
+    let line = if g.has_lengths() { g.line_length(size) } else { 0.0 }
+    let at: Vec<Option<f64>> = [if s.at is .Some(o) { .Some(along(o, line)) } else { .None } for s in g.stops]
+    let placed = settled(at, true)
+    [style.Stop { color: g.stops[i].color, at: placed[i] } for i in 0..g.stops.len()]
+}
+
+/// In an empty box, lengths only stay in order.
+priv fn along(o: Offset, line: f64) -> f64 {
+    o.fraction + (if line > 0.0 { o.px / line } else if o.px > 0.0 { 1.0 } else { 0.0 })
+}
+
+/// The gradient that `style.Look` draws over a box of this size.
+///
+/// `style.Gradient` always reaches the farthest corner, so the stops of the other sizes are drawn
+/// closer to the center. This is exact for circles and for ellipses in the middle of the box; other
+/// ellipses are right along the horizontal axis.
+pub fn Gradient.resolve(g: Gradient, size: layout.Size) -> style.Gradient {
+    let stops = g.stops_over(size)
+    let kind: style.GradientKind = match g.kind {
+        .Radial { circle, x, y, .. } => .Radial { x, y, circle }
+        .Conic { from, x, y } => .Conic { x, y, from }
+        _ => .Linear { angle: g.angle(size) ?? 180.0 }
+    }
+    if g.kind is .Radial { circle, reach, x, y } && !(reach is .FarthestCorner) {
+        let full = Gradient { kind: .Radial { circle, reach: .FarthestCorner, x, y }, stops: [] }.line_length(size)
+        if full > 0.0 {
+            let share = g.line_length(size) / full
+            for s in mut stops { s.at *= share }
+        }
+    }
+    style.Gradient { kind, stops, repeating: g.repeating }
+}
+
+/// A repeated gradient is written out into at most this many stops.
+priv const MOST_STOPS: f64 = 16384.0
+
+/// The stops over the part `0..reach` of the gradient line, for a canvas that takes only stops from 0 to
+/// 1 and does not repeat: positions are fractions of `reach`. A radial gradient goes on past its ending
+/// shape, which is what a `reach` above 1 is for.
+///
+/// Repeating stops are written out both ways and cut at the ends. Without repetition, or with a
+/// period too short to repeat, these are the stops of `stops_over`.
+pub fn Gradient.unrolled(g: Gradient, size: layout.Size, reach: f64) -> Vec<style.Stop> {
+    let stops = g.stops_over(size)
+    let far = reach.max(1e-7)
+    if g.repeating && repeated(stops, far) is .Some(all) { stops = cut(all, far) }
+    if far != 1.0 { for s in mut stops { s.at /= far } }
+    stops
+}
+
+/// Copies of the stops, one period apart, from the one that ends before 0 to the one that starts after
+/// `reach`.
+priv fn repeated(stops: Vec<style.Stop>, reach: f64) -> Option<Vec<style.Stop>> {
+    if stops.len() == 0 { return .None }
+    let first = stops[0].at
+    let last = stops[stops.len() - 1].at
+    let period = last - first
+    if period <= 1e-4 { return .None }
+    let start = (-last / period).floor()
+    let end = ((reach - first) / period).ceil()
+    if (end - start + 1.0) * stops.len().to_f64() > MOST_STOPS { return .None }
+    let out: Vec<style.Stop> = []
+    // A copy's first stop may round to a hair before the last one's.
+    let max = std.f64.NEG_INFINITY
+    let k = start
+    while k <= end {
+        for s in stops {
+            max = max.max(s.at + k * period)
+            out.push(style.Stop { color: s.color, at: max })
+        }
+        k += 1.0
+    }
+    .Some(out)
+}
+
+/// The color at `t` between ascending stops; at a hard edge, the later one.
+pub fn color_at(stops: Vec<style.Stop>, t: f64) -> style.Color {
+    if stops.len() == 0 { return style.Color {} }
+    let after: u64 = 0
+    while after < stops.len() && stops[after].at <= t { after += 1 }
+    if after == 0 { return stops[0].color }
+    let a = stops[after - 1]
+    if after == stops.len() || stops[after].at <= a.at { return a.color }
+    let b = stops[after]
+    fade(a.color, b.color, (t - a.at) / (b.at - a.at))
+}
+
+priv fn cut(stops: Vec<style.Stop>, reach: f64) -> Vec<style.Stop> {
+    let out: Vec<style.Stop> = [style.Stop { color: color_at(stops, 0.0), at: 0.0 }]
+    for s in stops { if s.at > 0.0 && s.at < reach { out.push(s) } }
+    out.push(style.Stop { color: color_at(stops, reach), at: reach })
+    out
+}
+
+/// The color a part `t` of the way from `a` to `b` in premultiplied sRGB, as gradients and transitions
+/// are drawn: a fade to transparent keeps its hue.
+pub fn fade(a: style.Color, b: style.Color, t: f64) -> style.Color {
+    if a == b { return a }
+    let c = blend_coords(coords(a), coords(b), 1.0 - t.clamp(0.0, 1.0), .Shorter)
+    if c.alpha <= 0.0 { style.Color {} } else { c.to_color() }
+}
+
+/// The gradient a part `t` of the way from `a` to `b`; `t` may overshoot. `.None` if the two do not blend
+/// and `b` applies at once: other kinds or sizes, another number of stops, or stops placed in different
+/// ways.
+pub fn Gradient.between(a: Gradient, b: Gradient, t: f64) -> Option<Gradient> {
+    if a.repeating != b.repeating || a.stops.len() != b.stops.len() { return .None }
+    let kind = kind_between(a.kind, b.kind, t)?
+    let stops: Vec<Stop> = []
+    for i in 0..a.stops.len() {
+        let (p, q) = (a.stops[i], b.stops[i])
+        let at: Option<Offset> = .None
+        if p.at is .Some(x) && q.at is .Some(y) {
+            if (x.px != 0.0 && y.fraction != 0.0) || (x.fraction != 0.0 && y.px != 0.0) { return .None }
+            at = .Some(Offset { px: lerp(x.px, y.px, t), fraction: lerp(x.fraction, y.fraction, t) })
+        } else if p.at is .Some(_) || q.at is .Some(_) {
+            return .None
+        }
+        stops.push(Stop { color: fade(p.color, q.color, t), at })
+    }
+    .Some(Gradient { kind, stops, repeating: a.repeating })
+}
+
+priv fn kind_between(a: GradientKind, b: GradientKind, t: f64) -> Option<GradientKind> {
+    if a is .Linear { angle: x } && b is .Linear { angle: y } { return .Some(.Linear { angle: lerp(x, y, t) }) }
+    if a is .Radial { circle, reach, x, y } && b is .Radial { circle: c, reach: r, x: x2, y: y2 } && circle == c && reach == r {
+        return .Some(.Radial { circle, reach, x: lerp(x, x2, t), y: lerp(y, y2, t) })
+    }
+    if a is .Conic { from, x, y } && b is .Conic { from: f, x: x2, y: y2 } {
+        return .Some(.Conic { from: lerp(from, f, t), x: lerp(x, x2, t), y: lerp(y, y2, t) })
+    }
+    if a is .Corner { .. } && a == b { .Some(a) } else { .None }
+}

@@ -1,0 +1,301 @@
+// Ported from nsh crates/nsh-base/src/number_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// A field for a number, with buttons that step it. The model keeps the text and says what happened;
+/// the view draws it, sends it what the user does and hands the events to the app.
+namespace numbers
+
+pub struct Field.Options {
+    pub min: Option<f64> = .None
+    pub max: Option<f64> = .None
+    /// What a key or a button adds. Anything but a positive number is 1.
+    pub step: f64 = 1.0
+    pub disabled: bool = false
+    pub readonly: bool = false
+    /// How many steps an arrow key goes with Shift or with Alt. At 0, as in Native Shell, those keys
+    /// stay the text field's.
+    pub shift_steps: f64 = 0.0
+    pub alt_steps: f64 = 0.0
+    /// The most decimals the field takes. Native Shell has no such limit.
+    pub decimals: Option<u64> = .None
+    /// Shows the value in this format and reads it back. Without one, as in Native Shell, the field
+    /// has plain digits, and keeps the text as it was typed. The format's own decimals then count,
+    /// not `decimals`.
+    pub format: Option<Format> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum Field.Event {
+    /// The number the field reads as now, none while it reads as none (`-`). While the user types it
+    /// can be outside the range; leaving the field or Enter holds it to the range and reports that.
+    Change(Option<f64>)
+    /// Enter, with the value held to the range.
+    Submit(Option<f64>)
+    Focus
+    Blur
+}
+
+/// What a key, a button or a screen reader does to the value.
+@derive(Copy, Eq, Show) pub enum Field.Nudge { Up, Down, PageUp, PageDown }
+
+/// Where the buttons are: one on each side, or both on the right. A terminal, where a field is one
+/// row high, sets those side by side.
+@derive(Copy, Eq, Show) pub enum Field.Buttons { Around, Stacked, InRow }
+
+/// The parts of the control.
+@derive(Copy, Eq, Show) pub enum Field.Part { Less, Prefix, Text, Suffix, More }
+
+/// How many steps Page Up and Page Down go.
+priv const PAGE_STEPS: f64 = 10.0
+
+/// The text a step made, shown once the app's value follows the step.
+priv struct Field.Pending { value: f64, text: str }
+
+pub struct Field {
+    priv options: Field.Options
+    priv text: str
+    /// The number last reported, or the app's.
+    priv held: Option<f64>
+    /// What the app last passed to [[Field.follow]].
+    priv given: Option<f64>
+    /// Whether the app has passed a number, and so owns the value.
+    priv controlled: bool
+    priv pending: Option<Field.Pending>
+    priv focused: bool
+}
+
+/// A field that starts with `start` and keeps its value itself, until the app passes one to
+/// [[Field.follow]].
+pub fn Field.new(move options: Field.Options, start: Option<f64>) -> Field {
+    let f = Field { options: options, text: "", held: finite(start), given: .None, controlled: false, pending: .None, focused: false }
+    f.text = f.shown(f.held, "")
+    f
+}
+
+/// What the field shows.
+pub fn Field.text(f: Field) -> str { f.text.clone() }
+
+/// The number the field reads as.
+pub fn Field.value(f: Field) -> Option<f64> {
+    if f.is_settled() { f.held } else { f.read(f.text) }
+}
+
+pub fn Field.is_focused(f: Field) -> bool { f.focused }
+
+/// `min` and `max`: each finite or none, and `max` not below `min`.
+pub fn Field.bounds(f: Field) -> (Option<f64>, Option<f64>) {
+    let min = finite(f.options.min)
+    let max = finite(f.options.max)
+    if min is .Some(lo) && max is .Some(hi) && hi < lo { return (min, min) }
+    (min, max)
+}
+
+/// New options from the app. Disabling a focused field drops its focus: it reports `Blur` and leaves
+/// the value as it is.
+pub fn Field.set_options(mut f: Field, move options: Field.Options) -> Vec<Field.Event> {
+    f.options = options
+    if !f.options.disabled || !f.focused { return [] }
+    f.focused = false
+    [.Blur]
+}
+
+/// The app's value, to pass on every update. The first number makes the app the owner of the value;
+/// then none empties the field. The text stays when the app only repeats what it said before, or
+/// says what the field already holds, so `2.` and `2.50` survive an app that follows the typing.
+pub fn Field.follow(mut f: Field, value: Option<f64>) {
+    let v = finite(value)
+    if v.is_some() && !f.controlled {
+        f.controlled = true
+    } else if v == f.given {
+        return
+    }
+    f.given = v
+    if !f.controlled || f.held == v { return }
+    f.held = v
+    let pending = std.mem.take(mut f.pending)
+    f.text = if pending is .Some(p) && v == Option.Some(p.value) { p.text.clone() } else { f.shown(v, f.text) }
+}
+
+/// The user changed the text of the field to `typed`. The field keeps it when it is a number or on
+/// the way to one, and is as before when it is not: show [[Field.text]] afterwards.
+pub fn Field.edit(mut f: Field, typed: str) -> Vec<Field.Event> {
+    if !f.is_live() || !f.accepts(typed) { return [] }
+    f.pending = .None
+    f.text = if f.options.format.is_some() { typed.clone() } else { ascii_number_text(typed) }
+    let n = f.read(f.text)
+    f.report(n)
+}
+
+/// A button, or a screen reader's increment and decrement. Focus stays where it is. Under an app that
+/// owns the value the field only asks: it moves when the app passes the new value.
+pub fn Field.nudge(mut f: Field, nudge: Field.Nudge) -> Vec<Field.Event> {
+    let (up, n) = nudge.direction()
+    f.step(up, n)
+}
+
+/// Whether a nudge would change the value: whether its button is enabled.
+pub fn Field.can_nudge(f: Field, nudge: Field.Nudge) -> bool {
+    let (up, n) = nudge.direction()
+    let (min, max) = f.bounds()
+    f.is_live() && can_step_text(f.plain_text(), up, f.step_size(n), min, max)
+}
+
+/// A key while the field has the focus. None when the key is not the field's, so that the text field
+/// or the app gets it: any key of a disabled or readonly field, and Home and End, which move the
+/// caret.
+pub fn Field.key(mut f: Field, key: str, mods: Mods) -> Option<Vec<Field.Event>> {
+    if !f.focused || !f.is_live() || mods.ctrl || mods.cmd { return .None }
+    let plain = mods.none()
+    let n = if mods.shift && !mods.alt { f.options.shift_steps } else if mods.alt && !mods.shift { f.options.alt_steps } else { 1.0 }
+    match key {
+        "up" if plain || n > 0.0 && !(mods.shift && mods.alt) => .Some(f.step(true, n))
+        "down" if plain || n > 0.0 && !(mods.shift && mods.alt) => .Some(f.step(false, n))
+        "pageup" if plain => .Some(f.nudge(.PageUp))
+        "pagedown" if plain => .Some(f.nudge(.PageDown))
+        "enter" if plain => .Some(f.submit())
+        _ => .None
+    }
+}
+
+/// The field took the focus. A disabled one must not: the view takes the focus away again.
+pub fn Field.focus(mut f: Field) -> Vec<Field.Event> {
+    if f.options.disabled || f.focused { return [] }
+    f.focused = true
+    [.Focus]
+}
+
+/// The field lost the focus: it holds its value to the range first.
+pub fn Field.blur(mut f: Field) -> Vec<Field.Event> {
+    if !f.focused { return [] }
+    f.focused = false
+    let events = f.commit().1
+    events.push(.Blur)
+    events
+}
+
+/// Enter in the field, or the software keyboard's send key.
+pub fn Field.submit(mut f: Field) -> Vec<Field.Event> {
+    if f.options.disabled { return [] }
+    let done = f.commit()
+    let events = done.1
+    events.push(.Submit(done.0))
+    events
+}
+
+/// The keyboard for a phone: with the minus sign only where a value can be below 0.
+pub fn Field.keyboard(f: Field) -> Keyboard {
+    if f.bounds().0 is .Some(min) && min >= 0.0 { .Decimal } else { .NumbersAndPunctuation }
+}
+
+/// For a screen reader, whose role for the field is a spin button.
+pub fn Field.spoken(f: Field) -> Spoken {
+    let (min, max) = f.bounds()
+    Spoken { min: min, max: max, now: f.value(), text: if f.text.is_empty() { .None } else { .Some(f.text.clone()) } }
+}
+
+/// The parts from left to right, stacked buttons from top to bottom.
+pub fn Field.parts(buttons: Field.Buttons) -> Vec<Field.Part> {
+    match buttons {
+        .Around => [.Less, .Prefix, .Text, .Suffix, .More]
+        .Stacked => [.Prefix, .Text, .Suffix, .More, .Less]
+        .InRow => [.Prefix, .Text, .Suffix, .Less, .More]
+    }
+}
+
+priv fn Field.Nudge.direction(n: Field.Nudge) -> (bool, f64) {
+    match n {
+        .Up => (true, 1.0)
+        .Down => (false, 1.0)
+        .PageUp => (true, PAGE_STEPS)
+        .PageDown => (false, PAGE_STEPS)
+    }
+}
+
+priv fn finite(v: Option<f64>) -> Option<f64> {
+    if v is .Some(x) && std.f64.is_finite(x) { .Some(x) } else { .None }
+}
+
+priv fn Field.is_live(f: Field) -> bool { !f.options.disabled && !f.options.readonly }
+
+priv fn Field.step_size(f: Field, n: f64) -> f64 {
+    let step = f.options.step
+    steps(if std.f64.is_finite(step) && step > 0.0 { step } else { 1.0 }, n)
+}
+
+/// `value` as the field writes it, with the decimal separator of `like`.
+priv fn Field.shown(f: Field, value: Option<f64>, like: str) -> str {
+    let .Some(v) = value else { return "" }
+    if f.options.format is .Some(format) { return format.text(v) }
+    let text = number_text(v)
+    if f.options.decimals is .Some(n) { text = cut(text, n, 0) }
+    with_separator_of(text, like)
+}
+
+/// Whether the text is what the field writes for its value, not what someone is typing. The value can
+/// have decimals that the text does not show.
+priv fn Field.is_settled(f: Field) -> bool { f.text == f.shown(f.held, f.text) }
+
+priv fn Field.read(f: Field, text: str) -> Option<f64> {
+    if f.options.format is .Some(format) { format.parse(text) } else { parse_number(normalize_number_text(text)) }
+}
+
+priv fn Field.accepts(f: Field, typed: str) -> bool {
+    if f.options.format is .Some(format) { return format.accepts(typed) }
+    let text = normalize_number_text(typed)
+    if !is_number_text(text) { return false }
+    let .Some(n) = f.options.decimals else { return true }
+    fraction_digits(text) <= n && !(n == 0 && text.contains("."))
+}
+
+/// The value as the plain text that steps work on.
+priv fn Field.plain_text(f: Field) -> str {
+    if f.options.format.is_none() { return normalize_number_text(f.text) }
+    if f.value() is .Some(v) { number_text(v) } else { "" }
+}
+
+/// Moves the value by `n` steps, or asks the app to.
+priv fn Field.step(mut f: Field, up: bool, n: f64) -> Vec<Field.Event> {
+    if !f.is_live() { return [] }
+    let (min, max) = f.bounds()
+    let .Some(next) = step_text(f.plain_text(), up, f.step_size(n), min, max) else { return [] }
+    let value = parse_number(next)
+    let text = if f.options.format.is_some() { f.shown(value, "") } else { with_separator_of(cut(next, f.options.decimals ?? 18, 18), f.text) }
+    if f.controlled {
+        if value is .Some(v) { f.pending = .Some(Field.Pending { value: v, text: text }) }
+        return [.Change(value)]
+    }
+    f.text = text
+    f.report(value)
+}
+
+/// Holds the value to the range and tidies the text, as when the field is left. Gives the value and
+/// what to report.
+priv fn Field.commit(mut f: Field) -> (Option<f64>, Vec<Field.Event>) {
+    let typed = f.value()
+    if !f.is_live() { return (typed, []) }
+    f.pending = .None
+    let (min, max) = f.bounds()
+    let held: Option<f64> = .None
+    let events: Vec<Field.Event> = []
+    if typed is .Some(v) {
+        held = .Some(clamp_to(f.rounded(v), min, max))
+        events = f.report(held)
+    }
+    let formatted = f.options.format.is_some()
+    if f.controlled {
+        f.held = f.given
+        if typed != f.given || (formatted && typed.is_some()) { f.text = f.shown(f.given, f.text) }
+    } else if typed.is_some() && (formatted || typed != held) {
+        f.text = f.shown(held, f.text)
+    }
+    (held, events)
+}
+
+/// `v`, which the field reads as, without the decimals that its format drops.
+priv fn Field.rounded(f: Field, v: f64) -> f64 {
+    if !f.is_settled() && f.options.format is .Some(format) { format.rounded(v) } else { v }
+}
+
+priv fn Field.report(mut f: Field, n: Option<f64>) -> Vec<Field.Event> {
+    if f.held == n { return [] }
+    f.held = n
+    [.Change(n)]
+}

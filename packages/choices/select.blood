@@ -1,0 +1,234 @@
+// Ported from nsh crates/nsh-base/src/select.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// One value chosen from a list that a trigger opens.
+///
+/// The UI layer keeps a `Select`, calls `update` with the app's props at each update, and passes
+/// it keys (while the trigger or the search field has the keyboard focus), presses and typed
+/// text. Each answers with what happened, in order. Where nsh's select hears of its popup's
+/// motion itself, `arrived` and `gone` tell this one.
+namespace choices
+
+/// Whose the chosen value is.
+@derive(Eq, Show) pub enum Select.Value {
+    /// The select keeps it.
+    Own
+    /// The app does: this one, or none.
+    App(Option<str>)
+}
+
+/// What the app says about a select, at each update.
+pub struct Select.Props {
+    pub items: Vec<Item> = []
+    pub value: Select.Value = .Own
+    /// What is chosen at first when the select keeps the value.
+    pub default_value: Option<str> = .None
+    /// Whether the list is open, when the app keeps that.
+    pub open: Option<bool> = .None
+    pub default_open: bool = false
+    /// A search field above the options filters them.
+    pub searchable: bool = false
+    /// What the search field holds, when the app keeps it.
+    pub query: Option<str> = .None
+    /// What the search field holds at each opening.
+    pub default_query: str = ""
+    /// A button clears the value.
+    pub cleanable: bool = false
+    /// What the trigger says while nothing is chosen.
+    pub placeholder: str = ""
+    pub disabled: bool = false
+}
+
+@derive(Eq, Show) pub enum Select.Event {
+    /// The user chose this value, or cleared it.
+    Change(Option<str>)
+    /// The user typed this in the search field.
+    QueryChange(str)
+    /// The user opened or closed the list. An app that keeps `open` answers in its next props.
+    OpenChange { open: bool, reason: Reason }
+    /// The user closed the list without choosing. `OpenChange` follows.
+    Cancel
+    /// The list is all there, whoever opened it.
+    Open
+    /// The list is all gone.
+    Close
+}
+
+pub struct Select {
+    priv props: Select.Props
+    priv drop: Dropdown
+    priv value: Option<str>
+}
+
+pub fn Select.new(move props: Select.Props) -> Select {
+    let s = Select {
+        value: props.default_value.clone()
+        drop: new_dropdown(props.default_open, props.disabled)
+        props: Select.Props {}
+    }
+    s.update(props)
+    s
+}
+
+/// Takes the app's props as they are now, which also answer the last events: a value or an open
+/// state the app keeps and did not change is taken back here.
+pub fn Select.update(mut s: Select, move props: Select.Props) {
+    if props.value is .App(value) { s.value = value.clone() }
+    let list = ListProps {
+        items: props.items.clone()
+        open: props.open
+        query: props.query.clone()
+        default_query: props.default_query.clone()
+        searchable: props.searchable
+        filterable: true
+        disabled: props.disabled
+    }
+    s.props = props
+    let chosen = s.chosen()
+    let _ = update_list(mut s.drop, list, chosen)
+}
+
+/// A key while the trigger or the search field has the keyboard focus. Closed, Down, Enter and
+/// Space open the list, Up opens it from its end, and letters choose without opening it. Open,
+/// the arrows, Home, End and the page keys move the highlight, letters jump to a title, Enter and
+/// Space choose, Escape closes, and Tab closes and goes on.
+pub fn Select.key(mut s: Select, press: Press) -> Reply<Select.Event> {
+    if s.props.disabled { return Reply {} }
+    if s.is_open() {
+        return match list_key(mut s.drop, press) {
+            .Unused => Reply {}
+            .Used => Reply { used: true }
+            .Choose(item) => Reply { events: s.press_item(item), used: true }
+            .Leave => Reply { events: s.change(false, .Focus) }
+            .Cancel => Reply { events: s.dismiss(.Cancel), used: true }
+        }
+    }
+    if press.text() is .Some(text) { return Reply { events: s.type_closed(text, press.at), used: true } }
+    if !press.is_plain() { return Reply {} }
+    if press.key == Key.Space && !press.repeat && s.drop.list.is_typing(press.at) {
+        return Reply { events: s.type_closed(" ", press.at), used: true }
+    }
+    let how: Opening = match press.key {
+        .Down | .Enter | .Space => .Down
+        .Up => .Up
+        _ => { return Reply {} }
+    }
+    if press.repeat { return Reply { used: true } }
+    s.drop.opening = how
+    Reply { events: s.change(true, .TriggerPress), used: true }
+}
+
+/// A press on the trigger opens the list, or closes it.
+pub fn Select.press_trigger(mut s: Select) -> Vec<Select.Event> {
+    s.drop.opening = .Press
+    let open = !s.is_open()
+    s.change(open, .TriggerPress)
+}
+
+/// A press on option `item`'s row chooses it and closes the list. A disabled option takes none.
+pub fn Select.press_item(mut s: Select, item: u64) -> Vec<Select.Event> {
+    if s.props.disabled { return [] }
+    let .Some(value) = s.drop.list.choosable(item) else { return [] }
+    let events = s.choose(.Some(value))
+    events.append_move(s.change(false, .Select))
+    events
+}
+
+/// A press on the clear button: nothing is chosen any more, and the list stays as it is.
+pub fn Select.press_clear(mut s: Select) -> Vec<Select.Event> {
+    if s.props.disabled { [] } else { s.choose(.None) }
+}
+
+/// The user closed the list without choosing: Escape, a press outside, the backdrop, a swipe.
+pub fn Select.dismiss(mut s: Select, reason: Reason) -> Vec<Select.Event> {
+    if !s.is_open() { return [] }
+    let events: Vec<Select.Event> = [.Cancel]
+    events.append_move(s.change(false, reason))
+    events
+}
+
+/// The user typed `text` in the search field: all that it holds now.
+pub fn Select.edit(mut s: Select, text: str) -> Vec<Select.Event> {
+    if !s.is_open() || !s.props.searchable { return [] }
+    edit_query(mut s.drop, text)
+    [.QueryChange(text.clone())]
+}
+
+/// The pointer is over option `item`, at `at`, and takes the highlight.
+pub fn Select.hover(mut s: Select, item: u64, at: layout.Point) { if s.is_open() { s.drop.list.hover(item, at) } }
+
+/// The pointer left option `item`.
+pub fn Select.leave(mut s: Select, item: u64) { if s.is_open() { s.drop.list.leave(item) } }
+
+/// The keyboard focus left the trigger: letters typed later start a new string.
+pub fn Select.blur(mut s: Select) { s.drop.list.stop_typing() }
+
+/// The popup or sheet is all there. Without motion, that is as soon as it opened.
+pub fn Select.arrived(mut s: Select) -> Vec<Select.Event> {
+    if s.drop.there { return [] }
+    s.drop.there = true
+    [.Open]
+}
+
+/// The popup or sheet is all gone.
+pub fn Select.gone(mut s: Select) -> Vec<Select.Event> {
+    if !s.drop.there { return [] }
+    left_screen(mut s.drop)
+    [.Close]
+}
+
+/// Whether the trigger takes the keyboard focus back from a list that just closed. Ask once: not
+/// after a press outside or Tab, which moved it elsewhere, nor when disabled.
+pub fn Select.gives_focus_back(mut s: Select) -> bool { gives_back(mut s.drop) }
+
+/// The list told which rows are wholly in view.
+pub fn Select.set_in_view(mut s: Select, rows: Option<RowSpan>) { s.drop.list.set_in_view(rows) }
+
+/// Where to scroll for the highlighted option, once.
+pub fn Select.take_scroll(mut s: Select) -> Option<Scroll> { s.drop.list.take_scroll() }
+
+/// Whether the list shows. Never while disabled.
+pub fn Select.is_open(s: Select) -> bool { is_shown(s.drop) }
+
+pub fn Select.value(s: Select) -> Option<str> { s.value.clone() }
+
+pub fn Select.is_chosen(s: Select, value: str) -> bool { s.value == Option.Some(value.clone()) }
+
+/// The chosen option's title.
+pub fn Select.title(s: Select) -> Option<str> { chosen_titles(s.drop.list.items(), s.chosen()) }
+
+/// What the trigger says: the chosen title, or else the placeholder.
+pub fn Select.text(s: Select) -> str { s.title() ?? s.props.placeholder.clone() }
+
+/// Whether the clear button shows.
+pub fn Select.shows_clear(s: Select) -> bool { s.props.cleanable && s.value.is_some() }
+
+/// What the search field holds.
+pub fn Select.query(s: Select) -> str { query_of(s.drop) }
+
+/// Whether the list says that no option matches.
+pub fn Select.is_empty(s: Select) -> bool { s.drop.list.shown().rows.is_empty() }
+
+/// The rows and the highlight.
+pub fn Select.list(s: Select) -> view OptionList { s.drop.list }
+
+priv fn Select.chosen(s: Select) -> Vec<str> { if s.value is .Some(value) { [value.clone()] } else { [] } }
+
+priv fn Select.choose(mut s: Select, move value: Option<str>) -> Vec<Select.Event> {
+    if s.value == value { return [] }
+    s.value = value
+    [.Change(s.value.clone())]
+}
+
+/// Letters on the closed trigger choose the title they lead to.
+priv fn Select.type_closed(mut s: Select, text: str, at: u64) -> Vec<Select.Event> {
+    let from: Option<u64> = .None
+    if s.value is .Some(value) { from = position_of(s.drop.list.items(), value) }
+    let .Some(item) = s.drop.list.find_typed(text, at, from) else { return [] }
+    s.choose(s.drop.list.choosable(item))
+}
+
+priv fn Select.change(mut s: Select, open: bool, reason: Reason) -> Vec<Select.Event> {
+    if !request(mut s.drop, open, reason) { return [] }
+    let chosen = s.chosen()
+    settle(mut s.drop, chosen)
+    [.OpenChange { open, reason }]
+}

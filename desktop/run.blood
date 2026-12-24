@@ -1,8 +1,9 @@
 /// Running an app in a window of the desktop.
 namespace desktop
 
-/// Opens a window and runs the app until the user closes it or `on` calls `cx.quit()`. Returns `0`,
-/// or `2` if there is no display to open a window on.
+/// Opens a window and runs the app until the user closes it or `on` calls `cx.quit()`. Returns the code
+/// given to that, of which a system keeps the lowest 8 bits, `0` if there was none, or `2` if there is no
+/// display to open a window on.
 ///
 /// `draw` declares the view for the state. `on` changes the state for each message.
 pub fn run<S: Storable, Msg: Storable>(
@@ -37,15 +38,15 @@ pub fn run_working_in<S: Storable, Msg: Portable + Storable, Job: Portable + Sto
 ) -> u8 needs { Host, Bell, native.Outside, std.tasks.Tasks, std.sys.Clock, std.sys.Env } {
     let .Some(app) = open<S, Msg>(title, width, height, move state) else { return 2 }
     let desk = work.Desk.new(work.variables())
+    let end: Option<u8> = .None
     scope {
         let bells = fork { desk.toll(|| -> () { Bell.wake() }) }
         let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
-        let over = false
-        while !over {
+        while end.is_none() {
             let hand = fork { desk.serve<Job, Msg>(job) }
             hands.push_linear(move hand)
             desk.begin()
-            over = go_on_at<S, Msg, Job>(desk, app, draw, on)
+            end = go_on_at<S, Msg, Job>(desk, app, draw, on)
         }
         close<S, Msg>(app)
         desk.end()
@@ -53,23 +54,23 @@ pub fn run_working_in<S: Storable, Msg: Portable + Storable, Job: Portable + Sto
         std.tasks.Task.join_ok(move bells)
     }
     desk.close<Job, Msg>()
-    0
+    end ?? 0
 }
 
-/// Runs an app that asks `desk` to work, until that needs another thread or the app is over. Returns
-/// whether it is over.
+/// Runs an app that asks `desk` to work, until that needs another thread or the app is over. Returns the
+/// code to end with if it is over.
 priv fn go_on_at<S: Storable, Msg: Portable + Storable, Job: Portable + Storable>(
     desk: work.Desk, app: u64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
-) -> bool needs { Host, native.Outside, std.sys.Clock } {
+) -> Option<u8> needs { Host, native.Outside, std.sys.Clock } {
     provide { work.Posts(desk) } {
         let ms = 0.0
         while true {
-            match go_on<S, Msg>(app, ms, draw, on) { .Wait(next) => ms = next, .End => return true }
+            match go_on<S, Msg>(app, ms, draw, on) { .Wait(next) => ms = next, .End(code) => return .Some(code) }
             desk.sweep<Job, Msg>()
-            if desk.wants_hand() { return false }
+            if desk.wants_hand() { return .None }
         }
     }
-    true
+    .None
 }
 
 /// `run` with something around the window that answers the app's posts, such as the package `system`.
@@ -79,9 +80,10 @@ pub fn run_in<S: Storable, Msg: Storable>(
 ) -> u8 needs { Host, native.Outside } {
     let .Some(app) = open<S, Msg>(title, width, height, move state) else { return 2 }
     let ms = 0.0
-    while true { match go_on<S, Msg>(app, ms, draw, on) { .Wait(next) => ms = next, .End => break } }
+    let end: Option<u8> = .None
+    while end.is_none() { match go_on<S, Msg>(app, ms, draw, on) { .Wait(next) => ms = next, .End(code) => end = .Some(code) } }
     close<S, Msg>(app)
-    0
+    end ?? 0
 }
 
 /// Opens the window. The session is in a box, since both the loop of the app and one of the system
@@ -102,12 +104,12 @@ priv fn go_on<S: Storable, Msg: Storable>(
     app: u64, ms: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) -> Next needs { Host, native.Outside } {
     provide { Sizes } {
-        let over = false
+        let end: Option<u8> = .None
         let size = Host.wait(ms, |_c: std.ffi.Ctx| -> u32 {
-            over = work_queued<S, Msg>(app, draw, on)
-            if over { 1 } else { 0 }
+            end = work_queued<S, Msg>(app, draw, on)
+            if end.is_some() { 1 } else { 0 }
         }, std.ffi.Ctx.null()).to_u64()
-        if over { .End } else { turn<S, Msg>(app, read_event(size), draw, on) }
+        if end is .Some(code) { .End(code) } else { turn<S, Msg>(app, read_event(size), draw, on) }
     }
 }
 
@@ -115,20 +117,22 @@ priv fn go_on<S: Storable, Msg: Storable>(
 @derive(Copy) priv enum Next {
     /// To be waked by an event or after so many milliseconds. Negative: only by an event.
     Wait(f64)
-    End
+    /// To end with this code.
+    End(u8)
 }
 
-/// Works off everything that is queued, from inside a loop of the system. Whether the app wants to end.
+/// Works off everything that is queued, from inside a loop of the system. The code to end with, once the app
+/// wants to.
 priv fn work_queued<S: Storable, Msg: Storable>(
     app: u64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
-) -> bool needs { Host, native.Outside, native.Gauge } {
+) -> Option<u8> needs { Host, native.Outside, native.Gauge } {
     for _ in 0..MOST_IN_ROW {
         let signal = next_signal(0.0)
         let last = signal is .Idle
-        if turn<S, Msg>(app, move signal, draw, on) is .End { return true }
+        if turn<S, Msg>(app, move signal, draw, on) is .End(code) { return .Some(code) }
         if last { break }
     }
-    false
+    .None
 }
 
 /// How many posts or events are worked off before the other kind has its turn.
@@ -150,7 +154,7 @@ priv fn round<S: Storable, Msg: Storable>(
     draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) -> Next needs { Host, native.Outside, native.Gauge } {
     let u = a.handle(move signal, Host.now(), draw, on)
-    if carry_out(a.scene, u) { return .End }
+    if carry_out(a.scene, u) is .Some(code) { return .End(code) }
     // Nothing from outside before the first drawing.
     let more = a.ready
     if a.ready {
@@ -160,18 +164,18 @@ priv fn round<S: Storable, Msg: Storable>(
                 break
             }
             let u = a.handle(.Post(move p), Host.now(), draw, on)
-            if carry_out(a.scene, u) { return .End }
+            if carry_out(a.scene, u) is .Some(code) { return .End(code) }
         }
     }
     let u = a.catch_up(Host.now(), draw, on)
-    if carry_out(a.scene, u) { return .End }
+    if carry_out(a.scene, u) is .Some(code) { return .End(code) }
     native.Outside.settled()
     if a.needs_frame() { Host.want_frame() }
     .Wait(if more { 0.0 } else { work.sooner(a.patience(Host.now()), native.Outside.patience()) })
 }
 
-/// Shows an update and sends its posts. Returns whether the app wants to end.
-priv fn carry_out(scene: native.Scene, u: native.Update) -> bool needs { Host, native.Outside } {
+/// Shows an update and sends its posts. The code to end with, once the app wants to.
+priv fn carry_out(scene: native.Scene, u: native.Update) -> Option<u8> needs { Host, native.Outside } {
     show(scene.nodes, u)
     let changed = u.ops.len() > 0
     for c in u.commands {
@@ -181,5 +185,5 @@ priv fn carry_out(scene: native.Scene, u: native.Update) -> bool needs { Host, n
         }
     }
     if changed { native.Outside.shown(scene) }
-    u.quit
+    if u.quit { .Some((u.code & 255).to_u8()) } else { .None }
 }

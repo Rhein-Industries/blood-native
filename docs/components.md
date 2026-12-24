@@ -121,8 +121,24 @@ pub fn section<Msg>(mut v: native.View<Msg>, key: str, title: str, body: (mut na
 the press changes what is kept, and the next run shows it ([Drawing twice](state.md#drawing-twice)).
 
 `v.keep` stores a flag, a number, a text or a list of numbers; `v.flag`, `v.number`, `v.kept_text` and `v.numbers` read them.
-The components of `base` keep whole models this way, as variants of `kept.Model`. That enum is closed, so your own
-larger models belong into the app's state for now.
+For a struct of your own, derive `bind.Pack`:
+
+```blood
+@derive(Copy, bind.Pack) pub struct Zoom { pub by: f64 = 1.0, pub shown: bool = false }
+
+pub fn zoomed<Msg>(mut v: native.View<Msg>, key: str) {
+    let id = v.next_id(key)
+    let z = v.own(id, Zoom {})
+    if v.open_press(key, style.new().pad(8.0), label: "Zoom") {
+        z = Zoom { by: z.by * 2.0, shown: true }
+        v.keep_own(id, z)
+    }
+    v.text("by", if z.shown { "${z.by} times" } else { "Press to zoom" })
+    v.close()
+}
+```
+
+The value is written down as bytes each time, so keep it small. A document belongs into the app's state.
 
 ## Closures and recursion
 

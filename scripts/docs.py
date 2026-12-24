@@ -147,9 +147,9 @@ def sample_package(page, known):
             todo = sorted(used)
             seen = set(todo)
             while todo:
-                folder = known[todo.pop()]
-                if not any(re.fullmatch(m.replace("*", "[^/]+"), folder) for m in given): problem(page, line, f"{folder} is needed, and no member")
-                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / folder / "package.blood").read_text()):
+                home = known[todo.pop()]
+                if not any(re.fullmatch(m.replace("*", "[^/]+"), home) for m in given): problem(page, line, f"{home} is needed, and no member")
+                for d in re.findall(r'Dep \{ name: "([^"]+)"[^}]*\}', (ROOT / home / "package.blood").read_text()):
                     if d in known and d not in seen:
                         seen.add(d)
                         todo.append(d)
@@ -200,7 +200,7 @@ def write_packages(known, check):
     rows = ["| Package | What it is |", "|---|---|"]
     for name, folder in sorted(known.items()):
         if not folder.startswith("packages/"): continue
-        about = " ".join(re.findall(r"^/// ?(.*)$", (ROOT / folder / "package.blood").read_text(), re.M))
+        about = " ".join(re.findall(r"^/// ?(.*)$", (ROOT / home / "package.blood").read_text(), re.M))
         about = re.sub(rf"^`{re.escape(name)}`: ", "", about)
         about = re.split(r"(?<=[^.])\.(?= [A-Z]|$)", about)[0]
         rows.append(f"| `{folder}` | {about[:1].upper()}{about[1:]} |")

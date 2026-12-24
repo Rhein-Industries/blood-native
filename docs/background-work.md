@@ -5,7 +5,7 @@ hundredth of a second is fine, a second is not. This page shows what to do with 
 
 | You want to | Use |
 |---|---|
-| do something later or every second | [`cx.after`](#later-and-again) |
+| do something later or every second | [`cx.after` and `v.every`](#later-and-again) |
 | read a file, run a program, compute for long | [`work.start`](#slow-work) |
 | show whether something is loading, there or failed | [`work.Load`](#loading-a-value) |
 | do long work without threads | [slices](#long-work-in-slices) |
@@ -15,54 +15,68 @@ For requests and WebSockets, which run in jobs as well, see [Networking](network
 
 ## Later and again
 
-`cx.after(ms, msg)` sends a message to your own app after so many milliseconds. A clock sends itself the next tick:
+`cx.after(ms, msg, key)` sends your own app a message after so many milliseconds. `v.every(key, ms, msg)` sends one
+again and again, for as long as `draw` declares it:
 
 ```blood
-@derive(Copy) pub struct Timer { pub seconds: u64 = 0, pub running: bool = false, pub run: u64 = 0 }
+pub struct State { pub query: str = "", pub found: str = "", pub seconds: u64 = 0 }
 
-@derive(Copy) pub enum TimerMsg { Start, Stop, Tick(u64) }
+pub enum Msg { Query(str), Clear, Search, Tick }
 
-pub fn on_timer(mut s: Timer, move msg: TimerMsg, mut cx: native.Cx<TimerMsg>) {
-    match msg {
-        .Start => {
-            s.running = true
-            s.run += 1
-            cx.after(1000.0, .Tick(s.run))
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    v.view("page", style.new().fill().pad(16.0).gap(12.0)) { mut v =>
+        v.field("query", native.Field { text: s.query.clone(), hint: "Search" }, style.new()) { move t => Msg.Query(move t) }
+        v.button("clear", "Clear", .Clear)
+        if !s.found.is_empty() {
+            v.text("found", "${s.found}, ${s.seconds} seconds ago")
+            v.every("age", 1000.0, .Tick)
         }
-        .Stop => s.running = false
-        .Tick(run) => if s.running && run == s.run {
-            s.seconds += 1
-            cx.after(1000.0, .Tick(run))
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
+    match move msg {
+        .Query(text) => {
+            s.query = move text
+            cx.after(300.0, .Search, "search")
         }
+        .Clear => {
+            s = State {}
+            cx.stop("search")
+        }
+        .Search => {
+            s.found = "Results for ${s.query}"
+            s.seconds = 0
+        }
+        .Tick => s.seconds += 1
     }
 }
 ```
 
-Each tick counts from the one before, so such a clock falls behind a little. To show the time that passed, store
-`cx.env.now` at the start and take the difference.
+The search starts 300 milliseconds after the last letter. A timer with a key takes the place of the one that has
+this key already, so typing puts it off. `cx.stop(key)` stops it. The clock runs only while there is a result: there is
+nothing to stop, as it ends when it is no longer declared.
 
-A message that was sent cannot be taken back. `run` tells an old tick from a new one: without it, Stop and Start
-within a second would leave two clocks running. The same number helps wherever only the newest answer counts, such
-as a search that waits until the user stops typing.
-
-A test does not wait for real: `rig` has its own clock.
+A test does not wait for real. `rig` has its own clock:
 
 ```blood
-impl rig.App<TimerMsg> for Timer {
-    fn draw(s: Self, mut v: native.View<TimerMsg>) { v.text("seconds", "${s.seconds}") }
-    fn on(mut s: Self, move msg: TimerMsg, mut cx: native.Cx<TimerMsg>) { on_timer(mut s, move msg, mut cx) }
+impl rig.App<Msg> for State {
+    fn draw(s: Self, mut v: native.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: Self, move msg: Msg, mut cx: native.Cx<Msg>) { on(mut s, move msg, mut cx) }
 }
 
-test "stop and start within a second leave one clock" {
+test "the search waits until the user stops typing" {
     provide { native.Gauge.Estimate } {
-        let r = rig.start<Timer, TimerMsg>(Timer {})
-        let cx = native.Cx.new<TimerMsg>(native.Env {})
-        on_timer(mut r.app.state, .Start, mut cx)
-        on_timer(mut r.app.state, .Stop, mut cx)
-        on_timer(mut r.app.state, .Start, mut cx)
-        r.app.later = move cx.later
-        r.wait(3500.0)
-        assert r.app.state.seconds == 3
+        let r = rig.start<State, Msg>(State {})
+        r.send(native.id(["page", "query"]), .Text("bl"))
+        r.wait(200.0)
+        r.send(native.id(["page", "query"]), .Text("blood"))
+        r.wait(200.0)
+        assert !r.shows(["page", "found"])
+        r.wait(200.0)
+        assert r.has_text("Results for blood, 0 seconds ago")
+        r.wait(2000.0)
+        assert r.has_text("Results for blood, 2 seconds ago")
     }
 }
 ```
@@ -172,7 +186,9 @@ Add `Dep { name: "work" }` to `package.blood`.
 | `lasts: true` | lets it finish after the window has closed, for a file that is being saved |
 
 `work.read`, `work.write`, `work.list` and others handle files, with limits and with errors that people can read.
-`work.run` runs a program and returns what it wrote. `blood map --sig work` lists them all, and `examples/foldersizes` is an
+`work.run` runs a program and returns what it wrote. It ends the program after 30 seconds unless `limit` says
+otherwise; `work.talk` hands over each line as it comes and has no limit of its own. A program ends with its work: it and
+what it started are asked to end, and ended a quarter of a second later. `blood map --sig work` lists them all, and `examples/foldersizes` is an
 app that lists, counts and runs a program at once.
 
 ## Loading a value

@@ -20,6 +20,9 @@ pub struct Driver<S, Msg> {
     priv printed: str = ""
 }
 
+/// What a desktop can do besides what every platform can.
+pub const DESKTOP_ABILITIES: u32 = native.CAN_HIDE | native.CAN_RESTART | native.CAN_ANNOUNCE
+
 /// The window an app opens in, and how the driver treats time.
 pub struct Options {
     /// What the window is called until the app says otherwise.
@@ -42,6 +45,13 @@ pub struct Options {
     pub insets: native.Insets = native.Insets {}
     /// The user's language.
     pub locale: str = "en"
+    /// The day and the time on the user's clock when the app opens, with how far that is ahead of UTC. The same in every
+    /// run unless a test says otherwise, and it goes on with the app's time: see `Driver.set_date`.
+    pub date: str = "2026-01-01T12:00:00Z"
+    /// What the platform can do besides what every one can, some of `native.CAN_HIDE` and the like.
+    pub abilities: u32 = DESKTOP_ABILITIES
+    /// What else the app is told of its surroundings: the size of texts, the network, a screen reader.
+    pub facts: Vec<native.Fact> = []
     /// After each step frames run while the app asks for them, at most for this long, in milliseconds
     /// of the app's time. `0` leaves every frame to `wait` and `frame`.
     pub settle: f64 = 2000.0
@@ -73,6 +83,10 @@ pub fn open<S: Storable, Msg: Storable>(
     let d = Driver<S, Msg> { app: move app, program: Program<S, Msg> { draw, on }, platform: move platform, settle: options.settle, print: options.print }
     d.platform.locale = options.locale.clone()
     d.platform.pending.push_back(.Locale(options.locale.clone()))
+    let facts: Vec<native.Fact> = [.Can(options.abilities)]
+    facts.push(clock_at(options.date) catch { f => { end_test(d.print, "open: ${f.message}"); .Woke } })
+    facts.append_cloned(options.facts)
+    d.platform.pending.push_back(.Told(move facts))
     d.platform.pending.push_back(.Env(env))
     d.platform.answer = options.answer
     if d.print is .Some(f) { f("open") }
@@ -123,6 +137,26 @@ priv fn pump<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure 
     }
 }
 
+/// How often the app is asked in a row for what it has to do at once.
+priv const AT_ONCE: u64 = 8
+
+priv fn enlarged(at: layout.Point, by: f64) -> layout.Point { layout.Point { x: at.x * by, y: at.y * by } }
+
+/// The event with its places in points of the window, as hosts tell them.
+priv fn in_window(move e: native.Event, zoom: f64) -> native.Event {
+    if zoom == 1.0 { return move e }
+    let out = move e
+    out.input = match move out.input {
+        .Context(at) => .Context(enlarged(at, zoom))
+        .Pointer(p) => .Pointer(native.Pointer { at: enlarged(p.at, zoom), ..p })
+        .Wheel(w) => .Wheel(native.Wheel { dx: w.dx * zoom, dy: w.dy * zoom, ..w })
+        .Scroll(at) => .Scroll(enlarged(at, zoom))
+        .Drop { what, at } => .Drop { what: move what, at: enlarged(at, zoom) }
+        other => move other
+    }
+    move out
+}
+
 /// One turn of the loop `desktop.run` runs.
 priv fn hand_over<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, move signal: native.Signal) {
     match signal {
@@ -132,16 +166,29 @@ priv fn hand_over<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, move signal
         .Frame => note(mut d.platform.log, "frame")
         .Close => note(mut d.platform.log, "the window is asked to close")
         .Post(p) => note(mut d.platform.log, "post from ${shown_post(p)}")
+        .Quit(why) => note(mut d.platform.log, "the app is asked to end: $why")
+        .Reopen => note(mut d.platform.log, "the app is opened again")
+        .Back(_) => note(mut d.platform.log, "back")
+        .Told(facts) => note(mut d.platform.log, "${if facts.len() == 1 { "a fact" } else { "${facts.len()} facts" }} about the surroundings")
         .Idle => {}
     }
     let now = d.platform.now
-    let told = match move signal { .Env(e) => native.Signal.Env(native.Env { now, ..e }), other => move other }
+    let told = match move signal {
+        .Env(e) => native.Signal.Env(native.Env { now, ..e })
+        .Input(e) => native.Signal.Input(in_window(move e, d.platform.zoom))
+        other => move other
+    }
     let program = d.program
     let u = run_app(mut d.app, program.draw, program.on, .Some(move told), now)
     take_update(mut d, move u)
     if d.platform.quit { return }
-    let more = run_app(mut d.app, program.draw, program.on, .None, now)
-    take_update(mut d, move more)
+    // What is due at once is heard before anything else, such as that the app ends.
+    for _ in 0..AT_ONCE {
+        let more = run_app(mut d.app, program.draw, program.on, .None, now)
+        take_update(mut d, move more)
+        if d.platform.quit { return }
+        if d.app.patience(now) != 0.0 { break }
+    }
     if d.app.needs_frame() && d.platform.frame_at.is_none() { d.platform.frame_at = .Some(now + FRAME) }
 }
 
@@ -158,9 +205,10 @@ priv fn run_app<S: Storable, Msg: Storable>(
 }
 
 priv fn take_update<S, Msg>(mut d: Driver<S, Msg>, move u: native.Update) {
-    let native.Update { ops, commands, quit, used, .. } = move u
+    let native.Update { ops, commands, quit, code, restart, zoom, used } = move u
+    d.platform.zoom = zoom
     if used { d.platform.used = true }
-    if quit { note(mut d.platform.log, "quit"); d.platform.quit = true; return }
+    if quit { note(mut d.platform.log, "quit"); d.platform.quit = true; d.platform.code = code; d.platform.restarts = restart; return }
     if ops.len() > 0 { refresh(mut d.platform, d.app.scene, ops) }
     carry_out(mut d.platform, d.app.scene, move commands)
 }

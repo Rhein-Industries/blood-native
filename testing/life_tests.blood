@@ -1,0 +1,120 @@
+/// The system asks the app to end, opens it again, sets its clock and tells of its surroundings.
+namespace testing
+
+struct Memo { log: Vec<str> = [], unsaved: bool = false, tray: bool = false }
+enum Happens { Log(str), Asked(native.Leave), Save, Stay, Zoom, Larger, Restart, Say }
+
+fn memo_draw(s: Memo, mut v: native.View<Happens>) {
+    let e = v.env()
+    v.quit_mode(if s.tray { .Asked } else { .Platform })
+    if s.unsaved { v.on_close { why => .Asked(why) } }
+    v.on_quit(.Log("saved"))
+    v.on_reopen(.Log("opened again"))
+    v.view("page", style.new().fill()) { mut v =>
+        v.text("clock", std.time.format_rfc3339(std.time.Timestamp { ns: e.local_time().to_i64() * 1000000 }))
+        v.text("wishes", "text ${shown_number(e.text_scale)}, ${if e.network.is_online() { "online" } else { "offline" }}, ${if e.screen_reader { "read aloud" } else { "looked at" }}, zoom ${shown_number(e.zoom)}")
+        let id = v.open("card", style.new().size(100.0, 40.0), native.WANTS_POINTER, native.Access { label: "Card", test_id: "the-card" })
+        if v.take(id) is .Some(.Pointer(p)) && p.phase == .Down { v.send(.Log("down at ${shown_point(p.at)}")) }
+        v.close()
+        v.on_access_action("card", "archive", "Archive", .Log("archive the card"))
+        if v.key_here() is .Some(k) {
+            match k.key { "s" => v.send(.Save), "n" => v.send(.Stay), "z" => v.send(.Zoom), "l" => v.send(.Larger), "r" => v.send(.Restart), "a" => v.send(.Say), _ => {} }
+        }
+    }
+}
+
+fn memo_on(mut s: Memo, move msg: Happens, mut cx: native.Cx<Happens>) {
+    match move msg {
+        .Log(t) => s.log.push(move t)
+        .Asked(why) => s.log.push("may it end? ${match why { .Window => "Window", .Quit => "Quit", .Logout => "Logout", .Terminate => "Terminate" }}")
+        .Save => { s.unsaved = false; cx.quit(3) }
+        .Stay => cx.stay()
+        .Zoom => cx.zoom(2.0)
+        .Larger => cx.text_scale(.Some(1.5))
+        .Restart => cx.restart()
+        .Say => cx.announce("three results")
+    }
+}
+
+fn memo(unsaved: bool = false) -> Driver<Memo, Happens> needs { std.r#test.Asserts } {
+    open(Memo { unsaved }, memo_draw, memo_on, width: 400.0, height: 300.0)
+}
+
+test "an app that has nothing to lose ends at once" {
+    let d = memo()
+    d.ask_to_quit()
+    assert d.has_quit() && d.exit_code() == 0 && d.state().log == ["saved"]
+    let e = memo()
+    e.close()
+    assert e.has_quit() && !e.is_hidden()
+    assert e.refusal(.Close).reason == .Ended
+}
+
+test "an app that asks its user first" {
+    let d = memo(true)
+    d.ask_to_quit(.Logout)
+    assert !d.has_quit() && d.quit_reply() == Option.Some(native.Answer.Wait) && d.state().log == ["may it end? Logout"]
+    d.key("n")
+    assert !d.has_quit() && d.quit_reply() == Option.Some(native.Answer.No)
+    d.close()
+    assert !d.has_quit()
+    d.key("s")
+    assert d.has_quit() && d.exit_code() == 3 && !d.restarts()
+}
+
+test "an app in the tray outlives its window and comes back" {
+    let d = open(Memo { tray: true }, memo_draw, memo_on)
+    d.close()
+    assert !d.has_quit() && d.is_hidden()
+    d.reopen()
+    assert !d.is_hidden() && d.state().log == ["opened again"]
+    d.key("r")
+    assert d.has_quit() && d.restarts()
+}
+
+test "the user's clock" {
+    let d = memo()
+    d.expect_text("id:clock", "2026-01-01T12:00:00Z")
+    d.wait(90000.0)
+    // Nothing asked to be drawn again meanwhile, and now something is.
+    d.tell([.ScreenReader(true)])
+    d.expect_text("id:clock", "2026-01-01T12:01:30Z")
+    let before = d.now()
+    d.set_date("2026-12-24T18:00:00+01:00")
+    d.expect_text("id:clock", "2026-12-24T18:00:00Z")
+    assert d.now() == before && d.date() == 1798131600000.0
+    d.set_date("2026-07-01T00:30:00-03:30")
+    d.expect_text("id:clock", "2026-07-01T00:30:00Z")
+    assert d.refusal(.Date("yesterday")).reason == .Invalid
+    let e = open(Memo {}, memo_draw, memo_on, date: "1999-12-31T23:59:59Z")
+    e.expect_text("id:clock", "1999-12-31T23:59:59Z")
+}
+
+test "surroundings at the start and later" {
+    let d = open(Memo {}, memo_draw, memo_on, facts: [.TextScale(2.0)])
+    d.expect_text("id:wishes", "text 2, online, looked at, zoom 1")
+    d.tell([.TextScale(1.0), .Network(native.Network { kind: .None }), .ScreenReader(true)])
+    d.expect_text("id:wishes", "text 1, offline, read aloud, zoom 1")
+    // The app has a say, too.
+    d.key("l")
+    d.expect_text("id:wishes", "text 1.5, offline, read aloud, zoom 1")
+    d.key("a")
+    assert d.announced() == ["three results"]
+}
+
+test "actions of a screen reader, and names for tests" {
+    let d = memo()
+    d.act("id:the-card", "archive")
+    assert d.state().log == ["archive the card"]
+    assert d.refusal(.Act { on: "id:card", name: "delete" }).message == "`id:card` offers no action \"delete\"; it has \"archive\""
+}
+
+test "a zoomed interface is pressed where it is" {
+    let d = memo()
+    d.key("z")
+    d.expect_text("id:wishes", "text 1, online, looked at, zoom 2")
+    // The window has half as many points now, and the app counts in those.
+    assert d.find("id:page").bounds == (layout.Rect { w: 200.0, h: 150.0 })
+    d.attempt(.Press { on: "id:card", button: MIDDLE, at: .Some(layout.Point { x: 30.0, y: 10.0 }) })?
+    assert d.state().log == ["down at 30, 10"]
+}

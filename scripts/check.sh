@@ -22,6 +22,8 @@ for from in 1 101 201 301; do
     GSK_RENDERER=cairo timeout 60 "${run[@]}" "$out/checks" "$from" "$((from + 100))" >"$out/$from.txt" 2>&1 &
     pids+=($!)
 done
+GSK_RENDERER=cairo timeout 60 "${run[@]}" "$out/checks" work >"$out/work.txt" 2>&1 &
+pids+=($!)
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 cat "$out"/*.txt

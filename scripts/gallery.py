@@ -58,7 +58,7 @@ pub fn main() -> u8 {{
     let name = provide {{ std.sys.Host }} {{ std.os.args().get(0) ?? "" }}
     if !name.is_empty() {{ s.page = move name }}
     let app = system.App {{ id: "org.blood.Gallery", name: "Gallery", height: 680.0, single: false, keeps_window: false }}
-    provide {{ desktop.Host, system.Backend, std.sys.Host }} {{ system.run<State, Msg>(app, move s, draw, on) }}
+    provide {{ desktop.Host, desktop.Bell, system.Backend, std.sys.Host }} {{ system.run<State, Msg>(app, move s, draw, on) }}
 }}
 ''')
 print(len(pages), "pages")

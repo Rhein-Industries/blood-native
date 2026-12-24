@@ -1,0 +1,267 @@
+/// The sheet a frame is painted on: cells with the colors the app asked for. `Paper.print` takes
+/// it to a terminal's grid, in the colors that terminal has.
+namespace console
+
+/// One cell. A clear color stands for the terminal's own.
+@derive(Copy, Eq) pub struct Spot {
+    /// A code point, or `POOLED` and an index for a character of several.
+    pub glyph: u32 = 32
+    pub fg: style.Color = style.Color {}
+    pub bg: style.Color = style.Color {}
+    pub attr: u16 = 0
+    /// `0` for none, otherwise one more than its index in `Paper.links`.
+    pub link: u16 = 0
+    /// `2` for the first half of a wide character and `0` for its second.
+    pub width: u8 = 1
+}
+
+priv const POOLED: u32 = 0x80000000
+
+pub struct Paper {
+    pub cols: i64
+    pub rows: i64
+    pub spots: Vec<Spot>
+    pub theme: Theme
+    /// The color the page is filled with, clear for the terminal's own.
+    pub base: style.Color = style.Color {}
+    /// Where the text cursor stands.
+    pub cursor: Option<Mark> = .None
+    pub links: Vec<str> = []
+    priv words: Vec<str> = []
+    priv known: Map<str, u32>
+}
+
+@derive(Copy, Eq, Show) pub struct Mark { pub x: i64, pub y: i64 }
+
+pub fn Paper.new(cols: i64, rows: i64, theme: Theme) -> Paper {
+    Paper { cols, rows, theme, spots: Vec.filled((cols * rows).to_u64(), Spot {}), known: Map.new() }
+}
+
+pub fn Paper.area(p: Paper) -> Rect { Rect { right: p.cols, bottom: p.rows } }
+
+/// Blank again, at a size and in the colors of a theme.
+pub fn Paper.reset(mut p: Paper, cols: i64, rows: i64, theme: Theme) {
+    let n = (cols * rows).to_u64()
+    if p.spots.len() == n {
+        for i in 0..n { p.spots[i] = Spot {} }
+    } else {
+        p.spots = Vec.filled(n, Spot {})
+    }
+    p.cols = cols
+    p.rows = rows
+    p.theme = theme
+    p.base = style.Color {}
+    p.cursor = .None
+    p.links.clear()
+    if p.words.len() > 4096 { p.words.clear(); p.known = Map.new() }
+}
+
+fn Paper.index(p: Paper, x: i64, y: i64) -> u64 { (y * p.cols + x).to_u64() }
+pub fn Paper.spot(p: Paper, x: i64, y: i64) -> Spot { p.spots[p.index(x, y)] }
+
+priv fn Paper.glyph_of(mut p: Paper, text: view str) -> u32 {
+    let first = std.text.decode_char(text, 0)
+    if first.len == text.len() { return first.c }
+    if p.known.lookup_str(text) is .Some(i) { return POOLED | i }
+    let word = text.to_owned()
+    let i = p.words.len().to_u32()
+    p.words.push(word.clone())
+    p.known.insert(move word, i)
+    POOLED | i
+}
+
+pub fn Paper.text_of(p: Paper, s: Spot) -> str {
+    if s.width == 0 { return "" }
+    if (s.glyph & POOLED) != 0 { return p.words[(s.glyph & 0x7fffffff).to_u64()].clone() }
+    std.text.from_scalar(s.glyph)
+}
+
+/// The opaque color behind a cell, for blending.
+pub fn Paper.ground(p: Paper, s: Spot) -> style.Color { if s.bg.is_clear() { p.theme.page } else { s.bg } }
+
+/// Blanks the other half of a wide character before one half is painted over.
+priv fn Paper.part(mut p: Paper, x: i64, y: i64) {
+    let i = p.index(x, y)
+    let w = p.spots[i].width
+    if w == 2 && x + 1 < p.cols { p.spots[i + 1].glyph = 32; p.spots[i + 1].width = 1 }
+    if w == 0 && x > 0 { p.spots[i - 1].glyph = 32; p.spots[i - 1].width = 1 }
+}
+
+/// Puts one character of `width` cells, keeping what is behind it. It is left out if it does not
+/// fit into `clip` as a whole.
+pub fn Paper.put(mut p: Paper, x: i64, y: i64, text: view str, width: u32, clip: Rect, fg: style.Color, attr: u16, link: u16 = 0) {
+    if width == 0 || text.len() == 0 || !clip.has(x, y) || x + width.to_i64() > clip.right { return }
+    let glyph = p.glyph_of(text)
+    p.set(x, y, glyph, width, fg, attr, link)
+}
+
+priv fn Paper.set(mut p: Paper, x: i64, y: i64, glyph: u32, width: u32, fg: style.Color, attr: u16, link: u16) {
+    p.part(x, y)
+    let i = p.index(x, y)
+    let ink = if fg.is_clear() || (fg.rgba & 255) == 255 { fg } else { over(fg, p.ground(p.spots[i])) }
+    p.spots[i] = Spot { glyph, fg: ink, bg: p.spots[i].bg, attr, link, width: if width > 1 { 2 } else { 1 } }
+    if width > 1 {
+        p.part(x + 1, y)
+        let bg = p.spots[i + 1].bg
+        p.spots[i + 1] = Spot { glyph: 32, fg: ink, bg, attr, link, width: 0 }
+    }
+}
+
+/// A single narrow character, such as a line of a box.
+pub fn Paper.mark(mut p: Paper, x: i64, y: i64, glyph: u32, clip: Rect, fg: style.Color, attr: u16 = 0) {
+    if clip.has(x, y) { p.set(x, y, glyph, 1, fg, attr, 0) }
+}
+
+/// Text on one line from `x`, cut off at the edge of `clip`. Returns the column after it.
+pub fn Paper.write(mut p: Paper, x: i64, y: i64, text: str, clip: Rect, fg: style.Color, attr: u16 = 0) -> i64 {
+    let f = Flow.plain(text)
+    let at = x
+    for g in f.glyphs {
+        if g.kind != .Control && g.kind != .Newline { p.put(at, y, f.piece(g), g.width, clip, fg, attr) }
+        at += g.width.to_i64()
+    }
+    at
+}
+
+/// Lays a color over a box. An opaque one hides what was there; through a translucent one it
+/// still shows, tinted.
+pub fn Paper.fill(mut p: Paper, box: Rect, color: style.Color) {
+    if color.is_clear() { return }
+    let r = box.cut(p.area())
+    for y in r.top..r.bottom { for x in r.left..r.right { p.tint(x, y, color) } }
+}
+
+pub fn Paper.tint(mut p: Paper, x: i64, y: i64, color: style.Color) {
+    if color.is_clear() { return }
+    let i = p.index(x, y)
+    if (color.rgba & 255) == 255 {
+        p.part(x, y)
+        p.spots[i] = Spot { bg: color }
+        return
+    }
+    let s = p.spots[i]
+    let ink = if s.fg.is_clear() { p.theme.ink } else { s.fg }
+    p.spots[i].bg = over(color, p.ground(s))
+    if s.glyph != 32 { p.spots[i].fg = over(color, ink) }
+}
+
+/// What is written on a cell without a color of its own: the terminal's color where that can be
+/// read, otherwise black or white.
+pub fn Paper.ink(p: Paper, x: i64, y: i64) -> style.Color {
+    let bg = p.spot(x, y).bg
+    if bg.is_clear() { return style.Color {} }
+    if (lightness(bg) - lightness(p.theme.ink)).abs() >= 45.0 { return p.theme.ink }
+    contrast(bg)
+}
+
+/// Exchanges the colors of the cells in a box, as for what has the focus or is selected. What
+/// has no background of its own gets `band` as one.
+pub fn Paper.invert(mut p: Paper, box: Rect, band: style.Color) {
+    let r = box.cut(p.area())
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            let i = p.index(x, y)
+            let s = p.spots[i]
+            if s.bg.is_clear() || s.bg == p.base {
+                p.spots[i].bg = if band.is_clear() { p.theme.ink } else { band }
+                p.spots[i].fg = if band.is_clear() { p.theme.page } else { contrast(band) }
+            } else {
+                p.spots[i].bg = if s.fg.is_clear() || s.glyph == 32 { contrast(s.bg) } else { s.fg }
+                p.spots[i].fg = s.bg
+            }
+        }
+    }
+}
+
+/// Takes the characters out of a box and leaves its colors.
+pub fn Paper.blank(mut p: Paper, box: Rect) {
+    let r = box.cut(p.area())
+    for y in r.top..r.bottom {
+        for x in r.left..r.right {
+            p.part(x, y)
+            p.spots[p.index(x, y)] = Spot { bg: p.spots[p.index(x, y)].bg }
+        }
+    }
+}
+
+/// Takes everything out of a box, colors too.
+fn Paper.wipe(mut p: Paper, box: Rect) {
+    let r = box.cut(p.area())
+    for y in r.top..r.bottom { for x in r.left..r.right { p.part(x, y); p.spots[p.index(x, y)] = Spot {} } }
+}
+
+/// The slot of a link's address.
+pub fn Paper.link(mut p: Paper, url: str) -> u16 {
+    if url == "" { return 0 }
+    for i in 0..p.links.len() { if p.links[i] == url { return (i + 1).to_u16() } }
+    if p.links.len() >= 4000 { return 0 }
+    p.links.push(url.clone())
+    p.links.len().to_u16()
+}
+
+/// Takes the sheet to a grid of the same size. Only cells that change count as damaged there.
+pub fn Paper.print(p: Paper, mut g: terminal.Grid) {
+    let slots: Vec<u64> = []
+    for url in p.links { slots.push(terminal.link_slot(mut g, url)) }
+    let pool: Vec<u32> = [0 for _ in p.words]
+    let a: Vec<u64> = Vec.filled(p.cols.to_u64(), 0)
+    let b: Vec<u64> = Vec.filled(p.cols.to_u64(), 0)
+    // Most cells repeat the colors of the one before.
+    let last = Spot {}
+    let shown = p.theme.show(last.fg, last.bg, p.base)
+    let colors = terminal.pack_cell_b(shown.fg, shown.bg)
+    for y in 0..p.rows {
+        for x in 0..p.cols {
+            let s = p.spots[p.index(x, y)]
+            if s.fg != last.fg || s.bg != last.bg {
+                shown = p.theme.show(s.fg, s.bg, p.base)
+                colors = terminal.pack_cell_b(shown.fg, shown.bg)
+                last = s
+            }
+            let bits = s.attr
+            if shown.reverse { bits = bits ^ terminal.ATTR_REVERSE.bits }
+            if shown.dim && s.glyph != 32 { bits = bits | terminal.ATTR_DIM.bits }
+            if shown.bold && s.glyph != 32 { bits = bits | terminal.ATTR_BOLD.bits }
+            let glyph = s.glyph
+            if (glyph & POOLED) != 0 {
+                let w = (glyph & 0x7fffffff).to_u64()
+                if pool[w] == 0 { pool[w] = terminal.pool_intern(mut g.pool, p.words[w]) }
+                glyph = pool[w]
+            }
+            let slot = if s.link == 0 { 0 } else { slots[s.link.to_u64() - 1] }
+            a[x.to_u64()] = terminal.pack_cell_a_flags(glyph, terminal.Attr { bits }, s.width, slot.to_u16())
+            b[x.to_u64()] = colors
+        }
+        let _ = terminal.put_lanes(mut g, y.to_u64(), 0, a.view_of(), b.view_of())
+    }
+    if p.cursor is .Some(c) { terminal.set_cursor(mut g, c.x.to_u64(), c.y.to_u64(), true) } else { terminal.hide_cursor(mut g) }
+}
+
+/// The characters on the sheet, one line per row, without spaces at the ends of rows. For tests
+/// and for output that is no terminal.
+pub fn Paper.text(p: Paper) -> str {
+    let out = ""
+    for y in 0..p.rows {
+        if y > 0 { out.push("\n") }
+        out.push(p.line(y))
+    }
+    out
+}
+
+pub fn Paper.line(p: Paper, y: i64) -> str {
+    let s = ""
+    for x in 0..p.cols { s.push(p.text_of(p.spot(x, y))) }
+    s.trim_end()
+}
+
+/// The first cell where `text` stands, from the top, on one row.
+pub fn Paper.find(p: Paper, text: str) -> Option<Mark> {
+    for y in 0..p.rows {
+        let row = ""
+        let ends: Vec<u64> = []
+        for x in 0..p.cols { ends.push(row.len()); row.push(p.text_of(p.spot(x, y))) }
+        let at = row.find(text) catch { NotFound { .. } => continue }
+        for x in 0..p.cols { if ends[x.to_u64()] >= at { return .Some(Mark { x, y }) } }
+    }
+    .None
+}

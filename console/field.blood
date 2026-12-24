@@ -1,0 +1,507 @@
+// Ported from nsh crates/nsh-platform-tui/src/text_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The text a user edits: the caret, the selection, what was undone, and which part of the text
+/// is in sight. The app owns the text itself and may put another one in its place at any time.
+namespace console
+
+/// How a drag grows the selection: after a double click by words, after a triple click by lines.
+@derive(Copy, Eq, Show) pub enum Unit { Char, Word, Line }
+
+priv struct Past { text: str, caret: u64 }
+
+pub struct Entry {
+    pub text: str = ""
+    /// Where the selection starts and where the caret is, in bytes. Equal without a selection.
+    pub anchor: u64 = 0
+    pub caret: u64 = 0
+    /// The first column and row in sight.
+    pub left: u64 = 0
+    pub top: u64 = 0
+    pub unit: Unit = .Char
+    /// What a double or triple click selected, which a drag keeps selected.
+    priv from: u64 = 0
+    priv to: u64 = 0
+    /// The column that Up and Down try to keep.
+    priv goal: Option<u64> = .None
+    priv past: Vec<Past> = []
+    priv next: Vec<Past> = []
+    /// Letters typed one after the other are undone together.
+    priv typing: bool = false
+    /// The text the app last agreed to, and where the caret was and how much could be undone when
+    /// the user started to change it.
+    priv agreed: str = ""
+    priv agreed_at: u64 = 0
+    priv agreed_past: u64 = 0
+}
+
+/// What the app says about a field, as far as editing needs it.
+@derive(Copy) pub struct Rules { pub multiline: bool = false, pub password: bool = false, pub read_only: bool = false, pub max_len: u64 = 0 }
+
+pub fn Rules.of(f: native.Field) -> Rules {
+    Rules { multiline: f.multiline, password: f.purpose == .Password, read_only: f.read_only, max_len: f.max_len.to_u64() }
+}
+
+pub fn Entry.new(text: str) -> Entry { Entry { text: text.clone(), anchor: text.len(), caret: text.len(), agreed: text.clone(), agreed_at: text.len() } }
+
+pub fn Entry.range(e: Entry) -> (u64, u64) { (std.num.min(e.anchor, e.caret), std.num.max(e.anchor, e.caret)) }
+pub fn Entry.selected(e: Entry) -> str { let (a, b) = e.range(); e.text[a..b].clone() }
+
+/// Takes over the app's text. The caret goes back to where it was if the app turned an edit down,
+/// and otherwise stays as far as the text allows.
+pub fn Entry.sync(mut e: Entry, text: str) {
+    if e.text != text {
+        let refused = text == e.agreed
+        let at = if refused { e.agreed_at } else { e.caret }
+        e.text = text.clone()
+        e.caret = snap(e.text, at)
+        e.anchor = e.caret
+        e.goal = .None
+        e.typing = false
+        if refused { e.past.truncate(e.agreed_past); e.next.clear() }
+    }
+    if e.agreed != text { e.agreed = text.clone() }
+}
+
+/// Remembers what to go back to if the app turns down the edit that comes now.
+priv fn Entry.leave(mut e: Entry) {
+    if e.text == e.agreed { e.agreed_at = e.caret; e.agreed_past = e.past.len() }
+}
+
+/// The start of the character that byte `at` is in.
+priv fn snap(text: str, at: u64) -> u64 {
+    if at >= text.len() { return text.len() }
+    let end = at + 1
+    while end < text.len() && (text.byte(end) & 0xc0) == 0x80 { end += 1 }
+    std.text.prev_grapheme(text, end)
+}
+
+pub fn Entry.move_to(mut e: Entry, at: u64, extend: bool) {
+    e.caret = snap(e.text, at)
+    if !extend { e.anchor = e.caret }
+    e.goal = .None
+    e.typing = false
+}
+
+/// Selects bytes `from` to `to`; the caret ends up at `to`.
+pub fn Entry.select(mut e: Entry, from: u64, to: u64) {
+    e.anchor = snap(e.text, from)
+    e.caret = snap(e.text, to)
+    e.goal = .None
+    e.typing = false
+}
+
+priv fn letters(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if (s.byte(i) & 0xc0) != 0x80 { n += 1 } }
+    n
+}
+
+/// Text as a field can hold it: line breaks as one character, none in a field of one line, and
+/// nothing a terminal would act on.
+pub fn plain_input(text: str, multiline: bool) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let next = at + d.len
+        if d.c == 13 {
+            if next < text.len() && text.byte(next) == 10 { next += 1 }
+            out.push(if multiline { "\n" } else { " " })
+        } else if d.c == 10 {
+            out.push(if multiline { "\n" } else { " " })
+        } else if d.c == 9 {
+            out.push(if multiline { "\t" } else { " " })
+        } else if d.c >= 32 && d.c != 127 && !(d.c >= 128 && d.c < 160) {
+            out.push(text[at..next])
+        }
+        at = next
+    }
+    out
+}
+
+/// Puts `text` in place of bytes `a` to `b`. Returns whether anything changed: a text that is
+/// longer than allowed is cut to what fits.
+priv fn Entry.replace(mut e: Entry, a: u64, b: u64, text: str, rules: Rules, typed: bool) -> bool {
+    if rules.read_only { return false }
+    let clean = plain_input(text, rules.multiline)
+    if rules.max_len > 0 {
+        let used = letters(e.text) - letters(e.text[a..b])
+        let room = if used >= rules.max_len { 0 } else { rules.max_len - used }
+        if letters(clean) > room {
+            let end: u64 = 0
+            for _ in 0..room { end = std.text.next_grapheme(clean, end) }
+            while end > 0 && letters(clean[0..end]) > room { end = std.text.prev_grapheme(clean, end) }
+            clean = clean[0..end].clone()
+        }
+    }
+    if clean.is_empty() && a == b { return false }
+    e.leave()
+    if !(typed && e.typing && a == b) {
+        e.past.push(Past { text: e.text.clone(), caret: e.caret })
+        if e.past.len() > 200 { let _ = e.past.remove(0) catch { NotFound { .. } => return false } }
+    }
+    e.next.clear()
+    let after = "${e.text[0..a]}${clean}${e.text[b..e.text.len()]}"
+    e.text = move after
+    e.caret = a + clean.len()
+    e.anchor = e.caret
+    e.goal = .None
+    e.typing = typed && clean != " " && clean != "\n"
+    true
+}
+
+/// Types or pastes text in place of the selection.
+pub fn Entry.insert(mut e: Entry, text: str, rules: Rules, typed: bool = false) -> bool {
+    let (a, b) = e.range()
+    e.replace(a, b, text, rules, typed)
+}
+
+/// Deletes the selection, or else everything between the caret and `to`.
+pub fn Entry.erase(mut e: Entry, to: u64, rules: Rules) -> bool {
+    let (a, b) = e.range()
+    if a != b { return e.replace(a, b, "", rules, false) }
+    if to == e.caret { return false }
+    e.replace(std.num.min(to, e.caret), std.num.max(to, e.caret), "", rules, false)
+}
+
+priv fn Entry.step_back(mut e: Entry, back: bool) -> bool {
+    e.leave()
+    let last = if back { e.past.pop() catch { NotFound { .. } => return false } } else { e.next.pop() catch { NotFound { .. } => return false } }
+    let now = Past { text: e.text.clone(), caret: e.caret }
+    if back { e.next.push(move now) } else { e.past.push(move now) }
+    let Past { text, caret } = move last
+    e.text = move text
+    e.caret = snap(e.text, caret)
+    e.anchor = e.caret
+    e.goal = .None
+    e.typing = false
+    true
+}
+pub fn Entry.undo(mut e: Entry, rules: Rules) -> bool { !rules.read_only && e.step_back(true) }
+pub fn Entry.redo(mut e: Entry, rules: Rules) -> bool { !rules.read_only && e.step_back(false) }
+
+// Where words and lines start and end.
+
+priv fn wordy(text: str, at: u64) -> bool { let c = std.text.decode_char(text, at).c; std.text.is_alphanumeric(c) || c == 95 }
+priv fn blank_at(text: str, at: u64) -> bool { std.text.is_whitespace(std.text.decode_char(text, at).c) }
+
+pub fn word_before(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && !wordy(text, std.text.prev_grapheme(text, i)) { i = std.text.prev_grapheme(text, i) }
+    while i > 0 && wordy(text, std.text.prev_grapheme(text, i)) { i = std.text.prev_grapheme(text, i) }
+    i
+}
+pub fn word_after(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && !wordy(text, i) { i = std.text.next_grapheme(text, i) }
+    while i < text.len() && wordy(text, i) { i = std.text.next_grapheme(text, i) }
+    i
+}
+/// Back over blanks and then to the next blank, as Ctrl+W deletes in a shell.
+pub fn blank_before(text: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && blank_at(text, std.text.prev_grapheme(text, i)) { i = std.text.prev_grapheme(text, i) }
+    while i > 0 && !blank_at(text, std.text.prev_grapheme(text, i)) { i = std.text.prev_grapheme(text, i) }
+    i
+}
+pub fn line_start(text: str, at: u64) -> u64 { let i = at; while i > 0 && text.byte(i - 1) != 10 { i -= 1 }; i }
+pub fn line_end(text: str, at: u64) -> u64 { let i = at; while i < text.len() && text.byte(i) != 10 { i += 1 }; i }
+
+/// The word, the run of blanks or the single mark at `at`.
+pub fn word_at(text: str, at: u64) -> (u64, u64) {
+    if text.is_empty() { return (0, 0) }
+    let here = if at < text.len() { snap(text, at) } else { std.text.prev_grapheme(text, text.len()) }
+    let kind: u32 = if wordy(text, here) { 1 } else if blank_at(text, here) { 2 } else { 0 }
+    let a = here
+    let b = std.text.next_grapheme(text, here)
+    if kind == 0 { return (a, b) }
+    while a > 0 {
+        let p = std.text.prev_grapheme(text, a)
+        if (if kind == 1 { wordy(text, p) } else { blank_at(text, p) && !wordy(text, p) }) { a = p } else { break }
+    }
+    while b < text.len() && (if kind == 1 { wordy(text, b) } else { blank_at(text, b) && !wordy(text, b) }) { b = std.text.next_grapheme(text, b) }
+    (a, b)
+}
+
+// Rows on the screen.
+
+/// A field's text as it stands on the screen, `cols` wide.
+pub struct Lines { pub flow: Flow, pub rows: Vec<Row>, pub password: bool }
+
+pub fn Entry.lines(e: Entry, rules: Rules, cols: u64, method: ui.tokens.WidthMethod) -> Lines { lines_of(e.text, rules, cols, method) }
+
+pub fn lines_of(text: str, rules: Rules, cols: u64, method: ui.tokens.WidthMethod) -> Lines {
+    let flow = Flow.plain(text, method)
+    if rules.password { for g in mut flow.glyphs { g.width = 1; g.kind = .Ink } }
+    if rules.multiline {
+        let rows = field_rows(flow, cols)
+        return Lines { flow: move flow, rows: move rows, password: rules.password }
+    }
+    let row = Row { to: flow.glyphs.len() }
+    for g in flow.glyphs { row.width += g.width.to_u64() }
+    Lines { flow: move flow, rows: [row], password: rules.password }
+}
+
+/// The row and column where the character at byte `at` starts.
+pub fn Lines.spot(l: Lines, at: u64) -> (u64, u64) {
+    // The last row that starts at or before the character.
+    let i: u64 = 0
+    let hi = l.flow.glyphs.len()
+    while i < hi {
+        let mid = (i + hi) / 2
+        if l.flow.glyphs[mid].from.to_u64() < at { i = mid + 1 } else { hi = mid }
+    }
+    let r: u64 = 0
+    for k in 0..l.rows.len() { if l.rows[k].from <= i { r = k } }
+    let x: u64 = 0
+    for k in l.rows[r].from..i { x += l.flow.glyphs[k].width.to_u64() }
+    (r, x)
+}
+
+/// The byte before which the caret goes for a click on `col` of `row`: on the second half of a
+/// wide character that is the one after it.
+pub fn Lines.hit(l: Lines, row: u64, col: u64) -> u64 {
+    let r = l.rows[std.num.min(row, l.rows.len() - 1)]
+    let x: u64 = 0
+    for k in r.from..r.to {
+        let g = l.flow.glyphs[k]
+        let w = g.width.to_u64()
+        if col < x + (w + 1) / 2 { return g.from.to_u64() }
+        x += w
+    }
+    if r.to > r.from && r.soft { return l.flow.glyphs[r.to - 1].from.to_u64() }
+    if r.to < l.flow.glyphs.len() { l.flow.glyphs[r.to].from.to_u64() } else { l.flow.text.len() }
+}
+
+/// Scrolls as little as needed for the caret to be in sight, and not beyond the end. Without the
+/// focus a field shows its start.
+pub fn Entry.follow(mut e: Entry, l: Lines, rules: Rules, cols: u64, height: u64, focused: bool) {
+    let wide = std.num.max(cols, 1)
+    let high = std.num.max(height, 1)
+    if rules.multiline {
+        e.left = 0
+        let last = if l.rows.len() > high { l.rows.len() - high } else { 0 }
+        if focused {
+            let (r, _) = l.spot(e.caret)
+            if r < e.top { e.top = r }
+            if r >= e.top + high { e.top = r + 1 - high }
+        }
+        e.top = std.num.min(e.top, last)
+        return
+    }
+    e.top = 0
+    if !focused { e.left = 0; return }
+    let (_, x) = l.spot(e.caret)
+    if x < e.left { e.left = x }
+    if x >= e.left + wide { e.left = x + 1 - wide }
+    let end = l.rows[0].width + 1
+    e.left = std.num.min(e.left, if end > wide { end - wide } else { 0 })
+}
+
+/// A press at byte `at`, the `clicks`th in a row.
+pub fn Entry.press(mut e: Entry, at: u64, clicks: u32, extend: bool, rules: Rules) {
+    e.typing = false
+    e.goal = .None
+    if extend { e.caret = at; return }
+    e.unit = if clicks % 3 == 1 || rules.password { .Char } else if clicks % 3 == 2 { .Word } else { .Line }
+    let (a, b) = match e.unit { .Char => (at, at), .Word => word_at(e.text, at), .Line => (line_start(e.text, at), line_end(e.text, at)) }
+    e.from = a
+    e.to = b
+    e.anchor = a
+    e.caret = b
+    if clicks > 1 && rules.password { e.anchor = 0; e.caret = e.text.len(); e.from = 0; e.to = e.caret }
+}
+
+/// Goes on with a press at byte `at`, by whole words or lines after a double or triple click.
+pub fn Entry.drag(mut e: Entry, at: u64) {
+    let (a, b) = match e.unit { .Char => (at, at), .Word => word_at(e.text, at), .Line => (line_start(e.text, at), line_end(e.text, at)) }
+    if at < e.from { e.anchor = e.to; e.caret = a } else { e.anchor = e.from; e.caret = std.num.max(b, e.to) }
+    if e.unit == .Char { e.anchor = e.from; e.caret = at }
+}
+
+/// A row up or down, along the column the caret started from.
+priv fn Entry.climb(mut e: Entry, l: Lines, rows: i64, extend: bool) {
+    let (r, x) = l.spot(e.caret)
+    let col = e.goal ?? x
+    let to = r.to_i64() + rows
+    let at = if to < 0 { 0 } else if to >= l.rows.len().to_i64() { e.text.len() } else { l.hit(to.to_u64(), col) }
+    e.caret = at
+    if !extend { e.anchor = at }
+    e.goal = .Some(col)
+    e.typing = false
+}
+
+// Keys.
+
+/// What a key did in a field.
+@derive(Copy, Eq, Show) pub enum Typed {
+    /// Nothing: the key belongs to whatever is around the field.
+    No
+    /// Moved the caret, or was a key of the field without effect.
+    Moved
+    Changed
+    Submit
+}
+
+/// Cut and killed text, the clipboard, and how a field is shown, for its keys.
+pub struct Desk {
+    /// What was copied last, here or in another program as far as it told.
+    pub clip: str = ""
+    /// Set when a key put something new into `clip`.
+    pub copied: bool = false
+    pub killed: str = ""
+}
+
+priv fn Entry.kill(mut e: Entry, to: u64, rules: Rules, mut desk: Desk) -> Typed {
+    let a = std.num.min(to, e.caret)
+    let b = std.num.max(to, e.caret)
+    if a == b || rules.read_only { return .Moved }
+    if !rules.password { desk.killed = e.text[a..b].clone() }
+    e.anchor = e.caret
+    done(e.replace(a, b, "", rules, false))
+}
+
+priv fn done(changed: bool) -> Typed { if changed { .Changed } else { .Moved } }
+
+priv fn Entry.take_copy(e: Entry, rules: Rules, mut desk: Desk) -> bool {
+    if e.anchor == e.caret || rules.password { return false }
+    desk.clip = e.selected()
+    desk.copied = true
+    true
+}
+
+priv fn Entry.go(mut e: Entry, to: u64, extend: bool) -> Typed { e.move_to(to, extend); .Moved }
+
+/// One character aside, or to that end of the selection.
+priv fn Entry.aside(mut e: Entry, back: bool, extend: bool) -> Typed {
+    let (a, b) = e.range()
+    if a != b && !extend { return e.go(if back { a } else { b }, false) }
+    e.go(if back { std.text.prev_grapheme(e.text, e.caret) } else { std.text.next_grapheme(e.text, e.caret) }, extend)
+}
+
+/// Handles a key in a field that is shown as `l` in `height` rows: the keys of a shell's line and
+/// those of a text field, which do not get in each other's way.
+pub fn Entry.key(mut e: Entry, k: native.Key, l: Lines, rules: Rules, height: u64, mut desk: Desk) -> Typed {
+    let shift = (k.mods & native.SHIFT) != 0
+    let mods = k.mods & (native.CTRL | native.ALT | native.SUPER)
+    let ctrl = mods == native.CTRL
+    let alt = mods == native.ALT
+    let command = mods == native.SUPER
+    let plain = mods == 0
+    let n = e.text.len()
+    let home = if rules.multiline { let (r, _) = l.spot(e.caret); l.flow_at(l.rows[r].from) } else { 0 }
+    let end = if rules.multiline { row_end(e, l) } else { n }
+    let name = k.key.lower()
+    match k.key {
+        "Enter" => {
+            if rules.multiline && (plain || alt) { return done(e.insert("\n", rules)) }
+            return if plain && !shift { .Submit } else { .No }
+        }
+        "Tab" | "Escape" => return .No
+        "Backspace" => {
+            if (plain || (ctrl && shift)) { return done(e.erase(std.text.prev_grapheme(e.text, e.caret), rules)) }
+            if ctrl || alt { return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { 0 } else { word_before(e.text, e.caret) }; e.kill(to, rules, mut desk) } }
+            if command { return e.kill(home, rules, mut desk) }
+            return .No
+        }
+        "Delete" => {
+            if shift && plain { return e.cut(rules, mut desk) }
+            if plain { return done(e.erase(std.text.next_grapheme(e.text, e.caret), rules)) }
+            if ctrl || alt { return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { n } else { word_after(e.text, e.caret) }; e.kill(to, rules, mut desk) } }
+            return .No
+        }
+        "Insert" => {
+            if shift && plain { return done(e.insert(desk.clip, rules)) }
+            if ctrl { let _ = e.take_copy(rules, mut desk); return .Moved }
+            return .No
+        }
+        "ArrowLeft" | "ArrowRight" => {
+            let back = k.key == "ArrowLeft"
+            if plain { return e.aside(back, shift) }
+            if ctrl || alt { return e.go(if rules.password { if back { 0 } else { n } } else if back { word_before(e.text, e.caret) } else { word_after(e.text, e.caret) }, shift) }
+            if command { return e.go(if back { home } else { end }, shift) }
+            return .No
+        }
+        "Home" => return e.go(if ctrl { 0 } else { home }, shift)
+        "End" => return e.go(if ctrl { n } else { end }, shift)
+        "ArrowUp" | "ArrowDown" | "PageUp" | "PageDown" => {
+            if !rules.multiline { return .No }
+            let up = k.key == "ArrowUp" || k.key == "PageUp"
+            let page = k.key == "PageUp" || k.key == "PageDown"
+            if (ctrl || command) && !page { return e.go(if up { 0 } else { n }, shift) }
+            if !plain { return .No }
+            let by = if page { std.num.max(height.to_i64() - 1, 1) } else { 1 }
+            e.climb(l, if up { -by } else { by }, shift)
+            return .Moved
+        }
+        _ => {}
+    }
+    if ctrl || command {
+        // Terminals that cannot tell report Ctrl+Shift+C as Ctrl+C, which copies as well.
+        match name {
+            "c" => return if e.take_copy(rules, mut desk) { .Moved } else { .No }
+            "x" => return if e.anchor == e.caret { if ctrl && !shift { .No } else { .Moved } } else { e.cut(rules, mut desk) }
+            "v" => return done(e.insert(desk.clip, rules))
+            "z" => return done(if shift { e.redo(rules) } else { e.undo(rules) })
+            _ => {}
+        }
+    }
+    if ctrl && !shift {
+        match name {
+            "a" => return e.go(home, false)
+            "e" => return e.go(end, false)
+            "b" => return e.aside(true, false)
+            "f" => return e.aside(false, false)
+            "d" => return done(e.erase(std.text.next_grapheme(e.text, e.caret), rules))
+            "h" => return done(e.erase(std.text.prev_grapheme(e.text, e.caret), rules))
+            "k" => return e.kill(if end == e.caret && rules.multiline { std.text.next_grapheme(e.text, e.caret) } else { end }, rules, mut desk)
+            "u" => return e.kill(home, rules, mut desk)
+            "w" => return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { 0 } else { blank_before(e.text, e.caret) }; e.kill(to, rules, mut desk) }
+            "y" => return done(e.insert(desk.killed, rules))
+            "t" => return done(e.swap(rules))
+            "_" | "/" => return done(e.undo(rules))
+            _ => {}
+        }
+    }
+    if (ctrl && shift) || command {
+        if name == "a" { e.select(0, n); return .Moved }
+    }
+    if alt && !shift {
+        match name {
+            "b" => return e.go(word_before(e.text, e.caret), false)
+            "f" => return e.go(word_after(e.text, e.caret), false)
+            "d" => return e.kill(word_after(e.text, e.caret), rules, mut desk)
+            "a" => { e.select(0, n); return .Moved }
+            _ => {}
+        }
+    }
+    if plain && !k.text.is_empty() { return done(e.insert(k.text, rules, true)) }
+    .No
+}
+
+priv fn Entry.cut(mut e: Entry, rules: Rules, mut desk: Desk) -> Typed {
+    if rules.read_only { let _ = e.take_copy(rules, mut desk); return .Moved }
+    if !e.take_copy(rules, mut desk) { return .Moved }
+    done(e.erase(0, rules))
+}
+
+/// Exchanges the characters around the caret, or the last two at the end.
+priv fn Entry.swap(mut e: Entry, rules: Rules) -> bool {
+    let n = e.text.len()
+    if e.caret == 0 || rules.password { return false }
+    let b = if e.caret == n { std.text.prev_grapheme(e.text, n) } else { e.caret }
+    if b == 0 { return false }
+    let a = std.text.prev_grapheme(e.text, b)
+    let c = std.text.next_grapheme(e.text, b)
+    let both = "${e.text[b..c]}${e.text[a..b]}"
+    e.replace(a, c, both, rules, false)
+}
+
+priv fn Lines.flow_at(l: Lines, glyph: u64) -> u64 { if glyph < l.flow.glyphs.len() { l.flow.glyphs[glyph].from.to_u64() } else { l.flow.text.len() } }
+
+/// The end of the caret's row; on a row that goes on in the next one, before its last character,
+/// as behind it is already the next row.
+priv fn row_end(e: Entry, l: Lines) -> u64 {
+    let (r, _) = l.spot(e.caret)
+    let row = l.rows[r]
+    if row.soft && row.to > row.from { l.flow_at(row.to - 1) } else { l.flow_at(row.to) }
+}

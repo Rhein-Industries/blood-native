@@ -1,0 +1,284 @@
+// Ported from nsh crates/nsh-platform-tui/src/text.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Text in cells: how wide characters are and where lines break. Measuring and painting use the
+/// same rows, so what fits when measured fits when painted.
+namespace console
+
+/// One character as the terminal shows it, which may be several code points.
+@derive(Copy) pub struct Glyph {
+    /// Its bytes in the text.
+    pub from: u32
+    pub to: u32
+    pub width: u32 = 1
+    /// Which span it is of.
+    pub span: u32 = 0
+    pub kind: GlyphKind = .Ink
+}
+
+@derive(Copy, Eq) pub enum GlyphKind {
+    Ink
+    Space
+    /// Ends the line and is not drawn.
+    Newline
+    /// Would make the terminal act instead of draw, so its cells stay blank.
+    Control
+}
+
+/// One row of glyphs, `from` to `to`.
+@derive(Copy) pub struct Row {
+    pub from: u64 = 0
+    pub to: u64 = 0
+    pub width: u64 = 0
+    /// Ends in an ellipsis, which `width` counts.
+    pub cut: bool = false
+    /// Goes on in the next row without a line break of its own.
+    pub soft: bool = false
+}
+
+/// A text taken apart into glyphs, over all of its spans.
+pub struct Flow { pub text: str, pub glyphs: Vec<Glyph> }
+
+priv fn cased(text: str, case: style.TextCase) -> str {
+    match case {
+        .None => text.clone()
+        .Upper => text.upper()
+        .Lower => text.lower()
+        .Capitalize => {
+            let out = ""
+            let fresh = true
+            let at: u64 = 0
+            while at < text.len() {
+                let d = std.text.decode_char(text, at)
+                let one = text[at..at + d.len]
+                if fresh { out.push(one.upper()) } else { out.push(one) }
+                fresh = std.text.is_whitespace(d.c)
+                at += d.len
+            }
+            out
+        }
+    }
+}
+
+priv fn split(mut out: Vec<Glyph>, text: str, base: u64, span: u32, method: ui.tokens.WidthMethod) {
+    let at: u64 = 0
+    let n = text.len()
+    while at < n {
+        let b = text.byte(at)
+        // A character of ASCII stands alone unless something that joins it follows.
+        if b < 0x80 && b != '\r' && (at + 1 == n || text.byte(at + 1) < 0x80) {
+            let kind = if b == ' ' { GlyphKind.Space } else if b == '\n' { GlyphKind.Newline } else if b < 0x20 || b == 0x7f { GlyphKind.Control } else { GlyphKind.Ink }
+            let width: u32 = if b == '\n' || (kind == .Control && b != '\t') { 0 } else { 1 }
+            out.push(Glyph { from: (base + at).to_u32(), to: (base + at + 1).to_u32(), width, span, kind })
+            at += 1
+            continue
+        }
+        let end = std.text.cluster_bounded(text, at, n).end
+        let line = text.byte(end - 1) == '\n'
+        let control = !line && b < 0x20
+        let width = if line { 0 } else { ui.tokens.cluster_width_with(text, at, end, method) }
+        out.push(Glyph {
+            from: (base + at).to_u32(), to: (base + end).to_u32(), width: width.to_u32(), span,
+            kind: if line { .Newline } else if control { .Control } else if b == ' ' && end == at + 1 { .Space } else { .Ink },
+        })
+        at = end
+    }
+}
+
+pub fn Flow.of(t: native.Text, method: ui.tokens.WidthMethod = .Unicode) -> Flow {
+    let f = Flow { text: "", glyphs: [] }
+    for i in 0..t.spans.len() {
+        let base = f.text.len()
+        let part = cased(t.spans[i].text, t.spans[i].style.case)
+        split(mut f.glyphs, part, base, i.to_u32(), method)
+        f.text.push(part)
+    }
+    f
+}
+
+/// Text without styles.
+pub fn Flow.plain(text: str, method: ui.tokens.WidthMethod = .Unicode) -> Flow {
+    let f = Flow { text: text.clone(), glyphs: [] }
+    split(mut f.glyphs, text, 0, 0, method)
+    f
+}
+
+pub fn Flow.piece(f: Flow, g: Glyph) -> view str { f.text[g.from.to_u64()..g.to.to_u64()] }
+
+priv fn ideograph(c: u32) -> bool {
+    (c >= 0x1100 && c <= 0x115F) || (c >= 0x2E80 && c <= 0x303E) || (c >= 0x3041 && c <= 0x4DBF) || (c >= 0x4E00 && c <= 0x9FFF)
+        || (c >= 0xA960 && c <= 0xA97F) || (c >= 0xAC00 && c <= 0xD7A3) || (c >= 0xF900 && c <= 0xFAFF) || (c >= 0xFE30 && c <= 0xFE4F)
+        || (c >= 0xFF00 && c <= 0xFFEF) || (c >= 0x20000 && c <= 0x3FFFD)
+}
+
+// Marks that may not start a line, and those that may not end one.
+priv const CLOSING: str = "，。、；：！？）」』】》〉〕］｝…‥・ー々〜％,.;:!?)]}%ぁぃぅぇぉっゃゅょァィゥェォッャュョ"
+priv const OPENING: str = "（「『【《〈〔［｛([{"
+
+priv fn first_char(f: Flow, g: Glyph) -> u32 { std.text.scalar_at(f.text, g.from.to_u64()) }
+
+/// Ideographs may be parted from each other and from words without a space.
+priv fn parts(f: Flow, before: Glyph, after: Glyph) -> bool {
+    if before.kind != .Ink || after.kind != .Ink || (f.text.byte(before.from.to_u64()) < 0x80 && f.text.byte(after.from.to_u64()) < 0x80) { return false }
+    let b = first_char(f, before)
+    let a = first_char(f, after)
+    (ideograph(b) || ideograph(a)) && !CLOSING.contains(f.piece(after)) && !OPENING.contains(f.piece(before))
+}
+
+/// Any width at all.
+pub const NO_LIMIT: u64 = 0xffffffff
+
+/// Breaks the text into rows of at most `columns`: at spaces, between ideographs, and inside a
+/// word only if it does not fit on a row of its own. Spaces at a break are left out; those a
+/// line starts with stay.
+pub fn Flow.wrap(f: Flow, columns: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let n = f.glyphs.len()
+    let start: u64 = 0
+    while start < n {
+        let end = start
+        let width: u64 = 0
+        // Where the row may end, and where the next one then starts.
+        let stop: Option<(u64, u64, u64)> = .None
+        let inked = false
+        while end < n && f.glyphs[end].kind != .Newline {
+            let g = f.glyphs[end]
+            if width + g.width.to_u64() > columns && end > start { break }
+            if inked && end > start && parts(f, f.glyphs[end - 1], g) { stop = .Some((end, end, width)) }
+            if g.kind == .Space { if inked { stop = .Some((end, end + 1, width)) } } else { inked = true }
+            width += g.width.to_u64()
+            end += 1
+        }
+        let next = end
+        let soft = end < n && f.glyphs[end].kind != .Newline
+        if end < n {
+            if f.glyphs[end].kind == .Newline {
+                next += 1
+            } else if f.glyphs[end].kind == .Space {
+                while next < n && f.glyphs[next].kind == .Space { next += 1 }
+            } else if end > start && parts(f, f.glyphs[end - 1], f.glyphs[end]) {
+                next = end
+            } else if stop is .Some((at, after, w)) && at > start {
+                end = at
+                next = after
+                width = w
+            }
+        }
+        while soft && end > start && inked && f.glyphs[end - 1].kind == .Space { end -= 1; width -= 1 }
+        rows.push(Row { from: start, to: end, width, soft })
+        start = next
+    }
+    if n == 0 || f.glyphs[n - 1].kind == .Newline { rows.push(Row { from: n, to: n }) }
+    rows
+}
+
+/// Shortens a row to `columns`, the last of which is the ellipsis.
+priv fn Flow.ellipsize(f: Flow, row: Row, columns: u64) -> Row {
+    if columns == 0 { return Row { from: row.from, to: row.from } }
+    let width: u64 = 0
+    let to = row.from
+    while to < row.to && width + f.glyphs[to].width.to_u64() < columns {
+        width += f.glyphs[to].width.to_u64()
+        to += 1
+    }
+    while to > row.from && f.glyphs[to - 1].kind == .Space { to -= 1; width -= 1 }
+    Row { from: row.from, to, width: width + 1, cut: true }
+}
+
+/// A single word this short is not broken to fit; it is cut off or reaches over the edge.
+priv const SHORT_WORD: u64 = 12
+
+priv fn Flow.short_word(f: Flow) -> bool {
+    let width: u64 = 0
+    for i in 0..f.glyphs.len() {
+        let g = f.glyphs[i]
+        if g.kind != .Ink || (i > 0 && parts(f, f.glyphs[i - 1], g)) { return false }
+        width += g.width.to_u64()
+        if width > SHORT_WORD { return false }
+    }
+    width > 0
+}
+
+/// The rows a text takes in a box of `columns`. With a limit of `lines` the last one ends in an
+/// ellipsis if there is more.
+pub fn Flow.rows(f: Flow, columns: u64, wrap: bool, lines: u32) -> Vec<Row> {
+    let room = if wrap && !f.short_word() { std.num.max(columns, 1) } else { NO_LIMIT }
+    let rows = f.wrap(room)
+    let limit = lines.to_u64()
+    if limit > 0 {
+        let more = rows.len() > limit
+        if more {
+            rows.truncate(limit)
+            // What follows on the same line may still fill the row up to the ellipsis.
+            let to = rows[limit - 1].to
+            while to < f.glyphs.len() && f.glyphs[to].kind != .Newline { to += 1 }
+            rows[limit - 1].to = to
+        }
+        let last = rows[rows.len() - 1]
+        if more || last.width > columns { rows[rows.len() - 1] = f.ellipsize(last, columns) }
+    }
+    rows
+}
+
+/// Columns and rows the text takes when it may be `columns` wide.
+pub fn Flow.size(f: Flow, columns: u64, wrap: bool, lines: u32) -> (u64, u64) {
+    let rows = f.rows(columns, wrap, lines)
+    let widest: u64 = 0
+    for r in rows { if r.width > widest { widest = r.width } }
+    (widest, rows.len())
+}
+
+/// Cells of a line of text.
+pub fn width_of(text: str, method: ui.tokens.WidthMethod = .Unicode) -> u64 {
+    let w: u64 = 0
+    let f = Flow.plain(text, method)
+    for g in f.glyphs { w += g.width.to_u64() }
+    w
+}
+
+/// The size of a text of which nothing is known but its spans, without taking apart what is
+/// plainly one line of ASCII.
+pub fn measure_text(t: native.Text, columns: u64, method: ui.tokens.WidthMethod) -> (u64, u64) {
+    let n: u64 = 0
+    let plain = true
+    for s in t.spans {
+        n += s.text.len()
+        if n > columns || n > 400 { plain = false; break }
+        for i in 0..s.text.len() {
+            let b = s.text.byte(i)
+            if b < 0x20 || b >= 0x7f { plain = false }
+        }
+    }
+    if plain { return (n, 1) }
+    Flow.of(t, method).size(columns, t.wrap, t.lines)
+}
+
+/// The rows of a text field that holds several lines. It breaks anywhere, as the text is still
+/// being written, and has an empty row after each full line for a cursor at its end.
+pub fn field_rows(f: Flow, columns: u64) -> Vec<Row> {
+    let rows: Vec<Row> = []
+    let room = std.num.max(columns, 1)
+    let row = Row {}
+    for i in 0..f.glyphs.len() {
+        let g = f.glyphs[i]
+        if g.kind == .Newline {
+            if row.width >= room { row.soft = true; rows.push(row) }
+            row = if row.width >= room { Row { from: i } } else { row }
+            row.to = i
+            rows.push(row)
+            row = Row { from: i + 1, to: i + 1 }
+            continue
+        }
+        if row.width + g.width.to_u64() > room && row.to > row.from {
+            row.soft = true
+            rows.push(row)
+            row = Row { from: i, to: i }
+        }
+        row.width += g.width.to_u64()
+        row.to = i + 1
+    }
+    let full = row.width >= room
+    if full { row.soft = true }
+    rows.push(row)
+    let n = f.glyphs.len()
+    if full { rows.push(Row { from: n, to: n }) }
+    rows
+}

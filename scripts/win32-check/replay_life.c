@@ -4,7 +4,8 @@
 
 /* What the app was told lately: the last value of each fact, and how it is asked to end. */
 static struct { char name[40], value[400]; int times; } facts[40];
-static int n_facts, closes, reopens;
+static int n_facts, closes, reopens, env_seen;
+static BOOL env_rtl;
 static uint32_t close_code;
 static int reply = -1; /* what the app says to that, or nothing */
 
@@ -32,6 +33,7 @@ static void hear(double ms) {
     while (bn_now() < end) {
         if (!take_event(30, &e)) continue;
         if (e.kind == BN_EV_FACTS) note(e.text);
+        if (e.kind == BN_EV_ENV) { env_seen++; env_rtl = (e.mods & BN_ENV_RTL) != 0; }
         if (e.kind == BN_EV_REOPEN) reopens++;
         if (e.kind != BN_EV_CLOSE) continue;
         closes++;
@@ -51,14 +53,14 @@ static void happens(UINT msg, WPARAM w, LPARAM l) { SendMessageW(bn_host.window,
 #define ACCENT L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\Accent"
 
 static void first_facts(void) {
-    static const char *const names[] = {"can", "device", "clock", "time_zone", "screen_reader", "text_scale", "accent", "hours", "first_weekday", "units", "short_date", "languages", "version"};
+    static const char *const names[] = {"can", "device", "clock", "time_zone", "screen_reader", "text_scale", "accent", "hours", "first_weekday", "units", "short_date", "languages", "formats", "separators", "version"};
     char lacks[200] = "";
     bn_facts_stop();
     bn_facts_start(bn_host.window);
     hear(300);
     for (size_t i = 0; i < ARRAYSIZE(names); i++) if (strcmp(got(names[i]), "nothing") == 0) { strcat(lacks, names[i]); strcat(lacks, " "); }
     check("the app hears of all that Windows knows", !*lacks, "but not of %s", lacks);
-    printf("      %s, %s, %s, %s, %s, %s, %s\n", got("version"), got("clock"), got("time_zone"), got("languages"), got("short_date"), got("network"), got("can"));
+    printf("      %s, %s, %s, %s with formats of \"%s\", %s, %s, %s\n", got("version"), got("clock"), got("time_zone"), got("languages"), got("formats"), got("short_date"), got("network"), got("can"));
     FILETIME f;
     GetSystemTimeAsFileTime(&f);
     double now = (double)((ULONGLONG)f.dwHighDateTime << 32 | f.dwLowDateTime) / 10000 - 11644473600000.0;
@@ -115,8 +117,40 @@ static void what_the_user_sets(void) {
         same("the clock that the user chose is told", got("hours"), ways[i].hours);
         same("and the date, in the letters that others use", got("short_date"), ways[i].pattern);
     }
+    same("marks that nobody changed are those of the region", got("separators"), "");
+    WCHAR mark[8] = L"";
+    GetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, mark, ARRAYSIZE(mark));
+    SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, L"'");
+    happens(WM_SETTINGCHANGE, 0, 0);
+    same("others are told", got("separators"), ".'");
+    SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STHOUSAND, mark);
+    happens(WM_SETTINGCHANGE, 0, 0);
+    same("until they are as ever", got("separators"), "");
     SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_STIMEFORMAT, was);
     SetLocaleInfoW(LOCALE_USER_DEFAULT, LOCALE_SSHORTDATE, date);
+    remove_all();
+}
+
+static void speaks(const char *tag, uint32_t rtl) { begin(); command(BN_OP_LANGUAGE); put8(rtl); puts_(tag); end(); hear(200); }
+
+/* The app is in a language of its own, whatever the user's is. */
+static void own_language(void) {
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 100, 100); end();
+    int measured = env_seen;
+    WCHAR user[LOCALE_NAME_MAX_LENGTH] = L"en";
+    char theirs[LOCALE_NAME_MAX_LENGTH];
+    GetUserDefaultLocaleName(user, ARRAYSIZE(user));
+    snprintf(theirs, sizeof theirs, "%.*ls", (int)wcscspn(user, L"-"), user);
+    speaks(theirs, 0);
+    check("an app in the user's language says nothing new", env_seen == measured && !bn_host.rtl, "%d times", env_seen - measured);
+    speaks("fa", 1);
+    check("texts start at the side of the app's language, and are measured again", bn_host.rtl && env_seen > measured, "%d", bn_host.rtl);
+    check("while the app hears of the system's", !env_rtl, "it heard of its own");
+    measured = env_seen;
+    speaks("fa", 1);
+    check("the same once more changes nothing", env_seen == measured, "it does");
+    speaks("", 0);
+    check("and then it is the user's again", !bn_host.rtl && env_seen > measured, "%d", bn_host.rtl);
     remove_all();
 }
 
@@ -277,6 +311,7 @@ void page_life(void) {
     first_facts();
     network_words();
     what_the_user_sets();
+    own_language();
     seen_or_not();
     end_of_session();
 }

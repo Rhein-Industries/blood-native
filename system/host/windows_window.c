@@ -71,51 +71,73 @@ static int main_first(const void *a, const void *b) {
     return x->whole.left != y->whole.left ? (x->whole.left < y->whole.left ? -1 : 1) : (x->whole.top > y->whole.top) - (x->whole.top < y->whole.top);
 }
 
-static BOOL covers(const Screens *s, const BOOL *placed, const Screen *one) {
+/* One that is placed and lies where `one` does, or NULL. */
+static const Screen *covered(const Screens *s, const BOOL *placed, const Screen *one) {
     for (int i = 0; i < s->count; i++) {
         const Screen *o = &s->all[i];
         if (o == one || !placed[i]) continue;
-        if (fmin(one->x + width_of(one), o->x + width_of(o)) - fmax(one->x, o->x) > 0.01 && fmin(one->y + height_of(one), o->y + height_of(o)) - fmax(one->y, o->y) > 0.01) return TRUE;
+        if (fmin(one->x + width_of(one), o->x + width_of(o)) - fmax(one->x, o->x) > 0.01 && fmin(one->y + height_of(one), o->y + height_of(o)) - fmax(one->y, o->y) > 0.01) return o;
     }
-    return FALSE;
+    return NULL;
 }
 
-/* Puts `one` beside `by`, if the two touch. */
-static BOOL put_beside(Screen *one, const Screen *by) {
+enum { APART, RIGHT, LEFT, BELOW, ABOVE };
+
+/* Puts `one` beside `by`, if the two touch, and says on which side that is. */
+static int put_beside(Screen *one, const Screen *by) {
     const RECT *a = &one->whole, *b = &by->whole;
     BOOL level = a->top < b->bottom && a->bottom > b->top, above = a->left < b->right && a->right > b->left;
     /* How far it is shifted along the edge that they share, by the scale of the one that begins first. */
     double down = (a->top - b->top) / (a->top >= b->top ? by->scale : one->scale), right = (a->left - b->left) / (a->left >= b->left ? by->scale : one->scale);
-    if (level && a->left == b->right) one->x = by->x + width_of(by), one->y = by->y + down;
-    else if (level && a->right == b->left) one->x = by->x - width_of(one), one->y = by->y + down;
-    else if (above && a->top == b->bottom) one->y = by->y + height_of(by), one->x = by->x + right;
-    else if (above && a->bottom == b->top) one->y = by->y - height_of(one), one->x = by->x + right;
-    else return FALSE;
-    return TRUE;
+    if (level && a->left == b->right) { one->x = by->x + width_of(by), one->y = by->y + down; return RIGHT; }
+    if (level && a->right == b->left) { one->x = by->x - width_of(one), one->y = by->y + down; return LEFT; }
+    if (above && a->top == b->bottom) { one->y = by->y + height_of(by), one->x = by->x + right; return BELOW; }
+    if (above && a->bottom == b->top) { one->y = by->y - height_of(one), one->x = by->x + right; return ABOVE; }
+    return APART;
+}
+
+/* Gives each its place in points. */
+static void arrange(Screens *s) {
+    BOOL placed[MOST_SCREENS] = {TRUE}, more = TRUE;
+    qsort(s->all, (size_t)s->count, sizeof *s->all, main_first);
+    for (int i = 0; i < s->count; i++) {
+        /* One that touches no other keeps its distance by the main one's scale. */
+        s->all[i].x = s->all[i].whole.left / s->all[0].scale;
+        s->all[i].y = s->all[i].whole.top / s->all[0].scale;
+    }
+    while (more) {
+        more = FALSE;
+        for (int i = 1; i < s->count; i++) {
+            Screen was = s->all[i], best = was;
+            double least = INFINITY;
+            if (placed[i]) continue;
+            for (int k = 0; k < s->count; k++) {
+                Screen one = was;
+                const Screen *other;
+                int side = k != i && placed[k] ? put_beside(&one, &s->all[k]) : APART;
+                double x = one.x, y = one.y;
+                if (side == APART) continue;
+                /* Beside one it can cover another, where scales differ. Then it goes on the same way until it covers none. */
+                for (int tries = 0; tries < s->count && (other = covered(s, placed, &one)) != NULL; tries++) {
+                    if (side == RIGHT) one.x = other->x + width_of(other);
+                    if (side == LEFT) one.x = other->x - width_of(&one);
+                    if (side == BELOW) one.y = other->y + height_of(other);
+                    if (side == ABOVE) one.y = other->y - height_of(&one);
+                }
+                double moved = fabs(one.x - x) + fabs(one.y - y);
+                if (moved < least) least = moved, best = one;
+            }
+            if (least == INFINITY) continue;
+            s->all[i] = best;
+            placed[i] = more = TRUE;
+        }
+    }
 }
 
 static Screens read_screens(void) {
     Screens s = {0};
-    BOOL placed[MOST_SCREENS] = {TRUE}, more = TRUE;
     EnumDisplayMonitors(NULL, NULL, collect, (LPARAM)&s);
-    qsort(s.all, (size_t)s.count, sizeof *s.all, main_first);
-    for (int i = 0; i < s.count; i++) {
-        /* One that touches no other keeps its distance by the main one's scale. */
-        s.all[i].x = s.all[i].whole.left / s.all[0].scale;
-        s.all[i].y = s.all[i].whole.top / s.all[0].scale;
-    }
-    while (more) {
-        more = FALSE;
-        for (int i = 1; i < s.count; i++) {
-            Screen was = s.all[i];
-            /* Beside one it can cover another, where scales differ. Then the next one that it touches is tried. */
-            for (int k = 0; k < s.count && !placed[i]; k++) {
-                if (k == i || !placed[k] || !put_beside(&s.all[i], &s.all[k])) continue;
-                if (covers(&s, placed, &s.all[i])) s.all[i] = was;
-                else placed[i] = more = TRUE;
-            }
-        }
-    }
+    arrange(&s);
     return s;
 }
 

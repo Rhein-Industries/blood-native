@@ -56,6 +56,7 @@ if command -v "${CLANG:=clang}" >/dev/null; then
 fi
 $gcc "${strict[@]}" -o "$out/host.exe" "$here/host.c" "${objects[@]}" -static "${libs[@]}"
 $gcc "${strict[@]}" -I"$repo/system/host" -o "$out/services.exe" "$here/services.c" "${objects[@]}" "${services[@]}" -static "${libs[@]}"
+$gcc "${strict[@]}" -I"$repo/system/host" -o "$out/screens.exe" "$here/screens.c" "${objects[@]}" $(printf '%s\n' "${services[@]}" | grep -v windows_window) -static "${libs[@]}"
 $gcc "${strict[@]}" -o "$out/replay.exe" "$here"/replay*.c "${objects[@]}" -static "${libs[@]}"
 x86_64-w64-mingw32-g++ -std=c++17 -w "${defines[@]}" -I"$repo/desktop/host" -o "$out/slots.exe" "$here/slots.cpp" -static
 
@@ -118,6 +119,10 @@ say "The interfaces that are written down in win32_com.h"
 code=0; screen 60 wine "$out/slots.exe" >"$out/slots.log" || code=$?
 tail -1 "$out/slots.log"
 [ $code = 0 ] || bad=1
+
+say "Several displays"
+code=0; screen 60 wine "$out/screens.exe" >"$out/screens.log" || code=$?
+result "$out/screens.log" $code
 
 say "The checks of all hosts"
 code=0; timeout 3600 xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" "$out/bin/checks" 1 $((${TREES:-400} + 1)) >"$out/checks.log" 2>&1 || code=$?

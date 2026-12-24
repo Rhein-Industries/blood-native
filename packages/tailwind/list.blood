@@ -1,0 +1,317 @@
+// Ported from nsh crates/nsh-core/src/tailwind/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Class strings as lists of rules, and how these are applied.
+namespace tailwind
+
+/// What one class declares, and when.
+priv struct Rule {
+    when: Condition
+    decls: Decls
+    /// The variants, the highest first.
+    rank: Vec<Key> = []
+    /// Written with `!`: applied after the app's own style.
+    important: bool = false
+    /// Tokens are in it.
+    themed: bool = false
+}
+
+/// A class string that has been read.
+pub struct ClassList {
+    rules: Vec<Rule> = []
+    on: u32 = 0
+    tracked: u32 = 0
+    group_names: Vec<str> = []
+    reads: Vec<GroupRead> = []
+    container_names: Vec<str> = []
+    strangers: Vec<str> = []
+    lost: Vec<str> = []
+}
+
+/// What the classes of a box read of the nearest group with this name.
+@derive(Eq)
+pub struct GroupRead {
+    pub name: str
+    /// The states it is asked for. Others may change without an effect.
+    pub states: u32 = 0
+    /// Whether it is asked for `data-*` marks.
+    pub data: bool = false
+}
+
+/// Reads a class string. Classes that mean nothing are left out and listed in `unknown`.
+pub fn parse(t: Theme, classes: str) -> ClassList {
+    let out = ClassList {}
+    for class in classes.split_whitespace() { add_class(mut out, class, read_class(t, class)) }
+    sort_rules(mut out)
+    out
+}
+
+/// `parse` and `resolve` in one, for a box that is drawn once.
+pub fn styled(t: Theme, classes: str, cx: Context = Context {}) -> Styled { parse(t, classes).resolve(cx) }
+
+/// What a change of has an effect: a set of `ON_DARK`, `ON_WIDTH` and so on. After a change of the tokens
+/// the string has to be read again.
+pub fn ClassList.deps(l: ClassList) -> u32 { l.on }
+
+/// The states that the host has to watch for, as a set. The others are set by the app itself.
+pub fn ClassList.tracked_states(l: ClassList) -> u32 { l.tracked }
+
+/// The groups that the box is, by name; `""` for a plain `group`.
+pub fn ClassList.groups(l: ClassList) -> Vec<str> { l.group_names.clone() }
+
+/// What the classes read of the groups around the box.
+pub fn ClassList.group_reads(l: ClassList) -> Vec<GroupRead> { l.reads.clone() }
+
+/// The containers that the box is, by name; `""` for a plain `@container`.
+pub fn ClassList.containers(l: ClassList) -> Vec<str> { l.container_names.clone() }
+
+/// The classes that mean nothing.
+pub fn ClassList.unknown(l: ClassList) -> Vec<str> { l.strangers.clone() }
+
+/// The classes that are right but ask for what neither `style.Style` nor `Extras` can hold, such as grid
+/// tracks with `fit-content()`. They have no effect, or not all of it.
+pub fn ClassList.unsupported(l: ClassList) -> Vec<str> { l.lost.clone() }
+
+/// Whether nothing would be set.
+pub fn ClassList.is_empty(l: ClassList) -> bool { l.rules.len() == 0 }
+
+/// These classes with `over` after them, as a component takes the classes of the app: of the same
+/// variants, `over` wins.
+pub fn ClassList.merged(l: ClassList, over: ClassList) -> ClassList {
+    let out = l.clone()
+    for r in over.rules { add_rule(mut out, r.clone()) }
+    out.on |= over.on
+    out.tracked |= over.tracked
+    for name in over.group_names { out.group_names.push(name.clone()) }
+    for name in over.container_names { if !out.container_names.contains(name) { out.container_names.push(name.clone()) } }
+    for class in over.strangers { out.strangers.push(class.clone()) }
+    for class in over.lost { out.lost.push(class.clone()) }
+    sort_rules(mut out)
+    out
+}
+
+/// The classes in this context, on an empty style.
+pub fn ClassList.resolve(l: ClassList, cx: Context) -> Styled {
+    let out = Styled {}
+    l.apply(cx, mut out)
+    out
+}
+
+/// Applies the classes over what `out` has.
+pub fn ClassList.apply(l: ClassList, cx: Context, mut out: Styled) { l.apply_with(cx, mut out) { _ => {} } }
+
+/// Applies the classes, then the app's own style, and then the classes with `!`, which win over it.
+///
+/// Classes for parts of one property come together whether they have `!` or not: a `!scale-*` keeps a plain
+/// `translate-*`.
+pub fn ClassList.apply_with(l: ClassList, cx: Context, mut out: Styled, own: (mut Styled) -> ()) {
+    let d = Draft { text: if (l.on & ON_TEXT_COLOR) != 0 { l.current_color(cx) } else { BLACK } }
+    let active = [i for i in 0..l.rules.len() if rule_holds(l.rules[i].when, cx)]
+    for i in active {
+        if l.rules[i].when.pseudo != .None { continue }
+        for x in l.rules[i].decls.implied { declare(mut out, mut d, x, cx, false) }
+    }
+    // A color for an interaction hides the gradients, unless that state has one too: they are drawn over
+    // the color, and nobody would see that the box is pressed. A browser keeps them.
+    let feedback = false
+    let state_image = false
+    let important = false
+    for i in active {
+        let r = l.rules[i]
+        if r.when.pseudo != .None {
+            set_pseudo(mut out, r)
+            continue
+        }
+        important = important || r.important
+        for x in r.decls.own { declare(mut out, mut d, x, cx, r.important) }
+        let color = r.decls.own.any({ x => is_background_color(x) })
+        if is_interactive(r.when) {
+            if color {
+                feedback = true
+                state_image = false
+            }
+            state_image = state_image || r.decls.own.any({ x => is_background_image(x) })
+        } else if color {
+            feedback = false
+        }
+    }
+    let state_color = out.style.look.bg
+    finish(mut out, mut d, cx)
+    own(mut out)
+    if important {
+        for i in active {
+            let r = l.rules[i]
+            if !r.important || r.when.pseudo != .None { continue }
+            for x in r.decls.own { declare(mut out, mut d, x, cx, true) }
+        }
+        finish(mut out, mut d, cx)
+    }
+    settle(mut out, d, cx)
+    // The app's own color is no feedback.
+    if feedback && !state_image && out.style.look.bg == state_color { out.style.look.gradients = [] }
+}
+
+/// Rules for a part of a field have one color, or they would not have been read.
+priv fn set_pseudo(mut out: Styled, r: Rule) {
+    for x in r.decls.own {
+        if x is .Paint { to: .Color(c), .. } {
+            if r.when.pseudo == .Placeholder { out.extras.placeholder = .Some(c) } else { out.extras.selection = .Some(c) }
+        }
+    }
+}
+
+/// What `currentColor` is for the box: the text color of its classes with `!`, the app's own, that of the
+/// other classes, or the one around it.
+pub fn ClassList.current_color(l: ClassList, cx: Context) -> style.Color {
+    let plain: Option<style.Color> = .None
+    let important: Option<style.Color> = .None
+    for r in l.rules {
+        if r.when.pseudo != .None || !rule_holds(r.when, cx) { continue }
+        for x in r.decls.own {
+            if x is .Paint { of: .Text, to, .. } {
+                let c: Option<style.Color> = if to is .Color(c) { .Some(c) } else { .None }
+                if r.important { important = c } else { plain = c }
+            }
+        }
+    }
+    important ?? (cx.own_color ?? (plain ?? (cx.text_color ?? BLACK)))
+}
+
+// Reading.
+
+priv enum Read {
+    Rules(Vec<Rule>)
+    Group(str)
+    Container(str)
+    /// A hint for browsers that means nothing here.
+    Nothing
+    /// The class names tokens whose values do not fit.
+    UnknownThemed
+    Unknown
+}
+
+/// Classes of browsers that change nothing in an app.
+priv fn is_hint(u: str) -> bool {
+    match u {
+        "isolation-auto" | "appearance-none" | "appearance-auto" => true
+        "will-change-auto" | "will-change-scroll" | "will-change-contents" | "will-change-transform" => true
+        _ => u.starts_with("will-change-[") && u.len() > 14 && u.ends_with("]")
+    }
+}
+
+priv fn read_class(t: Theme, class: str) -> Read {
+    let (variants, u) = split_variants(class)
+    // `!p-4` is how Tailwind 3 wrote it, and `p-4!` how Tailwind 4 does.
+    let important = u.starts_with("!") || u.ends_with("!")
+    if u.starts_with("!") { u = u[1..].clone() } else if important { u = u[0..u.len() - 1].clone() }
+    if variants.len() == 0 {
+        if u == "group" { return .Group("") }
+        if after(u, "group/") is .Some(name) { return .Group(owned(name)) }
+        if u == "@container" { return .Container("") }
+        if after(u, "@container/") is .Some(name) && name.len() > 0 { return .Container(owned(name)) }
+    }
+    let rule = Rule { when: Condition {}, decls: Decls {}, important }
+    for v in variants {
+        let .Some(key) = variant(t, v, mut rule.when) else { return .Unknown }
+        add_key(mut rule.rank, key)
+    }
+    if is_hint(u) { return .Nothing }
+    // A font may be called like a utility of another kind, and then the token is meant.
+    if t.tokens.font(u).is_none() && utility(t, u) is .Some(decls) {
+        if !fits_pseudo(rule.when.pseudo, decls) { return .Unknown }
+        rule.decls = decls
+        rule.themed = reads_token(t, u)
+        return .Rules([rule])
+    }
+    themed_rules(t, rule, u)
+}
+
+/// The rules of a utility that names tokens: one, or one for light and one for dark if they differ. Both
+/// have the same place in the order, so that a later class wins over either.
+priv fn themed_rules(t: Theme, move rule: Rule, u: str) -> Read {
+    let only_dark = rule.when.dark is .Some(true)
+    let light: Option<str> = if only_dark { .None } else { substitute(t, u, false) }
+    let dark = substitute(t, u, true)
+    if light.is_none() && dark.is_none() { return .Unknown }
+    rule.themed = true
+    let .Some(in_dark) = themed_decls(t, dark, rule.when.pseudo) else { return .UnknownThemed }
+    if only_dark || light == dark {
+        rule.decls = in_dark
+        return .Rules([rule])
+    }
+    let .Some(in_light) = themed_decls(t, light, rule.when.pseudo) else { return .UnknownThemed }
+    let other = rule.clone()
+    rule.when.dark = .Some(false)
+    rule.decls = in_light
+    other.when.dark = .Some(true)
+    other.decls = in_dark
+    .Rules([rule, other])
+}
+
+priv fn themed_decls(t: Theme, written: Option<str>, pseudo: Pseudo) -> Option<Decls> {
+    let d = utility(t, written?)?
+    if fits_pseudo(pseudo, d) { .Some(d) } else { .None }
+}
+
+/// A placeholder has only a text color, and a selection only a background.
+priv fn fits_pseudo(p: Pseudo, d: Decls) -> bool {
+    if p == .None { return true }
+    if d.own.len() != 1 || d.implied.len() != 0 { return false }
+    let wanted: Painted = if p == .Placeholder { .Text } else { .Background }
+    d.own[0] is .Paint { of, to: .Color(_), .. } && of == wanted
+}
+
+priv fn add_class(mut l: ClassList, class: str, read: Read) {
+    match read {
+        .Rules(rules) => {
+            let lost = false
+            for r in rules {
+                lost = lost || r.decls.lost
+                add_rule(mut l, r.clone())
+            }
+            if lost { l.lost.push(class.clone()) }
+        }
+        .Group(name) => {
+            l.tracked |= PRESSED | HOVERED | FOCUS_WITHIN
+            l.group_names.push(name.clone())
+        }
+        .Container(name) => { if !l.container_names.contains(name) { l.container_names.push(name.clone()) } }
+        .Nothing => {}
+        .UnknownThemed => {
+            l.on |= ON_THEME
+            l.strangers.push(class.clone())
+        }
+        .Unknown => l.strangers.push(class.clone())
+    }
+}
+
+priv fn add_rule(mut l: ClassList, move r: Rule) {
+    // Nothing happens to a disabled box.
+    if (r.when.states & INTERACTION) != 0 { r.when.not_states |= DISABLED }
+    l.on |= condition_deps(r.when)
+    let reads: u32 = 0
+    for x in r.decls.own { reads |= decl_deps(x) }
+    for x in r.decls.implied { reads |= decl_deps(x) }
+    // `text-lg` brings the size that the height of its lines goes by.
+    if r.decls.own.any({ x => x is .FontSize(_) }) { reads &= ~ON_FONT_SIZE }
+    l.on |= reads
+    if r.themed { l.on |= ON_THEME }
+    l.tracked |= r.when.states & ~SET_BY_APP
+    if r.when.group is .Some(g) { add_read(mut l.reads, g) }
+    l.rules.push(move r)
+}
+
+priv fn add_read(mut reads: Vec<GroupRead>, g: GroupNeed) {
+    for r in mut reads {
+        if r.name != g.name { continue }
+        r.states |= g.states
+        r.data = r.data || g.data.len() > 0
+        return
+    }
+    reads.push(GroupRead { name: g.name.clone(), states: g.states, data: g.data.len() > 0 })
+}
+
+/// Those with `!` last, and else by the variants. Equal ones stay in the order of the string.
+priv fn sort_rules(mut l: ClassList) {
+    l.rules.sort_by { a, b =>
+        if a.important != b.important { if a.important { .Greater } else { .Less } } else { compare_ranks(a.rank, b.rank) }
+    }
+}

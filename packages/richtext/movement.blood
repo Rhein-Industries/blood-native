@@ -96,39 +96,69 @@ priv fn typed_last(doc: Node, s: Schema, at: u64) -> Option<u64> {
     if last > first && is_by_sign { .Some(at - utf16_len(text[last..text.len()])) } else { .None }
 }
 
-@derive(Copy, Eq) priv enum Class { Space, Word, Sign }
+/// A part of a text for moving by words: a word, a run of spaces, or one sign.
+@derive(Copy) priv struct WordPart { start: u64, end: u64, is_word: bool }
 
-priv fn class_of(c: u32) -> Class {
-    if c == 0xfffc { return .Sign }
-    if c < 128 { return if c <= 32 { .Space } else if std.text.is_ascii_alnum(c.to_u8()) || c == '_' { .Word } else { .Sign } }
-    let char = std.text.Char(c)
-    if std.text.is_whitespace(char) { .Space } else if (c >= 0x2010 && c <= 0x2027) || (c >= 0x3001 && c <= 0x3003) || c == 0xff0c || c == 0xff01 || c == 0xff1f { .Sign } else { .Word }
+priv fn is_space_char(c: u32) -> bool { c != 0xfffc && std.text.is_whitespace(std.text.Char(c)) }
+
+/// The part of a text that starts at a place, by the rules of Unicode as [[richtext.count_words]] knows them: `don't`,
+/// `3.14` and `a_b` are one word each, and characters of scripts without spaces one each.
+priv fn word_part(text: str, start: u64) -> WordPart {
+    let first = std.text.decode_char(text, start).c
+    let end = std.text.next_grapheme(text, start)
+    if is_space_char(first) {
+        while end < text.len() && is_space_char(std.text.decode_char(text, end).c) { end = std.text.next_grapheme(text, end) }
+        return WordPart { start, end, is_word: false }
+    }
+    if is_own_word(first) { return WordPart { start, end, is_word: true } }
+    if !is_letter_or_digit(first) && first != '_' { return WordPart { start, end, is_word: false } }
+    let has_letter = first != '_'
+    let last = first
+    while end < text.len() {
+        let c = std.text.decode_char(text, end).c
+        let after = std.text.next_grapheme(text, end)
+        if (is_letter_or_digit(c) && !is_own_word(c)) || c == '_' {
+            has_letter = has_letter || c != '_'
+            last = c
+            end = after
+            continue
+        }
+        // One of these between two letters or two digits is in the word.
+        if after >= text.len() { break }
+        let next = std.text.decode_char(text, after).c
+        let is_number = is_digit_char(last) && is_digit_char(next)
+        let is_letters = is_letter_or_digit(last) && !is_digit_char(last) && is_letter_or_digit(next) && !is_digit_char(next) && !is_own_word(next)
+        let joins = match c { '\'' | '.' | 0x2019 => is_number || is_letters, ':' | 0xb7 => is_letters, ',' | ';' => is_number, _ => false }
+        if !joins { break }
+        last = next
+        end = std.text.next_grapheme(text, after)
+    }
+    WordPart { start, end, is_word: has_letter }
 }
 
-/// The end of the word after a place, past the space before it.
+priv fn is_digit_char(c: u32) -> bool { c >= '0' && c <= '9' }
+
+/// The end of the next word that ends after a place, past what is before it, or that of the text.
 priv fn word_end(text: str, from: u64) -> u64 {
-    let at = from
-    let seen: Option<Class> = .None
+    let at: u64 = 0
     while at < text.len() {
-        let d = std.text.decode_char(text, at)
-        let class = class_of(d.c)
-        if seen is .Some(first) { if class != first { break } } else if class != .Space { seen = .Some(class) }
-        at += d.len
+        let part = word_part(text, at)
+        if part.is_word && part.end > from { return part.end }
+        at = part.end
     }
-    at
+    text.len()
 }
 
-/// The start of the word before a place.
+/// The start of the last word that starts before a place, or that of the text.
 priv fn word_start(text: str, from: u64) -> u64 {
-    let at = from
-    let seen: Option<Class> = .None
-    while at > 0 {
-        let before = std.text.char_start_before(text, at)
-        let class = class_of(std.text.decode_char(text, before).c)
-        if seen is .Some(first) { if class != first { break } } else if class != .Space { seen = .Some(class) }
-        at = before
+    let at: u64 = 0
+    let found: u64 = 0
+    while at < from {
+        let part = word_part(text, at)
+        if part.is_word { found = part.start }
+        at = part.end
     }
-    at
+    found
 }
 
 /// What deletes from the cursor as far as it would go, within its block. None at the edge of a block, where joining
@@ -164,20 +194,10 @@ pub fn EditorState.word_at(e: EditorState, pos: u64) -> Selection {
     if !p.parent().is_textblock() || p.parent().content().is_empty() { return near }
     let text = p.parent().text_between(e.schema(), 0, p.parent().content().size(), "", .Some(LEAF_SIGN))
     let at = utf16_to_byte(text, p.parent_offset)
-    let first = if at < text.len() { at } else { std.text.char_start_before(text, at) }
-    let class = class_of(std.text.decode_char(text, first).c)
-    let start = first
-    while start > 0 {
-        let before = std.text.char_start_before(text, start)
-        if class_of(std.text.decode_char(text, before).c) != class { break }
-        start = before
-    }
-    let end = first
-    while end < text.len() {
-        let d = std.text.decode_char(text, end)
-        if class_of(d.c) != class { break }
-        end += d.len
-    }
+    // At the end it is the last one.
+    let part = word_part(text, 0)
+    while part.end <= at && part.end < text.len() { part = word_part(text, part.end) }
+    let (start, end) = (part.start, part.end)
     let base = p.start(p.depth)
     Selection.text(base + utf16_len(text[0..start]), base + utf16_len(text[0..end]))
 }

@@ -204,7 +204,13 @@ priv fn md_list(n: Node, s: Schema, t: MarkdownNames, is_other: bool) -> str {
         number += 1
         if is_in_md(n, s, t, "taskList") { sign = "$sign[${if item.attrs().get_bool(t.task_checked) == .Some(true) { "x" } else { " " }}] " }
         let blocks = md_blocks(item.content(), s, t)
-        let text = std.text.join(blocks, if is_tight { "\n" } else { "\n\n" })
+        // A box is one only with words after it on its line. Where there are none a comment stands for them.
+        if is_in_md(n, s, t, "taskList") && !(item.len() > 0 && is_in_md(item.child(0), s, t, "paragraph") && !md_block(item.child(0), s, t, false).is_empty()) { blocks = with_first("<!-- -->", blocks) }
+        let text = ""
+        for i in 0..blocks.len() {
+            if i > 0 { text.push(if is_tight && goes_on_text(blocks[i]) { "\n" } else { "\n\n" }) }
+            text.push(blocks[i])
+        }
         let starts_empty = item.len() > 0 && item.child(0).is_textblock() && item.child(0).content().is_empty()
         if starts_empty && item.len() > 1 && !is_in_md(n, s, t, "taskList") {
             // What follows an empty first line has to be on the next one, or it is no part of the item.
@@ -215,6 +221,21 @@ priv fn md_list(n: Node, s: Schema, t: MarkdownNames, is_other: bool) -> str {
         }
     }
     std.text.join(out, if is_tight { "\n" } else { "\n\n" })
+}
+
+/// Whether a list may be on the line right after a paragraph. One that starts with an empty item or another number
+/// than 1 would be read as more of its text, or as the line under a heading.
+priv fn goes_on_text(list: str) -> bool {
+    let end = list.find_byte_from(0, { b => b == ' ' || b == '\n' }) ?? return false
+    if list.byte(end) != ' ' { return false }
+    let sign = list[0..end]
+    sign == "-" || sign == "+" || sign == "1." || sign == "1)"
+}
+
+priv fn with_first(first: str, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = [first.clone()]
+    for r in rest { out.push(r.clone()) }
+    out
 }
 
 /// A table that Markdown can show: a header, one line in each cell and none over several columns or rows.
@@ -278,13 +299,17 @@ priv fn md_sign(m: Mark, s: Schema, t: MarkdownNames) -> (str, str) {
 }
 
 /// The text of a block with its styles; `level` is that of a heading. A line break is a backslash and
-/// a new line, or in a heading of one line a code.
+/// a new line, or in a heading of one line a tag.
 priv fn md_inline(content: Fragment, s: Schema, t: MarkdownNames, level: u64) -> str {
     let out = ""
     let open: Vec<OpenSign> = []
     let stars = MdStars {}
     let nodes = content.nodes()
-    // Whether there is nothing but space from here on.
+    // From here on there is nothing but space and line breaks.
+    let last = nodes.len
+    while last > 0 && ((nodes[last - 1].is_text() && std.text.trim_view(nodes[last - 1].text()).is_empty() && !nodes[last - 1].marks().any({ m => is_md_code(m, s, t) })) || is_in_md(nodes[last - 1], s, t, "hardBreak")) { last -= 1 }
+    // A heading over several lines has its line below it, so its first one starts like that of a paragraph.
+    let is_long = (level == 1 || level == 2) && nodes[0..last].any({ n => is_in_md(n, s, t, "hardBreak") })
     for i in 0..nodes.len {
         let child: view Node = nodes[i]
         let is_code = child.marks().any { m => is_md_code(m, s, t) }
@@ -296,12 +321,12 @@ priv fn md_inline(content: Fragment, s: Schema, t: MarkdownNames, level: u64) ->
         let text = if child.is_text() {
             if is_code { md_code(child.text().to_owned()) } else {
                 let has_link = marks.any { m => t.usual(m.kind.name(s).to_owned()) == "link" }
-                md_text(child.text().to_owned(), (out.is_empty() && level == 0) || out.ends_with("\n"), has_link || (level > 0 && child.text().contains("\n")))
+                md_text(child.text().to_owned(), (out.is_empty() && (level == 0 || is_long)) || out.ends_with("\n"), has_link || (level > 0 && child.text().contains("\n")))
             }
         } else if is_in_md(child, s, t, "hardBreak") {
-            // A break needs a line after it.
-            let is_last = i + 1 == nodes.len
-            if level > 2 { "&#10;" } else if is_last { "" } else { "\\\n" }
+            // A break needs a line with something in it after it.
+            let is_last = i >= last
+            if level > 2 || (level > 0 && is_last) { "<br>" } else if is_last { "" } else { "\\\n" }
         } else if is_in_md(child, s, t, "image") { md_image(child) } else { md_text(child.text_content(s), false, false) }
         let words = trim_blank(text)
         out.push(text[0..text.len() - words.len()])
@@ -448,10 +473,13 @@ priv fn keep_last_space(mut text: str) {
     }
 }
 
-priv fn md_code(text: str) -> str {
+priv fn md_code(own: str) -> str {
+    // A line break in it is a space for who reads it, and could make it a block of code.
+    let text = std.text.replace(std.text.replace(own, "\n", " "), "\r", " ")
     let fence = std.text.repeat("`", longest_run(text, '`') + 1)
     // One space on both sides is taken off when it is read.
-    let has_both = text.starts_with(" ") && text.ends_with(" ") && !std.text.trim_view(text).is_empty()
+    let bytes: [u8] = text
+    let has_both = text.starts_with(" ") && text.ends_with(" ") && bytes.any({ b => b != ' ' })
     let pad = if text.starts_with("`") || text.ends_with("`") || has_both { " " } else { "" }
     "$fence$pad$text$pad$fence"
 }
@@ -470,11 +498,13 @@ priv fn md_text(text: str, starts_line: bool, one_line: bool) -> str {
         if b == '\n' || b == '\r' {
             out.push(text[from..i])
             from = i
-            if one_line {
+            // Two of them would end the paragraph, and so would one after a line break.
+            let is_apart = i > 0 && bytes[i - 1] != '\n' && i + 1 < bytes.len && bytes[i + 1] != '\n'
+            if one_line || b == '\r' || !is_apart {
                 out.push("&#$b;")
                 from = i + 1
             } else { keep_last_space(mut out) }
-            is_start = !one_line && b == '\n'
+            is_start = !one_line && b == '\n' && is_apart
             continue
         }
         if is_start && (b == ' ' || b == '\t') {
@@ -522,8 +552,12 @@ priv fn makes_link(text: str, at: u64) -> bool {
     }
     if bytes[at] == '.' { return at >= 3 && std.text.lower(text[at - 3..at]) == "www" && (at == 3 || !(std.text.is_ascii_alnum(bytes[at - 4]) || bytes[at - 4] >= 128)) }
     if at == 0 || !(std.text.is_ascii_alnum(bytes[at - 1]) || bytes[at - 1] == '+' || bytes[at - 1] == '-' || bytes[at - 1] == '.') { return false }
+    // After `xmpp:` a path is a part of the address.
+    let start = at
+    while start > 0 && (std.text.is_ascii_alnum(bytes[start - 1]) || bytes[start - 1] == '+' || bytes[start - 1] == '-' || bytes[start - 1] == '.' || bytes[start - 1] == '_') { start -= 1 }
+    let has_path = start >= 5 && text.is_char_boundary(start - 5) && std.text.lower(text[start - 5..start]) == "xmpp:"
     let (i, has_point) = (at + 1, false)
-    while i < bytes.len && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '-' || (bytes[i] == '.' && i + 1 < bytes.len && std.text.is_ascii_alnum(bytes[i + 1]))) {
+    while i < bytes.len && (std.text.is_ascii_alnum(bytes[i]) || bytes[i] == '-' || (has_path && bytes[i] == '/') || (bytes[i] == '.' && i + 1 < bytes.len && std.text.is_ascii_alnum(bytes[i + 1]))) {
         if bytes[i] == '.' { has_point = true }
         i += 1
     }

@@ -15,6 +15,12 @@ static void on_scrolled(GtkAdjustment *a, gpointer data) {
     }
 }
 
+/* So may they when there is more or less room, which moves nothing. */
+static void on_room(GtkAdjustment *a, gpointer data) {
+    (void)a;
+    gtk_widget_queue_draw(GTK_WIDGET(((BnView *)data)->holder));
+}
+
 static void release_inner(BnView *v) {
     if (v->settling) g_source_remove(v->settling);
     v->settling = 0;
@@ -47,6 +53,8 @@ void bn_view_set_inner(BnView *v, GtkWidget *inner) {
     if (v->holder) {
         g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(inner)), "value-changed", G_CALLBACK(on_scrolled), v);
         g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(inner)), "value-changed", G_CALLBACK(on_scrolled), v);
+        g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(inner)), "changed", G_CALLBACK(on_room), v);
+        g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(inner)), "changed", G_CALLBACK(on_room), v);
     }
 }
 

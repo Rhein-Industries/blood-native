@@ -1,0 +1,140 @@
+/// Reads the custom properties of a style sheet, as shadcn's `globals.css` has them.
+namespace theme
+
+/// Whom the declarations of a block are for.
+@derive(Copy, Eq) priv enum Scope { Everyone, Light, Dark, Others }
+
+/// `:root { --primary: #000; } .dark { --primary: #fff; } @theme { --radius: 8px; }`. What `:root`,
+/// `html` and `@theme` have applies in both appearances, and what `.light` and `.dark`, those as a
+/// `data-theme`, and `@media (prefers-color-scheme)` have in one. Other rules are none of a theme's.
+priv fn sheet_of_css(text: str) -> Sheet {
+    let sheet = Sheet {}
+    let s = without_comments(text)
+    let scopes: Vec<Scope> = [.Everyone]
+    let in_theme: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let end = statement_end(s, at)
+        let statement = s[at..end].trim()
+        let stop = if end < s.len() { s.byte(end) } else { ';' }
+        at = end + 1
+        if stop == '{' {
+            if in_theme > 0 || statement.starts_with("@theme") { in_theme += 1 }
+            scopes.push(scope_of(statement, scopes[scopes.len() - 1]))
+            continue
+        }
+        // The last declaration of a block may have no `;`.
+        // Outside of all blocks there are only statements such as `@import`.
+        if scopes.len() > 1 { declare(mut sheet, statement, scopes[scopes.len() - 1], in_theme > 0) }
+        if stop == '}' {
+            if scopes.len() > 1 { let _ = (try scopes.pop()).ok() }
+            in_theme = in_theme.saturating_sub(1)
+        }
+    }
+    // A light value is not that of the dark appearance here, if there is one for both.
+    for name in sheet.light.keys() {
+        if sheet.both.get_cloned(name) is .Some(value) && !sheet.dark.contains(name) { sheet.dark.insert(name.clone(), value) }
+    }
+    sheet
+}
+
+priv fn declare(mut sheet: Sheet, declaration: str, scope: Scope, in_theme: bool) {
+    let .Some(colon) = (try declaration.find(":")).ok() else { return }
+    let name = declaration[0..colon].trim()
+    if !name.starts_with("--") || name.len() == 2 { return }
+    name = name[2..name.len()].clone()
+    let value = declaration[colon + 1..declaration.len()].trim()
+    if value.ends_with("!important") { value = value[0..value.len() - 10].trim() }
+    // `--color-primary: var(--primary)` only tells Tailwind of a token that the sheet has already.
+    if in_theme && (value == "var(--$name)" || value == "hsl(var(--$name))") { return }
+    if in_theme && name.starts_with("color-") && (value == "var(--${name[6..name.len()]})" || value == "hsl(var(--${name[6..name.len()]}))") { return }
+    if is_bare_hsl(value) { value = "hsl($value)" }
+    match scope {
+        .Everyone => { sheet.both.insert(name, value) }
+        .Light => { sheet.light.insert(name, value) }
+        .Dark => { sheet.dark.insert(name, value) }
+        .Others => {}
+    }
+}
+
+/// The parts of an `hsl()` without it, as in `222.2 47.4% 11.2%`. Sheets for Tailwind 3 have those.
+priv fn is_bare_hsl(value: str) -> bool {
+    let parts = css.words(value)
+    parts.len() >= 3 && css.number(parts[0]).is_some() && parts[1].ends_with("%") && parts[2].ends_with("%")
+}
+
+/// The scope of a block in one of scope `outer`, by what stands before its `{`.
+priv fn scope_of(prelude: str, outer: Scope) -> Scope {
+    let p = std.text.ascii_lower_str(prelude)
+    if outer == .Others { return .Others }
+    if p.starts_with("@media") {
+        if !p.contains("prefers-color-scheme") { return .Others }
+        return if p.contains("dark") { .Dark } else { .Light }
+    }
+    if p.starts_with("@theme") || p.starts_with("@layer") || p.starts_with("@supports") { return outer }
+    if p.starts_with("@") { return .Others }
+    for selector in css.split(p, ',') {
+        let of = selector.trim()
+        // Classes of the root itself: `html.dark`, `:root[data-theme="dark"]`, `&.dark`.
+        for root in [":root", ":host", "html", "body", "&"] {
+            if of.starts_with(root) {
+                of = of[root.len()..of.len()].clone()
+                if of == "" { return outer }
+                break
+            }
+        }
+        match of.replace("\"", "").replace("'", "") {
+            "*" => return outer
+            ".dark" | "[data-theme=dark]" | "[data-mode=dark]" => return .Dark
+            ".light" | "[data-theme=light]" | "[data-mode=light]" => return .Light
+            _ => {}
+        }
+    }
+    .Others
+}
+
+/// Where the statement at `from` ends: at its `;`, `{` or `}`, but for those in brackets and strings.
+priv fn statement_end(s: str, from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < s.len() {
+        match s.byte(i) {
+            '"' | '\'' => { i = string_end(s, i) }
+            '(' | '[' => { depth += 1 }
+            ')' | ']' => { depth = depth.saturating_sub(1) }
+            ';' | '{' | '}' => if depth == 0 { return i }
+            _ => {}
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// The closing quote of the string at `from`, or the last byte.
+priv fn string_end(s: str, from: u64) -> u64 {
+    let i = from + 1
+    while i < s.len() && s.byte(i) != s.byte(from) { i += if s.byte(i) == '\\' { 2 } else { 1 } }
+    if i < s.len() { i } else { s.len() - 1 }
+}
+
+priv fn without_comments(s: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '"' || s.byte(i) == '\'' {
+            i = string_end(s, i) + 1
+        } else if stands_at(s, i, "/*") {
+            out.push(s[from..i])
+            out.push(" ")
+            i += 2
+            while i < s.len() && !stands_at(s, i, "*/") { i += 1 }
+            i = if i < s.len() { i + 2 } else { i }
+            from = i
+        } else {
+            i += 1
+        }
+    }
+    out.push(s[from..s.len()])
+    out
+}

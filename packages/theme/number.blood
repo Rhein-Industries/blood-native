@@ -1,0 +1,273 @@
+// Ported from nsh crates/nsh-core/src/element/tokens/number.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Numbers as a theme writes them: `12px`, `0.5rem`, `1.5`, and `var()`, `calc()`, `min()`, `max()` and
+/// `clamp()` over those. All readers return `.None` for what is no number.
+namespace theme
+
+/// The deepest nesting of names, fallbacks and parentheses that a value is read through.
+priv const DEEPEST: u64 = 64
+
+/// How many values are read to work out the tokens of an app and what lies over them, besides one for each
+/// value. Only names that go in circles through fallbacks, or from one appearance to the other, need more
+/// than that, and few of those are enough to never come to an end.
+priv const MOST_READS: u64 = 10000
+
+/// Larger numbers are none, because lengths are drawn as 32-bit floats.
+priv const LARGEST: f64 = 3.4028234663852886e38
+
+@derive(Copy, Eq, Show) pub enum Unit {
+    /// Written in `px` or `rem`.
+    Length
+    /// Written without a unit: a factor where a length or a factor may stand.
+    Factor
+    /// Mixes the two as CSS would refuse, as `calc(4px + 1)` does. A token of this kind counts as a length.
+    Unknown
+}
+
+/// A number in points, or bare if it is a factor.
+@derive(Copy, Eq, Show) pub struct Number { pub value: f64, pub unit: Unit = .Length }
+
+/// Sums and comparisons keep a unit that both sides have.
+priv fn unit_of_sum(a: Unit, b: Unit) -> Unit { if a == b { a } else { .Unknown } }
+
+/// A length times a factor is a length, and a length by a length is a factor.
+priv fn unit_of_product(a: Unit, b: Unit, divide: bool) -> Unit {
+    if b == .Factor { return a }
+    if a == .Factor && b == .Length && !divide { return .Length }
+    if a == .Length && b == .Length && divide { return .Factor }
+    .Unknown
+}
+
+/// Characters of a CSS name; bytes over 127 belong to letters of other scripts.
+priv fn is_name_byte(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '-' || b == '_' || b > 127 }
+
+priv fn is_space(b: u8) -> bool { b == ' ' || (b >= 9 && b <= 13) }
+
+/// Whether `lower`, which is in lower case, stands at `at` in any case.
+priv fn stands_at(s: str, at: u64, lower: str) -> bool {
+    let bytes: [u8] = s
+    at + lower.len() <= s.len() && std.bytes.eq_ignore_ascii_case(bytes, at, at + lower.len(), lower)
+}
+
+/// Values as they are written, in each appearance, and the tokens for all other names.
+@derive(Copy) priv struct Values {
+    light: view Map<str, str>
+    dark: view Map<str, str>
+    base: view Tokens
+    /// The values are what `base` itself is written with: one that cannot be read leaves what `base` has,
+    /// and names that go in a circle keep theirs. Otherwise they are a theme file, whose values hide those
+    /// of `base`, and a circle is an error.
+    layered: bool = false
+}
+
+/// Finds what numbers are, following the names they are written with. They are read from the dark values,
+/// because a number has one value for both appearances.
+priv struct Numbers {
+    circular: Set<str> = Set.new()
+    known: Map<str, Option<Number>> = Map.new()
+    /// Being worked out.
+    busy: Set<str> = Set.new()
+    /// What is being worked out was cut short by a circle or the depth, so its result is not kept.
+    cut: bool = false
+    /// How many values of layers may still be read, `MOST_READS` at first.
+    left: u64 = MOST_READS
+    /// The first error, without the name of the token.
+    why: str = ""
+}
+
+@derive(Copy) priv enum Found { Number(Number), Other, Nothing }
+
+/// What a `var()` that names `name` stands for.
+priv fn number_named(mut n: Numbers, name: str, all: Values, depth: u64) -> Found {
+    if all.dark.contains(name) {
+        if number_written(mut n, name, all, depth) is .Some(x) { return .Number(x) }
+        if !all.layered { return .Other }
+    }
+    if all.base.number_with_unit(name) is .Some(x) { return .Number(x) }
+    if all.base.color(name).is_some() || all.base.font(name).is_some() { .Other } else { .Nothing }
+}
+
+/// The number that `name` is by its value in `all`.
+priv fn number_written(mut n: Numbers, name: str, all: Values, depth: u64) -> Option<Number> {
+    if n.circular.contains(name) { return .None }
+    if n.known.get_cloned(name) is .Some(x) { return x }
+    let value = all.dark.get_cloned(name)?
+    if !all.layered && is_font_name(name) { return .None }
+    if n.busy.contains(name) && !all.layered {
+        n.why = "`$name` names itself"
+        return .None
+    }
+    if n.busy.contains(name) || depth >= DEEPEST {
+        n.cut = true
+        return .None
+    }
+    if all.layered && n.left == 0 {
+        n.cut = true
+        return .None
+    }
+    if all.layered { n.left -= 1 }
+    let _ = n.busy.insert(name.clone())
+    let outer = n.cut
+    n.cut = false
+    let x = read_number(mut n, name, value, all, depth + 1)
+    let _ = n.busy.remove(name)
+    if x is .Some(y) && y.value == 0.0 { x = .Some(Number { value: 0.0, unit: y.unit }) }
+    if !n.cut { n.known.insert(name.clone(), x) }
+    n.cut = n.cut || outer
+    x
+}
+
+/// An expression being read, up to `at`.
+priv struct Expression { text: str, at: u64 = 0, depth: u64, owner: str }
+
+/// The whole of `text` as a number. `owner` is the token whose value it is.
+priv fn read_number(mut n: Numbers, owner: str, text: str, all: Values, depth: u64) -> Option<Number> {
+    let e = Expression { text: text.clone(), depth, owner: owner.clone() }
+    let x = number_term(mut e, mut n, all, false)?
+    skip_space(mut e)
+    if e.at == e.text.len() { .Some(x) } else { .None }
+}
+
+priv fn skip_space(mut e: Expression) -> bool {
+    let from = e.at
+    while e.at < e.text.len() && is_space(e.text.byte(e.at)) { e.at += 1 }
+    e.at > from
+}
+
+priv fn next_byte(e: Expression) -> u8 { if e.at < e.text.len() { e.text.byte(e.at) } else { 0 } }
+
+priv fn is_finite(x: f64) -> bool { x.abs() <= LARGEST }
+
+/// `+` and `-` need white space on both sides.
+priv fn number_sum(mut e: Expression, mut n: Numbers, all: Values) -> Option<Number> {
+    let sum = number_product(mut e, mut n, all)?
+    loop {
+        let spaced = skip_space(mut e)
+        let op = next_byte(e)
+        if op != '+' && op != '-' { return .Some(sum) }
+        e.at += 1
+        if !spaced || !skip_space(mut e) { return .None }
+        let next = number_product(mut e, mut n, all)?
+        sum = Number { value: if op == '+' { sum.value + next.value } else { sum.value - next.value }, unit: unit_of_sum(sum.unit, next.unit) }
+        if !is_finite(sum.value) { return .None }
+    }
+}
+
+priv fn number_product(mut e: Expression, mut n: Numbers, all: Values) -> Option<Number> {
+    let product = number_term(mut e, mut n, all, true)?
+    loop {
+        let from = e.at
+        let _ = skip_space(mut e)
+        let op = next_byte(e)
+        if op != '*' && op != '/' {
+            e.at = from
+            return .Some(product)
+        }
+        e.at += 1
+        let next = number_term(mut e, mut n, all, true)?
+        if op == '/' && next.value == 0.0 { return .None }
+        product = Number {
+            value: if op == '*' { product.value * next.value } else { product.value / next.value }
+            unit: unit_of_product(product.unit, next.unit, op == '/')
+        }
+        if !is_finite(product.value) { return .None }
+    }
+}
+
+@derive(Copy, Eq) priv enum Function { Calc, Min, Max, Clamp }
+
+/// A literal, a `var()` or a function; `(...)` only `inside` of one.
+priv fn number_term(mut e: Expression, mut n: Numbers, all: Values, inside: bool) -> Option<Number> {
+    let _ = skip_space(mut e)
+    if stands_at(e.text, e.at, "var(") { return number_var(mut e, mut n, all) }
+    let (function, name): (Function, u64) = if stands_at(e.text, e.at, "calc(") {
+        (.Calc, 4)
+    } else if stands_at(e.text, e.at, "min(") {
+        (.Min, 3)
+    } else if stands_at(e.text, e.at, "max(") {
+        (.Max, 3)
+    } else if stands_at(e.text, e.at, "clamp(") {
+        (.Clamp, 5)
+    } else if inside && next_byte(e) == '(' {
+        (.Calc, 0)
+    } else {
+        return number_literal(mut e)
+    }
+    if e.depth >= DEEPEST { return .None }
+    e.at += name + 1
+    e.depth += 1
+    let args: Vec<Number> = [number_sum(mut e, mut n, all)?]
+    while next_byte(e) == ',' {
+        e.at += 1
+        args.push(number_sum(mut e, mut n, all)?)
+    }
+    if next_byte(e) != ')' { return .None }
+    e.at += 1
+    e.depth -= 1
+    if (function == .Calc && args.len() != 1) || (function == .Clamp && args.len() != 3) { return .None }
+    let x = args[0].value
+    let unit = args[0].unit
+    for i in 1..args.len() {
+        unit = unit_of_sum(unit, args[i].unit)
+        if function == .Min { x = x.min(args[i].value) }
+        if function == .Max { x = x.max(args[i].value) }
+    }
+    // The lower bound wins if the two cross.
+    if function == .Clamp { x = args[0].value.max(args[1].value.min(args[2].value)) }
+    .Some(Number { value: x, unit })
+}
+
+priv fn number_var(mut e: Expression, mut n: Numbers, all: Values) -> Option<Number> {
+    let why = ""
+    let .Some(call) = var_call(e.text, e.at, mut why) else {
+        n.why = "`${e.owner}`: $why"
+        return .None
+    }
+    e.at = call.end
+    match number_named(mut n, call.name, all, e.depth) {
+        .Number(x) => .Some(x)
+        .Other => .None
+        // Only a name that no token has takes the fallback.
+        .Nothing => {
+            let fallback = call.fallback?
+            if e.depth >= DEEPEST { return .None }
+            read_number(mut n, e.owner, fallback, all, e.depth + 1)
+        }
+    }
+}
+
+priv fn number_literal(mut e: Expression) -> Option<Number> {
+    let sign: f64 = if next_byte(e) == '-' { -1.0 } else { 1.0 }
+    if next_byte(e) == '-' || next_byte(e) == '+' { e.at += 1 }
+    let from = e.at
+    let whole = skip_digits(mut e)
+    let fraction = false
+    if next_byte(e) == '.' {
+        e.at += 1
+        fraction = skip_digits(mut e)
+        if !fraction { e.at -= 1 }
+    }
+    if !whole && !fraction { return .None }
+    // `1e3` has an exponent, `1em` a unit.
+    if next_byte(e) == 'e' || next_byte(e) == 'E' {
+        let mark = e.at
+        e.at += 1
+        if next_byte(e) == '+' || next_byte(e) == '-' { e.at += 1 }
+        if !skip_digits(mut e) { e.at = mark }
+    }
+    let x = css.number(if whole { e.text[from..e.at].clone() } else { "0${e.text[from..e.at]}" })?
+    let start = e.at
+    while is_name_byte(next_byte(e)) { e.at += 1 }
+    let bare = e.at == start
+    let rem = e.at - start == 3 && stands_at(e.text, start, "rem")
+    if !bare && !rem && !(e.at - start == 2 && stands_at(e.text, start, "px")) { return .None }
+    let value = sign * (if rem { x * css.REM } else { x })
+    if !is_finite(value) { return .None }
+    .Some(Number { value, unit: if bare { .Factor } else { .Length } })
+}
+
+/// Whether there were any.
+priv fn skip_digits(mut e: Expression) -> bool {
+    let from = e.at
+    while next_byte(e) >= '0' && next_byte(e) <= '9' { e.at += 1 }
+    e.at > from
+}

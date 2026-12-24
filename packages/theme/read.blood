@@ -1,0 +1,318 @@
+// Ported from nsh crates/nsh-base/src/theme.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Reads theme files into tokens.
+///
+/// Values of no kind that a token has, such as shadows and lengths in `em`, are left out without a word. A
+/// value that is written as a color, `var()` or `calc()` and cannot be read is left out and reported.
+namespace theme
+
+/// The values of a theme file by where they apply: in both appearances, in the light one and, if the dark
+/// one has none, there too, and in the dark one.
+priv struct Sheet {
+    both: Map<str, str> = Map.new()
+    light: Map<str, str> = Map.new()
+    dark: Map<str, str> = Map.new()
+}
+
+/// What the `syntax` group of a theme file may color.
+priv fn is_syntax_key(key: str) -> bool {
+    match key {
+        "comment" | "keyword" | "string" | "number" | "title" | "attribute" | "type" | "operator" => true
+        _ => false
+    }
+}
+
+/// The `cssVars` of a shadcn theme.
+priv fn sheet_of_json(root: std.json.Value, mut ignored: Vec<str>) -> Sheet {
+    let sheet = Sheet {}
+    let .Some(vars) = root.get_view("cssVars") else {
+        ignored.push(r#"no shadcn `{ "cssVars": { ... } }`"#)
+        return sheet
+    }
+    if !vars.is_object() {
+        ignored.push("cssVars: expected an object")
+        return sheet
+    }
+    sheet.both = json_section(vars, "theme", mut ignored)
+    sheet.light = json_section(vars, "light", mut ignored)
+    sheet.dark = json_section(vars, "dark", mut ignored)
+    sheet
+}
+
+priv fn json_section(vars: std.json.Value, name: str, mut ignored: Vec<str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    match vars.get_view(name) {
+        .None => {}
+        .Some(.Object { keys, values }) => for i in 0..keys.len() {
+            let key = keys.get(i)
+            match values.get(i) {
+                .Null => {}
+                .Str { value } => { out.insert(key.clone(), value.clone()) }
+                .Number { value } => { out.insert(key.clone(), value.text.clone()) }
+                other => {
+                    if key == "syntax" && other.is_object() {
+                        json_syntax("cssVars.$name.syntax", other, mut out, mut ignored)
+                    } else {
+                        ignored.push("cssVars.$name.$key: expected a CSS value, got ${std.json.encode(other)}")
+                    }
+                }
+            }
+        }
+        .Some(_) => ignored.push("cssVars.$name: expected an object")
+    }
+    out
+}
+
+/// `{ "keyword": { "color": "#d73a49", "font_style": "italic", "font_weight": 600 } }` as the values of
+/// `syntax-keyword`, `syntax-keyword-italic` (1 or 0) and `syntax-keyword-font-weight`. All may be left out.
+priv fn json_syntax(at: str, group: std.json.Value, mut out: Map<str, str>, mut ignored: Vec<str>) {
+    let std.json.Value.Object { keys, values } = group else { return }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        if !is_syntax_key(key) {
+            ignored.push("$at.$key: no such syntax key")
+            continue
+        }
+        let look = values.get(i)
+        if look is .Null { continue }
+        let std.json.Value.Object { keys: fields, values: contents } = look else {
+            ignored.push("$at.$key: expected an object")
+            continue
+        }
+        for j in 0..fields.len() {
+            let field = fields.get(j)
+            let value = contents.get(j)
+            if value is .Null { continue }
+            if field == "color" && value is .Str { value: color } {
+                out.insert("syntax-$key", color.clone())
+            } else if field == "font_style" && value is .Str { value: slant } && (slant == "italic" || slant == "normal") {
+                out.insert("syntax-$key-italic", if slant == "italic" { "1" } else { "0" })
+            } else if field == "font_weight" && value is .Number { value: weight } {
+                out.insert("syntax-$key-font-weight", weight.text.clone())
+            } else {
+                ignored.push("$at.$key.$field: cannot read ${std.json.encode(value)}")
+            }
+        }
+    }
+}
+
+/// Sets the tokens of a sheet in `t`. What they name and the sheet does not have is that of `base`.
+/// `overrides` will lie over the tokens of an app, so they may name more than `base` has.
+priv fn apply_sheet(mut t: Tokens, base: Tokens, sheet: Sheet, overrides: bool, mut ignored: Vec<str>) {
+    let light = sheet.both.clone()
+    copy_into(mut light, sheet.light)
+    let dark = light.clone()
+    copy_into(mut dark, sheet.dark)
+    let all = Values { light, dark, base }
+    for name in sorted(dark.keys()) {
+        if is_font_name(name) { read_font(mut t, name, all, mut ignored) } else { read_token(mut t, name, all, overrides, mut ignored) }
+    }
+}
+
+/// Sets a font family, if it names one besides the system's.
+priv fn read_font(mut t: Tokens, name: str, all: Values, mut ignored: Vec<str>) {
+    let .Some(value) = all.dark.get_cloned(name) else { return }
+    let left = MOST_FONT_LISTS
+    let .Some(families) = with_fonts(value, all, 0, mut left) else {
+        ignored.push("`$name`: $value is no font")
+        return
+    }
+    for family in css.families(families) {
+        if !family.generic || (family.name != "system-ui" && family.name != "serif") {
+            t.set_font(name, families.trim())
+            return
+        }
+    }
+}
+
+/// How many lists one may be put together from, so that a few names which double each other end.
+priv const MOST_FONT_LISTS: u64 = 1000
+
+/// `text` with a font list in place of each `var()`. `.None` if one names no font and gives no other.
+priv fn with_fonts(text: str, all: Values, depth: u64, mut left: u64) -> Option<str> {
+    if left == 0 { return .None }
+    left -= 1
+    let out = ""
+    let at: u64 = 0
+    while find_var(text, at) is .Some(i) {
+        if depth >= DEEPEST { return .None }
+        out.push(text[at..i])
+        let why = ""
+        let call = var_call(text, i, mut why)?
+        at = call.end
+        let written: Option<str> = if is_font_name(call.name) { all.dark.get_cloned(call.name) } else { .None }
+        if written is .Some(value) {
+            out.push(with_fonts(value, all, depth + 1, mut left)?)
+        } else if all.base.font(call.name) is .Some(list) {
+            out.push(list)
+        } else {
+            // Only a name that no token has takes the fallback.
+            out.push(with_fonts(call.fallback?, all, depth + 1, mut left)?)
+        }
+    }
+    out.push(text[at..text.len()])
+    .Some(out)
+}
+
+/// `why` with the token that the file sets, if it says only which one of those it names is wrong.
+priv fn about(name: str, why: str) -> str { if why == "" || why.starts_with("`$name`") { why.clone() } else { "`$name`: $why" } }
+
+priv fn read_color(name: str, a: Appearance, all: Values, mut why: str) -> Option<style.Color> {
+    let c = Colors {}
+    let color = color_named(mut c, name, a, all, 0)
+    why = about(name, c.why)
+    color
+}
+
+priv fn read_amount(name: str, a: Appearance, all: Values, mut why: str) -> Option<Number> {
+    let n = Numbers {}
+    let values = if a == .Dark { all } else { Values { light: all.light, dark: all.light, base: all.base } }
+    let number = number_written(mut n, name, values, 0)
+    why = about(name, n.why)
+    number
+}
+
+/// Sets a color, or a number if the value is a color in neither appearance.
+priv fn read_token(mut t: Tokens, name: str, all: Values, overrides: bool, mut ignored: Vec<str>) {
+    let why = ""
+    let light = read_color(name, .Light, all, mut why)
+    let dark: Option<style.Color> = if why == "" { read_color(name, .Dark, all, mut why) } else { .None }
+    if why != "" {
+        ignored.push(why)
+        return
+    }
+    let light_value = all.light.get_cloned(name)
+    let dark_value = all.dark.get_cloned(name)
+    let .Some(one) = either(light, dark) else {
+        read_number_token(mut t, name, all, overrides, mut ignored)
+        return
+    }
+    t.set_color(name, Adaptive { light: light ?? one, dark: dark ?? one })
+    // A color of one appearance is that of both. If the other has a value too, that is no color.
+    if light.is_none() || dark.is_none() {
+        let (value, other) = if light.is_none() { (light_value.clone(), "light") } else { (dark_value.clone(), "dark") }
+        if value is .Some(v) && !names_color_of_app(v, all.base, overrides) {
+            ignored.push("`$name`: $v is no color in the $other appearance")
+        }
+    }
+    let derived = is_derived_color(light_value) || is_derived_color(dark_value)
+    // Overrides that give only a dark color leave the light one to the app.
+    if derived || (overrides && light_value.is_none()) {
+        let under = if light_value.is_none() && !overrides { Option.Some(css.hex(light ?? one)) } else { light_value }
+        t.set_color_source(name, under, dark_value)
+    }
+}
+
+/// Whether a value names others and may be a color.
+priv fn is_derived_color(value: Option<str>) -> bool {
+    value is .Some(v) && find_var(v, 0).is_some() && (what_is_unread(v) is .Some(.Color) | .Some(.Either))
+}
+
+/// Whether a value of overrides may be a color once they lie over the app's tokens.
+priv fn names_color_of_app(v: str, base: Tokens, overrides: bool) -> bool {
+    overrides && is_derived_color(.Some(v.clone())) && !names_other_than_color(v, base)
+}
+
+priv fn read_number_token(mut t: Tokens, name: str, all: Values, overrides: bool, mut ignored: Vec<str>) {
+    let light_value = all.light.get_cloned(name)
+    let dark_value = all.dark.get_cloned(name)
+    let why = ""
+    let light: Option<Number> = if light_value.is_some() { read_amount(name, .Light, all, mut why) } else { .None }
+    let dark: Option<Number> = if why == "" { read_amount(name, .Dark, all, mut why) } else { .None }
+    if why != "" {
+        ignored.push(why)
+        return
+    }
+    if either(dark, light) is .Some(n) {
+        t.set_number(name, n.value, n.unit)
+        // What names others follows them. One of an unknown unit is kept as well, so that what names it
+        // learns that.
+        if (if dark.is_some() { dark_value.clone() } else { light_value.clone() }) is .Some(v) && (find_var(v, 0).is_some() || n.unit == .Unknown) {
+            t.set_number_source(name, v)
+        }
+    } else {
+        if dark_value is .Some(v) && names_number_of_app(v, all, overrides) { t.set_number_source(name, v) }
+        // It may be a color of the app as well.
+        let light_later = light_value is .Some(v) && names_color_of_app(v, all.base, overrides)
+        let dark_later = dark_value is .Some(v) && names_color_of_app(v, all.base, overrides)
+        if light_later || dark_later { t.set_color_source(name, light_value, dark_value) }
+    }
+    let reported: Option<str> = .None
+    for a in [Appearance.Light, Appearance.Dark] {
+        let (value, number, where) = if a == .Light { (light_value.clone(), light, "light") } else { (dark_value.clone(), dark, "dark") }
+        let .Some(v) = value.clone() else { continue }
+        if number.is_some() || reported == value { continue }
+        reported = move value
+        if names_color_of_app(v, all.base, overrides) || names_number_of_app(v, all, overrides) { continue }
+        let .Some(kind) = what_is_unread(v) else { continue }
+        let reason = match kind {
+            .Color => "is no color"
+            .Number => "is no number"
+            .Either => "is no color or number"
+        }
+        let note = if light_value == dark_value && light.is_some() != dark.is_some() { " in the $where appearance" } else { "" }
+        ignored.push("`$name`: $v $reason$note")
+    }
+}
+
+/// Whether a value of overrides may be a number once they lie over the app's tokens.
+priv fn names_number_of_app(v: str, all: Values, overrides: bool) -> bool {
+    if !overrides || !(what_is_unread(v) is .Some(.Number) | .Some(.Either)) { return false }
+    for name in var_names(v) { if !all.dark.contains(name) && all.base.get(name).is_none() { return true } }
+    false
+}
+
+/// Whether a value names a number or a font of `base`.
+priv fn names_other_than_color(v: str, base: Tokens) -> bool {
+    for name in var_names(v) { if base.color(name).is_none() && base.get(name).is_some() { return true } }
+    false
+}
+
+@derive(Copy) priv enum Unread { Color, Number, Either }
+
+/// What a value that could not be read was meant to be. `.None` for a value of no kind that a token has, as
+/// `0 1px rgb(0 0 0)` is.
+priv fn what_is_unread(value: str) -> Option<Unread> {
+    let v = value.trim()
+    if v.starts_with("#") { return .Some(.Color) }
+    let open: u64 = 0
+    while open < v.len() && v.byte(open) != '(' { open += 1 }
+    if open == v.len() { return .None }
+    // Only a function that is the whole value: unclosed, with too many `)`, or with a word stuck to its end
+    // it is a mistake, and with more after it something else.
+    let depth: u64 = 1
+    let end = open + 1
+    while end < v.len() && depth > 0 {
+        if v.byte(end) == '(' { depth += 1 }
+        if v.byte(end) == ')' { depth -= 1 }
+        end += 1
+    }
+    if depth == 0 && end < v.len() && !closes_too_often(v, end) && !has_word_at(v, end) { return .None }
+    match std.text.ascii_lower_str(v[0..open].trim()) {
+        "var" => .Some(.Either)
+        "calc" | "min" | "max" | "clamp" => .Some(.Number)
+        "rgb" | "rgba" | "hsl" | "hsla" | "hwb" | "lab" | "lch" | "oklab" | "oklch" | "color" | "color-mix" | "light-dark" => .Some(.Color)
+        _ => .None
+    }
+}
+
+priv fn closes_too_often(v: str, from: u64) -> bool {
+    let depth: u64 = 0
+    for i in from..v.len() {
+        if v.byte(i) == '(' { depth += 1 }
+        if v.byte(i) == ')' {
+            if depth == 0 { return true }
+            depth -= 1
+        }
+    }
+    false
+}
+
+/// Whether a name other than `inset` starts at `from`, which is no function's.
+priv fn has_word_at(v: str, from: u64) -> bool {
+    let start = from
+    while start < v.len() && v.byte(start) == '-' { start += 1 }
+    if start == v.len() || !is_name_byte(v.byte(start)) || (v.byte(start) >= '0' && v.byte(start) <= '9') { return false }
+    let end = start
+    while end < v.len() && is_name_byte(v.byte(end)) { end += 1 }
+    !std.text.eq_ignore_ascii_case(v[from..end], "inset") && !(end < v.len() && (v.byte(end) == '(' || v.byte(end) == '\\'))
+}

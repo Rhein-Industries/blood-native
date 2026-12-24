@@ -37,6 +37,8 @@ if [ -x "$out/host-checks" ]; then
 fi
 step repository scripts/check.sh
 grep FAIL "$out/repository.txt"
+step checks blood build checks.main -o "$out/checks"
+[ -x "$out/checks" ] && step work "$out/checks" work
 step gallery blood build gallery.main -o "$out/gallery"
 step tasks blood build tasks.main -o "$out/tasks"
 
@@ -64,6 +66,7 @@ Now by hand. Start  $out/gallery  and  $out/tasks  and look at:
  7. VoiceOver (Command+F5): step through "button", "link", "slider" and "dialog" with Ctrl+Option+arrows.
     Names, states and numbers are read, links in a text are stops of their own, an open dialog hides
     the page, and Ctrl+Option+Shift+Down and the arrows move a slider.
- 8. Dragging a slider and a scroll bar while the page redraws, and resizing the window all the while.
+ 8. Dragging a slider and a scroll bar while the page redraws, and resizing the window: the page follows
+    the edge while you pull, and a spinner turns on while a menu is open.
 LIST
 exit $((failed > 0))

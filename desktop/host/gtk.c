@@ -526,6 +526,16 @@ static gboolean on_typed_key(GtkEventControllerKey *k, guint key, guint code, Gd
     return TRUE;
 }
 
+/* What takes a press here takes its release too, which the input method has to see. */
+static void on_typed_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
+    (void)code, (void)state, (void)data;
+    char buf[8];
+    if (!typed_into) return;
+    held_key = 0;
+    const char *name = types(k) ? NULL : key_name(key, buf);
+    if (name) send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), FALSE, FALSE);
+}
+
 static gboolean on_key(GtkEventControllerKey *k, guint key, guint code, GdkModifierType state, gpointer data) {
     (void)code, (void)state;
     char buf[8];
@@ -542,8 +552,8 @@ static void on_key_up(GtkEventControllerKey *k, guint key, guint code, GdkModifi
     (void)code, (void)state;
     char buf[8];
     const char *name = key_name(key, buf);
+    if (not_mine(data) || typed_into) return;
     held_key = 0;
-    if (not_mine(data) || types(k)) return;
     if (name) send_key(name, mods_of(GTK_EVENT_CONTROLLER(k)), FALSE, FALSE);
 }
 
@@ -581,6 +591,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     k = gtk_event_controller_key_new();
     gtk_event_controller_set_propagation_phase(k, GTK_PHASE_CAPTURE);
     g_signal_connect(k, "key-pressed", G_CALLBACK(on_typed_key), NULL);
+    g_signal_connect(k, "key-released", G_CALLBACK(on_typed_key_up), NULL);
     gtk_widget_add_controller(GTK_WIDGET(stage), k);
     k = gtk_event_controller_key_new();
     g_signal_connect(k, "key-pressed", G_CALLBACK(on_key), window);

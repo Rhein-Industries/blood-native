@@ -1,0 +1,477 @@
+// Ported from nsh crates/nsh-base/src/text_view/ (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// How a text view draws each kind of block. Sizes are in points for text of 15, and follow the size.
+namespace base
+
+/// The height of a line, by the size of its letters.
+priv const BODY_LINE: f64 = 1.7
+priv const CODE_LINE: f64 = 1.6
+/// Between blocks, and between the items of a list without blank lines, by the size of the letters.
+priv const BLOCK_GAP: f64 = 0.75
+priv const ITEM_GAP: f64 = 0.25
+/// What a list's items are moved in by, and more for each digit of their numbers past the first.
+priv const LIST_INDENT: f64 = 1.4
+priv const LIST_DIGIT: f64 = 0.7
+priv const MARKER_GAP: f64 = 0.4
+priv const MONO: str = "monospace"
+
+/// What drawing the blocks goes by, and what it finds out on the way.
+struct Page {
+    c: style.Palette
+    env: native.Env
+    looks: TextLooks
+    /// The size of the letters here: footnotes are smaller.
+    size: f64
+    /// The width of the view, `0` before its first layout.
+    room: f64
+    /// Where the text of the block at hand starts in the text of the document, and its first task.
+    at: u64 = 0
+    task: u64 = 0
+    depth: u64 = 0
+    /// Inside a task that is done.
+    done: bool = false
+
+    found: Vec<textview.Found>
+    current: Option<u64>
+    click: Option<textview.Click>
+    hover: Option<textview.Spot>
+    on_menu: Option<textview.Spot>
+    /// The ends of the selection, for a copy that keeps the marks.
+    ends: Option<(textview.Spot, textview.Spot)> = .None
+    plain: bool
+    tasks: bool
+    press_pictures: bool
+    copy_code: bool
+    actions: Vec<CodeAction>
+    files: Vec<PictureFile>
+
+    folds: std.Map<u64, bool>
+    sizes: std.Map<str, layout.Size>
+    copied: Option<(u64, f64)>
+
+    events: Vec<TextEvent> = []
+    /// The link under the pointer, and the one that the menu was opened on.
+    hovered: Option<textview.Link> = .None
+    menu_link: Option<textview.Link> = .None
+    menu_here: bool = false
+    /// The last text and its length, for the bar of a text that is still arriving.
+    last: Option<(u64, u64)> = .None
+    /// Where the current match starts.
+    match_at: Option<textview.Spot> = .None
+    /// The selection's ends in the text of the document.
+    cut_from: Option<u64> = .None
+    cut_to: Option<u64> = .None
+    /// The nodes that links to `#name` go to, and the name to go to.
+    places: std.Map<str, u64> = std.Map.new()
+    go: Option<str> = .None
+}
+
+fn Page.em(p: Page, x: f64) -> f64 { (p.size * x * 4.0).round() / 4.0 }
+fn Page.shade(p: Page, x: f64) -> style.Color { p.c.foreground.opacity(x) }
+fn Page.tone(p: Page, light: u32, dark: u32) -> style.Color { style.rgb(if p.env.dark { dark } else { light }) }
+
+/// What stands beside a mark. It starts from its own width, so that a box around it can fit it.
+priv fn beside() -> style.Style { style.new().grow(1.0).shrink(1.0).min_w(0.0) }
+
+// ---- texts ----
+
+/// Draws a text with its marks, colors behind matches, and nodes for its links that the keyboard and
+/// screen readers reach. Returns the id of the text.
+priv fn draw_flow<Msg>(mut v: native.View<Msg>, key: str, flow: textview.Flow, move s: style.Style, mut p: Page, align: markup.Align = .None) -> u64 {
+    let look = move s
+    look.text.align = match align { .None => look.text.align, .Left => .Start, .Center => .Center, .Right => .End }
+    if p.done { look.text.color = p.c.muted_foreground; look.text.decoration = .Strike }
+    let linked = false
+    for l in flow.links { if l.from < l.to { linked = true } }
+    let inner = key.clone()
+    if linked {
+        let _ = v.open(key, move look)
+        look = style.new()
+        inner = "text"
+    }
+    let id = v.id_of(inner)
+    let lit: Option<u64> = .None
+    if linked { for i in 0..flow.links.len() { if v.state("link-$i").focus_visible { lit = .Some(i) } } }
+
+    if p.meet(flow, id) { look = (move look).cursor(.Pointer) }
+    let base = if look.text.size > 0.0 { look.text.size } else { v.text_style().size }
+    let tints = p.tints(flow, id)
+    if lit is .Some(i) { tints = [Tint { from: flow.links[i].from, to: flow.links[i].to, color: p.c.ring.opacity(0.4) }] }
+    let text = native.Text { align: if look.text.align == .Start { v.text_style().align } else { look.text.align } }
+    let from: u64 = 0
+    for r in flow.runs {
+        push_spans(mut text.spans, flow.text, from, r.to, p.run_look(r, flow, base), tints)
+        from = r.to
+    }
+    if text.spans.is_empty() { text.spans.push(native.Span { text: "" }) }
+    v.rich(inner, move text, move look)
+    if linked {
+        for i in 0..flow.links.len() {
+            let l = flow.links[i]
+            if l.from >= l.to { continue }
+            let at = layout.Rect {}
+            if lit == .Some(i) && v.caret_at(id, l.from) is .Some(c) { at = c }
+            let spot = style.new().absolute().left(at.x).top(at.y).size(1.0, at.h.max(1.0))
+            let node = v.add("link-$i", .View, move spot, .None, native.WANTS_PRESS | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP,
+                native.Access { role: .Link, label: l.text.clone(), hint: if l.title.is_empty() { l.url.clone() } else { l.title.clone() } })
+            if v.take(node) is .Some(.Press { mods, .. }) { p.press(l, mods) }
+        }
+        v.close()
+    }
+    id
+}
+
+/// Works out what the pointer, the menu and the selection have to do with the text `id`. Says whether the
+/// pointer is on a link of it.
+fn Page.meet(mut p: Page, flow: textview.Flow, id: u64) -> bool {
+    let on = false
+    if p.hover is .Some(h) && h.text == id && h.letter is .Some(byte) && flow.link_at(byte) is .Some(i) {
+        p.hovered = .Some(flow.links[i].clone())
+        on = true
+    }
+    if p.on_menu is .Some(m) && m.text == id {
+        p.menu_here = true
+        if m.letter is .Some(byte) && flow.link_at(byte) is .Some(i) { p.menu_link = .Some(flow.links[i].clone()) }
+    }
+    if p.click is .Some(c) && c.from.text == id && c.to.text == id && c.from.letter is .Some(a) && c.to.letter is .Some(b) {
+        if flow.link_at(b) is .Some(i) && flow.link_at(a) == .Some(i) { p.press(flow.links[i], c.mods) }
+    }
+    if p.ends is .Some(e) {
+        if e.0.text == id { p.cut_from = .Some(p.at + flow.to_plain(e.0.byte)) }
+        if e.1.text == id { p.cut_to = .Some(p.at + flow.to_plain(e.1.byte)) }
+    }
+    if flow.text.len() > 0 { p.last = .Some((id, flow.text.len())) }
+    on
+}
+
+fn Page.press(mut p: Page, l: textview.Link, mods: u32) {
+    if !l.name.is_empty() { p.events.push(.Node { name: l.name.clone(), text: l.text.clone() }); return }
+    if l.url.starts_with("#") { p.go = .Some(rest_of(l.url, 1)) }
+    p.events.push(.Link { url: l.url.clone(), mods })
+}
+
+/// A color behind some of a text.
+@derive(Copy) struct Tint { from: u64, to: u64, color: style.Color }
+
+/// The matches in `flow`.
+fn Page.tints(mut p: Page, flow: textview.Flow, id: u64) -> Vec<Tint> {
+    let out: Vec<Tint> = []
+    let start = p.at + flow.plain
+    let end = p.at + flow.plain_to
+    // The first one that ends behind the start of the text.
+    let lo: u64 = 0
+    let hi = p.found.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if p.found[mid].to <= start { lo = mid + 1 } else { hi = mid }
+    }
+    while lo < p.found.len() && p.found[lo].from < end {
+        let f = p.found[lo]
+        if flow.of_plain(std.num.max<u64>(f.from, p.at) - p.at, f.to - p.at) is .Some(r) {
+            let now = p.current == .Some(lo)
+            if now && f.from >= start { p.match_at = .Some(textview.Spot { text: id, byte: r.0 }) }
+            out.push(Tint { from: r.0, to: r.1, color: p.tone(0xfbbf24, 0xd97706).opacity(if now { 0.55 } else { 0.25 }) })
+        }
+        lo += 1
+    }
+    move out
+}
+
+/// Adds the bytes `from..to` of `text` in one look, cut where a color behind them starts or ends.
+priv fn push_spans(mut out: Vec<native.Span>, text: str, from: u64, to: u64, look: style.TextStyle, tints: Vec<Tint>) {
+    let at = from
+    for t in tints {
+        if t.to <= at || t.from >= to { continue }
+        if t.from > at { push_span(mut out, text, at, t.from, look, style.Color {}) }
+        push_span(mut out, text, std.num.max<u64>(at, t.from), std.num.min<u64>(t.to, to), look, t.color)
+        at = std.num.min<u64>(t.to, to)
+    }
+    if at < to { push_span(mut out, text, at, to, look, style.Color {}) }
+}
+
+priv fn push_span(mut out: Vec<native.Span>, text: str, from: u64, to: u64, look: style.TextStyle, behind: style.Color) {
+    let part: view str = text[from..to]
+    let own = look.clone()
+    if !behind.is_clear() { own.bg = behind }
+    out.push(native.Span { text: part.to_owned(), style: move own })
+}
+
+/// The look of a run in letters of `size`.
+fn Page.run_look(p: Page, r: textview.Run, flow: textview.Flow, size: f64) -> style.TextStyle {
+    let t = style.TextStyle {}
+    let has = r.marks
+    if has & textview.STRONG != 0 { t = over(p.looks.strong, style.TextStyle { weight: 600 }) }
+    if has & textview.EMPHASIS != 0 { t.italic = true }
+    if has & (textview.CODE | textview.KEY) != 0 {
+        t = over(p.looks.code, style.TextStyle { family: MONO, size: (size * 0.87).round(), bg: p.shade(0.06), weight: t.weight, italic: t.italic })
+    }
+    if has & textview.SMALL != 0 { t.size = size * 0.85 }
+    // Unicode's small letters stand for these where it has them; others are only smaller.
+    if has & (textview.RAISED | textview.LOWERED) != 0 && has & textview.NOTE == 0 { t.size = size * 0.75 }
+    if has & textview.FORMULA != 0 { t.family = "STIX Two Math, Latin Modern Math, Cambria Math, serif" }
+    if has & textview.HIGHLIGHTED != 0 {
+        t.bg = if r.paper.is_clear() { p.tone(0xfde047, 0xca8a04).opacity(0.4) } else { r.paper }
+        // The document chose the color for a page it does not know: the letters go by the color.
+        if !r.paper.is_clear() { t.color = if luminance(r.paper) > 0.18 { style.rgb(0x1f1e1c) } else { style.rgb(0xf4f3f0) } }
+    }
+    if !r.ink.is_clear() { t.color = r.ink }
+    if has & textview.PICTURE != 0 { t.color = p.c.muted_foreground; t.italic = true }
+    let line = has & textview.UNDERLINED != 0
+    if r.link > 0 {
+        let l = flow.links[r.link.to_u64() - 1]
+        if r.ink.is_clear() { t.color = p.c.primary }
+        if l.name.is_empty() && has & textview.NOTE == 0 { line = true }
+        t = over(if l.name.is_empty() { p.looks.link.clone() } else { p.looks.node.clone() }, t)
+    }
+    let struck = has & textview.STRUCK != 0 || p.done
+    t.decoration = if line && struck { .Both } else if line { .Underline } else if struck { .Strike } else { .None }
+    t
+}
+
+/// `own` where it says something, else `usual`.
+priv fn over(own: style.TextStyle, usual: style.TextStyle) -> style.TextStyle {
+    let t = usual.clone()
+    if !own.color.is_clear() { t.color = own.color }
+    if own.size > 0.0 { t.size = own.size }
+    if own.weight > 0 { t.weight = own.weight }
+    if own.italic { t.italic = true }
+    if !own.family.is_empty() { t.family = own.family.clone() }
+    if !own.bg.is_clear() { t.bg = own.bg }
+    move t
+}
+
+priv fn rest_of(text: str, from: u64) -> str {
+    let part: view str = text[from..text.len()]
+    part.to_owned()
+}
+
+/// How light a color is, as WCAG counts it.
+priv fn luminance(c: style.Color) -> f64 {
+    let part: Vec<f64> = [0.0, 0.0, 0.0]
+    for i in 0..3u32 {
+        let x = ((c.rgba >> (24 - 8 * i)) & 0xff).to_f64() / 255.0
+        part[i.to_u64()] = if x <= 0.04045 { x / 12.92 } else { ((x + 0.055) / 1.055).pow(2.4) }
+    }
+    0.2126 * part[0] + 0.7152 * part[1] + 0.0722 * part[2]
+}
+
+// ---- blocks ----
+
+/// Draws blocks below each other in the container being filled.
+priv fn draw_pieces<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, pieces: Vec<textview.Piece>, mut p: Page, parts: P) {
+    let above = false
+    for i in 0..pieces.len() {
+        draw_piece(mut v, "$i", pieces[i], mut p, parts, i == 0, above)
+        above = pieces[i] is .Heading { .. }
+    }
+}
+
+/// Draws one block. `above` says that the one before it is a heading.
+priv fn draw_piece<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, piece: textview.Piece, mut p: Page, parts: P, first: bool, above: bool) {
+    match piece {
+        .Text { flow, align } => { let _ = draw_flow(mut v, key, flow, style.new(), mut p, align) }
+        .Heading { level, flow, anchor, align } => draw_heading(mut v, key, level, flow, anchor, align, mut p, first, above)
+        .Pictures(all) => draw_pictures(mut v, key, all, mut p, parts)
+        .Group(inside) => {
+            let _ = v.open(key, style.new().gap(p.em(BLOCK_GAP)))
+            draw_pieces(mut v, inside, mut p, parts)
+            v.close()
+        }
+        .Quote { alert, children } => draw_quote(mut v, key, alert, children, mut p, parts)
+        .List { ordered, start, loose, items } => draw_list(mut v, key, ordered, start, loose, items, mut p, parts)
+        .Code(code) => draw_code(mut v, key, code, mut p, parts)
+        .Formula { flow, tex } => {
+            let _ = v.open(key, style.new().pad_y(p.em(0.4)), 0, native.Access { role: .Figure, label: flow.text.clone() })
+            if !(parts.wants(.Formula, "") && parts.draw(mut v, .Formula(tex.clone()))) {
+                let _ = draw_flow(mut v, "text", flow, style.new().font_size((p.size * 1.1).round()).text_align(.Center), mut p)
+            }
+            v.close()
+        }
+        .Table(table) => draw_table(mut v, key, table, mut p, parts)
+        .Rule => {
+            let around = p.em(1.6 - BLOCK_GAP)
+            let look = style.new().h(1.0).bg(p.shade(0.15)).with(p.looks.rule.clone())
+            look.box.margin.top = .Px(around)
+            look.box.margin.bottom = .Px(around)
+            let _ = v.add(key, .View, move look, .None, 0, native.Access { role: .Separator })
+        }
+        .Details { open, summary, children } => draw_details(mut v, key, open, summary, children, mut p, parts)
+        .Node { node, children } => {
+            let _ = v.open(key, style.new().gap(p.em(BLOCK_GAP)))
+            if !(parts.wants(.Node, node.name) && parts.draw(mut v, .Node(node.clone()))) {
+                if children.is_empty() { if !node.text.is_empty() { v.text("text", node.text) } } else { draw_pieces(mut v, children, mut p, parts) }
+            }
+            v.close()
+        }
+    }
+}
+
+priv fn draw_heading<Msg>(mut v: native.View<Msg>, key: str, level: u32, flow: textview.Flow, anchor: str, align: markup.Align, mut p: Page, first: bool, above: bool) {
+    let (size, line, tight, before): (f64, f64, f64, f64) = match level {
+        1 => (1.8, 1.25, -0.02, 1.1)
+        2 => (1.333, 1.35, -0.012, 1.6)
+        3 => (1.133, 1.35, -0.012, 1.4)
+        _ => (1.0, 1.35, -0.012, 1.4)
+    }
+    let own = (p.size * size).round()
+    let look = style.new().font_size(own).weight(600).line_height((own * line).round())
+    look.text.spacing = own * tight
+    let look = (move look).with(p.looks.heading.clone()).with(match level { 1 => p.looks.h1.clone(), 2 => p.looks.h2.clone(), 3 => p.looks.h3.clone(), _ => style.Style {} })
+    if !first { look.box.margin.top = .Px((own * (if above { 0.6 } else { before }) - p.em(BLOCK_GAP)).max(0.0)) }
+    let id = v.open(key, move look, 0, native.Access { role: .Heading, level })
+    if !anchor.is_empty() { p.places.insert(anchor.clone(), id) }
+    let _ = draw_flow(mut v, "text", flow, style.new(), mut p, align)
+    v.close()
+}
+
+priv fn draw_quote<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, key: str, alert: Option<markup.Alert>, children: Vec<textview.Piece>, mut p: Page, parts: P) {
+    let gap = p.em(BLOCK_GAP)
+    let .Some(kind) = alert else {
+        let look = style.new().gap(gap).color(p.shade(0.8))
+        look.box.border.left = .Px(2.0)
+        look.look.border_left = p.shade(0.15)
+        look.box.padding.left = .Px(p.em(0.9))
+        let _ = v.open(key, (move look).with(p.looks.quote.clone()), 0, native.Access { role: .Group })
+        draw_pieces(mut v, children, mut p, parts)
+        v.close()
+        return
+    }
+    let (word, tint, mark) = match kind {
+        .Note => ("Note", p.tone(0x0969da, 0x4493f8), icons.INFO)
+        .Tip => ("Tip", p.tone(0x1a7f37, 0x3fb950), icons.LIGHTBULB)
+        .Important => ("Important", p.tone(0x8250df, 0xab7df8), icons.MESSAGE_SQUARE)
+        .Warning => ("Warning", p.tone(0x9a6700, 0xd29922), icons.TRIANGLE_ALERT)
+        .Caution => ("Caution", p.c.destructive, icons.CIRCLE_ALERT)
+    }
+    let look = style.new().row().gap(10.0).pad_x(16.0).pad_y(12.0).rounded(8.0).border(1.0, tint.opacity(0.3)).bg(tint.opacity(0.08)).with(p.looks.alert.clone())
+    let _ = v.open(key, move look, 0, native.Access { role: .Group, label: word })
+    let _ = v.open("mark", style.new().h((p.size * BODY_LINE).round()).center().shrink(0.0))
+    icon(mut v, "icon", mark, color: tint)
+    v.close()
+    let _ = v.open("body", beside().gap(gap))
+    draw_pieces(mut v, children, mut p, parts)
+    v.close()
+    v.close()
+}
+
+/// The markers of lists without numbers, by how deep they are.
+priv const BULLETS: [str; 3] = ["•", "◦", "▪"]
+
+priv fn draw_list<Msg, P: TextParts<Msg>>(
+    mut v: native.View<Msg>, key: str, ordered: bool, start: u32, loose: bool, items: Vec<textview.Item>, mut p: Page, parts: P,
+) {
+    let gap = p.em(if loose { BLOCK_GAP } else { ITEM_GAP })
+    let digits = if ordered && items.len() > 0 { "${start.to_u64() + items.len() - 1}".len() } else { 1 }
+    let indent = p.em(LIST_INDENT) + p.em(LIST_DIGIT) * (digits - 1).to_f64()
+    let was_done = p.done
+    let _ = v.open(key, style.new().gap(gap), 0, native.Access { role: .List })
+    for i in 0..items.len() {
+        let item = items[i]
+        let _ = v.open("$i", style.new().row(), 0, native.Access { role: .ListItem })
+        p.done = false
+        if item.checked is .Some(done) {
+            draw_task(mut v, done, item.label, mut p)
+            p.done = done
+        } else {
+            let mark = if ordered { "${start.to_u64() + i}." } else { BULLETS[std.num.min<u64>(p.depth, 2)] }
+            let look = style.new().w(indent - p.em(MARKER_GAP)).shrink(0.0)
+            look.box.margin.right = .Px(p.em(MARKER_GAP))
+            let spans: Vec<native.Span> = [native.Span { text: move mark, style: style.TextStyle { color: p.c.muted_foreground, size: v.text_style().size, line_height: v.text_style().line_height } }]
+            let _ = v.add("mark", .Text, move look, .Text(native.Text { spans, align: .End, wrap: false }), 0, native.Access { hidden: true })
+        }
+        p.depth += 1
+        let _ = v.open("body", beside().gap(gap))
+        draw_pieces(mut v, item.children, mut p, parts)
+        v.close()
+        p.depth -= 1
+        v.close()
+    }
+    p.done = was_done
+    v.close()
+}
+
+/// The box of a task. The text says it is done; the app changes that.
+priv fn draw_task<Msg>(mut v: native.View<Msg>, done: bool, label: str, mut p: Page) {
+    let side = p.size.round()
+    let at = v.state("box")
+    let touch = p.env.touch
+    let area = style.new().h((p.size * BODY_LINE).round()).w(if touch { 32.0 } else { side + 8.0 }).shrink(0.0).justify(.Center).cursor(if p.tasks { .Pointer } else { .Default })
+    let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP | (if p.tasks { 0 } else { native.DISABLED })
+    let index = p.task
+    p.task += 1
+    let id = v.open("box", move area, wants, native.Access { role: .Checkbox, label: label.clone(), checked: if done { .Yes } else { .No }, disabled: !p.tasks })
+    if v.take(id) is .Some(.Press { .. }) && p.tasks { p.events.push(.Task { index, checked: !done }) }
+    let look = style.new().size(side, side).rounded(4.0).center().border(1.5, if done { p.c.primary } else { p.shade(if at.hovered { 0.45 } else { 0.3 }) })
+    if done { look = (move look).bg(p.c.primary) }
+    let _ = v.open("mark", ring(move look, at, p.c))
+    if done { icon(mut v, "check", icons.CHECK, size: side - 4.0, color: p.c.primary_foreground) }
+    v.close()
+    v.close()
+}
+
+priv fn draw_details<Msg, P: TextParts<Msg>>(
+    mut v: native.View<Msg>, key: str, open: bool, summary: textview.Flow, children: Vec<textview.Piece>, mut p: Page, parts: P,
+) {
+    let id = v.open(key, style.new().gap(p.em(0.5)))
+    let shown = p.folds.get(id) ?? open
+    // A click on the text does the same as one on the arrow, unless it is on a link in the text.
+    let head = native.child_id(id, "head", 0)
+    let says = native.child_id(native.child_id(head, "says", 0), "text", 0)
+    if summary.links.len() > 0 { says = native.child_id(says, "text", 0) }
+    let on_text = p.click is .Some(c) && c.from.text == says && c.to.text == says && c.from.letter is .Some(byte) && summary.link_at(byte).is_none()
+    let toggled = on_text || v.take(native.child_id(head, "arrow", 0)) is .Some(.Press { .. })
+    if toggled { shown = !shown; p.folds.insert(id, shown) }
+    let _ = v.open("head", style.new().row())
+    let at = v.state("arrow")
+    let look = style.new().h((p.size * BODY_LINE).round()).w(p.em(LIST_INDENT)).shrink(0.0).justify(.Center).rounded(4.0).cursor(.Pointer)
+    let access = native.Access { role: .Button, label: summary.text.clone(), expanded: if shown { .Yes } else { .No } }
+    let _ = v.open("arrow", ring(move look, at, p.c), native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP, move access)
+    icon(mut v, "icon", if shown { icons.CHEVRON_DOWN } else { icons.CHEVRON_RIGHT }, size: p.size, color: if at.hovered { p.c.foreground } else { p.c.muted_foreground })
+    v.close()
+    let _ = v.open("says", beside())
+    let _ = draw_flow(mut v, "text", summary, style.new().weight(500).cursor(.Pointer), mut p)
+    v.close()
+    v.close()
+    if shown {
+        let look = style.new().gap(p.em(BLOCK_GAP))
+        look.box.padding.left = .Px(p.em(LIST_INDENT))
+        let _ = v.open("body", move look)
+        draw_pieces(mut v, children, mut p, parts)
+        v.close()
+    } else { p.skip(children) }
+    v.close()
+}
+
+/// Tasks in what is folded away count all the same.
+fn Page.skip(mut p: Page, pieces: Vec<textview.Piece>) { p.task += textview.tasks_in(pieces) }
+
+/// The footnotes below the text, each with its number.
+priv fn draw_notes<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, notes: Vec<textview.Note>, starts: Vec<u64>, move from: u64, mut p: Page, parts: P) {
+    let size = p.size
+    p.size = (size * 0.87).round()
+    let look = style.new().gap(p.em(0.5)).font_size(p.size).line_height((p.size * BODY_LINE).round()).color(p.shade(0.8))
+    look.box.margin.top = .Px(p.em(0.8))
+    look.box.padding.top = .Px(p.em(1.0))
+    look.box.border.top = .Px(1.0)
+    look.look.border_top = p.shade(0.15)
+    let _ = v.open("notes", move look, 0, native.Access { role: .List, label: "Footnotes" })
+    let at = from
+    for n in notes {
+        let id = v.open(n.label, style.new().row(), 0, native.Access { role: .ListItem })
+        p.places.insert("footnote-${n.label}", id)
+        let spans: Vec<native.Span> = [native.Span { text: "${n.index}.", style: style.TextStyle { color: p.c.muted_foreground, size: p.size, line_height: (p.size * BODY_LINE).round() } }]
+        let mark = style.new().w(p.em(LIST_INDENT)).shrink(0.0)
+        mark.box.margin.right = .Px(p.em(MARKER_GAP))
+        let _ = v.add("mark", .Text, move mark, .Text(native.Text { spans, align: .End, wrap: false }), 0, native.Access { hidden: true })
+        let _ = v.open("body", beside().gap(p.em(BLOCK_GAP)))
+        for i in 0..n.blocks.len() {
+            p.at = starts[at]
+            at += 1
+            draw_piece(mut v, "$i", n.blocks[i].piece, mut p, parts, i == 0, false)
+        }
+        v.close()
+        v.close()
+    }
+    v.close()
+    p.size = size
+}

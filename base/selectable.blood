@@ -1,0 +1,417 @@
+// Ported from nsh crates/nsh-base/src/selectable.rs and crates/nsh-core/src/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Text to select: with the pointer across all texts inside, by words with a double click and by whole
+/// texts with a triple one, with Shift and the arrow keys, and all of it with Ctrl+A. Ctrl+C or the menu
+/// copies it. Texts in what is pressed, such as buttons, texts in inert nodes and texts that screen readers do
+/// not see stay out.
+namespace base
+
+pub struct SelectableOptions {
+    pub enabled: bool = true
+    /// What screen readers call it.
+    pub label: str = ""
+    /// A menu with Copy and Select all at the menu gesture.
+    pub menu: bool = true
+    pub orders: SelectionOrders = SelectionOrders {}
+    pub style: style.Style = style.Style {}
+}
+
+/// What the app asks of a selection, such as from a menu of its own. Another number than before does it once.
+@derive(Copy, Eq) pub struct SelectionOrders { pub select_all: u64 = 0, pub clear: u64 = 0 }
+
+/// What is selected.
+pub struct TextSelection {
+    /// As a copy gives it, empty for nothing.
+    pub text: str = ""
+    /// What a copy gives: the text, or the Markdown or HTML of it from a text view that `copies` those.
+    pub copy: str = ""
+    /// Where the selected text stands in the window, for a bar with things to do with it.
+    pub bounds: layout.Rect = layout.Rect {}
+    /// The user is still dragging.
+    pub dragging: bool = false
+}
+
+/// Everything that `body` declares can be selected as one text. A `text_view` inside is part of it, so a
+/// drag goes from one message of a chat into the next.
+pub fn selectable<Msg>(mut v: native.View<Msg>, key: str, move o: SelectableOptions = SelectableOptions {}, body: (mut native.View<Msg>) -> ()) {
+    let SelectableOptions { enabled, label, menu, orders, style: own } = move o
+    let a = open_area(mut v, key, move own, enabled, false, native.Access { role: .Group, label: move label })
+    body(mut v)
+    let _ = close_area(mut v, a, menu, orders)
+}
+
+/// `selectable` that also tells what is selected, whenever that changes.
+pub fn selectable_with<Msg>(
+    mut v: native.View<Msg>, key: str, move o: SelectableOptions, send: (move TextSelection) -> Msg, body: (mut native.View<Msg>) -> (),
+) {
+    let SelectableOptions { enabled, label, menu, orders, style: own } = move o
+    let a = open_area(mut v, key, move own, enabled, false, native.Access { role: .Group, label: move label })
+    body(mut v)
+    if close_area(mut v, a, menu, orders) is .Some(news) { v.send(send(news.clone())) }
+}
+
+/// An open area. What is declared until `close_area` is part of it.
+@derive(Copy) priv struct AreaOpen {
+    id: u64
+    selects: bool
+    /// It is inside another one, which does the work.
+    nested: bool
+}
+
+/// The area being filled is kept under this id, where what is inside finds it.
+priv const AREA: u64 = 0x7e87a4ea51ec7ab1
+
+priv fn area_now<Msg>(mut v: native.View<Msg>) -> Option<textview.Area> { match v.model(AREA) { .Some(.TextArea(a)) => .Some(move a), _ => .None } }
+priv fn put_area<Msg>(mut v: native.View<Msg>, move a: textview.Area) { v.keep(AREA, .Model(.TextArea(move a))) }
+
+/// `points`: there is something to press in its texts, so it wants the pointer even if nothing can be
+/// selected.
+priv fn open_area<Msg>(mut v: native.View<Msg>, key: str, move own: style.Style, selects: bool, points: bool, move access: native.Access) -> AreaOpen {
+    if area_now(mut v) is .Some(outer) {
+        put_area(mut v, outer.clone())
+        return AreaOpen { id: v.open(key, move own, 0, move access), selects: false, nested: true }
+    }
+    let id = v.id_of(key)
+    let area = match v.model(id) { .Some(.TextArea(a)) => move a, _ => textview.Area {} }
+    area.begin()
+    if selects || points {
+        area = heard(mut v, id, move area, selects)
+        area = found(mut v, id, move area)
+    }
+    let wants: u32 = 0
+    if selects || points { wants = native.WANTS_POINTER | native.WANTS_HOVER | native.WANTS_CONTEXT }
+    if selects { wants |= native.FOCUSABLE | native.TAB_STOP | native.WANTS_KEYS | native.WANTS_FOCUS }
+    let look = if selects { style.new().cursor(.Text).with(own) } else { move own }
+    let _ = v.open(key, ring(move look, v.mem.state(id), v.colors()), wants, move access)
+    put_area(mut v, move area)
+    AreaOpen { id, selects, nested: false }
+}
+
+/// Notes what the user did with the pointer.
+priv fn heard<Msg>(mut v: native.View<Msg>, id: u64, move a: textview.Area, selects: bool) -> textview.Area {
+    let touch = v.env().touch
+    match v.take(id) {
+        .Some(.Pointer(p)) => match p.phase {
+            .Down => if p.button == 0 {
+                if a.menu.is_some() { a.menu = .None }
+                a.waiting = .Some(textview.Waiting { act: .Press { clicks: p.clicks, extend: p.mods & native.SHIFT != 0 }, at: p.at })
+                if selects { v.ask(.Focus(id)) }
+            }
+            .Move => if a.dragging && !touch { a.waiting = .Some(textview.Waiting { act: .Drag, at: p.at }) }
+            .Up => if a.dragging { a.waiting = .Some(textview.Waiting { act: .Release { mods: p.mods }, at: p.at }) }
+            .Cancel => { a.pressed = .None; a.dragging = false; a.waiting = .None }
+            .Hover => if !touch { a.waiting = .Some(textview.Waiting { act: .Rest, at: p.at }) }
+        }
+        .Some(.Context(at)) => a.waiting = .Some(textview.Waiting { act: if touch && selects { .Hold } else { .Menu }, at })
+        .Some(.Hover(on)) => if !on { a.hover = .None }
+        _ => ()
+    }
+    move a
+}
+
+/// Finds the place in the texts for what was done, as soon as the view can say it.
+priv fn found<Msg>(mut v: native.View<Msg>, id: u64, move a: textview.Area) -> textview.Area {
+    let .Some(w) = a.waiting else { return move a }
+    let root = v.bounds_of(id) ?? layout.Rect {}
+    let at = layout.Point { x: root.x + w.at.x, y: root.y + w.at.y }
+    a.pointer = w.at
+    if a.lines.is_empty() { a.waiting = .None; return move a }
+    let frames = [v.bounds_of(l.id) ?? layout.Rect {} for l in a.lines]
+    if w.act is .Line { forward } {
+        // From where the end of the selection stands to the same x a line further.
+        let .Some(end) = a.selection.moving_end(forward) else { a.waiting = .None; return move a }
+        if end.text >= a.lines.len() { a.waiting = .None; return move a }
+        let .Some(caret) = v.caret_at(a.lines[end.text].id, end.byte) else { return move a }
+        let from = frames[end.text]
+        let goal = a.selection.goal ?? from.x + caret.x
+        a.selection.goal = .Some(goal)
+        let y = if forward { from.y + caret.y + caret.h + 2.0 } else { from.y + caret.y - 2.0 }
+        let text = end.text
+        if y < from.y || y >= from.y + from.h {
+            let .Some(next) = textview.next_row(frames, end.text, forward, goal) else {
+                a.find(w.act, if forward { textview.Spot { text: a.lines[a.lines.len() - 1].id, byte: a.lines[a.lines.len() - 1].text.len() } } else { textview.Spot { text: a.lines[0].id } })
+                return move a
+            }
+            text = next
+            y = if forward { frames[text].y + 2.0 } else { frames[text].y + frames[text].h - 2.0 }
+        }
+        let f = frames[text]
+        let .Some(p) = v.point_in(a.lines[text].id, layout.Point { x: goal - f.x, y: y - f.y }) else { return move a }
+        a.find(w.act, textview.Spot { text: a.lines[text].id, byte: p.byte })
+        return move a
+    }
+    let .Some(near) = textview.nearest(frames, at) else { a.waiting = .None; return move a }
+    let line = a.lines[near.text].id
+    if near.side == .Start { a.find(w.act, textview.Spot { text: line }); return move a }
+    if near.side == .End { a.find(w.act, textview.Spot { text: line, byte: a.lines[near.text].text.len() }); return move a }
+    let f = frames[near.text]
+    let .Some(p) = v.point_in(line, layout.Point { x: at.x - f.x, y: at.y - f.y }) else { return move a }
+    let inside = at.x >= f.x && at.x < f.x + f.w && at.y >= f.y && at.y < f.y + f.h
+    a.find(w.act, textview.Spot { text: line, byte: p.byte, letter: if inside { p.letter } else { .None } })
+    if w.act is .Rest {
+        let was = a.hover
+        a.hover = .Some(textview.Spot { text: line, byte: p.byte, letter: if inside { p.letter } else { .None } })
+        if was != a.hover { a.since = v.env().now }
+    }
+    move a
+}
+
+/// Ends the area: works off what was done, highlights what is selected, and returns the selection if that
+/// changed.
+priv fn close_area<Msg>(mut v: native.View<Msg>, o: AreaOpen, menu: bool, orders: SelectionOrders) -> Option<TextSelection> {
+    if o.nested { v.close(); return .None }
+    let .Some(area) = area_now(mut v) else { v.close(); return .None }
+    if !o.selects {
+        area.lines = lines_in(mut v, o.id)
+        area = area_menu(mut v, move area, false)
+        v.close()
+        v.keep(o.id, .Model(.TextArea(move area)))
+        return .None
+    }
+    let parts = v.texts_in(o.id)
+    area.lines = lines_in(mut v, o.id)
+    area.selection.follow(area.lines)
+    let shown = false
+    let done = area.done
+    if done is .Some(d) { shown = apply(mut area, d.0, d.1, v.env().touch) }
+    // One selection at a time: another area took the focus.
+    if !area.selection.is_empty() && !area.dragging && v.mem.focused() is .Some(on) && on != o.id && v.model(on) is .Some(m) {
+        if m is .TextArea(_) { area.selection.clear() }
+        v.keep(on, .Model(m.clone()))
+    }
+    let given = (orders.select_all, orders.clear)
+    if area.orders is .Some(was) && was != given {
+        if was.0 != given.0 { area.selection.select_all(area.lines); v.ask(.Focus(o.id)) } else { area.selection.clear() }
+    }
+    area.orders = .Some(given)
+    let news: Option<TextSelection> = .None
+    if v.key_at(o.id) is .Some(k) && keyed(mut v, mut area, k) { v.stop(); shown = true }
+    let ranges = area.selection.ranges(area.lines)
+    let color = v.colors().primary.opacity(0.22)
+    for r in ranges { for p in parts { if p.id == area.lines[r.text].id { v.tint_text(p, r.from, r.to, color) } } }
+    // Where the end that moves stands, for the page to scroll there.
+    if area.selection.focus() is .Some(end) && !ranges.is_empty() && end.text < area.lines.len() {
+        let text = area.lines[end.text].id
+        if v.caret_at(text, end.byte) is .Some(c) {
+            let root = v.bounds_of(o.id) ?? layout.Rect {}
+            let f = v.bounds_of(text) ?? layout.Rect {}
+            let look = style.new().absolute().left(f.x - root.x + c.x).top(f.y - root.y + c.y).size(1.0, c.h)
+            look.look.inert = true
+            let mark = v.add("end", .View, move look, .None, 0, native.Access { hidden: true })
+            if shown && (area.dragged || !area.dragging) { v.ask(.Reveal(mark)) }
+        }
+    }
+    if v.env().touch && !ranges.is_empty() { draw_handles(mut v, o.id, mut area) }
+    area = area_menu(mut v, move area, menu)
+    v.close()
+    let text = area.selection.text(framed(mut v, area.lines, ranges))
+    if selection_bounds(mut v, area, ranges) is .Some(bounds) && area.news(text) {
+        let copy = if area.copy is .Some(own) { own.clone() } else { text.clone() }
+        news = .Some(TextSelection { text, copy, bounds, dragging: area.told_dragging })
+    }
+    v.keep(o.id, .Model(.TextArea(move area)))
+    move news
+}
+
+/// How far from the caret the middle of a handle's dot is, past the end of the caret, and the side of what
+/// a finger can take hold of.
+priv const HANDLE_GAP: f64 = 6.0
+priv const HANDLE_REACH: f64 = 44.0
+
+/// The handles at both ends of a selection on a touch screen: a dot above the first, one below the last.
+priv fn draw_handles<Msg>(mut v: native.View<Msg>, area: u64, mut a: textview.Area) {
+    let .Some(e) = a.selection.bounds() else { return }
+    let .Some(end) = a.selection.focus() else { return }
+    let still = a.selection.anchor() ?? end
+    let root = v.bounds_of(area) ?? layout.Rect {}
+    let c = v.colors()
+    for first in [true, false] {
+        // The one that a finger holds goes with it, also past the other.
+        let place = match a.held { .Some(h) => if h == first { end } else { still }, .None => if first { e.0 } else { e.1 } }
+        if place.text >= a.lines.len() { continue }
+        let text = a.lines[place.text].id
+        let .Some(caret) = v.caret_at(text, place.byte) else { continue }
+        let f = v.bounds_of(text) ?? layout.Rect {}
+        let x = f.x - root.x + caret.x
+        let y = f.y - root.y + caret.y
+        let above = place == e.0
+        let bar = style.new().absolute().left(x - 1.0).top(y).size(2.0, caret.h).bg(c.primary)
+        bar.look.inert = true
+        let _ = v.add(if first { "first-bar" } else { "last-bar" }, .View, move bar, .None, 0, native.Access { hidden: true })
+        let middle = if above { y - HANDLE_GAP } else { y + caret.h + HANDLE_GAP }
+        let look = style.new().absolute().left(x - HANDLE_REACH / 2.0).top(middle - HANDLE_REACH / 2.0).size(HANDLE_REACH, HANDLE_REACH).center()
+        let id = v.open(if first { "first" } else { "last" }, move look, native.WANTS_POINTER, native.Access { hidden: true })
+        if v.take(id) is .Some(.Pointer(p)) {
+            match p.phase {
+                .Down => { a.selection.grab(a.lines, first); a.held = .Some(first); a.dragging = true; a.dragged = true }
+                .Move => {
+                    // The finger is on the dot, and means the line beside it.
+                    let to = layout.Point { x: x - HANDLE_REACH / 2.0 + p.at.x, y: middle - HANDLE_REACH / 2.0 + p.at.y + (if above { 1.0 } else { -1.0 }) * (HANDLE_GAP + caret.h / 2.0) }
+                    a.waiting = .Some(textview.Waiting { act: .Drag, at: to })
+                }
+                .Up | .Cancel => { a.held = .None; a.dragging = false }
+                .Hover => ()
+            }
+        }
+        let _ = v.add("dot", .View, style.new().size(12.0, 12.0).rounded(6.0).bg(c.primary))
+        v.close()
+    }
+}
+
+/// The texts that can be selected. A short one that screen readers do not see is the marker of the text
+/// after it, such as the number of a list's item.
+priv fn lines_in<Msg>(mut v: native.View<Msg>, id: u64) -> Vec<textview.Line> {
+    let out: Vec<textview.Line> = []
+    let marker = ""
+    for p in v.texts_in(id) {
+        let text = v.text_of(p)
+        if p.mark { marker = if text.char_count() <= 6 { move text } else { "" }; continue }
+        if p.apart { marker = ""; continue }
+        out.push(textview.Line { id: p.id, text: move text, marker: std.mem.take(mut marker) })
+    }
+    move out
+}
+
+/// The lines with the frames of those that are selected, which a copy goes by.
+priv fn framed<Msg>(mut v: native.View<Msg>, lines: Vec<textview.Line>, ranges: Vec<textview.Range>) -> Vec<textview.Line> {
+    if ranges.is_empty() { return lines.clone() }
+    let out = lines.clone()
+    for i in ranges[0].text..ranges[ranges.len() - 1].text + 1 { out[i].frame = v.bounds_of(out[i].id) ?? layout.Rect {} }
+    move out
+}
+
+/// Where the selected text stands in the window. `.None` while that is still being measured.
+priv fn selection_bounds<Msg>(mut v: native.View<Msg>, a: textview.Area, ranges: Vec<textview.Range>) -> Option<layout.Rect> {
+    if ranges.is_empty() { return .Some(layout.Rect {}) }
+    let first = ranges[0]
+    let last = ranges[ranges.len() - 1]
+    let from = v.caret_at(a.lines[first.text].id, first.from)
+    let to = v.caret_at(a.lines[last.text].id, last.to)
+    let from = from?
+    let to = to?
+    let f = v.bounds_of(a.lines[first.text].id) ?? layout.Rect {}
+    let l = v.bounds_of(a.lines[last.text].id) ?? layout.Rect {}
+    let top = f.y + from.y
+    let bottom = l.y + to.y + to.h
+    if first.text == last.text && from.y == to.y {
+        let x = (f.x + from.x).min(l.x + to.x)
+        return .Some(layout.Rect { x, y: top, w: (f.x + from.x).max(l.x + to.x) - x, h: bottom - top })
+    }
+    let x = f.x
+    let right = f.x + f.w
+    for r in ranges {
+        let b = v.bounds_of(a.lines[r.text].id) ?? layout.Rect {}
+        x = x.min(b.x)
+        right = right.max(b.x + b.w)
+    }
+    .Some(layout.Rect { x, y: top, w: right - x, h: bottom - top })
+}
+
+/// Changes the selection by what the user did at `spot`. Says whether its end moved.
+priv fn apply(mut a: textview.Area, act: textview.Act, spot: textview.Spot, touch: bool) -> bool {
+    let text: Option<u64> = .None
+    for i in 0..a.lines.len() { if a.lines[i].id == spot.text { text = .Some(i) } }
+    let .Some(i) = text else { return false }
+    let at = textview.Place { text: i, byte: spot.byte }
+    match act {
+        // A finger scrolls the page and presses links. Only holding it down selects.
+        .Press { clicks, extend } => if touch { false } else { a.selection.press(a.lines, at, clicks, extend); extend }
+        .Drag => { a.selection.drag(a.lines, at); true }
+        .Release { .. } => { if touch && a.click.is_some() { a.selection.clear() }; false }
+        .Hold => { a.selection.hold(a.lines, at); true }
+        .Line { forward } => { let goal = a.selection.goal; a.selection.step_to(a.lines, at, forward, goal); true }
+        _ => false
+    }
+}
+
+/// Whether `k` is held with what shortcuts take here: Command on Apple's keyboards, Ctrl elsewhere.
+priv fn is_command(k: native.Key, env: native.Env) -> bool { k.mods & (native.CTRL | native.SUPER | native.ALT) == if env.apple { native.SUPER } else { native.CTRL } }
+
+/// Does what a key asks for. `false` if it is none of the area's.
+priv fn keyed<Msg>(mut v: native.View<Msg>, mut a: textview.Area, k: native.Key) -> bool {
+    let env = v.env()
+    let command = is_command(k, env)
+    if command && (k.key == "a" || k.key == "A") { a.selection.select_all(a.lines); return true }
+    if a.selection.is_empty() && (k.key == "Escape" || k.mods & native.SHIFT == 0) { return false }
+    if command && (k.key == "c" || k.key == "C") { copy_selection(mut v, a); return true }
+    if k.key == "Escape" { a.selection.clear(); a.menu = .None; return true }
+    if k.mods & native.SHIFT == 0 || !a.selection.is_set() { return false }
+    let words = k.mods & (if env.apple { native.ALT } else { native.CTRL }) != 0
+    let far = env.apple && k.mods & native.SUPER != 0
+    match k.key {
+        "ArrowLeft" | "ArrowRight" => {
+            let forward = (k.key == "ArrowRight") != env.rtl
+            a.selection.step(a.lines, if far { .Text } else if words { .Word } else { .Letter }, forward)
+        }
+        "ArrowUp" | "ArrowDown" => {
+            let forward = k.key == "ArrowDown"
+            if far { a.selection.step(a.lines, .Document, forward) }
+            else if words { a.selection.step(a.lines, .Text, forward) }
+            else { a.waiting = .Some(textview.Waiting { act: .Line { forward }, at: layout.Point {} }) }
+        }
+        "Home" | "End" => a.selection.step(a.lines, if words { .Document } else { .Text }, k.key == "End")
+        _ => return false
+    }
+    true
+}
+
+priv fn copy_selection<Msg>(mut v: native.View<Msg>, a: textview.Area) {
+    let text = if a.copy is .Some(own) { own.clone() } else { a.selection.text(framed(mut v, a.lines, a.selection.ranges(a.lines))) }
+    if !text.is_empty() { v.ask(.Copy(move text)) }
+}
+
+// ---- the menu ----
+
+/// The menu of an area: what the view under the pointer offers, and with `own` Copy and Select all.
+priv fn area_menu<Msg>(mut v: native.View<Msg>, move a: textview.Area, own: bool) -> textview.Area {
+    let .Some(open) = std.mem.replace(mut a.menu, .None) else { return move a }
+    let m = move open
+    // Nobody took what was chosen in the last update.
+    if m.picked.is_some() { return move a }
+    if own {
+        if !a.selection.is_empty() { m.rows.push(textview.MenuRow { id: "copy", label: "Copy" }) }
+        if a.lines.len() > 0 { m.rows.push(textview.MenuRow { id: "select-all", label: "Select All" }) }
+    }
+    if m.rows.is_empty() { return move a }
+    let env = v.env()
+    let c = v.colors()
+    let place = style.new().absolute().left(m.at.x).top(m.at.y).size(0.0, 0.0)
+    place.look.inert = true
+    let at = v.add("menu-at", .View, move place, .None, 0, native.Access { hidden: true })
+    let p = open_popup(mut v, "menu", PopupOptions { to: at, gap: 2.0, takes_focus: true, role: .Menu, label: "Text", style: style.new().min_w(160.0) })
+    let away = popup_away(mut v, p).is_some()
+    let picked: Option<str> = .None
+    let rows: Vec<u64> = []
+    let on: Option<u64> = .None
+    for i in 0..m.rows.len() {
+        let key = "row-${m.rows[i].id}"
+        let at = v.state(key)
+        if at.focused { on = .Some(i) }
+        let wants = native.WANTS_PRESS | native.WANTS_HOVER | native.WANTS_FOCUS | native.FOCUSABLE | native.TAB_STOP
+        let row = v.open(key, list_row(at.hovered || at.focused, true, env.touch, c), wants, native.Access { role: .MenuItem, label: m.rows[i].label.clone() })
+        if v.take(row) is .Some(.Press { .. }) { picked = .Some(m.rows[i].id.clone()) }
+        v.text("label", m.rows[i].label)
+        v.close()
+        rows.push(row)
+    }
+    if v.key_at(p.panel) is .Some(k) && rows.len() > 0 {
+        let n = rows.len()
+        let next: Option<u64> = match k.key {
+            "ArrowDown" => .Some(if on is .Some(i) { (i + 1) % n } else { 0 })
+            "ArrowUp" => .Some(if on is .Some(i) { (i + n - 1) % n } else { n - 1 })
+            "Home" => .Some(0)
+            "End" => .Some(n - 1)
+            _ => .None
+        }
+        if next is .Some(i) { v.ask(.Focus(rows[i])); v.stop() }
+    }
+    close_popup(mut v, p)
+    if away { return move a }
+    if picked is .Some(id) {
+        if own && id == "copy" { copy_selection(mut v, a); return move a }
+        if own && id == "select-all" { a.selection.select_all(a.lines); return move a }
+        m.picked = move picked
+    }
+    a.menu = .Some(move m)
+    move a
+}

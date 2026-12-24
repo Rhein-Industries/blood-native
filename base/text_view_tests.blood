@@ -1,0 +1,252 @@
+namespace base
+
+priv struct Paper {
+    source: str
+    html: bool = false
+    streaming: bool = false
+    copies: CopyFormat = .Plain
+    matches: Vec<textview.Found> = []
+    current: Option<u64> = .None
+    own: bool = false
+    heard: Vec<str> = []
+    selected: str = ""
+}
+
+/// Draws code in the language `box` and pictures itself.
+priv struct Boxes {}
+impl TextParts<TextEvent> for Boxes {
+    fn wants(_s: Self, kind: PartKind, name: str) -> bool { (kind == .Code && name == "box") || kind == .Picture || kind == .AboveTable }
+    fn draw(_s: Self, mut v: native.View<TextEvent>, part: TextPart) -> bool {
+        match part {
+            .Code { code, .. } => v.text("mine", "[${code.trim()}]")
+            .Picture(i) => v.text("mine", "<${i.src}>")
+            .AboveTable(rows) => v.text("mine", "${rows.len()} rows, ${rows[0][0]} first")
+            _ => return false
+        }
+        true
+    }
+}
+
+impl rig.App<TextEvent> for Paper {
+    fn draw(s: Self, mut v: native.View<TextEvent>) {
+        let o = TextViewOptions {
+            format: if s.html { .Html } else { .Markdown }, streaming: s.streaming, caret: s.streaming, copies: s.copies, open_links: true,
+            matches: s.matches.clone(), current: s.current, looks: TextLooks { size: 20.0 }, style: style.new().w(800.0),
+            menu_rows: [TextMenuRow { id: "web", label: "Save Page", schemes: ["https"] }, TextMenuRow { id: "ask", label: "Ask About This" }],
+            code_actions: [CodeAction { id: "run", label: "Run", icon: icons.PLAY }],
+        }
+        if s.own { text_view_with(mut v, "t", s.source, move o, Boxes {}) { move e => move e } } else { text_view(mut v, "t", s.source, move o) { move e => move e } }
+    }
+    fn on(mut s: Self, move msg: TextEvent, mut _cx: native.Cx<TextEvent>) {
+        s.heard.push(match move msg {
+            .Link { url, mods } => "link $url $mods"
+            .Task { index, checked } => "task $index $checked"
+            .Picture { src, .. } => "picture $src"
+            .Code { action, code, language, .. } => "$action $language: ${code.trim()}"
+            .Menu { action, url } => "menu $action $url"
+            .Node { name, text } => "node $name $text"
+            .Selection(x) => { s.selected = x.text.clone(); return }
+        })
+    }
+}
+
+priv fn paper(source: str) -> rig.Rig<Paper, TextEvent> needs { native.Gauge } { rig.start<Paper, TextEvent>(Paper { source: source.clone() }) }
+
+priv fn count(r: rig.Rig<Paper, TextEvent>, role: native.Role) -> u64 {
+    let n: u64 = 0
+    for x in r.app.scene.nodes { if x.access.role == role { n += 1 } }
+    n
+}
+
+/// Whether the platform was asked to copy `text`.
+priv fn was_copied(r: rig.Rig<Paper, TextEvent>, text: str) -> bool {
+    for c in r.asked { if c is .Copy(t) && t == text { return true } }
+    false
+}
+
+/// The stretches with a color behind them.
+priv fn lit(r: rig.Rig<Paper, TextEvent>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in r.app.scene.nodes {
+        if n.content is .Text(t) { for s in t.spans { if !s.style.bg.is_clear() { out.push(s.text.clone()) } } }
+    }
+    move out
+}
+
+test "every kind of block is there, with its role" {
+    provide { native.Gauge.Estimate } {
+        let r = paper("# Title\n\nText\n\n- a\n- b\n\n1. c\n\n> quoted\n\n> [!NOTE]\n> noted\n\n```rust\nlet a = 1;\n```\n\n| x | y |\n|---|---|\n| 1 | 2 |\n\n---\n\n![A cat](cat.png)")
+        assert r.has_text("Title") && r.has_text("quoted") && r.has_text("Note") == false
+        assert count(r, .Heading) == 1 && count(r, .List) == 2 && count(r, .ListItem) == 3
+        assert count(r, .Code) == 1 && count(r, .Table) == 1 && count(r, .Cell) == 2 && count(r, .ColumnHeader) == 2
+        assert r.labelled(.Group, "Note").is_some()
+        assert r.labelled(.Code, "rust").is_some()
+        assert r.has_text("let") && r.has_text("A cat")
+        assert r.has_text("1.") && r.has_text("\u{2022}")
+    }
+}
+
+test "a click on a link tells and opens it, a drag across it does not" {
+    provide { native.Gauge.Estimate } {
+        let r = paper("Go to [the docs](https://a.b/c) now")
+        let on = before(r, ["t"], "Go to the docs", 8)
+        click_at(mut r, ["t"], on, 1, native.CTRL)
+        assert r.app.state.heard == ["link https://a.b/c ${native.CTRL}"]
+        assert r.asked[r.asked.len() - 1] is .OpenUrl(u) && u == "https://a.b/c"
+        drag(mut r, ["t"], on, before(r, ["t"], "Go to the docs", 12))
+        assert r.app.state.heard.len() == 1
+        assert r.app.state.selected == "e do"
+        click_at(mut r, ["t"], before(r, ["t"], "Go to the docs", 2))
+        assert r.app.state.heard.len() == 1
+        // The keyboard reaches it too.
+        r.send(r.labelled(.Link, "the docs") ?? 0, .Press {})
+        assert r.app.state.heard.len() == 2
+    }
+}
+
+test "a link to a heading or a footnote goes there" {
+    provide { native.Gauge.Estimate } {
+        let r = paper("[down](#the-end) and a note[^n]\n\n# The end\n\n[^n]: Said below")
+        click_at(mut r, ["t"], before(r, ["t"], "down and", 1))
+        assert r.app.state.heard == ["link #the-end 0"]
+        assert r.asked[r.asked.len() - 1] is .Reveal(at) && at == (r.labelled(.Heading, "The end") ?? headings(r)[0])
+        r.asked.clear()
+        r.send(r.labelled(.Link, "[1]") ?? 0, .Press {})
+        assert r.asked.len() > 0 && r.asked[r.asked.len() - 1] is .Reveal(_)
+    }
+}
+priv fn headings(r: rig.Rig<Paper, TextEvent>) -> Vec<u64> { [n.id for n in r.app.scene.nodes if n.access.role == .Heading] }
+
+test "a tick tells which task it was" {
+    provide { native.Gauge.Estimate } {
+        let r = paper("- [x] one\n- [ ] two\n\nText\n\n- [ ] three")
+        r.send(r.labelled(.Checkbox, "one") ?? 0, .Press {})
+        r.send(r.labelled(.Checkbox, "three") ?? 0, .Press {})
+        assert r.app.state.heard == ["task 0 false", "task 2 true"]
+    }
+}
+
+test "code is copied and says so for a moment, and the app's own buttons are there" {
+    provide { native.Gauge.Estimate } {
+        let r = paper("```sh\necho a\necho b\n```")
+        r.send(r.labelled(.Button, "Copy") ?? 0, .Press {})
+        assert was_copied(r, "echo a\necho b")
+        assert r.labelled(.Button, "Copied").is_some()
+        r.wait(1700.0)
+        assert r.labelled(.Button, "Copied").is_none()
+        r.send(r.labelled(.Button, "Run") ?? 0, .Press {})
+        assert r.app.state.heard == ["copy sh: echo a\necho b", "run sh: echo a\necho b"]
+    }
+}
+
+test "text that arrives leaves what is complete as it is" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Paper, TextEvent>(Paper { source: "# One\n\nTwo **bo", streaming: true })
+        assert r.has_text("bo")
+        assert r.shows(["t", "text", "caret"])
+        let first = r.app.scene.nodes[r.app.scene.find(headings(r)[0]) ?? 0].id
+        r.app.state.source = "# One\n\nTwo **bold** and\n\n- three"
+        r.signal(.Idle)
+        r.send(native.id(["t"]), .Hover(false))
+        assert r.has_text("bold") && r.has_text("three")
+        assert headings(r)[0] == first
+        r.app.state.streaming = false
+        r.send(native.id(["t"]), .Hover(false))
+        assert !r.shows(["t", "text", "caret"])
+    }
+}
+
+test "matches of a search are lit, across marks, and the page goes to the current one" {
+    provide { native.Gauge.Estimate } {
+        let source = "A *te*xt and\n\n`text`"
+        let found = find_in_source(source, "TEXT", TextViewOptions {})
+        assert found.len() == 2
+        let r = rig.start<Paper, TextEvent>(Paper { source, matches: found, current: .Some(1) })
+        assert lit(r).len() >= 3 && lit(r)[0] == "te" && lit(r)[1] == "xt"
+        assert r.shows(["t", "text", "match"]) || r.asked.len() > 0
+        let reveals: u64 = 0
+        for c in r.asked { if c is .Reveal(_) { reveals += 1 } }
+        assert reveals == 1
+        r.send(native.id(["t"]), .Hover(false))
+        assert r.asked[r.asked.len() - 1] is .Reveal(_)
+    }
+}
+
+test "a copy can keep the marks" {
+    provide { native.Gauge.Estimate } {
+        let source = "Some **bold** words\n\n- an item\n- another"
+        let r = rig.start<Paper, TextEvent>(Paper { source, copies: .Markdown })
+        drag(mut r, ["t"], before(r, ["t"], "Some bold", 5), before(r, ["t"], "another", 7))
+        assert copied(mut r) == "**bold** words\n\n- an item\n- another"
+        r.app.state.copies = .Html
+        assert copied(mut r) == "<p><strong>bold</strong> words</p>\n<ul><li>an item</li><li>another</li></ul>"
+    }
+}
+
+test "a hint says where a link goes once the pointer rests on it" {
+    provide { native.Gauge.Estimate } {
+        let r = paper("Go to [the docs](https://a.b/c \"Read me\") now")
+        point_at(mut r, ["t"], .Hover, before(r, ["t"], "Go to the docs", 8))
+        assert !r.has_text("https://a.b/c")
+        r.wait(600.0)
+        assert r.has_text("https://a.b/c") && r.has_text("Read me")
+        point_at(mut r, ["t"], .Hover, before(r, ["t"], "Go to the docs", 1))
+        assert !r.has_text("https://a.b/c")
+    }
+}
+
+test "the menu of a link opens and copies it, and has the app's rows where they belong" {
+    provide { native.Gauge.Estimate } {
+        let r = paper("Go to [the docs](https://a.b/c) now")
+        r.send(native.id(["t"]), .Context(before(r, ["t"], "Go to the docs", 8)))
+        assert r.labelled(.MenuItem, "Open Link").is_some() && r.labelled(.MenuItem, "Save Page").is_some()
+        r.send(r.labelled(.MenuItem, "Copy Link") ?? 0, .Press {})
+        assert was_copied(r, "https://a.b/c")
+        assert r.labelled(.MenuItem, "Copy Link").is_none()
+        r.send(native.id(["t"]), .Context(before(r, ["t"], "Go to the docs", 8)))
+        r.send(r.labelled(.MenuItem, "Save Page") ?? 0, .Press {})
+        assert r.app.state.heard == ["menu web https://a.b/c"]
+        r.send(native.id(["t"]), .Context(before(r, ["t"], "Go to the docs", 1)))
+        assert r.labelled(.MenuItem, "Save Page").is_none() && r.labelled(.MenuItem, "Open Link").is_none()
+        r.send(r.labelled(.MenuItem, "Ask About This") ?? 0, .Press {})
+        assert r.app.state.heard[1] == "menu ask "
+    }
+}
+
+test "details open and close, and what is folded away is not there" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Paper, TextEvent>(Paper { source: "<details><summary>More</summary><p>Hidden</p></details>", html: true })
+        assert r.has_text("More") && !r.has_text("Hidden")
+        r.send(r.labelled(.Button, "More") ?? 0, .Press {})
+        assert r.has_text("Hidden")
+        click_at(mut r, ["t"], before(r, ["t"], "More", 2))
+        assert !r.has_text("Hidden")
+    }
+}
+
+test "the app draws parts of its own" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Paper, TextEvent>(Paper { source: "```box\nhi\n```\n\n```sh\nls\n```\n\n![x](a.png)\n\n| head |\n|---|\n| 1 |", own: true })
+        assert r.has_text("[hi]") && r.has_text("<a.png>") && r.has_text("2 rows, head first")
+        assert count(r, .Code) == 1
+    }
+}
+
+priv struct Built { edition: u64 = 1 }
+impl rig.App<TextEvent> for Built {
+    fn draw(s: Self, mut v: native.View<TextEvent>) {
+        let d = markup.Document.new([.Paragraph { content: [.Text { text: "edition ${s.edition}" }], align: .None }])
+        document_view(mut v, "t", d, s.edition, TextViewOptions {}, UsualParts<TextEvent> {}) { move e => move e }
+    }
+    fn on(mut s: Self, move _msg: TextEvent, mut _cx: native.Cx<TextEvent>) { s.edition += 1 }
+}
+
+test "a document that the app built is shown" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<Built, TextEvent>(Built {})
+        assert r.has_text("edition 1")
+        r.app.state.edition = 2
+        r.send(native.id(["t"]), .Hover(false))
+        assert r.has_text("edition 2")
+    }
+}

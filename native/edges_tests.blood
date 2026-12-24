@@ -31,6 +31,12 @@ priv fn EdgeRun.focus(mut r: EdgeRun, to: u64, draw: (Edge, mut View<str>) -> ()
     r.tell(.Input(Event { id: to, input: .Focus { on: true, visible: true } }), draw)
 }
 
+/// The text that is declared first.
+priv fn EdgeRun.said(r: EdgeRun) -> str {
+    for n in r.a.scene.nodes { if n.content is .Text(t) { return t.spans[0].text.clone() } }
+    "nothing"
+}
+
 // ---- what is remembered of the last layout ----
 
 priv fn draw_asking(s: Edge, mut v: View<str>) {
@@ -194,6 +200,60 @@ test "a node that is disabled while it holds the keys lets them go" {
     }
 }
 
+/// A dialog over a knob that holds the keys, which at step 1 takes Escape for itself.
+priv fn draw_escaping(s: Edge, mut v: View<str>) {
+    let id = v.open_overlay("dialog", Anchor { side: .Center }, style.new().size(90.0, 60.0), MODAL)
+    if v.take(id) is .Some(.Dismiss { .. }) { v.send("closed") }
+    let knob = v.open("knob", style.new().size(20.0, 20.0), WANTS_POINTER)
+    if v.take(knob) is .Some(.Pointer(_)) { v.hold_keys(knob) }
+    if s.step == 1 && v.key_at(knob) is .Some(k) && k.key == "Escape" { v.stop(); v.send("knob") }
+    v.close()
+    v.close_overlay()
+}
+
+test "Escape closes what is open unless the node that holds the keys does something with it" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge {}, draw_escaping)
+        let _ = r.input(["dialog", "knob"], .Pointer(Pointer { phase: .Down }), draw_escaping)
+        assert r.input(["dialog"], .Dismiss {}, draw_escaping).used
+        assert r.a.state.heard == ["closed"]
+        r.a.state.step = 1
+        let _ = r.tell(.Frame, draw_escaping)
+        assert r.input(["dialog"], .Dismiss {}, draw_escaping).used
+        assert r.a.state.heard == ["closed", "knob"]
+    }
+}
+
+// ---- actions ----
+
+priv const EDGE_KEYS: str = "[{ \"bindings\": { \"mod+s\": \"edge::Save\" } }, { \"context\": \"Paper\", \"bindings\": { \"mod+s\": null, \"mod+p\": \"edge::Save\" } }]"
+
+/// A bar that says what it can do, declared before what does it.
+priv fn draw_saving(s: Edge, mut v: View<str>) {
+    v.use_keys(EDGE_KEYS)
+    v.text("bar", "${v.can_run("edge::Save")} ${v.keys_of("edge::Save")}")
+    v.pressable("page", style.new().size(50.0, 50.0), "pressed") { mut v =>
+        if s.step >= 2 { v.key_context("Paper") }
+        v.on_action("edge::Save", "saved", ActionOptions { enabled: s.step >= 1 })
+    }
+}
+
+test "what a menu says of an action is true of the same picture" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge {}, draw_saving)
+        let _ = r.focus(id(["page"]), draw_saving)
+        for step in 0..3u64 {
+            r.a.state.step = step
+            let _ = r.tell(.Frame, draw_saving)
+            assert r.said() == ["false Ctrl+S", "true Ctrl+S", "true Ctrl+P"][step]
+            assert !r.a.needs_frame()
+        }
+        // From the first picture on.
+        let anew = edge(Edge { step: 1 }, draw_saving)
+        assert anew.said() == "true Ctrl+S"
+    }
+}
+
 test "what is passed to a disabled node does not happen to it" {
     provide { Gauge.Estimate } {
         let r = edge(Edge {}, draw_holding)
@@ -281,6 +341,74 @@ test "Tab goes on from a node that went away because of a size" {
         assert r.a.scene.find(id(["third"])).is_none()
         let u = r.input([], .Key(Key { key: "Tab" }), draw_vanishing)
         assert u.commands[0] is .Focus(to) && to == id(["last"])
+    }
+}
+
+/// The third is only there once the size of a box is known that is another one in every step.
+priv fn draw_flickering(s: Edge, mut v: View<str>) {
+    v.view("box${s.step}", style.new().size(5.0, 5.0)) { mut _v => () }
+    let known = v.size_of(v.id_of("box${s.step}")).is_some()
+    for key in ["first", "second", "third", "last"] {
+        if key == "third" && !known { continue }
+        let _ = v.open_press(key, style.new().size(50.0, 20.0))
+        v.close()
+    }
+}
+
+test "Tab goes on from a node that is only gone while the sizes are found out" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge {}, draw_flickering)
+        r.a.scene.mem.env.core_keys = true
+        let third = id(["third"])
+        let _ = r.focus(third, draw_flickering)
+        let _ = r.tell(.Input(Event { id: third, input: .Focus { on: false, visible: false } }), draw_flickering)
+        r.a.state.step = 1
+        let _ = r.tell(.Frame, draw_flickering)
+        assert r.a.scene.find(third).is_some()
+        let u = r.input([], .Key(Key { key: "Tab" }), draw_flickering)
+        assert u.commands[0] is .Focus(to) && to == id(["last"])
+    }
+}
+
+// ---- what does not come to rest ----
+
+/// A box that is narrow when it is wide.
+priv fn draw_undecided(s: Edge, mut v: View<str>) {
+    let wide = (v.size_of(v.id_of("box")) ?? layout.Size {}).w > 50.0
+    v.view("box", style.new().size(if wide { 20.0 } else { 90.0 }, 20.0)) { mut _v => () }
+    v.text("n", "${s.step}")
+}
+
+test "a view that never finds its size does not draw for ever" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge {}, draw_undecided)
+        let frames: u64 = 0
+        while r.a.needs_frame() && frames < 1000 {
+            let _ = r.tell(.Frame, draw_undecided)
+            frames += 1
+        }
+        assert frames > 0 && frames <= UNSETTLED
+        // Whatever happens next gives it another chance.
+        let _ = r.input([], .Hover(true), draw_undecided)
+        assert r.a.needs_frame()
+    }
+}
+
+/// Each text is known only once the one before it was measured.
+priv fn draw_chained(s: Edge, mut v: View<str>) {
+    let text = "${s.step}"
+    for i in 0..s.many {
+        if v.width_of(text, style.TextStyle {}) is .Some(w) { text = "$text $i:$w" } else { break }
+    }
+    v.text("said", text)
+}
+
+test "a text that comes up last is measured for the next frame" {
+    provide { Gauge.Estimate } {
+        let r = edge(Edge { many: 3 }, draw_chained)
+        let _ = r.a.needs_frame()
+        while r.a.scene.mem.wants_frame { let _ = r.tell(.Frame, draw_chained) }
+        assert r.said().contains("2:")
     }
 }
 

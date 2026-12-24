@@ -849,6 +849,7 @@ void bn_close(void) {
     if (!w) return;
     while (bn_host.stage->last) remove_view(bn_host.stage->last);
     bn_access_stop();
+    bn_input_stop();
     bn_drop_stop(w);
     bn_view_free(bn_host.stage);
     bn_gfx_stop();

@@ -1362,6 +1362,14 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info) {
     return used && !(name && is_shared(vk));
 }
 
+void bn_input_stop(void) {
+    n_taken = n_waiting = 0;
+    buttons_down = 0;
+    memset(down_keys, 0, sizeof down_keys);
+    memset(typed, 0, sizeof typed);
+    bn_type_goal(0);
+}
+
 /* What a key does here, and in the app if it does nothing. Whether Windows has nothing more to do with it. */
 static BOOL use_key(UINT msg, UINT vk, LPARAM info, const char *name, uint32_t mods, BOOL down, BOOL repeat) {
     BnView *v = bn_host.focus;

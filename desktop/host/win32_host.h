@@ -444,6 +444,7 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info); /* whether the key was used */
 void bn_type_key(const char *name, uint32_t mods); /* for tests: goes down and up */
 void bn_take_keys(BnIn *in);  /* those that the app gets first */
 void bn_pass_key(BOOL on);    /* its answer to the first one that waits */
+void bn_input_stop(void);     /* the window closes */
 void bn_keys_lost(void);      /* the keys that are down will come up elsewhere */
 BOOL bn_command_key(UINT command, BOOL by_key); /* a button for going back and such, that is no key */
 void bn_context_of(BnView *v); /* opens the menu for it, as the menu key does */

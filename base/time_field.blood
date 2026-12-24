@@ -1,0 +1,277 @@
+// Ported from nsh crates/nsh-base/src/time_field.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A time or a date set part by part: each part takes digits and the arrow keys.
+namespace base
+
+pub struct TimeFieldOptions {
+    pub precision: dates.Precision = .Minute
+    /// 24 or 12 hours; as the language counts them without one.
+    pub cycle: Option<dates.HourCycle> = .None
+    /// The first and the last time it takes. They do not go around midnight.
+    pub min: Option<dates.Time> = .None
+    pub max: Option<dates.Time> = .None
+    pub enabled: bool = true
+    pub size: Size = .Medium
+    /// The language of AM and PM and of the digits, such as `de-AT`; the user's when empty.
+    pub language: str = ""
+    pub words: DateWords = DateWords {}
+    /// What a screen reader calls it.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// `send` gets the time after every change, also while the user is still typing it.
+pub fn time_field<Msg>(mut v: native.View<Msg>, key: str, value: dates.Time, move o: TimeFieldOptions = TimeFieldOptions {}, send: (dates.Time) -> Msg) {
+    let TimeFieldOptions { precision, cycle, min, max, enabled, size, language, words, label, style: own } = move o
+    let env = v.env()
+    let id = v.next_id(key)
+    let l = dates_locale(v, language)
+    let options = dates.TimeFieldOptions { precision, cycle: cycle ?? l.cycle(), min, max, disabled: !enabled, period_first: l.period_first != dates_rtl(v, own) }
+    let m = match v.model(id) { .Some(.TimeField(m)) => move m, _ => dates.TimeField.new(value, options) }
+    m.set_options(options)
+    m.set_time(value)
+    let before = m.selected()
+
+    let look = dates_field_look(size, before.is_some(), false, enabled, env, v.colors()).shrink(0.0).ltr()
+    let _ = v.open(key, (move look).with(own), native.WANTS_PRESS, native.Access { role: .Group, label: move label, value: m.text(), disabled: !enabled })
+    let segments = m.segments()
+    let act = segments_face(mut v, id, time_segments(m, l, words), enabled)
+    v.close()
+    let event: dates.TimeFieldEvent = match act {
+        .Some(.Press(i)) => m.press(segments[i])
+        .Some(.Focus(i)) => if m.selected() == .Some(segments[i]) { .Ignored } else { m.press(segments[i]) }
+        .Some(.Blur(i)) => if m.selected() == .Some(segments[i]) { m.blur() } else { .Ignored }
+        .Some(.Enter) => { m.focus(); .Moved }
+        .Some(.Typing(on)) => if on { m.focus(); .Moved } else { m.blur() }
+        .Some(.Edit(edit)) => if !edit.inserted.is_empty() { time_text(mut m, edit.inserted, l) } else { m.focus(); m.key(dates.Press.new(.Backspace)) }
+        .Some(.Paste(text)) => time_text(mut m, text, l)
+        .Some(.Key(press)) => {
+            let done = m.key(press)
+            if done != .Ignored { v.stop() }
+            done
+        }
+        .None => .Ignored
+    }
+    if !(act is .Some(.Focus(_)) | .Some(.Blur(_)) | .Some(.Typing(_))) && m.selected() is .Some(now) && (before != .Some(now) || act is .Some(.Enter)) {
+        segments_focus(mut v, id, time_segment_key(now))
+    }
+    if event is .Changed(time) { v.send(send(time)) }
+    v.keep(id, .Model(.TimeField(move m)))
+}
+
+pub struct DateFieldOptions {
+    pub min: Option<dates.Date> = .None
+    pub max: Option<dates.Date> = .None
+    pub enabled: bool = true
+    pub size: Size = .Medium
+    /// The language that decides the order of the parts, such as `de-AT`; the user's when empty.
+    pub language: str = ""
+    pub words: DateWords = DateWords {}
+    /// What a screen reader calls it.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// A date set part by part. `send` gets a date once all parts have a value, and `.None` when one is
+/// emptied. `today` is where the arrow keys start in an empty part.
+pub fn date_field<Msg>(
+    mut v: native.View<Msg>, key: str, value: Option<dates.Date>, today: dates.Date, move o: DateFieldOptions = DateFieldOptions {},
+    send: (Option<dates.Date>) -> Msg,
+) {
+    let DateFieldOptions { min, max, enabled, size, language, words, label, style: own } = move o
+    let env = v.env()
+    let id = v.next_id(key)
+    let l = dates_locale(v, language)
+    let options = dates.DateFieldOptions.of(l)
+    options.min = min
+    options.max = max
+    options.disabled = !enabled
+    let order = options.order
+    let m = match v.model(id) { .Some(.DateField(m)) => move m, _ => dates.DateField.new(value, options.clone()) }
+    m.set_options(move options)
+    m.set_date(value)
+    let before = m.selected()
+
+    let look = dates_field_look(size, before.is_some(), false, enabled, env, v.colors()).shrink(0.0).ltr()
+    let written = if value is .Some(d) { l.format_date(d, .Long) } else { "" }
+    let _ = v.open(key, (move look).with(own), native.WANTS_PRESS, native.Access { role: .Group, label: move label, value: move written, disabled: !enabled })
+    let parts: Vec<SegmentPart> = []
+    for p in m.parts(l) {
+        let at = p.segment
+        let hint = match at { .Some(.Year) => words.year_hint.clone(), .Some(.Month) => words.month_hint.clone(), .Some(.Day) => words.day_hint.clone(), .None => "" }
+        let name = match at { .Some(.Year) => words.year.clone(), .Some(.Month) => words.month.clone(), .Some(.Day) => words.day.clone(), .None => "" }
+        let range: Option<native.ValueRange> = if at is .Some(unit) && m.value(unit) is .Some(n) {
+            .Some(native.ValueRange { now: n.to_f64(), min: 1.0, max: match unit { .Year => 9999.0, .Month => 12.0, .Day => 31.0 } })
+        } else { .None }
+        let part_key = if at is .Some(unit) { date_segment_key(unit) } else { "" }
+        parts.push(SegmentPart { key: move part_key, text: if p.is_placeholder { move hint } else { p.text.clone() }, label: move name, selected: p.selected, is_placeholder: p.is_placeholder, range })
+    }
+    let act = segments_face(mut v, id, parts, enabled)
+    v.close()
+    let event: dates.DateFieldEvent = match act {
+        .Some(.Press(i)) => m.press(order[i])
+        .Some(.Focus(i)) => if m.selected() == .Some(order[i]) { .Ignored } else { m.press(order[i]) }
+        .Some(.Blur(i)) => if m.selected() == .Some(order[i]) { m.blur() } else { .Ignored }
+        .Some(.Enter) => { m.focus(); .Moved }
+        .Some(.Typing(on)) => if on { m.focus(); .Moved } else { m.blur() }
+        .Some(.Edit(edit)) => if !edit.inserted.is_empty() { date_text(mut m, edit.inserted, l) } else { m.focus(); m.key(dates.Press.new(.Backspace), today) }
+        .Some(.Paste(text)) => date_text(mut m, text, l)
+        .Some(.Key(press)) => {
+            let done = m.key(press, today)
+            if done != .Ignored { v.stop() }
+            done
+        }
+        .None => .Ignored
+    }
+    if !(act is .Some(.Focus(_)) | .Some(.Blur(_)) | .Some(.Typing(_))) && m.selected() is .Some(now) && (before != .Some(now) || act is .Some(.Enter)) {
+        segments_focus(mut v, id, date_segment_key(now))
+    }
+    if event is .Changed(date) { v.send(send(date)) }
+    v.keep(id, .Model(.DateField(move m)))
+}
+
+/// Takes a whole time in one of the language's forms, or digits for the parts.
+priv fn time_text(mut m: dates.TimeField, text: str, l: dates.Locale) -> dates.TimeFieldEvent {
+    let whole = if text.char_count() > 2 { m.paste(text.trim(), l) } else { dates.TimeFieldEvent.Ignored }
+    if whole == .Ignored { m.type_text(text) } else { whole }
+}
+
+/// Takes a whole date in one of the language's forms, or digits for the parts.
+priv fn date_text(mut m: dates.DateField, text: str, l: dates.Locale) -> dates.DateFieldEvent {
+    let whole = if text.char_count() > 4 { m.paste(text.trim(), l) } else { dates.DateFieldEvent.Ignored }
+    if whole == .Ignored { m.type_text(text) } else { whole }
+}
+
+// ---- the parts, for the date pickers, too ----
+
+/// What the hidden text field holds after an edit, so that Backspace has something to delete. It is one
+/// and then the other, which tells the same digit typed again from an edit that is reported twice.
+priv const SEGMENT_PADS: [str; 2] = ["0", "1"]
+
+/// A part of the field, or without a key what stands between two.
+priv struct SegmentPart {
+    key: str
+    text: str
+    label: str
+    selected: bool = false
+    is_placeholder: bool = false
+    /// Its number, for screen readers that change it.
+    range: Option<native.ValueRange> = .None
+}
+
+/// What the user did in the parts; the numbers count the parts that have a key.
+priv enum SegmentAct {
+    Press(u64), Focus(u64), Blur(u64), Key(dates.Press)
+    /// A press beside the parts.
+    Enter
+    /// The hidden text field got or lost the keyboard.
+    Typing(bool)
+    /// An edit in the hidden text field: something typed or taken off.
+    Edit(dates.FieldEdit)
+    Paste(str)
+}
+
+priv fn time_segment_key(s: dates.TimeSegment) -> str { match s { .Hour => "hour", .Minute => "minute", .Second => "second", .Period => "half-day" } }
+priv fn date_segment_key(s: dates.DateUnit) -> str { match s { .Year => "year", .Month => "month", .Day => "day" } }
+
+priv fn time_segments(m: dates.TimeField, l: dates.Locale, words: DateWords) -> Vec<SegmentPart> {
+    let out: Vec<SegmentPart> = []
+    for p in m.parts(l) {
+        let range: Option<native.ValueRange> = match p.segment {
+            .Some(.Hour) => .Some(time_hours(m.options().cycle))
+            .Some(.Minute) | .Some(.Second) => .Some(native.ValueRange { max: 59.0 })
+            _ => .None
+        }
+        if range is .Some(r) && p.segment is .Some(s) { r.now = m.value(s).to_f64(); range = .Some(r) }
+        let label = match p.segment { .Some(.Hour) => words.hour.clone(), .Some(.Minute) => words.minute.clone(), .Some(.Second) => words.second.clone(), .Some(.Period) => words.half_day.clone(), .None => "" }
+        out.push(SegmentPart { key: if p.segment is .Some(s) { time_segment_key(s) } else { "" }, text: p.text.clone(), label: move label, selected: p.selected, range })
+    }
+    out
+}
+
+/// The least and the greatest hour that a clock shows.
+priv fn time_hours(cycle: dates.HourCycle) -> native.ValueRange {
+    let shown = [cycle.hour(h).to_f64() for h in 0..24u8]
+    let out = native.ValueRange { min: shown[0], max: shown[0] }
+    for h in shown { out.min = out.min.min(h); out.max = out.max.max(h) }
+    out
+}
+
+/// Gives the keyboard to a part, or on touch screens to the text field that brings up the keys.
+priv fn segments_focus<Msg>(mut v: native.View<Msg>, field: u64, key: str) {
+    v.ask(.Focus(native.child_id(field, if v.env().touch { "pad" } else { key }, 0)))
+}
+
+/// Declares the parts in the open container `field`, which wants presses.
+///
+/// With a pointer each part is a stop for Tab and has the focus itself. A touch screen brings up its keys
+/// for text fields only: there an unseen one lies under the parts, and what is typed into it goes to them.
+priv fn segments_face<Msg>(mut v: native.View<Msg>, field: u64, parts: [SegmentPart], enabled: bool) -> Option<SegmentAct> {
+    let env = v.env()
+    let c = v.colors()
+    let act: Option<SegmentAct> = .None
+    if v.take(field) is .Some(.Press { .. }) && enabled { act = .Some(.Enter) }
+    if env.touch && enabled {
+        let look = style.new().absolute().top(0.0).left(0.0).right(0.0).bottom(0.0).opacity(0.0)
+        let wants = native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP | native.NO_POINTER
+        let pad = v.next_id("pad")
+        // What it holds, and behind that its text after the last edit.
+        let was = match v.model(pad) { .Some(.TypedText(t)) => t.shown(SEGMENT_PADS[0]), _ => SEGMENT_PADS[0].clone() }
+        let held = if was.starts_with(SEGMENT_PADS[1]) { 1u64 } else { 0 }
+        let last = was[1..was.len()].clone()
+        let _ = v.add("pad", .Input, move look, .Field(native.Field { text: SEGMENT_PADS[held], purpose: .Number }), wants, native.Access { hidden: true })
+        match v.take(pad) {
+            .Some(.Text(text)) => {
+                // A platform may drop what the app puts there while the user types on: then this edit
+                // was made on the last text.
+                let edit = if last.is_empty() { dates.field_edit([SEGMENT_PADS[held]], text) } else { dates.field_edit([last.clone(), SEGMENT_PADS[held]], text) }
+                if edit != (dates.FieldEdit {}) {
+                    act = .Some(.Edit(move edit))
+                    held = 1 - held
+                    last = text.clone()
+                }
+            }
+            .Some(.Focus { on, .. }) => act = .Some(.Typing(on))
+            _ => ()
+        }
+        let kept = dates.TypedText.new()
+        kept.edit("${SEGMENT_PADS[held]}$last")
+        v.keep(pad, .Model(.TypedText(move kept)))
+    }
+    let at_part: u64 = 0
+    let chosen: u64 = 0
+    for i in 0..parts.len {
+        let p = parts[i]
+        if p.key.is_empty() {
+            v.text("between-$i", p.text, one_line(style.new()).shrink(0.0).color(c.muted_foreground))
+            continue
+        }
+        let look = style.new().center().shrink(0.0).pad_x(2.0).min_w(if env.touch { 32.0 } else { 18.0 }).h(if env.touch { 36.0 } else { 22.0 }).rounded(4.0).cursor(if enabled { .Text } else { .Default })
+            .color(if p.selected { c.primary_foreground } else if p.is_placeholder { c.muted_foreground } else { c.foreground })
+        if p.selected { look = (move look).bg(c.primary) }
+        let wants = native.WANTS_PRESS | (if env.touch { 0 } else { native.WANTS_FOCUS | native.WANTS_KEYS | native.FOCUSABLE | native.TAB_STOP }) | (if enabled { 0 } else { native.DISABLED })
+        let id = v.open(p.key, move look, wants, native.Access { role: .SpinButton, label: p.label.clone(), value: if p.is_placeholder { "" } else { p.text.clone() }, range: p.range, disabled: !enabled })
+        if p.selected { chosen = id }
+        match v.take(id) {
+            // The press that brought the focus only selects; AM and PM change with the next one.
+            .Some(.Press { .. }) => if enabled { act = if v.flag(id) { .None } else { .Some(.Press(at_part)) }; v.keep(id, .Flag(false)) }
+            .Some(.Paste(text)) => if enabled { act = .Some(.Paste(text.clone())) }
+            .Some(.Focus { on, visible }) => { act = .Some(if on { .Focus(at_part) } else { .Blur(at_part) }); v.keep(id, .Flag(on && !visible && !p.selected)) }
+            _ => ()
+        }
+        v.text("text", p.text, one_line(style.new()))
+        v.close()
+        at_part += 1
+    }
+    if enabled && act.is_none() && chosen != 0 && v.key_at(field) is .Some(k) && k.key == "v" && k.mods == (if env.apple { native.SUPER } else { native.CTRL }) {
+        v.ask(.Paste(chosen))
+        v.stop()
+    } else if enabled && act.is_none() && v.key_at(field) is .Some(k) && dates_press(k) is .Some(press) {
+        // The text field of a touch screen reports what is typed as its text.
+        let is_typed = press.key is .Text(_) | .Space | .Backspace
+        if !(env.touch && is_typed) { act = .Some(.Key(move press)) }
+    }
+    act
+}
+
+/// Digits do not break into lines where there is little room.
+priv fn one_line(move s: style.Style) -> style.Style { s.nowrap = true; move s }

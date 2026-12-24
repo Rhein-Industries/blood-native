@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 blood check
 blood lint
 blood test
+# A new app, from the first command to its package.
+scripts/check-app.sh
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 blood build checks.main -o "$out/checks"

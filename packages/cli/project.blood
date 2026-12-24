@@ -12,7 +12,9 @@ pub struct Project {
     /// From `app.toml`. An app without that file is named after its package.
     pub app: bundler.App
     /// What `app.toml` has that cannot be used.
-    pub warnings: Vec<str>
+    pub warnings: Vec<bundler.Warning>
+    /// Where the keys of `app.toml` are.
+    pub lines: bundler.Lines
     /// Folders that `dev` does not watch, from `dev.ignore` in `app.toml`.
     pub ignore: Vec<str>
 }
@@ -30,15 +32,19 @@ pub fn find_project(at: str) -> Project needs { std.sys.Fs } fails { Problem } {
     let manifest = read_manifest(read_file("$folder/package.blood")?)?
     let p = Project {
         folder: folder.clone(), root: workspace_of(folder)? ?? folder.clone(),
-        app: bundler.App { name: manifest.name.clone(), id: bundler.example_id(manifest.name) }, warnings: [], ignore: [], manifest: move manifest,
+        app: bundler.App { name: manifest.name.clone(), id: bundler.example_id(manifest.name) }, warnings: [], lines: bundler.Lines.read(""), ignore: [], manifest: move manifest,
     }
     if exists("$folder/app.toml") {
         let text = read_file("$folder/app.toml")?
         let file = bundler.read_app(text) catch { bundler.Problem { message } => fail Problem { message: "${p.folder}/$message" } }
-        let bundler.AppFile { app, warnings } = move file
+        let bundler.AppFile { app, warnings, lines } = move file
         p.app = move app
-        p.ignore = read_ignored(text, mut p.warnings)
-        for w in warnings { if w != "unknown key `dev`" { p.warnings.push("app.toml: $w") } }
+        for w in warnings { if w.text != "unknown key `dev`" { p.warnings.push(w.clone()) } }
+        let own: Vec<str> = []
+        p.ignore = read_ignored(text, mut own)
+        for w in own { p.warnings.push(bundler.Warning { line: lines.find(if w.contains("`dev.") { w.split("`")[1].clone() } else { "dev.ignore" }), text: w.clone() }) }
+        p.warnings.sort_by { a, b => a.line.cmp(b.line) }
+        p.lines = move lines
     }
     move p
 }
@@ -52,13 +58,13 @@ priv fn read_ignored(text: str, mut warnings: Vec<str>) -> Vec<str> {
         if e.value is .Table { entries: dev } {
             for d in dev {
                 if d.key == "ignore" && d.value is .Array { items } {
-                    for i in items { if i is .Str { v } { out.push(v.clone()) } else { warnings.push("app.toml: dev.ignore takes folders as texts") } }
+                    for i in items { if i is .Str { v } { out.push(v.clone()) } else { warnings.push("dev.ignore takes folders as texts") } }
                 } else {
-                    warnings.push("app.toml: unknown key `dev.${d.key}`")
+                    warnings.push("unknown key `dev.${d.key}`")
                 }
             }
         } else {
-            warnings.push("app.toml: dev is not a table")
+            warnings.push("dev is not a table")
         }
     }
     out
@@ -93,7 +99,7 @@ priv fn fail_workspace(root: str) -> Project needs { std.sys.Fs } fails { Proble
     let apps: Vec<str> = []
     for folder in member_folders(root, w) {
         let .Ok(m) = try read_manifest(read_file("$root/$folder/package.blood")?) else { continue }
-        if !m.entry.is_empty() { apps.push("$folder") }
+        if !m.entry.is_empty() || exists("$root/$folder/app.toml") { apps.push("$folder") }
     }
     if apps.is_empty() { fail Problem { message: "$root is a workspace without an app" } }
     fail Problem { message: "$root is a workspace. Name one of its apps: ${std.text.join(apps, ", ")}" }
@@ -165,6 +171,9 @@ pub fn Project.lock(p: Project, v: Voice) needs { Shell } fails { Problem } {
     fail failure(failed, out)
 }
 
+/// A warning about `app.toml` with its line.
+priv fn warning_text(w: bundler.Warning) -> str { if w.line == 0 { "app.toml: ${w.text}" } else { "app.toml:${w.line}: ${w.text}" } }
+
 /// How a program is built.
 @derive(Copy, Eq)
 pub enum Speed {
@@ -174,50 +183,61 @@ pub enum Speed {
     Release
 }
 
-/// Builds the app's program into the file `out`. `target` is one of Blood's targets, such as `macos-arm64`,
-/// or empty for this machine.
-pub fn Project.build(p: Project, v: Voice, speed: Speed, target: str, out: str, more: Vec<str> = []) needs { Shell } fails { Problem } {
-    if p.manifest.entry.is_empty() {
-        let entry = "${p.manifest.name.replace("-", "_")}.main"
-        fail Problem { message: "${p.folder}/package.blood names no `entry`: add the function that starts the app, such as `entry: \"$entry\"`" }
-    }
-    let args: Vec<str> = ["build", p.manifest.entry.clone(), if speed == .Dev { "--dev" } else { "--release" }, "-o", out.clone()]
-    if !target.is_empty() { args.push("--target"); args.push(target.clone()) }
+/// Builds what the app is on the target `t` into the file `out`: a program, or a library for the web and for
+/// phones. `name` is what the user called the target, empty for this machine's desktop.
+pub fn Project.build(p: Project, v: Voice, speed: Speed, t: Target, name: str, out: str, more: Vec<str> = []) needs { Shell } fails { Problem } {
+    let made = if p.has_own_entry(t) { p.manifest.entry.clone() } else { p.write_entry(v, t)?.entry }
+    // Blood 0.0.20 writes WebAssembly that browsers refuse unless it is optimized.
+    let quick = speed == .Dev && t.platform != .Web
+    let args: Vec<str> = ["build", move made, if quick { "--dev" } else { "--release" }, "-o", out.clone()]
+    let (target, kind) = t.compiled(name, p.app)
+    if !target.is_empty() { args.push("--target"); args.push(target) }
+    if !kind.is_empty() { args.push("--emit"); args.push(kind) }
     for a in more { args.push(a.clone()) }
+    if (try std.path.parent(out)) is .Ok(folder) { std.sys.Fs.make_dir_all(folder) catch { std.sys.IoError { kind, .. } => fail Problem { message: "cannot write $folder: $kind" } } }
     let run = p.run_blood(v, "building ${p.app.name}", args)?
     if !succeeded(run.status) { fail failure("${p.app.name} does not build", run) }
     if !exists(out) { fail failure("Blood wrote no program to $out", run) }
+    p.compare_versions(v)
 }
+
+/// Writes the `app.json` for a program that runs out of `folder` and takes its files from the app's sources.
+pub fn Project.write_settings(p: Project, folder: str) needs { std.sys.Fs } fails { Problem } {
+    write_changed("$folder/app.json", bundler.app_json(p.app, .Some((p.folder.clone(), host_os()))))?
+}
+
+/// Refuses an app that is written for other versions of blood-native than this one. One that is being tried out
+/// counts as its release.
+fn Project.check_version(p: Project) fails { Problem } {
+    if p.app.blood_native.is_empty() { return }
+    let .Ok(wanted) = try semver.VersionReq.parse(p.app.blood_native) else {
+        fail Problem { message: p.placed("blood_native", "blood_native: \"${p.app.blood_native}\" is no requirement such as \">=0.2\"") }
+    }
+    let .Ok(own) = try semver.Version.parse(VERSION.split("-")[0]) else { return }
+    if !wanted.matches(own) { fail Problem { message: "${p.app.name} requires blood-native ${p.app.blood_native}; this is blood-native $VERSION" } }
+}
+
+/// Says so when the app uses packages of another version of blood-native than this tool, which writes programs
+/// for those of its own.
+fn Project.compare_versions(p: Project, v: Voice) needs { std.sys.Fs, std.sys.Stdio } {
+    let theirs = if origin_of(p) == .Workspace {
+        if (try read_manifest(read_file("${p.root}/app/package.blood") ?? "")) is .Ok(m) { m.version.clone() } else { "" }
+    } else { locked_version(read_file("${p.root}/package.lock") ?? "", "app") }
+    if theirs.is_empty() || series(theirs) == series(VERSION) { return }
+    v.warn("${p.app.name} uses blood-native $theirs, and this tool is $VERSION: `blood-native update` brings the app to the newest, and the tool of the app's version fits as it is")
+}
+
+/// The part of a version within which things stay as they are: `0.1` of `0.1.4`, and `2` of `2.1.0`.
+priv fn series(version: str) -> str {
+    let parts = version.split(".")
+    if parts[0] == "0" && parts.len() > 1 { "0.${parts[1]}" } else { parts[0].clone() }
+}
+
+/// A message about `app.toml` with the line of `key`.
+fn Project.placed(p: Project, key: str, message: str) -> str { bundler.placed(p.lines, key, message) }
 
 /// The app's folder as Blood's commands take it, from the root of its workspace.
 pub fn Project.member(p: Project) -> str { if p.folder == p.root { "." } else { std.path.relative(p.root, p.folder) } }
 
 /// The file name of the app's program on a system.
-pub fn Project.program(p: Project, os: bundler.Os) -> str {
-    if os == .Windows { bundler.windows_program_name(p.app) } else { p.app.program_name() }
-}
-
-/// The system a target of Blood is for, or this one for an empty text. Targets have a short name or are
-/// written as LLVM does, such as `x86_64-unknown-linux-musl`.
-priv fn os_of(target: str) -> bundler.Os fails { Problem } {
-    if target.is_empty() { return host_os() }
-    let parts = target.split("-")
-    let known = TARGETS.to_vec().contains(target)
-    let long = parts.len() > 2 && ["x86_64", "amd64", "aarch64", "arm64"].to_vec().contains(parts[0])
-    if known || long {
-        for p in parts {
-            if p == "windows" { return .Windows }
-            if p.starts_with("macos") || p.starts_with("darwin") { return .Macos }
-            if p == "linux" && !parts[parts.len() - 1].starts_with("android") { return .Linux }
-        }
-    }
-    fail Problem { message: "blood-native makes no apps for $target: its targets are ${std.text.join(TARGETS.to_vec(), ", ")}" }
-}
-
-/// The targets of Blood that apps are made for.
-const TARGETS: [str; 6] = ["linux-x64", "linux-arm64", "macos-arm64", "macos-x64", "windows-x64", "windows-arm64"]
-
-/// The system this tool runs on.
-priv fn host_os() -> bundler.Os {
-    match std.os.target() { .MacOs => .Macos, .Windows => .Windows, _ => .Linux }
-}
+pub fn Project.program(p: Project, os: bundler.Os) -> str { program_name_on(p.app, os) }

@@ -1,0 +1,167 @@
+// Ported from nsh crates/nsh-cli/src/entry.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace blood_native
+
+const APP_CODE: str = r#"/// An app.
+namespace one
+
+@derive(Copy, Eq) pub struct State { pub n: u64 = 0 }
+@derive(Copy)
+pub enum Msg { Up }
+pub fn draw(s: State, mut v: native.View<Msg>) {}
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {}
+"#
+
+/// An app of this code and `app.toml`, alone in its workspace.
+priv fn app_of(code: str, toml: str = "name = \"One\"\nid = \"com.acme.one\"\n") -> Project needs { std.sys.Fs } fails { Problem } {
+    write_text("/one/package.blood", "Package { name: \"one\", deps: [Dep { name: \"native\", source: .Git { url: \"https://a.example/r\", branch: \"main\", path: \"native\" } }] }")?
+    write_text("/one/workspace.blood", workspace_file(true))?
+    write_text("/one/ui/app.blood", code)?
+    write_text("/one/app.toml", toml)?
+    find_project("/one")?
+}
+
+priv fn why<T>(r: Result<T, Problem>) -> str { match r { .Ok(_) => "no problem", .Err(p) => p.message.clone() } }
+
+test "the four names are found anywhere in the app, and what is missing is named" {
+    provide { std.sys.MemFs } {
+        assert app_of(APP_CODE)?.parts()? == Parts { root: "one" }
+        assert why(try app_of(APP_CODE.replace("pub fn draw", "priv fn draw").replace("pub enum Msg", "enum Msg"))?.parts()).starts_with("One has no public `Msg`, `draw` in the namespace one.")
+        // The same names in a test, in another namespace or in what was built are others.
+        write_text("/one/ui/app_tests.blood", APP_CODE)?
+        write_text("/one/build/platforms/web/main.blood", APP_CODE)?
+        assert why(try app_of(APP_CODE.replace("namespace one", "namespace one.ui"))?.parts()).contains("`State`, `Msg`, `draw`, `on` in the namespace one.")
+        assert app_of(APP_CODE.replace("namespace one", "namespace one.ui"), "root = \"one.ui\"")?.parts()? == Parts { root: "one.ui" }
+        let kept = "${APP_CODE}pub fn start() -> State { State {} }\npub fn save(s: State) -> str { \"\" }\n"
+        assert why(try app_of(kept)?.parts()).starts_with("One has a public `save` and no `restore`")
+        assert app_of("${kept}pub fn restore(text: str) -> State { State {} }\n")?.parts()? == Parts { root: "one", start: true, save: true, restore: true }
+    }
+}
+
+test "each platform gets a package that Blood can read, with its host and nothing of the others" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = app_of(APP_CODE)?
+        for (platform, host, entry, exports) in [
+            (Platform.Desktop, "desktop", "one_desktop.main", 0u64), (.Terminal, "console", "one_terminal.main", 0), (.Web, "web", "", 2), (.Android, "android", "", 5), (.Ios, "mobile", "", 4),
+        ] {
+            let w = p.write_entry(Voice {}, Target { platform })?
+            assert w.member == "build/platforms/${platform.name()}"
+            let m = read_manifest(read_file("/one/${w.member}/package.blood")?)?
+            assert m.name == "one-${platform.name()}" && m.entry == entry
+            assert w.entry == (if entry.is_empty() { m.name } else { entry })
+            let hosts = m.deps.map({ d => d.name.clone() }).filter { n => ["desktop", "console", "web", "android", "mobile"].to_vec().contains(n) }
+            assert hosts == [host.clone()]
+            // The host comes from where the app has the rest of blood-native.
+            assert m.dependency(host) is .Some(d) && d.allow_ffi && d.source is .Git(g) && g.url == "https://a.example/r" && g.branch == "main" && g.path == folder_of(host)
+            let code = read_file("/one/${w.member}/main.blood")?
+            assert code.split("@export(").len() - 1 == exports
+            assert code.contains("namespace one_${platform.name()}\n") && code.contains("one.draw(s.state, mut v)")
+        }
+        // Nothing changed: the files stay as they are, so that nothing is built again.
+        let before = std.sys.Fs.stat("/one/build/platforms/web/main.blood")?.modified
+        let _ = p.write_entry(Voice {}, Target { platform: .Web })?
+        assert std.sys.Fs.stat("/one/build/platforms/web/main.blood")?.modified == before
+    }
+}
+
+test "an app with a window of its own is no app for the web" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let _ = app_of(APP_CODE)?
+        write_text("/one/package.blood", "Package { name: \"one\", entry: \"one.main\", deps: [Dep { name: \"desktop\", allow_ffi: true }] }")?
+        let p = find_project("/one")?
+        assert p.has_own_entry(Target {}) && !p.has_own_entry(Target { platform: .Terminal })
+        assert why(try p.write_entry(Voice {}, Target { platform: .Web })).contains("take `main` out of the app's code")
+        assert p.write_entry(Voice {}, Target { platform: .Terminal })?.entry == "one_terminal.main"
+    }
+}
+
+test "an app with a start and something to keep has them used where it matters" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let p = app_of("${APP_CODE}pub fn start() -> State { State {} }\npub fn save(s: State) -> str { \"\" }\npub fn restore(text: str) -> State { State {} }\n")?
+        let parts = p.parts()?
+        assert p.entry_code(parts, .Desktop)?.contains("state: one.start()")
+        let phone = p.entry_code(parts, .Android)?
+        assert phone.contains("if saved.is_empty() { one.start() } else { one.restore(") && phone.contains("one.save(s.state)")
+    }
+}
+
+test "settings, theme and scales become part of the program, whatever is in them" {
+    provide { std.sys.MemFs } {
+        write_text("/one/theme.json", "{\"a\":\"#fff\"#}")?
+        write_text("/one/tw.json", "{}")?
+        let p = app_of(APP_CODE, "name = \"One $${1}\"\ntheme = \"theme.json\"\ntailwind = \"tw.json\"\n")?
+        let code = p.entry_code(p.parts()?, .Desktop)?
+        assert code.contains("priv const THEME: str = r##\"{\"a\":\"#fff\"#}\"##\n")
+        assert code.contains("s.use_theme(THEME)\n    s.use_tailwind(TAILWIND)\n")
+        assert code.contains("\"name\":\"One $${1}\"")
+        assert why(try app_of(APP_CODE, "theme = \"gone.css\"\n")?.entry_code(Parts { root: "one" }, .Desktop)) == "app.toml:1: theme: cannot read gone.css"
+    }
+}
+
+test "the workspace takes the programs in, or the app is told how to get one" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        write_text("/repo/workspace.blood", "Workspace {\n    members: [\"apps/*\"] // all of them\n    toolchain: \"0.0.20\"\n}\n")?
+        write_text("/repo/apps/one/package.blood", "Package { name: \"one\" }")?
+        write_text("/repo/apps/one/main.blood", APP_CODE)?
+        let p = find_project("/repo/apps/one")?
+        assert p.write_entry(Voice {}, Target {})?.member == "apps/one/build/platforms/desktop"
+        let text = read_file("/repo/workspace.blood")?
+        assert text == "Workspace {\n    members: [\"apps/*\", \"apps/one/build/platforms/*\"] // all of them\n    toolchain: \"0.0.20\"\n}\n"
+        let _ = p.write_entry(Voice {}, Target { platform: .Web })?
+        assert read_file("/repo/workspace.blood")? == text
+        write_text("/alone/package.blood", "Package { name: \"one\" }")?
+        write_text("/alone/main.blood", APP_CODE)?
+        match (try find_project("/alone")?.write_entry(Voice {}, Target {})) {
+            .Ok(_) => assert false
+            .Err(e) => assert e.message.contains("is a package by itself") && read_workspace(e.details)?.covers("build/platforms/web")
+        }
+    }
+}
+
+test "members are added to a list in any form" {
+    for (list, want) in [("[]", "[\"x\"]"), ("[ ]", "[\"x\"]"), ("[\"a\"]", "[\"a\", \"x\"]"), ("[\"a\", ]", "[\"a\", \"x\" ]"), ("[\n  \"a\"\n]", "[\n  \"a\", \"x\"\n]"), ("[\n  \"a\" // it\n]", "[\n  \"a\" // it\n    , \"x\"\n]")] {
+        let out = with_member("Workspace { members: $list }", "x")?
+        assert read_workspace(out)?.covers("x")
+        if !list.contains("//") && list != "[ ]" { std.test.assert_eq(list, out, "Workspace { members: $want }") }
+    }
+}
+
+test "an app says which versions of blood-native it takes" {
+    provide { std.sys.MemFs } {
+        for wanted in ["", ">=0.1", "^0.1", ">=0.1, <0.9"] { app_of(APP_CODE, "blood_native = \"$wanted\"")?.check_version()? }
+        assert why(try app_of(APP_CODE, "name = \"One\"\nblood_native = \">=9.5\"")?.check_version()) == "One requires blood-native >=9.5; this is blood-native $VERSION"
+        assert why(try app_of(APP_CODE, "name = \"One\"\nblood_native = \"new\"")?.check_version()).starts_with("app.toml:2: blood_native: \"new\" is no requirement")
+    }
+    assert series("0.1.0-beta.1") == "0.1" && series("0.10.2") == "0.10" && series("2.3.4") == "2"
+    assert locked_version("Lock { deps: [LockedDep { name: \"app\", version: \"0.3.0\" }] }", "app") == "0.3.0"
+    assert app.VERSION == VERSION
+}
+
+test "a page has the app's language, colors and place" {
+    let a = bundler.App { name: "A & B", id: "com.a", web: bundler.Web { base: "/apps/a/" }, locales: ["de"], launch_screen: bundler.LaunchScreen { background: bundler.Shades { light: "#ffffff", dark: "#111111" } } }
+    let page = page_text(a)
+    assert page.starts_with("<!doctype html>\n<html lang=\"de\">\n<meta charset=\"utf-8\">\n<base href=\"/apps/a/\">\n")
+    assert page.contains("<title>A &amp; B</title>") && page_style(a).contains("html { background: #ffffff; }\n@media (prefers-color-scheme: dark) { html { background: #111111; } }\n")
+    let plain = bundler.App { name: "A", id: "com.a", appearance: .Dark }
+    assert page_text(plain).contains("<html lang=\"en\">") && !page_text(plain).contains("<base") && page_text(plain).contains("content=\"dark\"") && !page_style(plain).contains("background")
+}
+
+test "a site has all that its page needs, and nothing of the last build" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("site")?
+        defer { dir.close_quiet() }
+        let top = std.sys.Fs.resolve(dir.path())?
+        write_text("$top/workspace.blood", "Workspace { members: [\"native\", \"one\"] }")?
+        write_text("$top/web/js/native.js", "run")?
+        write_text("$top/one/package.blood", "Package { name: \"one\", deps: [Dep { name: \"native\" }] }")?
+        write_text("$top/one/app.toml", "name = \"One\"\nid = \"com.a\"\nassets = [\"a.png\"]\nweb.assets = [\"b.png\"]\nlinux.assets = [\"engine\"]\n")?
+        write_text("$top/one/a.png", "a")?
+        write_text("$top/one/b.png", "b")?
+        write_text("$top/one/build/web/assets/old.png", "old")?
+        let p = find_project("$top/one")?
+        p.write_site(Voice {}, "$top/one/build/web")?
+        for name in ["index.html", "page.css", "start.js", "app.json", "js/native.js", "assets/a.png", "assets/b.png"] { std.test.assert_eq(name, exists("$top/one/build/web/$name"), true) }
+        assert !exists("$top/one/build/web/assets/old.png")
+        std.sys.Fs.remove("$top/one/b.png")?
+        assert why(try p.write_site(Voice {}, "$top/one/build/web")).starts_with("app.toml:4: web.assets[0]: cannot ship")
+    }
+}

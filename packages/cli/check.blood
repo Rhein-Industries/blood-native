@@ -59,12 +59,36 @@ pub fn check_app(v: Voice, o: CheckOptions) -> u8 needs { Shell, std.sys.Clock }
 /// Everything that is wrong with the app.
 priv fn check_project(v: Voice, p: Project) -> Vec<Finding> needs { Shell } fails { Problem } {
     let findings = check_files(p)
-    let out = p.run_blood(v, "checking ${p.app.name}", ["--json", "check", p.member()], .Apart)?
+    // The programs around the app are checked with it.
+    p.refresh_entries()
+    let out = p.run_blood(v, "checking ${p.app.name}", p.check_arguments(), .Apart)?
     if succeeded(out.status) { return findings }
     let said = read_diagnostics(p, out.stdout)
     if said.is_empty() { fail failure("${p.app.name} could not be checked", everything(out)) }
     findings.append_move(move said)
     findings
+}
+
+/// What Blood is to check: the app's own files and its programs. The whole folder would have it check the
+/// packages that were fetched into it as well.
+fn Project.check_arguments(p: Project) -> Vec<str> needs { std.sys.Fs } {
+    let args: Vec<str> = ["--json", "check"]
+    let above = p.member()
+    let names = (std.sys.Fs.list(p.folder) ?? []).map { e => e.name.clone() }
+    names.sort()
+    for name in names {
+        if is_left_out(p.folder, name) || name == "package.blood" || name == "workspace.blood" { continue }
+        if has_code("${p.folder}/$name") { args.push(if above == "." { name.clone() } else { "$above/$name" }) }
+    }
+    for e in std.sys.Fs.list("${p.folder}/$ENTRIES") ?? [] { args.push(if above == "." { "$ENTRIES/${e.name}" } else { "$above/$ENTRIES/${e.name}" }) }
+    args
+}
+
+/// Whether the file is Blood's, or the folder has such files.
+priv fn has_code(path: str) -> bool needs { std.sys.Fs } {
+    let .Ok(entries) = try std.sys.Fs.list(path) else { return path.ends_with(".blood") }
+    for e in entries { if !is_left_out(path, e.name) && has_code("$path/${e.name}") { return true } }
+    false
 }
 
 priv fn app_error(code: str, file: str, message: str) -> Finding { Finding { severity: .Error, source: "app", code: code.clone(), file: file.clone(), message: message.clone() } }
@@ -73,30 +97,73 @@ priv fn app_warning(code: str, message: str) -> Finding { Finding { severity: .W
 /// The finding as people read it. The excerpt says where it is.
 fn Finding.shown(f: Finding) -> str {
     if f.file.is_empty() || !f.excerpt.is_empty() { return f.message.clone() }
-    if f.line == 0 { "${f.file}: ${f.message}" } else { "${f.file}:${f.line}:${f.column}: ${f.message}" }
+    if f.line == 0 { "${f.file}: ${f.message}" } else if f.column == 0 { "${f.file}:${f.line}: ${f.message}" } else { "${f.file}:${f.line}:${f.column}: ${f.message}" }
 }
 
 /// What is wrong with `app.toml` and the files it names, on every system the app may be packaged for.
 priv fn check_files(p: Project) -> Vec<Finding> needs { std.sys.Fs } {
     let out: Vec<Finding> = []
-    for w in p.warnings { out.push(app_warning("app-key", after(w, "app.toml: ") ?? w.clone())) }
+    for w in p.warnings { out.push(Finding { line: w.line, ..app_warning("app-key", w.text) }) }
     if !exists("${p.folder}/app.toml") {
         out.push(Finding { file: "", ..app_warning("app-missing", "there is no app.toml: the app has no name, icon or id of its own in its packages") })
         return out
     }
     let wrong = try { p.app.check()? }
-    if wrong is .Err(bundler.Problem { message }) { out.push(app_error("app-invalid", "app.toml", message)) }
+    if wrong is .Err(bundler.Problem { message, key }) { out.push(Finding { line: p.lines.find(key), ..app_error("app-invalid", "app.toml", message) }) }
     if p.app.is_placeholder() {
-        out.push(app_warning("app-id", "${p.app.id} is an example. Give the app an id below a domain of yours before you give it away, and keep it from then on"))
+        out.push(Finding { line: p.lines.find("id"), ..app_warning("app-id", "${p.app.id} is an example. Give the app an id below a domain of yours before you give it away, and keep it from then on") })
     }
     for os in [bundler.Os.Linux, bundler.Os.Macos, bundler.Os.Windows] {
         let there = try { let _ = bundler.load_icon(p.app, os, p.folder)?; let _ = bundler.load_assets(p.app, os, p.folder)? }
-        if there is .Err(bundler.Problem { message }) {
+        if there is .Err(bundler.Problem { message, key }) {
             // The same file is missing on each of them.
-            if !out.any({ f => f.message == message }) { out.push(app_error("app-file", "app.toml", message)) }
+            if !out.any({ f => f.message == message }) { out.push(Finding { line: p.lines.find(key), ..app_error("app-file", "app.toml", message) }) }
         }
     }
+    check_looks(p, mut out)
+    check_addresses(p, p.folder, mut out)
     out
+}
+
+/// What cannot be used of the app's theme and its Tailwind scales.
+priv fn check_looks(p: Project, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    for (key, path) in [("theme", p.app.theme.clone()), ("tailwind", p.app.tailwind.clone())] {
+        if path.is_empty() { continue }
+        let line = p.lines.find(key)
+        let read: Option<str> = try std.sys.Fs.read_text("${p.folder}/$path")
+        let .Some(text) = read else { out.push(Finding { line, ..app_error("app-file", "app.toml", "$key: cannot read $path") }); continue }
+        let left_out: Vec<str> = []
+        let scales = theme.Scales.standard()
+        let wrong = try {
+            left_out = if key == "tailwind" { scales.extend(text)? } else if text.trim_start().starts_with("{") { theme.Theme.from_json(text)?.1 } else { theme.Theme.from_css(text).1 }
+        }
+        if wrong is .Err(e) { out.push(app_error("app-look", path, "this is not JSON: $e")) }
+        for w in left_out { out.push(Finding { file: path.clone(), ..app_warning("app-look", w) }) }
+    }
+}
+
+/// Addresses of shipped files in the code of files that no package would have: they are missing in `dev`, too.
+priv fn check_addresses(p: Project, folder: str, mut out: Vec<Finding>) needs { std.sys.Fs } {
+    let a = p.app.clone()
+    let shipped = a.assets.clone()
+    for own in [a.macos.assets.clone(), a.windows.assets.clone(), a.linux.assets.clone(), a.web.assets.clone(), a.ios.assets.clone(), a.android.assets.clone()] { for x in own { shipped.push(x.clone()) } }
+    let mark = "\"asset:/"
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${e.name}"
+        if is_left_out(folder, e.name) || e.name.ends_with("_tests.blood") { continue }
+        if (try std.sys.Fs.list(path)) is .Ok(_) { check_addresses(p, path, mut out); continue }
+        if !e.name.ends_with(".blood") { continue }
+        let line: u64 = 0
+        for text in (std.sys.Fs.read_text(path) ?? "").lines() {
+            line += 1
+            let at = text.find(mark) ?? continue
+            let rest = text[at + mark.len()..].clone()
+            let name = rest[..rest.find("\"") ?? continue].clone()
+            // One that is put together at run time can name anything.
+            if name.contains("$") || shipped.any({ s => name == s || name.starts_with("$s/") }) { continue }
+            out.push(Finding { file: std.path.relative(p.folder, path), line, ..app_warning("app-asset", "asset:/$name is not among the files that the app ships: add it, or the folder it is in, to `assets` in app.toml") })
+        }
+    }
 }
 
 /// The errors in a report of `blood --json`, each once.
@@ -168,7 +235,8 @@ priv fn findings_json(folder: str, findings: Vec<Finding>) -> str {
                     w.field_str("severity", if f.severity == .Error { "error" } else { "warning" })
                     w.field_str("source", f.source)
                     if !f.file.is_empty() { w.field_str("file", f.file) }
-                    if f.line > 0 { w.field_u64("line", f.line); w.field_u64("column", f.column) }
+                    if f.line > 0 { w.field_u64("line", f.line) }
+                    if f.column > 0 { w.field_u64("column", f.column) }
                     w.field_str("message", f.message)
                 }
             }

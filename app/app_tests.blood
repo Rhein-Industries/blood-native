@@ -1,0 +1,137 @@
+namespace app
+
+priv const SAMPLE: str = r#"{"name":"Orders","id":"com.acme.orders","version":"1.4.0","build":7,"appearance":"dark","quitMode":"explicit",
+"window":{"title":"All orders","width":900,"height":"tall","minWidth":400,"resizable":false,"centered":true,"titleBar":"hidden"},
+"statusBar":{"foreground":"light","hidden":true},"schemes":["orders"],"links":[{"host":"example.com","paths":["/orders/*"]}],
+"fileTypes":[{"name":"Order","extensions":["order"],"role":"editor"}],"locales":["en","de"],"singleInstance":true,
+"dataDir":"${homeDir}/.orders","logDir":"/var/log/orders","updater":{"github":"acme/orders"},"future":[1]}"#
+
+test "an app.json fills in the settings" {
+    let assert .Some(s) = Settings.read(SAMPLE)
+    assert s.name == "Orders" && s.id == "com.acme.orders" && s.version == "1.4.0" && s.build == 7
+    assert s.appearance == .Dark && s.quit_mode == .Explicit && s.single_instance
+    assert s.window == Window { title: "All orders", width: 900.0, height: 600.0, min_width: 400.0, resizable: false, centered: true, title_bar: .Hidden }
+    assert s.status_bar == StatusBar { text: .Light, hidden: true }
+    s.links.admit("orders://open/7")?
+    s.links.admit("https://example.com/orders/7")?
+    assert (try s.links.admit("https://example.com/other")).is_err()
+    assert s.file_types.len() == 1 && s.file_types[0].matches("/a/b.order")
+    let locales: Vec<str> = ["en", "de"]
+    assert s.locales == locales
+    assert s.updater == r#"{"github":"acme/orders"}"#
+    assert s.title() == "All orders"
+}
+
+test "a file without the parts has the defaults, and no JSON is no settings" {
+    let assert .Some(s) = Settings.read("{\"name\":\"Hello\"}")
+    assert s.title() == "Hello" && s.window == Window {} && s.build == 1 && s.quit_mode == .Platform
+    assert Settings.read("") is .None
+    assert Settings.read("[1]") is .None
+}
+
+test "the folders are the system's or the app's own" {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", "/home/ada")])?) } {
+        let s = Settings.new()
+        s.id = "com.acme.orders"
+        if std.os.target() is .Linux { assert s.folders() is .Some(d) && d.data == "/home/ada/.local/share/com.acme.orders" }
+        s.data_dir = r"${homeDir}/.orders"
+        s.log_dir = "/var/log/orders"
+        assert s.folders() is .Some(d) && d.data == "/home/ada/.orders" && d.logs == "/var/log/orders"
+    }
+}
+
+test "a shipped file has one address, wherever it is" {
+    let s = Settings.new()
+    s.shipped = .Folder { root: "/work/orders", only: ["sounds", "logo.png"] }
+    assert s.asset("asset:/sounds/bell.wav") == .Some("/work/orders/sounds/bell.wav")
+    assert s.asset("asset:/logo.png") == .Some("/work/orders/logo.png")
+    // What the packages would not have is not there either while the app is written.
+    assert s.asset("asset:/notes.txt") is .None
+    assert s.asset("asset:/soundsystem.wav") is .None
+    for out in ["asset:/../secret", "asset://a", "asset:/", "asset:/a//b", "asset:/a\\b", "/etc/passwd", "https://a.example/x"] { assert s.asset(out) is .None }
+    s.shipped = .Address("assets/")
+    assert s.asset("asset:/sounds/bell.wav") == .Some("assets/sounds/bell.wav")
+}
+
+/// The settings of a program on a computer with these files.
+priv fn opened(program: str, files: [(str, str)], built_in: str) -> Settings {
+    provide { std.sys.MemFs } {
+        for (path, text) in files {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/") ?? ()
+            std.sys.write_text(path, text) ?? ()
+        }
+        settings_of(program, built_in)
+    }
+}
+
+test "a program takes the file of its package, and else what it was built with" {
+    let packed = opened("/usr/lib/com.acme.orders/Orders", [("/usr/lib/com.acme.orders/app.json", "{\"name\":\"Packed\"}")], "{\"name\":\"Built\"}")
+    assert packed.name == "Packed"
+    assert packed.shipped == .Folder { root: "/usr/lib/com.acme.orders", only: [] }
+    let mac = opened("/Applications/Orders.app/Contents/MacOS/Orders", [("/Applications/Orders.app/Contents/Resources/app.json", "{\"name\":\"Mac\"}")], "")
+    assert mac.name == "Mac"
+    assert mac.asset("asset:/logo.png") == .Some("/Applications/Orders.app/Contents/Resources/logo.png")
+    let run = opened("/work/orders/build/dev/Orders", [("/work/orders/build/dev/app.json", "{\"name\":\"Run\",\"assetRoot\":\"/work/orders\",\"assets\":[\"logo.png\"]}")], "")
+    assert run.asset("asset:/logo.png") == .Some("/work/orders/logo.png")
+    let alone = opened("/tmp/Orders", [("/tmp/app.json", "no settings")], "{\"name\":\"Built\"}")
+    assert alone.name == "Built"
+    assert alone.asset("asset:/logo.png") == .Some("/tmp/logo.png")
+}
+
+priv fn draw_page(_s: u64, mut v: native.View<u64>) {
+    v.view("page", style.new().bg(v.colors().background)) { mut v =>
+        v.image("logo", native.Image { uri: "asset:/logo.png" }, style.new())
+        v.text("dark", if v.env().dark { "dark" } else { "light" })
+    }
+}
+
+/// The page drawn with these settings while the system shows `dark`: its ground, the address of its picture and
+/// whether it takes itself for dark.
+priv fn drawn(s: Settings, dark: bool) -> (style.Color, str, bool) {
+    provide { native.Gauge.Estimate } {
+        let scene = native.Scene.new(native.Env { dark })
+        // Twice, as the second time starts from what the first left.
+        for _ in 0..2u64 { let _ = scene.render<u64, u64>(0, { state, mut v => s.draw(mut v) { mut v => draw_page(state, mut v) } }) }
+        let out = (style.Color {}, "", false)
+        for n in scene.nodes {
+            if n.id == native.id(["page"]) { out.0 = n.look.bg }
+            if n.content is .Image(i) { out.1 = i.uri.clone() }
+            if n.content is .Text(t) { out.2 = t.spans[0].text == "dark" }
+        }
+        out
+    }
+}
+
+test "an app is drawn in its appearance and its colors, with its pictures" {
+    let s = Settings.new()
+    s.shipped = .Address("assets/")
+    assert drawn(s, false) == (style.Palette.light().background, "assets/logo.png", false)
+    assert drawn(s, true).0 == style.Palette.dark().background
+    s.appearance = .Dark
+    assert drawn(s, false) == (style.Palette.dark().background, "assets/logo.png", true)
+    s.use_theme("{\"cssVars\":{\"light\":{\"background\":\"#fff8f0\"},\"dark\":{\"background\":\"#100804\"}}}")
+    assert drawn(s, false).0 == style.rgb(0x100804)
+    s.appearance = .Light
+    assert drawn(s, true) == (style.rgb(0xfff8f0), "assets/logo.png", false)
+}
+
+test "a theme of CSS and the app's own Tailwind scales are read, and nonsense changes nothing" {
+    let s = Settings.new()
+    s.use_theme(":root { --background: #ffeedd; } .dark { --background: #112233; }")
+    assert s.colors is .Some((light, dark)) && light.background == style.rgb(0xffeedd) && dark.background == style.rgb(0x112233)
+    s.use_tailwind("{\"colors\":{\"brand\":{\"500\":\"#7c3aed\"}}}")
+    assert s.scales is .Some(scales) && scales.color("brand-500") == .Some(style.rgb(0x7c3aed))
+    s.use_theme("{ broken")
+    s.use_tailwind("{ broken")
+    assert s.colors is .Some((light, _)) && light.background == style.rgb(0xffeedd)
+}
+
+test "code of the app asks for its settings and files" {
+    let s = Settings.new()
+    s.version = "1.4.0"
+    s.shipped = .Folder { root: "/work", only: [] }
+    provide { Known(s) } {
+        assert About.settings().version == "1.4.0"
+        assert About.asset("asset:/a.txt") == .Some("/work/a.txt")
+    }
+}

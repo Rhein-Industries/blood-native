@@ -259,7 +259,9 @@ with them, and `rm -rf .blood` in your worktree as the very last step before you
   folder (`$S/landing`, never work there) that remembers what was compiled and proved. If the group fails, the branch whose files
   the errors name is tried alone. The machines take turns: the list is
   `port-notes/landing-order.json` on the branch `nsh-port-unfinished`, kept by land.sh alone. A conflict with the trunk is
-  told at once, whoever's turn it is. Exit code 143 means that the landing was stopped from outside: call it again. You can go on working
+  told at once, whoever's turn it is. On a machine with a file `$S/rehearse` the time until the turn is used: what waits is
+  checked and tested once already, so a failure can come long before the turn; repair, commit and call land.sh again, and
+  you are still in time for it. There `$S/steward.py` works through the queue for all calls. Exit code 143 means that the landing was stopped from outside: call it again. You can go on working
   while it runs. Afterwards: `git merge nsh-port` before you go on in your worktree.
 - All tests in one run take more than 9 GB and get killed (exit 137). `$S/bb blood test` with nothing after it therefore runs
   them in parts (`parts.sh`), one full run at a time per machine. Do not run all tests yourself before landing, `land.sh` does

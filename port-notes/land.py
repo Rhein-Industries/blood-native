@@ -6,7 +6,10 @@ same trunk. On each machine one landing runs at a time, in one permanent folder 
 still knows what the last landing compiled and proved. It takes all branches that wait here together: merges them onto
 the newest trunk, writes the generated files, type-checks and runs ALL tests once, and pushes. If that fails, each
 branch is tried alone, so nobody pays for somebody else's fault. The machines take turns (see `Order`), so that none
-overtakes another. Whoever has a conflict with the trunk hears it at once, not only when its turn comes.
+overtakes another. A machine with a file $S/rehearse uses the time until then: it merges, checks and tests once what
+waits, with less priority than a landing, so that whoever breaks a test hears it before the turn begins. When the turn
+comes, what was proved on the trunk as it is then goes out right away, and a run on it goes on with full priority. If
+another machine landed in between, all tests run again on the new trunk, but then most is compiled.
 After it says landed: `git merge nsh-port` before you go on in your worktree.
 Exit codes: 0 landed; 2 uncommitted files; 3 conflict with the trunk; 5 type check; 6 tests; 7 trunk or push.
 """
@@ -24,6 +27,8 @@ MEMBERS = 'workspace.blood'    # its list of members is joined name by name, not
 MOST = 6    # branches in one landing
 LONG = int(os.environ.get('LAND_LONG', 1800))    # seconds of a turn
 NEED = int(os.environ.get('LAND_NEED', 720))    # what a landing needs of it
+FREE = int(os.environ.get('LAND_FREE', 600))    # after which a machine without a place in the order lands
+WAIT = float(os.environ.get('LAND_WAIT', 12))    # seconds between two looks at the order while nothing runs
 LOOK = float(os.environ.get('LAND_LOOK', 30))    # seconds between two looks at the trunk during the tests
 
 
@@ -35,30 +40,53 @@ def out(*args, cwd=R):
     return git(*args, cwd=cwd).stdout.strip()
 
 
-OVERTAKEN = 125
+OVERTAKEN, READY = 125, 126
 
 
-def run(cmd, log, limit, mode='a', base=None):
+def run(cmd, log, limit, mode='a', base=None, order=None):
     """Runs one toolchain command in the landing folder. The lock stays with it should this script be killed.
-    With `base` it ends as soon as the trunk on GitHub is elsewhere: what is tested could not be pushed any more."""
+    With `base` it ends as soon as the trunk on GitHub is elsewhere: what is tested could not be pushed any more.
+    With an `order` whose turn is not here yet it runs beside the builds of this machine, like one of them. When the
+    turn comes it goes before them, or it ends because something is proved already."""
+    early, big, said = bool(order) and not order.mine, None, time.time()
+    env = {**{k: v for k, v in os.environ.items() if k not in ('BB_NOW', 'REHEARSAL')}, 'REHEARSAL' if early else 'BB_NOW': '1'}
     with open(log, mode) as f:
-        p = subprocess.Popen(cmd, cwd=L, stdout=f, stderr=subprocess.STDOUT, env={**os.environ, 'BB_NOW': '1'},
-                             close_fds=False, start_new_session=True)
+        p = subprocess.Popen(cmd, cwd=L, stdout=f, stderr=subprocess.STDOUT, env=env, close_fds=False, start_new_session=True)
+
+        def stop(code):
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+            return code
         try:
-            end = time.time() + limit
+            end = time.time() + limit * (3 if early else 1)
             while True:
                 try:
                     return p.wait(min(LOOK, limit))
                 except subprocess.TimeoutExpired:
-                    now = base and out('ls-remote', 'origin', f'refs/heads/{TRUNK}').split()[:1]
-                    if time.time() > end or (now and now != [base]):
-                        os.killpg(p.pid, signal.SIGKILL)
-                        p.wait()
-                        return 124 if time.time() > end else OVERTAKEN
+                    if time.time() > end:
+                        return stop(124)
+                    mine = not early or order.poll()  # a rehearsal is worth something on an older trunk too
+                    now = mine and base and out('ls-remote', 'origin', f'refs/heads/{TRUNK}').split()[:1]
+                    if now and now != [base]:
+                        return stop(OVERTAKEN)
+                    if early and mine:
+                        if order.proved and order.proved['base'] == base:
+                            return stop(READY)
+                        early, said = False, time.time()
+                        big = open(S + '/big.lock', 'a')
+                        try:  # other builds leave it room from now on, see bb
+                            fcntl.flock(big, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            os.setpriority(os.PRIO_PGRP, p.pid, 0)
+                        except OSError:
+                            pass
+                    elif order and order.mine and time.time() - said > LONG / 3:
+                        order.say()
+                        said = time.time()
         except BaseException:  # this script is told to stop: nothing may go on in the landing folder
-            os.killpg(p.pid, signal.SIGKILL)
-            p.wait()
+            stop(0)
             raise
+        finally:
+            big and big.close()
 
 
 def note(who, text):
@@ -97,11 +125,14 @@ def waiting():
     return reqs
 
 
-def alone(reqs):
+def mark(reqs, **how):
+    """Remembers something about requests that still wait."""
     for r in reqs:
-        r['alone'] = True
-        with open(r['file'], 'w') as f:
-            json.dump(r, f)
+        r.update(how)
+        if os.path.exists(r['file']):
+            with open(r['file'] + '.tmp', 'w') as f:
+                json.dump(r, f)
+            os.replace(r['file'] + '.tmp', r['file'])
 
 
 def pick():
@@ -154,8 +185,11 @@ class Order:
     # Machines that may push to the trunk only read the list. Machine A keeps turns for them there, see turns.py: such a
     # turn lasts 30 minutes or until they landed, and they begin while there is time for a whole run.
     writes = os.environ.get('LAND_WRITES', 'A').split()
-    mine = False
-    broken = False
+    mine = broken = told = False
+    start = time.time()
+    proved = None    # what passed all tests here on the trunk `base`: base, head, taken, counts, time
+    seen = set()    # what turn_down has looked at
+    tried = set()    # commits that were in a rehearsal
 
     def look(o):
         """The list, without changing it. Empty if it cannot be read."""
@@ -167,25 +201,6 @@ class Order:
             return []
         now = time.time()  # a list that nobody keeps any more binds nobody
         return l if l and now - l[0].get('go', now) < LONG + 300 and (l[0].get('go') or now - l[0].get('first', now) < 600) else []
-
-    def wait(o):
-        """The turn of a machine that only reads. One that has no place in the list lands after 10 minutes without."""
-        seen, start, told = set(), time.time(), False
-        while pick():
-            l = o.look()
-            now = time.time()
-            if o.me in [e['who'] for e in l]:
-                start = now
-            if not l or (l[0]['who'] == o.me and now - l[0].get('go', now) < LONG - NEED) or now - start > 600:
-                o.mine = True
-                return True
-            if not told:
-                note(o.me, 'waiting for its turn, now: ' + ', '.join(e['who'] for e in l))
-                told = True
-            time.sleep(12)
-            if fetch() is None:
-                turn_down(seen)
-        return False
 
     def change(o, how):
         """Applies `how` to the list. Returns the list as it is now, or None if that is impossible."""
@@ -236,21 +251,12 @@ class Order:
         if o.mine and not o.broken and o.me in o.writes:
             o.change(how)
 
-    def take(o):
-        """Waits until it is this machine's turn. False if nothing is left to land here."""
+    def poll(o):
+        """One look at the list. Whether it is this machine's turn now."""
         if o.mine or o.broken:
             return True
-        if o.me not in o.writes:
-            fetch() is None and turn_down(set())
-            return o.wait()
-        told, seen = False, set()
-        while True:
-            if fetch() is None:
-                turn_down(seen)
-            if not pick():
-                o.leave()
-                return False
-
+        now = time.time()
+        if o.me in o.writes:
             def how(l, now):
                 if o.me not in [e['who'] for e in l]:
                     l.append({'who': o.me, 'since': now})
@@ -261,18 +267,24 @@ class Order:
             l = o.change(how)
             if l is None:
                 return True
-            if l[0]['who'] == o.me:
-                o.mine = True
-                return True
-            if not told:
-                note(o.me, 'waiting for the turn after ' + ', '.join(e['who'] for e in l[:[e['who'] for e in l].index(o.me)]))
-                told = True
-            time.sleep(12)
+            o.mine = l[0]['who'] == o.me
+        else:  # one that has no place in the list lands after 10 minutes without
+            l = o.look()
+            if o.me in [e['who'] for e in l]:
+                o.start = now
+            o.mine = not l or (l[0]['who'] == o.me and (o.proved or now - l[0].get('go', now) < LONG - NEED)) or now - o.start > FREE
+            o.mine = bool(o.mine)
+        if not o.mine and not o.told:
+            names = [e['who'] for e in l]
+            note(o.me, 'waiting for the turn after ' + ', '.join(names[:names.index(o.me)] if o.me in names else names))
+            o.told = True
+        return o.mine
 
     def leave(o):
         if not o.broken and o.me in o.writes:
             o.change(lambda l, now: [e for e in l if e['who'] != o.me])
-        o.mine = False
+        o.mine = o.told = False
+        o.start = time.time()
 
 
 def tail(log, n):
@@ -327,22 +339,42 @@ def merge(req):
 
 
 def land(order):
-    """One landing. Returns whether another machine was faster, which happens only to one without an order."""
-    start = time.time()
-    wrong, group = fetch(), pick()
+    """One step towards a landing. Returns whether there is more to do at once: another machine was faster, something
+    is proved and waits for the turn, or new branches have come."""
+    wrong = fetch()
+    wrong or turn_down(order.seen)
+    group = pick()
     if not group:
+        order.leave()
         return
     if wrong:
-        return give_up(group, 'the trunk cannot be fetched', wrong)
-    log = f"{S}/tmp/land-{group[0]['branch'].replace('/', '-')}.log"
+        if order.poll():
+            return give_up(group, 'the trunk cannot be fetched', wrong)
+        time.sleep(WAIT)
+        return True
     base = out('rev-parse', f'refs/remotes/origin/{TRUNK}')
+    p = order.proved
+    if p and (p['base'] != base or not all(os.path.exists(r['file']) and alive(r['pid']) for r in p['taken'])):
+        p = order.proved = None
+    if not order.poll():
+        # A rehearsal: all together, then those that have to be tried alone. Each set of commits once.
+        reqs = waiting() if os.path.exists(S + '/rehearse') else []
+        groups = [[r for r in reqs if not r.get('alone')][:MOST]] + [[r] for r in reqs if r.get('alone')]
+        group = next((g for g in groups if not {r['commit'] for r in g} <= order.tried), None)
+        if not group:
+            time.sleep(WAIT)
+            return True
+    elif p:
+        return publish(order)
+    start = time.time()
+    log = f"{S}/tmp/land-{group[0]['branch'].replace('/', '-')}.log"
     if not os.path.isdir(L):
         git('worktree', 'add', '-q', '--detach', L, base)
     size = subprocess.run(['du', '-sm', L + '/.blood'], text=True, capture_output=True).stdout.split()
     if size and int(size[0]) > 13000:
         # The oldest goes. Not much: without any of it a landing takes twice as long, and the 6 GB that all checkouts
-        # on this machine share count as well.
-        run([S + '/bb', 'blood', 'cache', 'prune', '--max-gb', '15'], log, 300)
+        # on this machine share (now 10 GB) count as well.
+        run([S + '/bb', 'blood', 'cache', 'prune', '--max-gb', '19'], log, 300)
     # The folder shows exactly the trunk: nothing of an earlier landing, the compiler's store kept.
     git('merge', '--abort', cwd=L)
     for step in (('reset', '-q', '--hard'), ('clean', '-qfdx', '-e', '.blood'), ('checkout', '-q', '--detach', base)):
@@ -358,7 +390,7 @@ def land(order):
             conflict(r, wrong)
         # Else perhaps only with one that lands right now: its turn comes next.
     if not taken:
-        return
+        return True
     open(log, 'w').close()
     if os.path.exists(L + '/scripts/gallery.py'):
         run(['python3', 'scripts/gallery.py'], log, 120)
@@ -369,47 +401,76 @@ def land(order):
         git('commit', '-qm', f'Write the generated files again{TRAILER}', cwd=L)
     for what, limit, code, text in (('check', 1800, 5, 'type check failed'), ('test', 5400, 6, 'tests failed')):
         what == 'test' and order.say()
-        rc = run([S + '/bb', 'blood', what], log, limit, 'w', base)
+        rc = run([S + '/bb', 'blood', what], log, limit, 'w', base, order)
         if rc in (137, -9):
             note(taken[0]['branch'], 'out of memory, trying once more')
-            rc = run([S + '/bb', 'blood', what], log, limit, 'w', base)
+            rc = run([S + '/bb', 'blood', what], log, limit, 'w', base, order)
+        if rc == READY:
+            return publish(order)
         if rc == OVERTAKEN:
-            note(taken[0]['branch'], f'another machine landed after {int(time.time() - start)}s, again from the new trunk')
+            order.mine and note(taken[0]['branch'], f'another machine landed after {int(time.time() - start)}s, again from the new trunk')
+            return True
+        if rc in (124, 137, -9) and not order.mine:  # the fault of this machine, not of a branch
+            note(taken[0]['branch'], 'rehearsal given up for lack of memory or time, the next run is that of the turn')
+            order.tried |= {r['commit'] for r in group}
             return True
         changed = out('status', '--short', cwd=L)
         if rc == 0 and changed:
             rc, text = 1, 'the tests changed files'
         if rc:
             if len(taken) > 1:
-                # Whoever changed a file that the errors name is tried alone; the others go on together.
+                # Whoever changed a file that the errors name is tried alone; the others go on together. Who passed
+                # alone before is not the one, unless two do not fit together: then they land one after the other.
                 said = tail(log, 200)
                 blamed = [r for r in taken if any(f in said for f in out('diff', '--name-only', f"{base}...{r['commit']}").split())]
                 if len(blamed) in (0, len(taken)):
                     blamed = taken
-                note(' + '.join(r['branch'] for r in taken), f'{text} together, tried alone now: ' + ', '.join(r['branch'] for r in blamed))
-                return alone(blamed)
+                new = [r for r in blamed if not r.get('sound')]
+                note(' + '.join(r['branch'] for r in taken), f'{text} together, tried alone now: ' + ', '.join(r['branch'] for r in new or blamed))
+                mark(new or blamed, alone=True, **({} if new else {'clash': True}))
+                return True
             saved = f"{log[:-4]}-failed.log"
             os.replace(log, saved)
-            return finish(taken[0], code, f'{text}, see {saved}' if rc not in (137, -9) else 'killed for lack of memory twice, land again',
-                          (changed + '\n' if changed else '') + tail(saved, 60))
-    head = out('rev-parse', 'HEAD', cwd=L)
+            finish(taken[0], code, f'{text}, see {saved}' if rc not in (137, -9) else 'killed for lack of memory twice, land again',
+                   (changed + '\n' if changed else '') + tail(saved, 60))
+            return True
+    counts = open(log).read().strip().splitlines()[-1:] or ['']
+    order.tried |= {r['commit'] for r in group}
+    p, own = order.proved, order.mine
+    if p and p['base'] == base and len(p['taken']) > len(taken):
+        note(taken[0]['branch'], f'passes alone on {base[:7]}, waits for the turn')
+        taken[0].get('clash') or mark(taken, alone=False, sound=True)
+        return True
+    order.proved = {'own': own, 'base': base, 'head': out('rev-parse', 'HEAD', cwd=L), 'taken': taken, 'counts': counts[0], 'time': int(time.time() - start)}
+    if order.poll():
+        return publish(order)
+    note(' + '.join(r['branch'] for r in taken), f"proved on {base[:7]} in {order.proved['time']}s, waits for the turn")
+    if taken[0].get('alone') and not taken[0].get('clash'):
+        mark(taken, alone=False, sound=True)
+    return True
+
+
+def publish(order):
+    """Pushes what is proved. If that was so before the turn began, the turn goes on with what else waits."""
+    p, order.proved = order.proved, None
+    head, taken = p['head'], p['taken']
     for i in range(5):
-        p = git('push', 'origin', f'{head}:refs/heads/{TRUNK}')
-        if p.returncode == 0 or 'rejected' in p.stderr or 'non-fast-forward' in p.stderr:
+        g = git('push', 'origin', f'{head}:refs/heads/{TRUNK}')
+        if g.returncode == 0 or 'rejected' in g.stderr or 'non-fast-forward' in g.stderr:
             break
         time.sleep(2 ** i)
-    if p.returncode and 'rejected' not in p.stderr:
-        return give_up(taken, 'the push failed', p.stderr[-1500:])
-    if p.returncode:
+    if g.returncode and 'rejected' not in g.stderr:
+        return give_up(taken, 'the push failed', g.stderr[-1500:])
+    if g.returncode:
         note(taken[0]['branch'], 'another machine landed meanwhile, again from the new trunk')
         return True
     moved = git('merge', '-q', '--ff-only', head)
     if moved.returncode:
         note(taken[0]['branch'], f'landed, but the checkout in {R} did not move: {moved.stderr.strip()[:200]}')
-    counts = open(log).read().strip().splitlines()[-1:] or ['']
     others = len(taken) - 1
     for r in taken:
-        finish(r, 0, f"landed {head[:7]} | {counts[0]} | {int(time.time() - start)}s" + (f' | together with {others} more' if others else ''))
+        finish(r, 0, f"landed {head[:7]} | {p['counts']} | {p['time']}s" + (f' | together with {others} more' if others else ''))
+    return not p['own'] and bool(waiting())
 
 
 def main():
@@ -450,11 +511,11 @@ def main():
                 if not os.path.exists(req['file']):
                     print('the request is gone: call this again')
                     return 7
-                again = order.take() and land(order)
+                again = land(order)
                 if order.mine and (not again or order.me not in order.writes):
                     order.leave()  # one that only reads looks again whether it still has the turn
         finally:
-            order.mine and order.leave()
+            order.mine and not waiting() and order.leave()  # else the next call here goes on with the turn
             fcntl.flock(lock, fcntl.LOCK_UN)
     r = json.load(open(done))
     os.remove(done)

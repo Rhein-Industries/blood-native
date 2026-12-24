@@ -86,6 +86,7 @@ extern NSPasteboardType const NSPasteboardTypeFileURL;
 typedef NSString *NSPasteboardReadingOptionKey;
 extern NSPasteboardReadingOptionKey const NSPasteboardURLReadingFileURLsOnlyKey;
 @interface NSPasteboard (BnApple)
+@property (readonly, copy) NSArray<NSPasteboardItem *> *pasteboardItems;
 - (NSInteger)clearContents;
 - (BOOL)writeObjects:(NSArray *)objects;
 - (NSArray *)readObjectsForClasses:(NSArray<Class> *)classes options:(NSDictionary<NSPasteboardReadingOptionKey, id> *)options;
@@ -108,6 +109,82 @@ extern NSPasteboardReadingOptionKey const NSPasteboardURLReadingFileURLsOnlyKey;
 @end
 @interface NSGraphicsContext (BnApple)
 + (NSGraphicsContext *)graphicsContextWithCGContext:(CGContextRef)context flipped:(BOOL)flipped;
+@end
+
+@interface NSSpellChecker (BnApple)
+@property (class, readonly, getter=isAutomaticQuoteSubstitutionEnabled) BOOL automaticQuoteSubstitutionEnabled;
+@property (class, readonly, getter=isAutomaticDashSubstitutionEnabled) BOOL automaticDashSubstitutionEnabled;
+@property (class, readonly, getter=isAutomaticTextReplacementEnabled) BOOL automaticTextReplacementEnabled;
+@property (class, readonly, getter=isAutomaticSpellingCorrectionEnabled) BOOL automaticSpellingCorrectionEnabled;
+@end
+@interface NSTextView (BnAppleTyping)
+@property (getter=isAutomaticSpellingCorrectionEnabled) BOOL automaticSpellingCorrectionEnabled;
+@property (copy) NSString *contentType;
+@end
+@interface NSTextField (BnAppleTyping)
+@property (copy) NSString *contentType;
+@end
+extern NSString *const NSTextContentTypeAddressCity,
+    *const NSTextContentTypeAddressState,
+    *const NSTextContentTypeBirthdate,
+    *const NSTextContentTypeCountryName,
+    *const NSTextContentTypeCreditCardExpiration,
+    *const NSTextContentTypeCreditCardName,
+    *const NSTextContentTypeCreditCardNumber,
+    *const NSTextContentTypeCreditCardSecurityCode,
+    *const NSTextContentTypeEmailAddress,
+    *const NSTextContentTypeFamilyName,
+    *const NSTextContentTypeFullStreetAddress,
+    *const NSTextContentTypeGivenName,
+    *const NSTextContentTypeJobTitle,
+    *const NSTextContentTypeName,
+    *const NSTextContentTypeNewPassword,
+    *const NSTextContentTypeNickname,
+    *const NSTextContentTypeOneTimeCode,
+    *const NSTextContentTypeOrganizationName,
+    *const NSTextContentTypePassword,
+    *const NSTextContentTypePostalCode,
+    *const NSTextContentTypeTelephoneNumber,
+    *const NSTextContentTypeURL,
+    *const NSTextContentTypeUsername;
+
+/* ---- gestures, and what is dragged ---- */
+
+typedef struct __CGEvent *CGEventRef;
+enum { kCGMouseEventButtonNumber = 3 };
+CGEventRef CGEventCreateCopy(CGEventRef event);
+void CGEventSetIntegerValueField(CGEventRef event, uint32_t field, int64_t value);
+@interface NSEvent (BnAppleGestures)
+@property (readonly) CGFloat magnification;
+@property (readonly) CGEventRef CGEvent;
++ (NSEvent *)eventWithCGEvent:(CGEventRef)event;
+@end
+@interface NSResponder (BnAppleGestures)
+- (void)smartMagnifyWithEvent:(NSEvent *)event;
+@end
+@interface NSScrollView (BnApple)
+@property NSEdgeInsets scrollerInsets;
+@end
+@interface NSTextInputContext (BnAppleSource)
+- (instancetype)initWithClient:(id<NSTextInputClient>)client;
+@property (copy) NSString *selectedKeyboardInputSource;
+@end
+@interface NSFilePromiseReceiver : NSObject
+@property (class, readonly, copy) NSArray<NSString *> *readableDraggedTypes;
+@property (readonly, copy) NSArray<NSString *> *fileTypes;
+- (void)receivePromisedFilesAtDestination:(NSURL *)folder options:(NSDictionary *)options operationQueue:(NSOperationQueue *)queue reader:(void (^)(NSURL *file, NSError *error))reader;
+@end
+@interface NSDraggingItem : NSObject
+- (instancetype)initWithPasteboardWriter:(id)writer;
+- (void)setDraggingFrame:(NSRect)frame contents:(id)contents;
+@end
+@interface NSView (BnAppleDragging)
+- (NSDraggingSession *)beginDraggingSessionWithItems:(NSArray<NSDraggingItem *> *)items event:(NSEvent *)event source:(id<NSDraggingSource>)source;
+- (void)showDefinitionForAttributedString:(NSAttributedString *)text atPoint:(NSPoint)point;
+@end
+extern NSPasteboardType const NSPasteboardTypeURL;
+@interface NSApplication (BnAppleServices)
+- (void)registerServicesMenuSendTypes:(NSArray<NSPasteboardType> *)send returnTypes:(NSArray<NSPasteboardType> *)back;
 @end
 
 /* ---- AppKit: what assistive tools are told ---- */
@@ -319,7 +396,7 @@ enum { NSEventMaskKeyDown = NSKeyDownMask };
 /* ---- the clipboard ---- */
 
 extern NSPasteboardType const NSPasteboardTypeHTML;
-enum { NSBitmapImageFileTypePNG = NSPNGFileType };
+
 @interface NSURL (BnApple)
 @property (readonly, copy) NSURL *filePathURL;
 @end

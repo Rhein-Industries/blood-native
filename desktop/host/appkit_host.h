@@ -16,8 +16,23 @@
 @class BNView, BNLook;
 
 /* Holds the children of a view that scrolls or clips: flipped, with nothing of its own. */
-@interface BNHolder : BN_LAYERED_VIEW
+@interface BNHolder : BN_LAYERED_VIEW {
+@public
+    double zoom; /* what is in it shows so many times its size */
+    BOOL enlarged;
+}
+- (void)enlarge; /* shows `zoom` */
 @end
+
+/* How a scrolling view moves by itself: to where the app wants it, a step of the wheel further, or on after a fling. */
+enum { BN_GLIDE_NONE, BN_GLIDE_TO, BN_GLIDE_WHEEL, BN_GLIDE_FLING };
+typedef struct {
+    uint8_t kind;
+    double since;            /* in ms */
+    NSPoint from, to;        /* with BN_GLIDE_FLING `to` is the speed in points a millisecond */
+    double zoom_from, zoom_to;
+    double began, ends, lift; /* of the wheel: see appkit_scroll.m */
+} BnGlide;
 
 #define BN_FONT NSFont
 #define BN_COLOR NSColor
@@ -62,13 +77,30 @@
     NSDictionary *extras; /* attributes that a field does not have of its own */
     uint32_t max_len;
     BOOL read_only;
+    BOOL prose;         /* it holds words, and no address or number */
 
     BNHolder *wrap;     /* clips what is inside it */
     BNHolder *holder;   /* what a scrolling view scrolls */
     float extent_w, extent_h;
-    BOOL scroll_x, scroll_y, bars;
-    double glide_since;
-    NSPoint glide_from, glide_to, reported, looked;
+    BOOL scroll_x, scroll_y;
+    BnScroll scroll;    /* what the app says of it */
+    double zoom;        /* how many times its size it shows its content */
+    BnGlide glide;
+    NSPoint reported, looked;
+    uint8_t moved_by, told_by;  /* BN_SCROLL_*: what the user does, and what the app was told of it */
+    NSPoint told_past;
+    NSPoint went, went_from;    /* how fast it goes in points a second, and from where that was measured */
+    double went_at;
+    BnStick stick;      /* what holds it in sight, for a view with `sides` in it */
+
+    BnTouch touch;      /* where and how it can be pointed at */
+    BOOL shares;        /* what the pointer does on it is for others as well */
+    BnTyping typing;
+    NSRect told_caret;  /* of a field that tells */
+    NSString *told_composing;
+    NSArray<NSArray<NSString *> *> *menu; /* names and labels of its own items in the menu of its text */
+    NSArray<NSString *> *carried;         /* files that go along when it is dragged, or nil if nothing does */
+    NSString *carried_text;
 
     BNLook *paint;
     CALayer *ink;       /* text, image and drawing */
@@ -108,6 +140,7 @@ typedef struct {
     double a, b, c, d;
     uint32_t mods, code;
     NSString *text;
+    double ago; /* so many milliseconds before now */
 } BnEvent;
 
 /* appkit.m */
@@ -151,7 +184,10 @@ BOOL bn_app_command(uint8_t op, BnIn *in); /* NO for an operation that is not ab
 
 /* appkit_view.m */
 void bn_view_set_look(BNView *v, BnLook look);
-void bn_view_set_box(BNView *v, BnRect box, BnSides pad);
+void bn_view_set_box(BNView *v, BnRect box, BnSides pad, BnStick stick);
+void bn_view_set_touch(BNView *v, BnTouch touch);
+BOOL bn_hold_in_sight(BNView *scroll); /* moves what sticks in it. NO if nothing does */
+void bn_zoomed(BNView *scroll);       /* it has another zoom now, and letters in it get sharp */
 void bn_view_set_content(BNView *v, NSData *bytes);
 void bn_view_change(BNView *v, BOOL redraw); /* its look or content is out of date */
 void bn_view_flush(void);             /* brings all of these up to date */
@@ -192,15 +228,72 @@ void bn_enable_inner(BNView *v, BOOL on);
 BOOL bn_press_control(BNView *v);
 void bn_set_number(BNView *v, double value);
 
+/* Commands that the user's doing follows from, which the app has to hear of. */
+void bn_insert(BNView *v, NSString *s); /* over what is selected, one step to undo */
+void bn_end_composing(BNView *v);
+void bn_dress(BNView *v);             /* what `typing` says of it is others */
+void bn_say_typing(BNView *v, NSString *what);
+
 /* appkit_scroll.m */
 void bn_make_scroll(BNView *v);
 void bn_set_scroll(BNView *v, BnIn *in);
 void bn_place_scroll(BNView *v);
 void bn_scroll_to(BNView *v, double x, double y, BOOL smooth);
+void bn_zoom_to(BNView *v, double zoom, double x, double y, BOOL smooth);
+void bn_zoom_by(BNView *v, double factor, NSPoint at); /* the user does; what is at `at`, in the view, stays there */
 BOOL bn_glide_step(BNView *v, double now);
+BOOL bn_glides(BNView *v);
+void bn_stand_still(BNView *v);       /* it does not go on by itself */
 NSPoint bn_scrolled(BNView *v);
-BOOL bn_scrolls(BNView *v, NSEvent *e);
+BOOL bn_scrolls(BNView *v, double dx, double dy); /* whether it has a way to go so far, by the user */
+void bn_scroll_by(BNView *v, double dx, double dy);
+void bn_wheel_by(BNView *v, double dx, double dy); /* steps of a wheel that the app has its own way with */
+void bn_fling(BNView *v);             /* goes on by itself at the speed that it has */
+void bn_moved_by(BNView *v, uint8_t what); /* BN_SCROLL_*: what the user does with it now */
+void bn_say_scrolling(BNView *v);     /* if there is something new to say */
 void bn_reveal(BNView *v);
+double bn_zoom_of(BNView *v);         /* how many times its size it shows, for all the views that scroll around it */
+
+/* appkit_gesture.m: the wheel, two fingers on a trackpad, and pens. The numbers come out of AppKit's events, and the
+ * checks make them up. */
+typedef struct {
+    NSPoint at;              /* in the window */
+    double dx, dy;           /* as AppKit has them: above 0 shows what is further up */
+    BOOL precise;
+    NSEventPhase phase, momentum;
+    NSEventModifierFlags mods;
+    NSEvent *event;          /* or nil for a check */
+} BnTurn;
+void bn_wheel(BnTurn t);
+void bn_pinch(NSPoint at, double grows, double turns, NSEventPhase phase, BOOL turning);
+void bn_smart_zoom(NSPoint at);
+void bn_gesture_forget(BNView *v);
+typedef struct { uint8_t what; double pressure, tilt_x, tilt_y; } BnPen; /* BN_POINTS_* */
+BnPen bn_pen(NSEvent *e);
+
+/* appkit_keys.m: keys that the app has first. */
+void bn_take_keys(NSArray<NSArray *> *keys); /* each its modifiers and its name */
+void bn_type_goes_to(uint64_t id);
+BOOL bn_key_first(NSEvent *e);        /* it waits for the app now */
+void bn_key_passed(BOOL on);          /* the app's answer to the first that waits */
+BOOL bn_is_passed(NSEvent *e);        /* the app has seen it and has no use for it */
+BOOL bn_types_elsewhere(NSEvent *e);  /* an input method began with it, in the field that typing goes to */
+NSEvent *bn_event(void);              /* the one being handled */
+void bn_keys_end(void);
+
+/* appkit_goods.m: what is dragged in, pasted and dragged out. */
+NSString *bn_goods_in(NSPasteboard *board, double most); /* as BN_EV_PASTED has it, or nil if there is nothing */
+NSArray *bn_drag_types(void);
+NSDragOperation bn_drag(id<NSDraggingInfo> info, BOOL over);
+BOOL bn_drop(id<NSDraggingInfo> info);
+void bn_take_drop(BOOL yes);
+void bn_goods_forget(BNView *v);
+BOOL bn_carry(BNView *v, NSEvent *e); /* begins to drag what `v` carries out of the window */
+
+/* appkit_menu.m: the menu of a text. */
+NSMenu *bn_text_menu(BNView *v);      /* of one that can be selected, or that the app draws and types into */
+void bn_add_own_items(NSMenu *m, BNView *v);
+void bn_open_text_menu(BNView *v, NSEvent *e);
 
 /* appkit_input.m */
 @interface BNWindow : NSWindow <NSWindowDelegate>
@@ -226,6 +319,16 @@ BOOL bn_open_context(BNView *v);      /* not with the pointer: at the lower corn
 BOOL bn_press_link(BNView *v, NSString *link);
 void bn_key(NSEvent *e);
 BOOL bn_command_key(void);            /* the key being handled is none that a field uses */
+NSString *bn_key_name(NSEvent *e);    /* as on the web, or nil if it has none */
+uint32_t bn_mods(NSEventModifierFlags f);
+void bn_send_waiting_key(NSEvent *e); /* to the app, which has to answer */
+BNView *bn_focused(void);
+BOOL bn_types(BNView *v);             /* an editor that the app draws */
+void bn_take_finger(uint32_t finger, BNView *node); /* what else the pointer did is over */
+void bn_let_go(NSPoint in_window);    /* the release went elsewhere */
+NSString *bn_place(NSPoint in_window); /* there, for the text of an event */
+BNView *bn_usable(BNView *v);         /* the nearest outwards that is not disabled */
+void bn_edit_by_key(BNView *v, NSString *name, uint32_t mods); /* what a menu asks of an editor that the app draws */
 NSString *bn_place_name(unsigned short code); /* of a key, as KeyboardEvent.code has it, or @"" */
 void bn_apply_focus(BNView *v);       /* the app gives it */
 BOOL bn_has_focus(BNView *v);         /* itself or something inside it */
@@ -233,8 +336,6 @@ void bn_drop_focus(BNView *v);        /* AppKit would pass it on to a view of it
 void bn_focus_changed(void);
 BOOL bn_focus(BNView *v);
 BOOL bn_move_focus(BOOL back);
-NSDragOperation bn_drag(id<NSDraggingInfo> info, BOOL over);
-BOOL bn_drop(id<NSDraggingInfo> info);
 void bn_show_cursor(void);
 void bn_stop_composing(BNView *v);    /* what an input method composes in it is dropped */
 void bn_type_at(BNView *v, NSRect caret);

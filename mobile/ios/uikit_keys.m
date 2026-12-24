@@ -55,8 +55,10 @@ static void ring(BNView *v, BOOL on) {
 
 void bn_focus_changed(void) {
     BNView *was = last, *now = bn_focused();
+    /* One that is gone may live on for a moment. */
+    if (was && bn_find(was->nid) != was) was = nil;
     if (bn_applying || (was && was->silent)) return;
-    if (now == was && (!now || now->focused)) return;
+    if (now == was && (!now || now->focused)) { last = now; return; }
     last = now;
     if (space_on != now) let_space_go();
     if (was && was != now && was->focused) {

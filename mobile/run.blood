@@ -9,6 +9,9 @@ namespace mobile
 /// What `step` returns when nothing is due: wait for the next event.
 pub const FOREVER: f64 = -1.0
 
+/// What `step` returns when the app cannot be brought back after a trap: the host ends it.
+pub const OVER: f64 = -2.0
+
 /// What an event about the whole view says in place of its node when an empty view has taken the
 /// place of the one before.
 pub const NEW_VIEWS: u64 = 1
@@ -16,33 +19,69 @@ pub const NEW_VIEWS: u64 = 1
 /// The kinds of events that speak about the whole view, and where an event has its node.
 priv const ENV: u8 = 19
 priv const LOCALE: u8 = 24
+/// A trap has ended the call before this one; the text says why. Only for the functions here.
+priv const FAILED: u8 = 201
 priv const NODE_AT: u64 = 1
+priv const TEXT_AT: u64 = 61
 
 /// How many posts one step works off at most, so that the view is not kept waiting.
 priv const MOST_POSTS: u64 = 32
 
-/// What a handle stands for: the app, whether what is outside has heard that it is there, and whether the
-/// language has begun a new view already, which its size then belongs to.
+/// How often in a row an app is brought back, without anything that the user did going well in between.
+priv const MOST_FAILURES: u32 = 3
+
+/// What a handle stands for: the box with the app, and the one with what it takes to bring it back. A trap
+/// takes along what is in work, so they are apart.
+@derive(Copy) priv struct Held { app: u64, safe: u64, recovers: bool }
+
+/// The app, whether what is outside has heard that it is there, and whether the language has begun a new
+/// view already, which its size then belongs to.
 priv struct Kept<S, Msg> { session: native.Session<S, Msg>, opened: bool = false, begun: bool = false }
 
-/// Keeps an app with the given state and returns the handle that the other functions take.
-pub fn start<S: Storable, Msg: Storable>(move state: S) -> u64 {
-    std.hot.box_new<Kept<S, Msg>>(Kept { session: native.Session.new(move state, native.Env {}) })
+/// The app as it was before the event at work.
+priv struct Safe<S, Msg> { backup: native.Backup<S, Msg>, opened: bool }
+
+@derive(Copy) pub struct StartOptions {
+    /// After a trap, such as an index out of range, the app goes on as it was before the event that led to
+    /// it, and hears of that: `native.View.on_failure`. That takes a copy of the state for each event. Turn
+    /// it off for a state so large that copying it takes long: then a trap ends the app.
+    pub recovers: bool = true
 }
+
+/// Keeps an app with the given state and returns the handle that the other functions take.
+pub fn start<S: Storable, Msg: Storable>(move state: S, o: StartOptions = StartOptions {}) -> u64 {
+    let app = std.hot.box_new<Kept<S, Msg>>(Kept { session: native.Session.new(move state, native.Env {}) })
+    std.hot.box_new<Held>(Held { app, safe: std.hot.box_new<Option<Safe<S, Msg>>>(.None), recovers: o.recovers })
+}
+
+priv fn held(handle: u64) -> Held { std.hot.with_box<Held, Held>(handle) { h => h } }
 
 /// Lets `read` look at the app behind a handle, for tests and for exports of its own.
 pub fn peek<S: Storable, Msg: Storable, T>(app: u64, read: (native.Session<S, Msg>) -> T) -> T {
-    let a = std.hot.box_take<Kept<S, Msg>>(app)
+    let at = held(app).app
+    let a = std.hot.box_take<Kept<S, Msg>>(at)
     let out = read(a.session)
-    std.hot.box_put(app, move a)
+    std.hot.box_put(at, move a)
     out
+}
+
+/// Puts the app back as it was before the event that ended in a trap, with nothing shown. Returns whether
+/// there is still hope for it.
+priv fn come_back<S: Storable + std.Clone, Msg: Storable + std.Clone>(h: Held, why: str) -> bool {
+    let safe = std.hot.with_box_mut<Option<Safe<S, Msg>>, Option<Safe<S, Msg>>>(h.safe) { mut s => std.mem.replace(mut s, .None) }
+    let .Some(Safe { backup, opened }) = move safe else { return false }
+    if backup.failures >= MOST_FAILURES { return false }
+    // It went with the event, unless the trap came later.
+    let _ = std.hot.try_box_take<Kept<S, Msg>>(h.app)
+    std.hot.box_put(h.app, Kept<S, Msg> { session: backup.restore(why), opened })
+    true
 }
 
 /// Lets the app work off one event at the time `now`, in milliseconds; no bytes mean that only time
 /// has passed or that a post waits. Returns in how many milliseconds to call again, or `FOREVER`.
 ///
 /// `draw` declares the view for the state. `on` changes the state for each message.
-pub fn step<S: Storable, Msg: Storable>(
+pub fn step<S: Storable + std.Clone, Msg: Storable + std.Clone>(
     app: u64, event: [u8], now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) -> f64 needs { Host } {
     provide { Alone } { step_in<S, Msg>(app, event, now, draw, on) }
@@ -50,49 +89,80 @@ pub fn step<S: Storable, Msg: Storable>(
 
 /// `step` with something around the view that answers the app's posts. What is provided lasts for this
 /// one step: whatever it has to remember belongs somewhere else, such as in the host.
-pub fn step_in<S: Storable, Msg: Storable>(
+pub fn step_in<S: Storable + std.Clone, Msg: Storable + std.Clone>(
     app: u64, event: [u8], now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) -> f64 needs { Host, native.Outside } {
-    let a = std.hot.box_take<Kept<S, Msg>>(app)
+    let h = held(app)
+    let kind = if event.len() >= TEXT_AT { event[0] } else { 0 }
+    if kind == FAILED && !come_back<S, Msg>(h, std.text.from_utf8_lossy(event[TEXT_AT..event.len()])) { return OVER }
+    let a = std.hot.box_take<Kept<S, Msg>>(h.app)
     if !a.opened { native.Outside.opened() }
     a.opened = true
-    if event.len() > NODE_AT + 8 && (event[0] == ENV || event[0] == LOCALE) && std.bytes.load_u64_le(event, NODE_AT) == NEW_VIEWS {
+    if (kind == ENV || kind == LOCALE) && std.bytes.load_u64_le(event, NODE_AT) == NEW_VIEWS {
         if !a.begun {
             forget_views(mut a.session.scene)
             // A frame that the view before was asked for does not come.
             a.session.framed = false
         }
-        a.begun = event[0] == LOCALE
+        a.begun = kind == LOCALE
     }
-    let wait = provide { Sizes } { work(mut a.session, native.read_signal(event), now, draw, on) }
-    std.hot.box_put(app, move a)
+    if h.recovers {
+        let _ = std.hot.box_take<Option<Safe<S, Msg>>>(h.safe)
+        std.hot.box_put<Option<Safe<S, Msg>>>(h.safe, .Some(Safe { backup: a.session.backup(), opened: a.opened }))
+    }
+    let wait = provide { Sizes } { work_off(mut a.session, if kind == FAILED { native.Signal.Idle } else { native.read_signal(event) }, now, draw, on) }
+    std.hot.box_put(h.app, move a)
     wait
 }
 
-priv fn work<S, Msg: Storable>(
+priv fn work_off<S, Msg: Storable>(
     mut a: native.Session<S, Msg>, move signal: native.Signal, now: f64,
     draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
 ) -> f64 needs { Host, native.Outside, native.Gauge } {
+    let leaves = leaves_field(signal)
     let first = a.handle(move signal, now, draw, on)
-    if carry_out(a.scene.nodes, first) { return FOREVER }
+    if carry_out(a.scene, first) { return FOREVER }
+    if leaves && !first.used && is_editing(a.scene) { show(a.scene.nodes, native.Update { commands: [.Blur] }) }
     // A post waits until the app has drawn for the first time.
     let posts: u64 = 0
     while a.ready && posts < MOST_POSTS && native.Outside.next() is .Some(p) {
         posts += 1
         let u = a.handle(.Post(p.clone()), now, draw, on)
-        if carry_out(a.scene.nodes, u) { return FOREVER }
+        if carry_out(a.scene, u) { return FOREVER }
     }
     let late = a.catch_up(now, draw, on)
-    if carry_out(a.scene.nodes, late) { return FOREVER }
+    if carry_out(a.scene, late) { return FOREVER }
     native.Outside.settled()
     if a.needs_frame() { Host.want_frame() }
-    if posts == MOST_POSTS { 0.0 } else { a.patience(now) }
+    if posts == MOST_POSTS { 0.0 } else { work.sooner(a.patience(now), native.Outside.patience()) }
+}
+
+/// Whether this is Escape on a keyboard that is attached, which ends the editing of a field if nobody in the
+/// app takes it.
+priv fn leaves_field(signal: native.Signal) -> bool {
+    match signal {
+        .Input(e) => match e.input { .Key(k) => k.key == "Escape" && k.mods == 0 && k.down && !k.repeat, _ => false }
+        _ => false
+    }
+}
+
+/// Whether a field of the platform's has the focus.
+priv fn is_editing(s: native.Scene) -> bool {
+    let .Some(id) = s.mem.focused() else { return false }
+    s.nodes.any { n => n.id == id && n.kind is .Input }
 }
 
 /// Shows an update and sends its posts. Returns whether the app has ended itself.
-priv fn carry_out(nodes: Vec<native.Node>, u: native.Update) -> bool needs { Host, native.Outside } {
-    show(nodes, u)
-    for c in u.commands { if c is .Post(p) { native.Outside.send(p) } }
+priv fn carry_out(scene: native.Scene, u: native.Update) -> bool needs { Host, native.Outside } {
+    show(scene.nodes, u)
+    let changed = u.ops.len() > 0
+    for c in u.commands {
+        if c is .Post(p) {
+            native.Outside.send(p)
+            changed = true
+        }
+    }
+    if changed { native.Outside.shown(scene) }
     if u.quit { Host.quit() }
     u.quit
 }
@@ -115,5 +185,10 @@ pub fn save<S: Storable, Msg: Storable>(app: u64, pack: (S) -> str) needs { Host
     Host.keep(text)
 }
 
-/// Ends the app and drops its state.
-pub fn stop<S: Storable, Msg: Storable>(app: u64) { let _ = std.hot.try_box_drop<Kept<S, Msg>>(app) }
+/// Ends the app and drops its state. Does nothing for one that has ended.
+pub fn stop<S: Storable, Msg: Storable>(app: u64) {
+    let .Some(h) = std.hot.try_with_box<Held, Held>(app) { h => h } else { return }
+    let _ = std.hot.try_box_drop<Kept<S, Msg>>(h.app)
+    let _ = std.hot.try_box_drop<Option<Safe<S, Msg>>>(h.safe)
+    let _ = std.hot.try_box_drop<Held>(app)
+}

@@ -1,0 +1,425 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/html_out.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Documents as HTML, as the types of their schema say it. A type that says nothing still is written, so
+/// that every document can be. Marks that go on from one node to the next stay open.
+namespace richtext
+
+/// Something to write: an element, or text when it has no tag.
+priv struct HtmlItem { tag: str = "", text: str = "", attrs: Vec<(str, str)> = [], children: Vec<u64> = [] }
+
+/// What is being written. The first is around all.
+priv struct HtmlPage { items: Vec<HtmlItem> }
+
+/// An element that was made, and the one in it that the content goes in.
+@derive(Copy) priv struct HtmlMade { item: u64, content: Option<u64> }
+
+/// The content of a document as HTML.
+pub fn Node.to_html(n: Node, schema: Schema) -> str { n.content.to_html(schema) }
+
+/// Content as HTML.
+pub fn Fragment.to_html(f: Fragment, schema: Schema) -> str {
+    let page = HtmlPage { items: [HtmlItem {}] }
+    page.add_nodes(schema, f, 0)
+    page.write()
+}
+
+/// A slice as HTML for the clipboard. Its first element says in `data-pm-slice` how the slice was cut, as
+/// ProseMirror's editors do, so that these and [[richtext.slice_from_html]] get back what was copied.
+pub fn Slice.to_html(s: Slice, schema: Schema) -> str {
+    let content = s.content.clone()
+    let (open_start, open_end) = (s.open_start, s.open_end)
+    let context: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    // Nodes around all of it that are open at both sides are only named.
+    while open_start > 1 && open_end > 1 && content.len() == 1 && content.nodes[0].len() == 1 {
+        let n = content.nodes[0].clone()
+        context.push(.Str(n.name(schema).to_owned()))
+        context.push(if n.kind.default_attrs(schema) == .Some(n.attrs.clone()) { std.json.Value.Null } else { n.attrs.to_json() })
+        content = n.content.clone()
+        open_start -= 1
+        open_end -= 1
+    }
+    let page = HtmlPage { items: [HtmlItem {}] }
+    page.add_nodes(schema, content, 0)
+    // Without a table around them browsers would leave out its parts.
+    let wrappers: u64 = 0
+    while page.items[0].children.len() > 0 {
+        let around: Vec<str> = match page.items[page.items[0].children[0]].tag {
+            "thead" | "tbody" | "tfoot" | "caption" | "colgroup" => ["table"],
+            "col" => ["colgroup", "table"],
+            "tr" => ["tbody", "table"],
+            "td" | "th" => ["tr", "tbody", "table"],
+            _ => break,
+        }
+        wrappers += around.len()
+        for tag in around {
+            page.items.push(HtmlItem { tag: tag.clone(), children: std.mem.take(mut page.items[0].children) })
+            let made = page.items.len() - 1
+            page.items[0].children.push(made)
+        }
+    }
+    if page.items[0].children.get_view(0) is .Some(place) {
+        let first = place.to_owned()
+        if page.items[first].tag != "" {
+            let wrapped = if wrappers > 0 { " -$wrappers" } else { "" }
+            // One of the node's own gives way.
+            page.items[first].drop_attr(SLICE_ATTR)
+            page.items[first].attrs.push((SLICE_ATTR, "$open_start $open_end$wrapped ${std.json.encode(std.json.Value.List { items: context })}"))
+        }
+    }
+    page.write()
+}
+
+priv const SLICE_ATTR: str = "data-pm-slice"
+
+/// A node as HTML, in its marks.
+pub fn Node.outer_html(n: Node, schema: Schema) -> str { Fragment.of([n.clone()]).to_html(schema) }
+
+/// A mark that is open: its element, and where its content goes.
+priv struct OpenMark { mark: Mark, content: u64 }
+
+priv fn HtmlPage.add_nodes(mut p: HtmlPage, schema: Schema, f: Fragment, into: u64) {
+    let open: Vec<OpenMark> = []
+    for n in f.nodes {
+        let keep: u64 = 0
+        while keep < open.len() && keep < n.marks.len() && open[keep].mark == n.marks[keep] && n.marks[keep].kind.is_spanning() { keep += 1 }
+        open.truncate(keep)
+        for i in keep..n.marks.len() {
+            let made = p.add_mark(schema, n.marks[i])
+            let around = if open.len() == 0 { into } else { open[open.len() - 1].content }
+            p.items[around].children.push(made.item)
+            open.push(OpenMark { mark: n.marks[i].clone(), content: made.content ?? made.item })
+        }
+        let item = p.add_node(schema, n)
+        let around = if open.len() == 0 { into } else { open[open.len() - 1].content }
+        p.items[around].children.push(item)
+    }
+}
+
+/// Adds a node without its marks. Returns its place.
+priv fn HtmlPage.add_node(mut p: HtmlPage, schema: Schema, n: Node) -> u64 {
+    if n.is_text() { return p.add(HtmlItem { text: n.text.clone() }) }
+    let spec = n.kind.spec(schema)
+    let source = HtmlSource { attrs: n.attrs.clone(), specs: spec.attrs.clone(), widths: if n.kind.is_table() { column_widths(n) } else { [] } }
+    let made: Option<HtmlMade> = match spec.to_html { .Some(out) => p.render(out, source), .None => .None }
+    let done = made ?? {
+        let item = p.add(HtmlItem { tag: if n.is_inline() { "span" } else { "div" }, attrs: [("data-type", spec.name.clone())] })
+        HtmlMade { item, content: .Some(item) }
+    }
+    p.add_attrs(done.item, source)
+    if done.content is .Some(content) && !n.is_leaf() { p.add_nodes(schema, n.content, content) }
+    done.item
+}
+
+priv fn HtmlPage.add_mark(mut p: HtmlPage, schema: Schema, m: Mark) -> HtmlMade {
+    let spec = m.kind.spec(schema)
+    let source = HtmlSource { attrs: m.attrs.clone(), specs: spec.attrs.clone() }
+    let made: Option<HtmlMade> = match spec.to_html { .Some(out) => p.render(out, source), .None => .None }
+    let done = made ?? HtmlMade { item: 0, content: .None }
+    // Text around text is no element to put it in.
+    if done.item == 0 || p.items[done.item].tag == "" {
+        let item = p.add(HtmlItem { tag: "span", attrs: [("data-mark", spec.name.clone())] })
+        done = HtmlMade { item, content: .Some(item) }
+    }
+    p.add_attrs(done.item, source)
+    done
+}
+
+/// What is before and after text with a mark.
+priv fn html_tags(schema: Schema, m: Mark) -> (str, str) {
+    let page = HtmlPage { items: [HtmlItem {}] }
+    let made = page.add_mark(schema, m)
+    let inside = page.add(HtmlItem { text: "\u{0}" })
+    page.items[made.content ?? made.item].children.push(inside)
+    page.items[0].children.push(made.item)
+    let all = page.write()
+    let at = all.find("\u{0}") ?? return ("", "")
+    (all[0..at].clone(), all[at + 1..all.len()].clone())
+}
+
+priv fn HtmlPage.add(mut p: HtmlPage, move item: HtmlItem) -> u64 {
+    p.items.push(move item)
+    p.items.len() - 1
+}
+
+/// What the values in a rule are read from.
+priv struct HtmlSource {
+    attrs: Attrs
+    specs: Vec<AttrSpec>
+    /// Of the columns of a table.
+    widths: Vec<Option<f64>> = []
+}
+
+/// The text of an attribute. None for `null` and for text that HTML may not have there.
+priv fn HtmlSource.text(s: HtmlSource, name: str) -> Option<str> {
+    let text = value_text(s.attrs.get_view(name) ?? return .None) ?? return .None
+    for a in s.specs { if a.name == name && a.allowed_values.len() > 0 && !a.allowed_values.contains(text.trim()) { return .None } }
+    .Some(text)
+}
+
+/// A value as text: text as it is, others as JSON, and none for `null`.
+priv fn value_text(v: std.json.Value) -> Option<str> { if v.is_null() { .None } else { .Some(v.as_str() ?? std.json.encode(v)) } }
+
+priv fn HtmlSource.value(s: HtmlSource, value: HtmlValue) -> Option<str> {
+    match value {
+        .Fixed { value: own } => value_text(own),
+        .Attr { name } => s.text(name),
+        .Around { before, name, after } => match s.text(name) { .Some(text) => .Some("$before$text$after"), .None => .None },
+        .Unless { name, value: usual } => if s.attrs.get_view(name) == .Some(usual) { .None } else { s.text(name) },
+        .Link { name } => match s.text(name) { .Some(text) => if is_harmless(text) { .Some(text) } else { .None }, .None => .None },
+        .When { name, text } => if s.attrs.get_bool(name) == .Some(true) { .Some(text.clone()) } else { .None },
+        .List { name } => match s.attrs.get_view(name) {
+            .Some(list) => match list {
+                .List { items } => {
+                    let texts: Vec<str> = []
+                    for i in 0..items.len() { texts.push(value_text(items[i]) ?? "") }
+                    .Some(std.text.join(texts, ","))
+                }
+                _ => .None,
+            }
+            .None => .None,
+        },
+        .TableWidth { cell_min_width } => {
+            let total: f64 = 0.0
+            let is_known = s.widths.len() > 0
+            for w in s.widths {
+                total += w ?? cell_min_width
+                if w is .None { is_known = false }
+            }
+            .Some("${if is_known { "width" } else { "min-width" }}: ${points(total)}px")
+        }
+    }
+}
+
+/// Whether opening an address runs nothing: not `javascript:`, `vbscript:` or `data:`, however it is
+/// spaced and cased.
+priv fn is_harmless(address: str) -> bool {
+    let clean = ""
+    for c in address.chars() {
+        if is_link_space(c) { continue }
+        std.text.push_char(mut clean, std.text.Char(c))
+        if clean.len() > 16 { break }
+    }
+    let low = std.text.lower(clean)
+    !(low.starts_with("javascript:") || low.starts_with("vbscript:") || low.starts_with("data:"))
+}
+
+/// A number without a point where it is whole.
+priv fn points(n: f64) -> str { std.json.encode(whole_number(n)) }
+
+/// A number as JSON, whole where it is.
+priv fn whole_number(n: f64) -> std.json.Value {
+    if n >= 0.0 && n < 1e15 && std.f64.floor(n) == n { std.json.Value.from_u64(n.to_u64()) } else { std.json.Value.from_f64(n) }
+}
+
+/// The width of each column by the first row of a table.
+priv fn column_widths(table: Node) -> Vec<Option<f64>> {
+    let out: Vec<Option<f64>> = []
+    if table.len() == 0 { return out }
+    for cell in table.child(0).content.nodes {
+        let span = colspan(cell)
+        for i in 0..span {
+            let width: Option<f64> = .None
+            if cell.attrs.get_view("colwidth") is .Some(list) && list.at_view(i) is .Some(v) && v.as_f64() is .Some(w) && w > 0.0 { width = .Some(w) }
+            out.push(width)
+        }
+    }
+    out
+}
+
+/// Whether a name can be that of an element or an attribute.
+priv fn is_html_name(name: str) -> bool {
+    let bytes: [u8] = name
+    bytes.len > 0 && is_letter(bytes[0]) && bytes.all({ b => is_letter(b) || is_digit(b) || b == '-' || b == '_' || b == ':' || b == '.' })
+}
+
+/// Makes what a rule says. None when that is no element or text.
+priv fn HtmlPage.render(mut p: HtmlPage, out: HtmlOut, source: HtmlSource) -> Option<HtmlMade> {
+    match out {
+        .Content => .None,
+        .Text { text } => .Some(HtmlMade { item: p.add(HtmlItem { text: text.clone() }), content: .None }),
+        .AttrText { name } => .Some(HtmlMade { item: p.add(HtmlItem { text: source.text(name) ?? "" }), content: .None }),
+        .Columns { cell_min_width } => {
+            let group = p.add(HtmlItem { tag: "colgroup" })
+            for w in source.widths {
+                let style = match w { .Some(width) => "width: ${points(width)}px;", .None => "min-width: ${points(cell_min_width)}px;" }
+                let col = p.add(HtmlItem { tag: "col", attrs: [("style", style)] })
+                p.items[group].children.push(col)
+            }
+            .Some(HtmlMade { item: group, content: .None })
+        }
+        .Element { tag, attrs, children } => {
+            let name = std.text.lower(filled(tag, source.attrs))
+            let item = p.add(HtmlItem { tag: if is_html_name(name) { name } else { "span" } })
+            for a in attrs {
+                if !is_html_name(a.name) { continue }
+                let value = source.value(a.value) ?? continue
+                if a.name == "style" { p.items[item].add_styles(value) } else { p.items[item].put(a.name, value) }
+            }
+            let content: Option<u64> = .None
+            for child in children {
+                if child is .Content {
+                    content = .Some(item)
+                    continue
+                }
+                let made = p.render(child, source) ?? continue
+                if made.content is .Some(_) { content = made.content }
+                p.items[item].children.push(made.item)
+            }
+            .Some(HtmlMade { item, content })
+        }
+    }
+}
+
+/// Writes attributes where their specs want them, over those that are there.
+priv fn HtmlPage.add_attrs(mut p: HtmlPage, item: u64, source: HtmlSource) {
+    if p.items[item].tag == "" { return }
+    for spec in source.specs {
+        if !spec.rendered { continue }
+        let value = source.text(spec.name) ?? continue
+        match spec.to_html {
+            .Nowhere => {}
+            .Style { property } => p.items[item].add_style(property, value),
+            .Named => p.items[item].merge(spec.name, value),
+            .Attribute { name } => p.items[item].merge(name, value),
+        }
+    }
+}
+
+/// Sets an attribute; classes and styles are added to those that are there.
+priv fn HtmlItem.merge(mut i: HtmlItem, name: str, value: str) {
+    if !is_html_name(name) { return }
+    if name == "style" { return i.add_styles(value) }
+    if name != "class" { return i.put(name, value) }
+    let classes = (i.get("class") ?? "").split_whitespace()
+    for c in value.split_whitespace() { if !classes.contains(c) { classes.push(c.clone()) } }
+    i.put("class", std.text.join(classes, " "))
+}
+
+priv fn HtmlItem.get(i: HtmlItem, name: str) -> Option<str> {
+    for a in i.attrs { if a.0 == name { return .Some(a.1.clone()) } }
+    .None
+}
+
+priv fn HtmlItem.drop_attr(mut i: HtmlItem, name: str) { i.attrs = i.attrs.filter({ a => a.0 != name }) }
+
+priv fn HtmlItem.put(mut i: HtmlItem, name: str, value: str) {
+    if i.attrs.find_index({ a => a.0 == name }) is .Some(at) { i.attrs[at].1 = value.clone() } else { i.attrs.push((name.clone(), value.clone())) }
+}
+
+priv fn HtmlItem.add_styles(mut i: HtmlItem, styles: str) {
+    for part in styles.split(";") { if (try part.find(":")).ok() is .Some(at) { i.add_style(part[0..at], part[at + 1..part.len()]) } }
+}
+
+/// Sets a property of the style. A value that would end it is left out.
+priv fn HtmlItem.add_style(mut i: HtmlItem, property: str, value: str) {
+    let name = property.trim()
+    let clean = value.trim()
+    let bytes: [u8] = clean
+    if name == "" || clean == "" || bytes.any({ b => b == ';' || b == '{' || b == '}' }) { return }
+    let all: Vec<str> = []
+    let is_set = false
+    for part in (i.get("style") ?? "").split(";") {
+        let at = part.find(":") ?? continue
+        if part[0..at].trim().eq_ignore_ascii_case(name) {
+            all.push("$name: $clean;")
+            is_set = true
+        } else { all.push("${part.trim()};") }
+    }
+    if !is_set { all.push("$name: $clean;") }
+    i.put("style", std.text.join(all, " "))
+}
+
+/// A template with attributes in place of their names in `{}`; `{{` and `}}` are brackets.
+priv fn filled(template: str, attrs: Attrs) -> str {
+    let bytes: [u8] = template
+    let out = ""
+    let i: u64 = 0
+    let from: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if b != '{' && b != '}' {
+            i += 1
+            continue
+        }
+        out.push(template[from..i])
+        let end = i + 1
+        while b == '{' && end < bytes.len && bytes[end] != '}' { end += 1 }
+        if i + 1 < bytes.len && bytes[i + 1] == b {
+            out.push(template[i..i + 1])
+            i += 2
+        } else if b == '{' && end < bytes.len {
+            if attrs.get_view(template[i + 1..end]) is .Some(v) { out.push(value_text(v) ?? "") }
+            i = end + 1
+        } else {
+            out.push(template[i..i + 1])
+            i += 1
+        }
+        from = i
+    }
+    out.push(template[from..template.len()])
+    out
+}
+
+priv fn is_void_tag(tag: str) -> bool {
+    match tag {
+        "area" | "base" | "br" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "param" | "source" | "track" | "wbr" => true,
+        _ => false,
+    }
+}
+
+priv fn HtmlPage.write(p: HtmlPage) -> str {
+    let out = ""
+    for child in p.items[0].children { p.write_item(mut out, child) }
+    out
+}
+
+priv fn HtmlPage.write_item(p: HtmlPage, mut out: str, at: u64) {
+    let item: view HtmlItem = p.items[at]
+    if item.tag == "" { return push_escaped(mut out, item.text, false) }
+    out.push("<")
+    out.push(item.tag)
+    for a in item.attrs {
+        out.push(" ")
+        out.push(a.0)
+        out.push("=\"")
+        push_escaped(mut out, a.1, true)
+        out.push("\"")
+    }
+    out.push(">")
+    if is_void_tag(item.tag) { return }
+    // The first line break in it would be taken for none.
+    if item.tag == "pre" && p.starts_with_break(at) { out.push("\n") }
+    for child in item.children { p.write_item(mut out, child) }
+    out.push("</")
+    out.push(item.tag)
+    out.push(">")
+}
+
+/// Whether the text of an element starts with a line break before any other element does.
+priv fn HtmlPage.starts_with_break(p: HtmlPage, at: u64) -> bool {
+    let item: view HtmlItem = p.items[at]
+    item.children.len() > 0 && p.items[item.children[0]].text.starts_with("\n")
+}
+
+/// Text as HTML has it, as browsers write it.
+priv fn push_escaped(mut out: str, text: str, is_attr: bool) {
+    let bytes: [u8] = text
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let (name, len): (str, u64) = match bytes[i] {
+            '&' => ("&amp;", 1),
+            '<' => ("&lt;", 1),
+            '>' => ("&gt;", 1),
+            '"' => if is_attr { ("&quot;", 1) } else { ("", 1) },
+            0xc2 => if i + 1 < bytes.len && bytes[i + 1] == 0xa0 { ("&nbsp;", 2) } else { ("", 2) },
+            _ => ("", 1),
+        }
+        if name != "" {
+            out.push(text[from..i])
+            out.push(name)
+            from = i + len
+        }
+        i += len
+    }
+    out.push(text[from..text.len()])
+}

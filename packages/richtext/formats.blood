@@ -1,0 +1,137 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/{json,text}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Documents as JSON and as plain text. HTML is in `html_read` and `html_write`, Markdown in `markdown_read` and
+/// `markdown_write`.
+namespace richtext
+
+/// A part of a document in JSON that the schema has no type for.
+@derive(Eq) pub struct UnknownContent {
+    /// The type it asks for.
+    pub name: str
+    pub json: std.json.Value
+}
+
+/// A document that JSON was read as, and what had to be left out of it.
+pub struct ReadDocument { pub doc: Node, pub unknown: Vec<UnknownContent> = [] }
+
+/// Reads the text of a document's JSON, as ProseMirror and Tiptap write it, and checks all of it.
+pub fn Node.from_json_text(schema: Schema, text: str) -> Node fails { Error } {
+    let doc = Node.from_json(schema, parsed_json(text)?)?
+    doc.check(schema)?
+    doc
+}
+
+/// Reads a document's JSON although the schema does not know all of it, as after a type was taken out of an app. Marks
+/// that it does not know go. Of a node, the blocks in it stay, or a paragraph with its text; one without content goes.
+/// `unknown` has all of them, those inside others first.
+pub fn Node.from_json_leniently(schema: Schema, text: str) -> ReadDocument fails { Error } {
+    let unknown: Vec<UnknownContent> = []
+    let nodes = known_nodes(schema, parsed_json(text)?, mut unknown)
+    if nodes.len() != 1 { fail json_error("The type of the document is unknown") }
+    let doc = Node.from_json(schema, nodes[0])?
+    doc.check(schema)?
+    ReadDocument { doc, unknown }
+}
+
+/// The text of a document's JSON, on one line or with `is_pretty` on many with two spaces for each level.
+pub fn Node.to_json_text(n: Node, schema: Schema, is_pretty: bool = false) -> str {
+    let json = n.to_json(schema)
+    if !is_pretty { return std.json.encode(json) }
+    let out = ""
+    push_pretty(mut out, json, "\n")
+    out
+}
+
+priv fn parsed_json(text: str) -> std.json.Value fails { Error } {
+    match (try std.json.Value.parse(text)) { .Ok(v) => v, .Err(_) => fail json_error("This is not JSON") }
+}
+
+priv fn push_pretty(mut out: str, json: std.json.Value, line: str) {
+    let inner = "$line  "
+    match json {
+        .Object { keys, values } if values.len() > 0 => {
+            for i in 0..values.len() {
+                out.push("${if i == 0 { "{" } else { "," }}$inner${std.json.encode(std.json.Value.Str(keys[i].clone()))}: ")
+                push_pretty(mut out, values[i], inner)
+            }
+            out.push("$line}")
+        }
+        .List { items } if items.len() > 0 => {
+            for i in 0..items.len() {
+                out.push("${if i == 0 { "[" } else { "," }}$inner")
+                push_pretty(mut out, items[i], inner)
+            }
+            out.push("$line]")
+        }
+        _ => out.push(std.json.encode(json)),
+    }
+}
+
+/// A node in JSON as nodes that the schema knows.
+priv fn known_nodes(schema: Schema, json: std.json.Value, mut unknown: Vec<UnknownContent>) -> Vec<std.json.Value> {
+    let .Object { keys, values } = json else { return [json.clone()] }
+    let name = match json.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    let is_known = name == "" || schema.node_type(name) is .Some(_)
+    let out = std.json.object()
+    let content: Option<Vec<std.json.Value>> = .None
+    for i in 0..values.len() {
+        match keys[i] {
+            "marks" => put_member(mut out, "marks", known_marks(schema, values[i], mut unknown)),
+            "content" => {
+                let .List { items } = values[i] else { continue }
+                let nodes: Vec<std.json.Value> = []
+                for k in 0..items.len() { if !items[k].is_null() { nodes.append_move(known_nodes(schema, items[k], mut unknown)) } }
+                content = .Some(nodes)
+            }
+            "type" => put_member(mut out, "type", if is_known { values[i].clone() } else { .Str("paragraph") }),
+            // The paragraph that is there instead has other attributes.
+            "attrs" => if is_known { put_member(mut out, "attrs", values[i].clone()) },
+            _ => put_member(mut out, keys[i], values[i].clone()),
+        }
+    }
+    if !is_known { unknown.push(UnknownContent { name: name.clone(), json: json.clone() }) }
+    let inside = content ?? if is_known { return [out.finish()] } else { return [] }
+    if !is_known && inside.any({ c => holds_block(schema, c) }) { return inside }
+    let list: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for c in inside { list.push(c.clone()) }
+    put_member(mut out, "content", .List { items: list })
+    [out.finish()]
+}
+
+/// Whether it is a block that may be where the node around it was. Images may be in a text, too.
+priv fn holds_block(schema: Schema, json: std.json.Value) -> bool {
+    let name = match json.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+    match schema.node_type(name) { .Some(kind) => kind.is_block() && !is_block_image_type(schema, kind), .None => false }
+}
+
+priv fn known_marks(schema: Schema, json: std.json.Value, mut unknown: Vec<UnknownContent>) -> std.json.Value {
+    let .List { items } = json else { return json.clone() }
+    let out: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for i in 0..items.len() {
+        if items[i].is_null() { continue }
+        let mark = items[i].clone()
+        // A name alone is a mark without attributes.
+        if mark.as_str() is .Some(alone) {
+            let o = std.json.object()
+            put_member(mut o, "type", .Str(alone))
+            mark = o.finish()
+        }
+        let name = match mark.get_view("type") { .Some(v) => v.as_str() ?? "", .None => "" }
+        if schema.mark_type(name) is .Some(_) { out.push(mark) } else { unknown.push(UnknownContent { name, json: mark }) }
+    }
+    .List { items: out }
+}
+
+// Plain text.
+
+/// A document of plain text, with a block of the type `block` for each line.
+pub fn Node.from_text(schema: Schema, text: str, block: str = "paragraph") -> Node fails { Error } {
+    let blocks: Vec<Node> = []
+    for line in text.replace("\r\n", "\n").split("\n") { blocks.push(schema.node(block, Attrs.new(), Fragment.of(if line == "" { [] } else { [schema.text(line, [])] }), [])?) }
+    let doc = schema.top_node_type().create_checked(schema, Attrs.new(), Fragment.of(blocks), [])?
+    doc.check(schema)?
+    doc
+}
+
+/// The content of a document as plain text: a line for each block, and for each row of a table one with tabs between
+/// its cells.
+pub fn Node.to_text(n: Node, schema: Schema) -> str { n.content.to_text(schema) }

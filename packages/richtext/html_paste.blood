@@ -1,0 +1,185 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/html.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// HTML from the clipboard as a slice that fits where it is pasted, as ProseMirror does it.
+namespace richtext
+
+/// HTML as content to paste at a position. What an editor of this kind copied, see
+/// [[richtext.Slice.to_html]], comes back as it was, with the nodes that it was in. Of other HTML, nodes
+/// next to each other get what they need around them to be there: list items a list, cells a table.
+pub fn slice_from_html(schema: Schema, html: str, at: ResolvedPos) -> Slice {
+    let r = html_reader(schema, html)
+    let here = goal_at(schema, at)
+    let place = find_element(r, 0, "[$SLICE_ATTR]")
+    let cut: Option<SliceCut> = match place { .Some(i) => slice_cut(html_attr(r.tree.nodes[i], SLICE_ATTR) ?? ""), .None => .None }
+    if cut is .Some(c) {
+        let root: u64 = 0
+        for _ in 0..c.wrappers {
+            root = first_element(r, root) ?? break
+        }
+        let copied = read_content(schema, r, root, .Preserve, .Some(here), true, false)
+        return in_context(schema, closed_to(schema, Slice.max_open(copied), c.open_start, c.open_end), c.context)
+    }
+    let content = read_content(schema, r, 0, .Collapse, .Some(here), true, true)
+    if content.size == 0 { return Slice.empty() }
+    let open = Slice.max_open(fitted_together(schema, content, at))
+    // Cells and the like stay whole.
+    let start = open_depth(open.content, false, false)
+    let end = open_depth(open.content, true, false)
+    closed_to(schema, open, start, end)
+}
+
+priv fn goal_at(schema: Schema, at: ResolvedPos) -> HtmlGoal {
+    let out = HtmlGoal { around: [] }
+    for depth in 0..at.depth + 1 {
+        out.around.push(at.node(depth).kind)
+        let m = at.node(depth).content_match_at(schema, at.index_after(depth)) ?? continue
+        if m.default_type(schema) is .Some(kind) && kind.is_textblock() && !kind.has_required_attrs() { out.block = .Some(kind) }
+    }
+    out
+}
+
+priv fn first_element(r: HtmlReader, at: u64) -> Option<u64> {
+    for c in r.tree.nodes[at].children { if r.tree.nodes[c].name != "" { return .Some(c) } }
+    .None
+}
+
+/// What `data-pm-slice` says: how deep a slice is open, how many elements are around it only because HTML
+/// needs them, and the nodes it was in, as JSON.
+@derive(Eq, Show) priv struct SliceCut { open_start: u64, open_end: u64, wrappers: u64 = 0, context: str }
+
+/// The number at the start of a text and what is after it.
+priv fn leading_number(text: str) -> Option<(u64, str)> {
+    let bytes: [u8] = text
+    let i: u64 = 0
+    let n: u64 = 0
+    while i < bytes.len && is_digit(bytes[i]) {
+        if n < 1 << 40 { n = n * 10 + (bytes[i] - '0').to_u64() }
+        i += 1
+    }
+    if i == 0 { .None } else { .Some((n, text[i..text.len()].clone())) }
+}
+
+priv fn slice_cut(text: str) -> Option<SliceCut> {
+    let (open_start, rest) = leading_number(text) ?? return .None
+    let (open_end, after) = leading_number(rest.strip_prefix(" ") ?? return .None) ?? return .None
+    let wrappers: u64 = 0
+    let context = (try after.strip_prefix(" ")).ok()
+    if (try after.strip_prefix(" -")).ok() is .Some(more) && leading_number(more) is .Some((n, end)) && (try end.strip_prefix(" ")).ok() is .Some(last) {
+        wrappers = n
+        context = .Some(last)
+    }
+    let all = context ?? return .None
+    let bytes: [u8] = all
+    let to: u64 = 0
+    while to < bytes.len && bytes[to] != '\n' && bytes[to] != '\r' { to += 1 }
+    .Some(SliceCut { open_start, open_end, wrappers, context: all[0..to].clone() })
+}
+
+/// A slice in the nodes of a context, `[name, attributes, ...]` from the outside. Stops at one that the
+/// schema does not have or that needs attributes, which cannot be trusted.
+priv fn in_context(schema: Schema, move slice: Slice, context: str) -> Slice {
+    let out = move slice
+    if out.size() == 0 { return out }
+    let json = (try std.json.Value.parse(context)).ok() ?? return out
+    if !(json is .List { .. }) { return out }
+    let i = json.len()
+    while i >= 2 {
+        i -= 2
+        let name = (json.at_view(i) ?? return out).as_str() ?? return out
+        let kind = schema.node_type(name) ?? return out
+        if kind.has_required_attrs() || kind.is_leaf() { return out }
+        let attrs = Attrs.from_json(json.at_view(i + 1) ?? return out) ?? Attrs.new()
+        let node = (try kind.create(schema, attrs, out.content.clone(), [])).ok() ?? return out
+        out = Slice.new(Fragment.of([node]), out.open_start + 1, out.open_end + 1)
+    }
+    out
+}
+
+/// Nodes with what they need around them to be next to each other in one of the nodes around `at`.
+priv fn fitted_together(schema: Schema, content: Fragment, at: ResolvedPos) -> Fragment {
+    if content.len() < 2 { return content.clone() }
+    let depth = at.depth + 1
+    while depth > 0 {
+        depth -= 1
+        let m = at.node(depth).content_match_at(schema, at.index(depth)) ?? continue
+        if fitted_from(schema, content, m) is .Some(made) { return Fragment.of(made) }
+    }
+    content.clone()
+}
+
+priv fn fitted_from(schema: Schema, content: Fragment, from: ContentMatch) -> Option<Vec<Node>> {
+    let m = from
+    let last_wrap: Vec<NodeType> = []
+    let out: Vec<Node> = []
+    for n in content.nodes {
+        let wrap = m.find_wrapping(schema, n.kind) ?? return .None
+        if out.len() > 0 && last_wrap.len() > 0 && added_to(schema, wrap, last_wrap, n, out[out.len() - 1], 0) is .Some(more) {
+            out[out.len() - 1] = more
+            continue
+        }
+        if out.len() > 0 { out[out.len() - 1] = closed_end(schema, out[out.len() - 1], last_wrap.len()) }
+        let wrapped = wrapped_in(schema, n, wrap, 0)
+        m = m.match_type(schema, wrapped.kind) ?? return .None
+        out.push(wrapped)
+        last_wrap = wrap
+    }
+    .Some(out)
+}
+
+/// A node in those of `wrap` from the place `from` on.
+priv fn wrapped_in(schema: Schema, n: Node, wrap: Vec<NodeType>, from: u64) -> Node {
+    let out = n.clone()
+    let i = wrap.len()
+    while i > from {
+        i -= 1
+        out = (try wrap[i].create(schema, Attrs.new(), Fragment.of([out.clone()]), [])).ok() ?? return out
+    }
+    out
+}
+
+/// `sibling`, which was made with `last_wrap`, with a node added in it. None when it does not go there.
+priv fn added_to(schema: Schema, wrap: Vec<NodeType>, last_wrap: Vec<NodeType>, n: Node, sibling: Node, depth: u64) -> Option<Node> {
+    if depth >= wrap.len() || depth >= last_wrap.len() || wrap[depth] != last_wrap[depth] { return .None }
+    let last = sibling.len()
+    if last > 0 && added_to(schema, wrap, last_wrap, n, sibling.child(last - 1), depth + 1) is .Some(inner) { return .Some(sibling.with_content(sibling.content.clone().with_child(last - 1, inner))) }
+    let m = sibling.content_match_at(schema, last)?
+    let wanted = if depth + 1 == wrap.len() { n.kind } else { wrap[depth + 1] }
+    if m.match_type(schema, wanted) is .None { return .None }
+    let content = sibling.content.clone()
+    content.push(wrapped_in(schema, n, wrap, depth + 1))
+    .Some(sibling.with_content(content))
+}
+
+/// A node whose last nodes have what they need at their ends, `depth` deep.
+priv fn closed_end(schema: Schema, n: Node, depth: u64) -> Node {
+    if depth == 0 || n.len() == 0 { return n.clone() }
+    let content = n.content.clone().with_child(n.len() - 1, closed_end(schema, n.child(n.len() - 1), depth - 1))
+    if n.content_match_at(schema, n.len()) is .Some(m) && m.fill_before(schema, Fragment.new(), true, 0) is .Some(fill) { content.append(fill) }
+    n.with_content(content)
+}
+
+/// A slice that is open less deep, with what its nodes need where they are closed now.
+priv fn closed_to(schema: Schema, move slice: Slice, open_start: u64, open_end: u64) -> Slice {
+    let out = move slice
+    if open_start < out.open_start { out = Slice.new(closed_side(schema, out.content, false, open_start, out.open_start, 0, out.open_end), open_start, out.open_end) }
+    if open_end < out.open_end { out = Slice.new(closed_side(schema, out.content, true, open_end, out.open_end, 0, 0), out.open_start, open_end) }
+    out
+}
+
+priv fn closed_side(schema: Schema, content: Fragment, at_end: bool, from: u64, to: u64, depth: u64, open_end: u64) -> Fragment {
+    if content.len() == 0 { return content.clone() }
+    let index = if at_end { content.len() - 1 } else { 0 }
+    let n: view Node = content.nodes[index]
+    let inner = n.content.clone()
+    let end = if content.len() > 1 { 0 } else { open_end }
+    if depth + 1 < to { inner = closed_side(schema, inner, at_end, from, to, depth + 1, end) }
+    if depth >= from {
+        let start = n.kind.content_match()
+        if at_end {
+            if start.match_fragment(schema, inner, 0, inner.len()) is .Some(m) && m.fill_before(schema, Fragment.new(), true, 0) is .Some(fill) { inner.append(fill) }
+        } else if start.fill_before(schema, inner, end <= depth, 0) is .Some(fill) {
+            fill.append(inner)
+            inner = fill
+        }
+    }
+    content.clone().with_child(index, n.with_content(inner))
+}

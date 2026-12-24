@@ -2,7 +2,8 @@
 
 The package `system` asks the desktop for things on behalf of your app: file dialogs, message boxes, notifications, the
 clipboard, an icon in the panel, shortcuts that work everywhere, the place of the window, media keys and more. Linux
-does all that its desktops offer. On macOS and Windows every request is answered with `.Unavailable` for now.
+does all that its desktops offer. The part for Windows is new and has only run under Wine. On macOS every request is
+answered with `.Unavailable` for now.
 
 `blood show system.Ask` lists every request with its answer, `blood show system.Event` everything an app can hear.
 
@@ -77,9 +78,10 @@ was closed, as an app in the panel does.
 
 ## Links, files and shared texts
 
-`App.schemes` and `App.opens` say what your app opens. On Linux it writes that down for the desktop as it starts, unless an installer did.
+`App.schemes` and `App.opens` say what your app opens. On Linux and Windows it writes that down for the desktop as it
+starts, on Linux unless an installer did.
 Then these events come, whether the app was running or not: `Link` for a link, `Open` for a file, `Shared` for a
-text from another app, which no Linux desktop has. Anyone can make a link, so check what is in it.
+text from another app, which Linux and Windows do not have. Anyone can make a link, so check what is in it.
 
 ## A program around the app
 

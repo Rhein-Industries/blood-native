@@ -195,8 +195,7 @@ void bn_root_resized(int w, int h) {
 
 static void on_surroundings(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; push_env(); }
 
-static void on_fonts(GObject *o, GParamSpec *p, gpointer data) {
-    (void)o, (void)p, (void)data;
+static void fonts_changed(void) {
     if (!views) return;
     fonts++;
     bn_pango_reset();
@@ -208,6 +207,8 @@ static void on_fonts(GObject *o, GParamSpec *p, gpointer data) {
     bn_applying--;
     push_env();
 }
+
+static void on_fonts(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; fonts_changed(); }
 
 static const char *const look_settings[] = {"notify::gtk-application-prefer-dark-theme", "notify::gtk-theme-name", "notify::gtk-enable-animations"};
 static const char *const window_states[] = {"notify::is-active", "notify::maximized", "notify::fullscreened"};
@@ -306,6 +307,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     GtkSettings *s = gtk_widget_get_settings(bn_window);
     for (size_t i = 0; i < G_N_ELEMENTS(look_settings); i++) g_signal_connect(s, look_settings[i], G_CALLBACK(on_surroundings), NULL);
     for (size_t i = 0; i < G_N_ELEMENTS(font_settings); i++) if (g_object_class_find_property(G_OBJECT_GET_CLASS(s), font_settings[i] + strlen("notify::"))) g_signal_connect(s, font_settings[i], G_CALLBACK(on_fonts), NULL);
+    bn_window_options(BN_WINDOW_FRAMED | BN_WINDOW_RESIZABLE, 0, 0);
     bn_input_open();
     /* The window has its surface, and so its scale, but shows only with the first content. */
     gtk_widget_realize(bn_window);
@@ -314,6 +316,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::state", G_CALLBACK(on_surroundings), NULL);
     g_bus_get(G_BUS_TYPE_SESSION, NULL, on_bus, NULL);
     push_locale();
+    bn_push((BnEvent){.kind = BN_EV_FACTS, .text = "can\x1fstick"});
     push_env();
     return 1;
 }
@@ -358,6 +361,8 @@ static void place_fresh(void) {
     fresh = NULL;
     v->awaits = NULL;
     gtk_widget_insert_after(GTK_WIDGET(v), into, fresh_after ? GTK_WIDGET(fresh_after) : NULL);
+    bn_view_count(v);
+    bn_view_aim(v);
 }
 
 static void create(BnIn *in) {
@@ -393,6 +398,7 @@ static void remove_view(BnView *v) {
     /* GTK would look for another widget to focus, which is the core's to decide. */
     bn_drop_focus(GTK_WIDGET(v));
     forget(GTK_WIDGET(v));
+    bn_view_uncount(v);
     bn_changes++;
     gtk_widget_unparent(GTK_WIDGET(v));
 }
@@ -410,6 +416,7 @@ static void set_extent(BnView *v, float w, float h) {
     v->holder->extent_w = w - v->look.border.left;
     v->holder->extent_h = h - v->look.border.top;
     gtk_widget_queue_resize(GTK_WIDGET(v->holder));
+    bn_view_hold(v->holder);
 }
 
 /* ---- scrolling ---- */
@@ -531,6 +538,22 @@ static void on_pasted(GObject *clipboard, GAsyncResult *result, gpointer data) {
 
 static void paste(BnView *v, GdkClipboard *from) { gdk_clipboard_read_text_async(from, NULL, on_pasted, g_memdup2(&v->id, sizeof v->id)); }
 
+/* Files and a text as other programs take them. `files` has the last first. */
+static GdkContentProvider *carried(GSList *files, const char *text) {
+    GdkContentProvider *all[2];
+    gsize n = 0;
+    if (files) {
+        GSList *in_order = NULL;
+        for (GSList *f = files; f; f = f->next) in_order = g_slist_prepend(in_order, f->data);
+        GdkFileList *list = gdk_file_list_new_from_list(in_order);
+        all[n++] = gdk_content_provider_new_typed(GDK_TYPE_FILE_LIST, list);
+        g_boxed_free(GDK_TYPE_FILE_LIST, list);
+        g_slist_free(in_order);
+    }
+    if (*text) all[n++] = gdk_content_provider_new_typed(G_TYPE_STRING, text);
+    return n ? gdk_content_provider_new_union(all, n) : NULL;
+}
+
 /* A desktop may have the middle button paste nothing, which fields of GTK's follow by themselves. */
 static void paste_selected(BnView *v) {
     gboolean on = TRUE;
@@ -553,7 +576,8 @@ static void apply(BnIn *in, uint8_t op) {
         BnSides s;
         r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
         s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
-        if (v && !in->bad) bn_view_set_frame(v, r, s);
+        BnStick k = bn_stick(in);
+        if (v && !in->bad) bn_view_set_frame(v, r, s, k);
         break;
     }
     case BN_OP_LOOK: {
@@ -570,6 +594,16 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_WANTS: { uint32_t w = bn_u32(in); if (v && !in->bad) bn_view_wants(v, w); break; }
     case BN_OP_ACCESS: { BnAccess a = bn_access(in); if (v && !in->bad) bn_view_set_access(v, a); break; }
     case BN_OP_EXTENT: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad) set_extent(v, w, h); break; }
+    case BN_OP_CARRY: {
+        uint16_t n = bn_u16(in);
+        GSList *files = NULL;
+        while (n-- && !in->bad) { char *path = bn_dup(bn_str(in)); files = g_slist_prepend(files, g_file_new_for_path(path)); g_free(path); }
+        char *text = bn_dup(bn_str(in));
+        if (v && !in->bad) bn_view_carry(v, carried(files, text));
+        g_slist_free_full(files, g_object_unref);
+        g_free(text);
+        break;
+    }
     case BN_OP_FOCUS: if (v) bn_command_focus(v); break;
     case BN_OP_BLUR: gtk_window_set_focus(GTK_WINDOW(bn_window), NULL); break;
     case BN_OP_REVEAL: reveal(v); break;
@@ -592,6 +626,8 @@ static void apply(BnIn *in, uint8_t op) {
         if (v && !in->bad) bn_type_at(v, r);
         break;
     }
+    case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); push_env(); break; }
+    case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_changed(); g_free(path); break; }
     default: break; /* from a later version of the core */
     }
 }

@@ -17,7 +17,7 @@ priv fn scene_of(s: Written) -> Scene needs { Gauge } {
 priv fn byte_at(mut scene: Scene, x: f64, y: f64) -> u64 needs { Gauge } {
     let at = layout.Point { x: x + 8.0, y: y + 8.0 }
     assert scene.mem.point_in(id(["t"]), at) == .None
-    assert scene.mem.answer(scene.nodes)
+    assert scene.mem.answer(scene.nodes, scene.sizes)
     match scene.mem.point_in(id(["t"]), at) { .Some(p) => p.byte, .None => 999 }
 }
 
@@ -25,13 +25,13 @@ priv fn byte_at(mut scene: Scene, x: f64, y: f64) -> u64 needs { Gauge } {
 priv fn letter_in(mut scene: Scene, x: f64, y: f64) -> u64 needs { Gauge } {
     let at = layout.Point { x: x + 8.0, y: y + 8.0 }
     let _ = scene.mem.point_in(id(["t"]), at)
-    let _ = scene.mem.answer(scene.nodes)
+    let _ = scene.mem.answer(scene.nodes, scene.sizes)
     match scene.mem.point_in(id(["t"]), at) { .Some(p) => p.letter ?? 99, .None => 999 }
 }
 
 priv fn caret_in(mut scene: Scene, byte: u64) -> layout.Rect needs { Gauge } {
     assert scene.mem.caret_at(id(["t"]), byte) == .None
-    let _ = scene.mem.answer(scene.nodes)
+    let _ = scene.mem.answer(scene.nodes, scene.sizes)
     let r = scene.mem.caret_at(id(["t"]), byte) ?? layout.Rect {}
     layout.Rect { x: r.x - 8.0, y: r.y - 8.0, w: r.w, h: r.h }
 }
@@ -131,5 +131,127 @@ test "drawing that asks for a place is drawn again with the answer, also when th
         let _ = s.render<Written, u64>(Written { text: "hello world", width: 60.0 }, draw_caret)
         frame = s.nodes[s.find(id(["caret"])) ?? 0].frame
         assert frame.x == 0.0 && frame.y == 25.0
+    }
+}
+
+test "the platform is not asked again about a text that stays the same" {
+    let times: std.cell.Cell<u64> = std.cell.Cell.new(0)
+    provide { Tallied(times) } {
+        let s = scene_of(Written { text: "one two three four five six seven", width: 100.0 })
+        assert byte_at(mut s, 35.0, 30.0) > 0
+        let first = times.get()
+        // The same question again.
+        let _ = s.mem.point_in(id(["t"]), layout.Point { x: 43.0, y: 38.0 })
+        assert !s.mem.answer(s.nodes, s.sizes)
+        assert times.get() == first
+        // Another point needs a few more sizes, and none the second time.
+        let _ = byte_at(mut s, 5.0, 60.0)
+        let more = times.get()
+        let _ = letter_in(mut s, 36.0, 30.0)
+        let _ = letter_in(mut s, 6.0, 60.0)
+        assert times.get() == more
+    }
+}
+
+priv const NEWLINE: u32 = 10
+priv const SPACE: u32 = 32
+priv const SLASH: u32 = 47
+
+/// Letters as wide as in `Gauge.Estimate` in lines as high as their highest letter, like on a real platform.
+/// A word may break behind a slash, and inside if it is too long.
+priv layer HighLetters: Gauge {
+    fn size(content: Content, _blob: [u8], _w: f64, _h: f64, room_w: f64) -> layout.LeafSize {
+        let .Text(t) = content else { return layout.LeafSize {} }
+        // Width and height of every letter.
+        let letters: Vec<(u32, f64, f64)> = []
+        for s in t.spans { for c in s.text.chars() {
+            let code: u32 = c
+            letters.push((code, s.style.size / 2.0, s.style.size * 1.25))
+        } }
+        let widest: f64 = 0.0
+        let below: f64 = 0.0
+        let high: f64 = 0.0
+        let x: f64 = 0.0
+        let i: u64 = 0
+        while i < letters.len() {
+            if letters[i].0 == NEWLINE { below += if high == 0.0 { 25.0 } else { high }; x = 0.0; high = 0.0; i += 1; continue }
+            let end = i + 1
+            while end < letters.len() && letters[end].0 != NEWLINE && letters[end - 1].0 != SPACE && letters[end - 1].0 != SLASH { end += 1 }
+            let w: f64 = 0.0
+            // Behind the last word before a line break and at the end a space counts.
+            for k in i..end { if letters[k].0 != SPACE || end == letters.len() || letters[end].0 == NEWLINE { w += letters[k].1 } }
+            if t.wrap && x > 0.0 && x + w > room_w { below += high; x = 0.0; high = 0.0 }
+            for k in i..end {
+                if t.wrap && letters[k].0 != SPACE && x > 0.0 && x + letters[k].1 > room_w { below += high; x = 0.0; high = 0.0 }
+                x += letters[k].1
+                high = high.max(letters[k].2)
+                if letters[k].0 != SPACE { widest = widest.max(x) }
+            }
+            i = end
+        }
+        layout.LeafSize { w: widest, h: below + if high == 0.0 { 25.0 } else { high }, baseline: 0.0 }
+    }
+}
+
+priv struct Spans { spans: Vec<(str, f64)>, width: f64 }
+
+priv fn draw_spans(s: Spans, mut v: View<u64>) {
+    let text = Text {}
+    for (part, size) in s.spans { text.spans.push(Span { text: part.clone(), style: style.TextStyle { size } }) }
+    v.rich("t", move text, style.new().w(s.width).pad(8.0))
+}
+
+test "letters of another height do not begin a line" {
+    provide { HighLetters } {
+        let scene = Scene.new()
+        // "one TALL two " / "three four".
+        let _ = scene.render<Spans, u64>(Spans { spans: [("one ", 20.0), ("TALL", 24.0), (" two three four", 20.0)], width: 156.0 }, draw_spans)
+        assert byte_at(mut scene, -1.0, 12.0) == 0
+        assert byte_at(mut scene, 999.0, 12.0) == 12
+        // "seven" ends at the edge.
+        let tight = Scene.new()
+        let _ = tight.render<Spans, u64>(Spans { spans: [("it is seven or eight", 20.0)], width: 126.0 }, draw_spans)
+        assert byte_at(mut tight, 999.0, 12.0) == 11
+        assert byte_at(mut tight, 1.0, 31.0) == 12
+        // Where only the higher letters reach.
+        assert byte_at(mut scene, 1.0, 28.0) == 0
+        assert byte_at(mut scene, 1.0, 31.0) == 13
+        assert byte_at(mut scene, 999.0, 31.0) == 23
+        assert caret_in(mut scene, 1) == layout.Rect { x: 10.0, y: 0.0, w: 0.0, h: 30.0 }
+        assert caret_in(mut scene, 10) == layout.Rect { x: 108.0, y: 0.0, w: 0.0, h: 30.0 }
+        assert caret_in(mut scene, 15) == layout.Rect { x: 20.0, y: 30.0, w: 0.0, h: 25.0 }
+    }
+}
+
+test "a higher word that goes to the next line takes its height along" {
+    provide { HighLetters } {
+        let scene = Scene.new()
+        // "one two " / "TALLER end", where "TAL" alone would stay on the first line.
+        let _ = scene.render<Spans, u64>(Spans { spans: [("one two ", 20.0), ("TALLER", 24.0), (" end", 20.0)], width: 136.0 }, draw_spans)
+        assert byte_at(mut scene, 1.0, 26.0) == 8
+        assert byte_at(mut scene, 999.0, 24.0) == 7
+        assert caret_in(mut scene, 8) == layout.Rect { x: 0.0, y: 25.0, w: 0.0, h: 30.0 }
+        assert caret_in(mut scene, 16) == layout.Rect { x: 92.0, y: 25.0, w: 0.0, h: 30.0 }
+    }
+}
+
+test "an address breaks at its slashes and a word without end inside" {
+    provide { HighLetters } {
+        let scene = Scene.new()
+        // "at a/bcd/" / "efgh/ijk " / "end".
+        let _ = scene.render<Spans, u64>(Spans { spans: [("at a/bcd/efgh/ijk end", 20.0)], width: 116.0 }, draw_spans)
+        assert byte_at(mut scene, 1.0, 30.0) == 9
+        assert byte_at(mut scene, 999.0, 5.0) == 9
+        assert byte_at(mut scene, 1.0, 60.0) == 18
+        assert caret_in(mut scene, 7).y == 0.0
+        assert caret_in(mut scene, 11) == layout.Rect { x: 20.0, y: 25.0, w: 0.0, h: 25.0 }
+        let long = Scene.new()
+        // "a " / "bcdefghij" and on.
+        let _ = long.render<Spans, u64>(Spans { spans: [("a bcdefghijklmnopqrstuvwxyz", 20.0)], width: 106.0 }, draw_spans)
+        assert byte_at(mut long, 1.0, 30.0) == 2
+        assert byte_at(mut long, 1.0, 55.0) == 11
+        assert byte_at(mut long, 21.0, 80.0) == 22
+        assert caret_in(mut long, 4) == layout.Rect { x: 20.0, y: 25.0, w: 0.0, h: 25.0 }
+        assert caret_in(mut long, 13) == layout.Rect { x: 20.0, y: 50.0, w: 0.0, h: 25.0 }
     }
 }

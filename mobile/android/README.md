@@ -43,7 +43,8 @@ puts both into the environment before the app starts, so `appdata` finds them:
 
 `on` only changes the state. What has to be written is written after `step`, with `android.tend`:
 `example/main.blood` keeps its list that way. `android.save` is for something else: for what the user is in
-the middle of when Android ends the app to get memory, and brings it back later.
+the middle of when Android ends the app to get memory, and brings it back later. It holds up to 500,000 bytes; the log
+says when an app gives more, and nothing is kept then.
 
 ## What the app prints, and bugs
 
@@ -59,7 +60,7 @@ state for each event; for a very large state turn it off:
     android.start<State, Msg>(State {}, recovers: false)
 
 An app that fails four times without anything going well in between is over, and so is one that does not
-recover. Its last picture stays, and `AppView.show` starts another program in its place. `AppActivity` shows the
+recover: `step` returns `android.OVER` then. Skip what you do behind it, as the example does. Its last picture stays, and `AppView.show` starts another program in its place. `AppActivity` shows the
 message and a button that starts the app anew; override `onTrap` for a page of your own.
 
 ## The whole screen
@@ -86,6 +87,16 @@ once: a slider, or a page to draw on. With `v.leave_ways(id, .Vertical)` it leav
 what scrolls around it. A thing that is picked up after a rest, as `base.sortable` has them, leaves all ways until
 then.
 
+Of several fingers on one list the last one moves it. When that is lifted, the one before goes on.
+
+## Keys
+
+A field of Android's takes the keys that it edits with before the app hears of them. A box that wants some of them
+first says so: `v.capture_keys(["Enter"]) { move k => Msg.Send }` in a chat sends with Enter in a field of several lines, and
+Shift and Enter still break the line. An input method that is composing keeps its keys, and nothing of a password comes.
+
+`v.type_into("find")` sends letters of a real keyboard to a field from anywhere on the page.
+
 ## Languages and the time
 
 `v.locale()` is the user's language, with what they set apart from it: `de-AT-u-hc-h12` for somebody in
@@ -103,8 +114,11 @@ from any thread.
 
 `checks/run.sh` runs the host against the code of Android 9 and Android 16 on a desktop computer, through
 Robolectric, with real apps behind it: fingers on the scroll area, the sheet, the menus and the rich editor of
-`base`, input methods, keys, files, traps, screen readers. The library for arm64 is compiled and linked with the
-NDK.
+`base`, input methods, keys, files, traps, screen readers. Nothing else in this repository
+starts it: whoever changes the wire format or this folder has to.
+
+The library for arm64 was compiled and linked with NDK r27c, but nothing has ever loaded it. The Gradle files were
+never run, so no package for a device was made with them yet.
 
 What such a run cannot show: the look of real fonts and shadows on a graphics chip, how fast it is on a phone,
 real keyboards on the screen, TalkBack's voice, and the way into the log, whose code was only tried on the

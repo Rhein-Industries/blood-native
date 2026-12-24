@@ -220,6 +220,30 @@ final class FieldBox extends EditText {
         return at <= head ? Math.max(at, 0) : Math.max(at, tail) + more;
     }
 
+    /** Types something where the cursor is, in place of what is selected, as if the user had. */
+    void insert(String text) {
+        endComposing();
+        int from = Math.max(0, Math.min(getSelectionStart(), getSelectionEnd())), to = Math.max(from, Math.max(getSelectionStart(), getSelectionEnd()));
+        getText().replace(from, to, text);
+    }
+
+    /** Keeps what an input method has written so far, and has it start anew. */
+    void endComposing() {
+        if (!isComposing()) return;
+        BaseInputConnection.removeComposingSpans(getText());
+        InputMethodManager keyboard = getContext().getSystemService(InputMethodManager.class);
+        if (keyboard != null) keyboard.restartInput(this);
+    }
+
+    boolean isComposing() {
+        return BaseInputConnection.getComposingSpanStart(getText()) >= 0;
+    }
+
+    /** Whether nobody but the app may know what is typed into it. */
+    boolean isSecret() {
+        return purpose == PASSWORD;
+    }
+
     boolean isMultiline() {
         return multiline;
     }

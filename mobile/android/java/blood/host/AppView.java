@@ -34,6 +34,7 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.InputMethodManager;
+import android.widget.TextView;
 import java.nio.BufferUnderflowException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -189,6 +190,8 @@ public final class AppView extends ViewGroup implements Screen {
      * @param level one of {@link ComponentCallbacks2}
      */
     public void trimMemory(int level) {
+        // Running short has only begun: then it is not worth the time to make it all again.
+        if (level <= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) return;
         // From here on the app is not seen, or the system is about to end others.
         boolean all = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL;
         Pictures.trim(all);
@@ -321,10 +324,16 @@ public final class AppView extends ViewGroup implements Screen {
     private void start() {
         started = true;
         env = "";
+        // The app says anew what it wants of a new view.
+        goesBack = false;
+        listenForBack(false);
+        // Words from Java may have come before there was a size. The app needs its views to answer them.
+        List<Events.Event> before = events.take();
         push(Events.LOCALE, Events.NEW_VIEWS, 0, 0, 0, 0, 0, 0, config.getLocales().get(0).toLanguageTag());
         facts.clear();
         tellFacts("clock", Surroundings.clock());
         tellEnv();
+        events.add(before);
     }
 
     /** What the app was last told besides, by its names in the wire format. */
@@ -480,7 +489,8 @@ public final class AppView extends ViewGroup implements Screen {
         Log.e("blood", e instanceof Trap ? "a trap in the app: " + e.getMessage() : "the app cannot go on", e);
         double wait = Program.OVER;
         // More than one try, as the app may fail again where it starts. It says itself when to give up.
-        for (RuntimeException last = e; last instanceof Trap; ) {
+        int tries = 0;
+        for (RuntimeException last = e; last instanceof Trap && tries < MOST_TRIES; tries++) {
             Marks at = Marks.of(nodes);
             try {
                 recovering = true;
@@ -503,6 +513,9 @@ public final class AppView extends ViewGroup implements Screen {
         if (listener != null) handler.post(() -> listener.onTrap(this, e));
         return wait;
     }
+
+    /** More than the app itself allows. One that fails besides, where it saves for instance, would never end. */
+    private static final int MOST_TRIES = 8;
 
     /** The app is brought back and starts with nothing shown: the views before go once it shows something. */
     private boolean recovering;
@@ -590,6 +603,10 @@ public final class AppView extends ViewGroup implements Screen {
                 } catch (BufferUnderflowException e) {
                     Log.e("blood", "an operation that is not to be read: " + op, e);
                     whole = false;
+                } catch (RuntimeException e) {
+                    // The system turns some down, such as a text for the clipboard that is too large. The app can go on without.
+                    if (op < Wire.FOCUS) throw e;
+                    Log.e("blood", "the system does not do what the app asks for: " + op, e);
                 }
             }
             return whole;
@@ -692,6 +709,7 @@ public final class AppView extends ViewGroup implements Screen {
     }
 
     private void clear() {
+        taken.clear();
         for (int i = getChildCount() - 1; i >= 0; i--) remove((NodeView) getChildAt(i));
     }
 
@@ -811,9 +829,45 @@ public final class AppView extends ViewGroup implements Screen {
             case Wire.ORIENTATIONS: Actions.orientations(getContext(), in.u32()); break;
             case Wire.FINGER: touch.belongs(in.u32(), in.u64()); break;
             case Wire.APP_SETTINGS: Actions.appSettings(getContext()); break;
+            case Wire.INSERT: {
+                NodeView v = nodes.get(in.u64());
+                String text = in.str();
+                if (v == null) return;
+                if (v.field != null) v.field.insert(text); else if (v.types()) v.send(Events.TYPED, 0, 0, 0, 0, 0, text);
+                break;
+            }
+            case Wire.END_COMPOSING: {
+                NodeView v = nodes.get(in.u64());
+                if (v == null) return;
+                if (v.field != null) v.field.endComposing();
+                else if (v.typing != null && v.typing.isComposing()) {
+                    v.typing.finishComposingText();
+                    if (keyboard() != null) keyboard().restartInput(v);
+                }
+                break;
+            }
+            case Wire.EDIT: {
+                int what = in.u8();
+                NodeView v = nodes.get(in.u64());
+                View to = v != null ? v.inner : findFocus();
+                if (to instanceof TextView && what < EDITS.length) ((TextView) to).onTextContextMenuItem(EDITS[what]);
+                break;
+            }
+            case Wire.TAKE_KEYS: {
+                taken.clear();
+                for (int n = in.u16(); n > 0; n--) {
+                    int mods = in.u32();
+                    taken.add(new Taken(mods, in.str()));
+                }
+                break;
+            }
+            case Wire.PASS_KEY: passed = in.flag(); break;
             default: break;
         }
     }
+
+    /** Android's names for what an Edit menu does, in the order of the wire format. */
+    private static final int[] EDITS = {android.R.id.undo, android.R.id.redo, android.R.id.cut, android.R.id.copy, android.R.id.paste, android.R.id.selectAll};
 
     private void reveal(NodeView v) {
         Rect r = new Rect(0, 0, v.getWidth(), v.getHeight());
@@ -1110,6 +1164,45 @@ public final class AppView extends ViewGroup implements Screen {
         if (at != null) at.focusShown();
     }
 
+    /** A key that the app gets before what has the focus: {@code *} for all. */
+    private static final class Taken {
+        final int mods;
+        final String key;
+
+        Taken(int mods, String key) {
+            this.mods = mods;
+            this.key = key;
+        }
+
+        boolean is(KeyEvent e, String name, int held) {
+            if (key.equals("*")) return true;
+            if (mods != held) return false;
+            // A letter is the key that types it, also with Shift, or the one at its place where the layout has none.
+            return key.equals(name) || key.length() == 1 && (key.equalsIgnoreCase(name) || key.equalsIgnoreCase(Keys.base(e))
+                    || name.codePointAt(0) >= 128 && key.equals(Keys.latin(e.getKeyCode())));
+        }
+    }
+
+    private final List<Taken> taken = new ArrayList<>();
+    /** The keys that were kept from what has the focus, until they come up. */
+    private final SparseBooleanArray kept = new SparseBooleanArray();
+    /** The app has no use for the key that it was asked about. */
+    private boolean passed;
+
+    /** Whether the app has asked to get a key first. What an input method works with and what is typed into a password field is not its business. */
+    private boolean takes(KeyEvent e, String name, int mods, NodeView at) {
+        if (name == null || at == null || e.isSystem() || Keys.isModifier(e.getKeyCode())) return false;
+        if (at.field != null && (at.field.isSecret() || at.field.isComposing()) || at.typing != null && at.typing.isComposing()) return false;
+        for (Taken t : taken) if (t.is(e, name, mods)) return true;
+        return false;
+    }
+
+    private void sendKey(NodeView at, KeyEvent e, String name, int mods, boolean waits) {
+        boolean types = (mods & ~Wire.SHIFT) == 0 && name.codePointCount(0, name.length()) == 1;
+        push(Events.KEY, at != null ? at.id : Wire.ROOT, e.getAction() == KeyEvent.ACTION_DOWN ? 1 : 0, e.getRepeatCount() > 0 ? 1 : 0, waits ? 4 : 0, 0, mods, 0,
+                name + Events.BETWEEN + (types ? name : "") + Events.BETWEEN + Keys.place(e) + Events.BETWEEN + Keys.base(e));
+    }
+
     private boolean heldBack;
     /** The keys that are held, each with what had the focus on its way down. */
     private final SparseArray<View> downs = new SparseArray<>();
@@ -1145,6 +1238,25 @@ public final class AppView extends ViewGroup implements Screen {
         if (down) downs.put(code, f); else downs.remove(code);
         if (down) used.delete(code);
         NodeView at = NodeView.of(f);
+        if (!down && kept.get(code)) {
+            kept.delete(code);
+            return true;
+        }
+        if (down) kept.delete(code);
+        // The app has asked for it before anybody else.
+        boolean asked = down && takes(e, name, mods, at);
+        if (asked) {
+            passed = false;
+            sendKey(at, e, name, mods, true);
+            flush();
+            if (closed) return true;
+            if (!passed) {
+                kept.put(code, true);
+                return true;
+            }
+            // It may have moved the focus all the same.
+            if (at.dead || findFocus() != f) return true;
+        }
         // A widget comes first, but Tab always moves on, also out of a text of many lines.
         // With Ctrl a letter types nothing, but it may copy, paste or undo.
         boolean chord = f instanceof FieldBox && name != null && name.codePointCount(0, name.length()) == 1 && (mods & (Wire.CTRL | Wire.SUPER)) != 0 && (mods & Wire.ALT) == 0;
@@ -1171,11 +1283,14 @@ public final class AppView extends ViewGroup implements Screen {
             if (down) used.put(code, true);
             return true;
         }
-        boolean types = plain && name.codePointCount(0, name.length()) == 1;
         int moved = focusings;
-        push(Events.KEY, at != null ? at.id : Wire.ROOT, down ? 1 : 0, e.getRepeatCount() > 0 ? 1 : 0, 0, 0, mods, 0, name + Events.BETWEEN + (types ? name : "") + Events.BETWEEN + Keys.place(e) + Events.BETWEEN + Keys.base(e));
         // The app hears of the key before it does anything else, and may use it itself.
-        flush();
+        if (asked) {
+            answered = false;
+        } else {
+            sendKey(at, e, name, mods, false);
+            flush();
+        }
         if (closed) return true;
         if (answered) {
             if (down && tab && at != null && !at.dead && at.types() && focusings != moved && modal() == null) leaveAfter(at, mods != 0);
@@ -1261,6 +1376,7 @@ public final class AppView extends ViewGroup implements Screen {
     private void dropKeys() {
         downs.clear();
         used.clear();
+        kept.clear();
         letSpaceGo();
     }
 

@@ -21,8 +21,8 @@ import java.nio.charset.StandardCharsets;
  * says what it types and composes, and takes back single letters with the key for that.
  */
 final class Typing extends BaseInputConnection {
-    /** No keyboard takes back more than this at once. */
-    private static final int MOST = 10000;
+    /** Each letter taken back is a key that the app hears of. One that asks for all there is must not hold up the app for long. */
+    private static final int MOST = 1000;
 
     private final NodeView node;
     /** What is being composed, and not part of the text yet. */
@@ -44,6 +44,10 @@ final class Typing extends BaseInputConnection {
     /** Whether the node is typed into by another keyboard now, or by none. */
     private boolean over() {
         return node.typing != this || node.dead || node.off() || (node.wants & Wire.WANTS_TEXT) == 0;
+    }
+
+    boolean isComposing() {
+        return !composing.isEmpty();
     }
 
     private void compose(String text, int from, int to) {
@@ -83,6 +87,7 @@ final class Typing extends BaseInputConnection {
 
     /** Line breaks are the key for them, as a hardware keyboard has it. */
     private void type(String text) {
+        text = text.replace("\r\n", "\n").replace('\r', '\n');
         for (int from = 0; from < text.length(); ) {
             int to = text.indexOf('\n', from);
             if (to == from) {

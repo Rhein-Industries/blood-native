@@ -126,7 +126,8 @@ position and a running transition, and so does the state a component keeps for i
 - Siblings need different keys. If two share one, both are shown and work, but `cx.focus` and the like reach only
   the first, and what is kept for the others goes by their order.
 - The same key in different containers is fine: every row has its own `"done"`.
-- To start a view afresh, change its key: `"form-${s.form_number}"` gives an empty form each time the number changes.
+- To start a view afresh, change its key: with `"form-${s.form_number}"`, each new number drops the focus and all that
+  the form's components kept.
 - Wrapping a node in another container changes its path. It is made anew once.
 
 ## Larger apps
@@ -182,6 +183,7 @@ for everything below with `v.use_colors(...)`.
 | an effect | the line in `on` that changes the value |
 | a resource | a `work.Load` in the state ([Loading a value](background-work.md#loading-a-value)) |
 | a context | a parameter |
+| an error boundary | none: a mistake such as reading past the end of a list ends the app, so expected failures belong in the state |
 | cleanup when a component goes | nothing: state kept for a node goes with the node |
 
 A signal updates only what reads it. Here the whole tree is declared again and compared. That costs little for a

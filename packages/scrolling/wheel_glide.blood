@@ -1,0 +1,136 @@
+// Ported from nsh crates/nsh-core/src/scroll/wheel_glide.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// How a notch of a mouse wheel glides, on Chromium's curve: each notch eases in and out to its
+/// target, sooner the farther it goes. A notch during a glide moves the target on and keeps the
+/// speed the glide has, so that a run of notches is one motion.
+namespace scrolling
+
+/// Chromium counts durations in frames of 60 Hz.
+priv const GLIDE_FRAME: f64 = 1000.0 / 60.0
+/// Notches of up to 120 points take 12 frames, those from 480 points 6, linearly between.
+priv const GLIDE_NEAR: f64 = 120.0
+priv const GLIDE_FAR: f64 = 480.0
+priv const GLIDE_SLOWEST: f64 = 12.0
+priv const GLIDE_FASTEST: f64 = 6.0
+/// Lengths and seconds shorter than this count as none.
+priv const GLIDE_EPSILON: f64 = 0.01
+/// The curve is the ease in and out of CSS, cubic-bezier(0.42, 0, 0.58, 1).
+priv const GLIDE_X1: f64 = 0.42
+priv const GLIDE_X2: f64 = 0.58
+
+/// A glide in flight. Its target is kept by the caller and passed to each call. Times inside are
+/// counted from `start`.
+@derive(Copy) pub struct WheelGlide {
+    /// Where the current segment starts.
+    priv from: layout.Point = layout.Point {}
+    priv start: f64 = 0.0
+    /// When the current segment began.
+    priv began: f64 = 0.0
+    /// When it ends.
+    priv total: f64 = 0.0
+    /// Height of the curve's first handle, which carries the speed of the segment before.
+    priv y1: f64 = 0.0
+}
+
+/// The larger component, with its sign.
+priv fn major(p: layout.Point) -> f64 { if p.x.abs() > p.y.abs() { p.x } else { p.y } }
+
+priv fn minus(a: layout.Point, b: layout.Point) -> layout.Point { layout.Point { x: a.x - b.x, y: a.y - b.y } }
+
+/// How long a segment of `by` takes, less what it is late by.
+priv fn glide_length(by: layout.Point, late: f64 = 0.0) -> f64 {
+    let slope = (GLIDE_FASTEST - GLIDE_SLOWEST) / (GLIDE_FAR - GLIDE_NEAR)
+    let frames = GLIDE_SLOWEST + (major(by).abs() - GLIDE_NEAR) * slope
+    (held(frames, GLIDE_FASTEST, GLIDE_SLOWEST) * GLIDE_FRAME - late).max(0.0)
+}
+
+/// Starts a glide, one frame in already so that the first frame drawn has moved.
+pub fn WheelGlide.new(from: layout.Point, target: layout.Point, now: f64) -> WheelGlide {
+    WheelGlide { from, start: now - GLIDE_FRAME, total: glide_length(minus(target, from)) }
+}
+
+/// When it arrives.
+pub fn WheelGlide.end(g: WheelGlide) -> f64 { g.start + g.total }
+
+/// The same glide after the content moved by `by`.
+pub fn WheelGlide.shifted(g: WheelGlide, by: layout.Point) -> WheelGlide { WheelGlide { from: plus(g.from, by), ..g } }
+
+/// Where it is at `now` on its way to `target`.
+pub fn WheelGlide.value(g: WheelGlide, target: layout.Point, now: f64) -> layout.Point {
+    let duration = g.total - g.began
+    let t = now - g.start - g.began
+    if duration <= 0.0 || t >= duration { return target }
+    if t <= 0.0 { return g.from }
+    mix(g.from, target, Curve.new(GLIDE_X1, g.y1, GLIDE_X2, 1.0).progress(t / duration))
+}
+
+/// Its speed `t` after its start, in points per second along the larger axis.
+priv fn WheelGlide.speed(g: WheelGlide, target: layout.Point, t: f64) -> f64 {
+    let duration = g.total - g.began
+    if duration <= 0.0 { return 0.0 }
+    Curve.new(GLIDE_X1, g.y1, GLIDE_X2, 1.0).slope((t - g.began) / duration) * major(minus(target, g.from)) / (duration / 1000.0)
+}
+
+/// The glide after its target moved from `old` to `target` at `now`.
+pub fn WheelGlide.retargeted(g: WheelGlide, old: layout.Point, target: layout.Point, now: f64) -> WheelGlide {
+    if major(minus(old, target)).abs() < GLIDE_EPSILON { return g }
+    let late = (g.began - (now - g.start)).max(0.0)
+    let t = (now - g.start).max(g.began)
+    let here = g.value(old, g.start + t)
+    let by = minus(target, here)
+    if major(by).abs() < GLIDE_EPSILON { return WheelGlide { from: here, began: t, total: t, ..g } }
+    if g.total - g.began <= 0.0 { return WheelGlide { total: glide_length(by, late), ..g } }
+    let speed = g.speed(old, t)
+    // A fast glide given a short notch would have to turn back unless the segment is short too.
+    let bound = if speed.abs() < GLIDE_EPSILON { std.f64.INFINITY } else { major(by) / speed * 2.5 * 1000.0 }
+    let duration = glide_length(by, late).min(if bound < 0.0 { std.f64.INFINITY } else { bound })
+    if duration / 1000.0 < GLIDE_EPSILON { return WheelGlide { total: t, ..g } }
+    let slope = held(speed * (duration / 1000.0) / major(by), -1000.0, 1000.0)
+    WheelGlide { from: here, began: t, total: t + duration, y1: GLIDE_X1 * slope, ..g }
+}
+
+/// A cubic Bezier timing curve from (0, 0) to (1, 1), as the coefficients of its polynomials.
+@derive(Copy) priv struct Curve { ax: f64, bx: f64, cx: f64, ay: f64, by: f64, cy: f64 }
+
+priv fn Curve.new(x1: f64, y1: f64, x2: f64, y2: f64) -> Curve {
+    let cx = 3.0 * x1
+    let bx = 3.0 * (x2 - x1) - cx
+    let cy = 3.0 * y1
+    let by = 3.0 * (y2 - y1) - cy
+    Curve { ax: 1.0 - cx - bx, bx, cx, ay: 1.0 - cy - by, by, cy }
+}
+
+priv fn Curve.x(c: Curve, t: f64) -> f64 { ((c.ax * t + c.bx) * t + c.cx) * t }
+priv fn Curve.y(c: Curve, t: f64) -> f64 { ((c.ay * t + c.by) * t + c.cy) * t }
+priv fn Curve.dx(c: Curve, t: f64) -> f64 { (3.0 * c.ax * t + 2.0 * c.bx) * t + c.cx }
+priv fn Curve.dy(c: Curve, t: f64) -> f64 { (3.0 * c.ay * t + 2.0 * c.by) * t + c.cy }
+
+/// The parameter where the curve's x is `x`: by Newton's method, then by halving.
+priv fn Curve.parameter(c: Curve, x: f64) -> f64 {
+    let t = x
+    for _ in 0..8 {
+        let off = c.x(t) - x
+        if off.abs() < 0.000_000_1 { return t }
+        let d = c.dx(t)
+        if d.abs() < 0.000_001 { break }
+        t -= off / d
+    }
+    let lo: f64 = 0.0
+    let hi: f64 = 1.0
+    t = x
+    while hi - lo > 0.000_000_001 {
+        let v = c.x(t)
+        if (v - x).abs() < 0.000_000_1 { return t }
+        if x > v { lo = t } else { hi = t }
+        t = (lo + hi) / 2.0
+    }
+    t
+}
+
+/// How far along it is at `x` of its time.
+priv fn Curve.progress(c: Curve, x: f64) -> f64 { c.y(c.parameter(held(x, 0.0, 1.0))) }
+
+priv fn Curve.slope(c: Curve, x: f64) -> f64 {
+    let t = c.parameter(held(x, 0.0, 1.0))
+    let dx = c.dx(t)
+    if dx.abs() < 0.000_000_001 { 0.0 } else { c.dy(t) / dx }
+}

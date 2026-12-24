@@ -1,0 +1,168 @@
+// Ported from nsh crates/nsh-core/src/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Where a key takes the end of a selection.
+namespace markup
+
+/// The place one character from `at`. The end of a text and the start of the next are two places, a
+/// line break apart, but one when the next continues it.
+fn SelectionTexts.step(t: SelectionTexts, level: TextLevel, at: TextPosition, forward: bool) -> TextPosition {
+    let text = at.text
+    let offset = at.offset
+    loop {
+        let stops = caret_stops(t.content(level, text))
+        if forward {
+            if stop_after(stops, offset) is .Some(next) { return TextPosition { text, offset: next } }
+            if text + 1 >= t.count(level) { return TextPosition { text, offset } }
+            text += 1
+            offset = 0
+            if !t.continues(level, text) { return TextPosition { text, offset } }
+        } else {
+            if stop_before(stops, offset) is .Some(next) { return TextPosition { text, offset: next } }
+            if text == 0 { return TextPosition { text, offset } }
+            let joined = t.continues(level, text)
+            text -= 1
+            offset = t.content(level, text).len()
+            if !joined { return TextPosition { text, offset } }
+        }
+    }
+}
+
+/// A character passed on a walk through the texts, and the place on its other side.
+@derive(Copy, Eq)
+priv struct Passed { c: u32, to: TextPosition }
+
+/// The character after `at` or the one before it; between two texts a line break, unless the second
+/// continues the first. `None` past all texts.
+priv fn SelectionTexts.beside(t: SelectionTexts, level: TextLevel, at: TextPosition, forward: bool) -> Option<Passed> {
+    let text = at.text
+    let offset = at.offset
+    loop {
+        let content = t.content(level, text)
+        if forward {
+            if offset < content.len() {
+                let c = std.text.scalar_at(content, offset)
+                return .Some(Passed { c, to: TextPosition { text, offset: offset + char_len(c) } })
+            }
+            if text + 1 >= t.count(level) { return .None }
+            text += 1
+            offset = 0
+            if !t.continues(level, text) { return .Some(Passed { c: '\n', to: TextPosition { text, offset } }) }
+        } else {
+            if offset > 0 {
+                let before = std.text.char_start_before(content, offset)
+                return .Some(Passed { c: std.text.scalar_at(content, before), to: TextPosition { text, offset: before } })
+            }
+            if text == 0 { return .None }
+            let joined = t.continues(level, text)
+            text -= 1
+            offset = t.content(level, text).len()
+            if !joined { return .Some(Passed { c: '\n', to: TextPosition { text, offset } }) }
+        }
+    }
+}
+
+/// The end of the next word after `at`, or the start of the one before it, over the spaces, the
+/// punctuation and the line breaks between. An ideograph or a kana is a word.
+fn SelectionTexts.word_step(t: SelectionTexts, level: TextLevel, at: TextPosition, forward: bool) -> TextPosition {
+    let here = at
+    loop {
+        let .Some(next) = t.beside(level, here, forward) else { return here }
+        if is_spaceless(next.c) { return next.to }
+        if t.is_in_word(level, here, next, forward) { break }
+        here = next.to
+    }
+    loop {
+        let .Some(next) = t.beside(level, here, forward) else { return here }
+        if !t.is_in_word(level, here, next, forward) { return here }
+        here = next.to
+    }
+}
+
+/// Whether the character passed from `at` is of a word.
+priv fn SelectionTexts.is_in_word(t: SelectionTexts, level: TextLevel, at: TextPosition, passed: Passed, forward: bool) -> bool {
+    if word_kind(passed.c) == .Word { return true }
+    is_apostrophe(passed.c) && t.beside(level, at, !forward) is .Some(before) && word_kind(before.c) == .Word && t.beside(level, passed.to, forward) is .Some(after) && word_kind(after.c) == .Word
+}
+
+/// The end of the paragraph that `at` is in, or its start; those of the next or the one before when it
+/// is there already. A paragraph is a text and the texts that continue it.
+fn SelectionTexts.paragraph_step(t: SelectionTexts, level: TextLevel, at: TextPosition, forward: bool) -> TextPosition {
+    let (first, last) = t.line_of(level, at.text)
+    if forward {
+        let end = t.end_of(level, last)
+        if at < end || last + 1 >= t.count(level) { return end }
+        let (_, next) = t.line_of(level, last + 1)
+        return t.end_of(level, next)
+    }
+    if at > (TextPosition { text: first }) || first == 0 { return TextPosition { text: first } }
+    let (before, _) = t.line_of(level, first - 1)
+    TextPosition { text: before }
+}
+
+/// The end of all texts, or their start.
+fn SelectionTexts.document_edge(t: SelectionTexts, level: TextLevel, forward: bool) -> TextPosition {
+    let count = t.count(level)
+    if forward && count > 0 { t.end_of(level, count - 1) } else { TextPosition {} }
+}
+
+/// The caret at `at`, a box of no width: at the end of the character before it when `at_line_end`,
+/// else at the start of the one after it. Where the engine cannot place characters, the left side of
+/// the text's frame.
+fn SelectionTexts.caret<P: TextPlaces>(t: SelectionTexts, places: P, at: TextPosition, at_line_end: bool) -> layout.Rect {
+    let content = t.content(.Mounted, at.text)
+    let offset = snapped(content, at.offset)
+    let stops = caret_stops(content)
+    // The box of a line break is not on the line of the caret beside it.
+    let before: Option<layout.Rect> = .None
+    if stop_before(stops, offset) is .Some(from) && !(char_before(content, offset) is .Some(c) && is_line_break(c)) {
+        before = places.range_bounds(at.text, TextRange { start: from, end: offset })
+        if before is .Some(box) { before = .Some(layout.Rect { x: box.x + box.w, y: box.y, w: 0.0, h: box.h }) }
+    }
+    let after: Option<layout.Rect> = .None
+    if stop_after(stops, offset) is .Some(to) && !(char_after(content, offset) is .Some(c) && is_line_break(c)) {
+        after = places.range_bounds(at.text, TextRange { start: offset, end: to })
+    }
+    let (first, second) = if at_line_end { (before, after) } else { (after, before) }
+    let frame = t.texts[at.text].frame
+    let box = if first is .Some(b) { b } else if second is .Some(b) { b } else { frame }
+    layout.Rect { x: box.x, y: box.y, w: 0.0, h: box.h }
+}
+
+/// The place in `text` nearest to `x` and `y`.
+priv fn SelectionTexts.offset_in<P: TextPlaces>(t: SelectionTexts, places: P, text: u64, x: f64, y: f64) -> TextPosition {
+    let point = point_in(t.texts[text].frame, layout.Point { x, y })
+    t.clamped(.Mounted, TextPosition { text, offset: places.offset_at(text, point) })
+}
+
+/// Texts at fractional points may be this far into each other's lines.
+priv const LINE_OVERLAP: f64 = 0.5
+
+/// The place on the line below `caret`, or above it, nearest to `x`: in the text of `at` while it has a
+/// line there, else in the next text that is not beside it on its row. Past the last line, the end of
+/// the texts; before the first, their start.
+fn SelectionTexts.line_step<P: TextPlaces>(t: SelectionTexts, places: P, at: TextPosition, caret: layout.Rect, x: f64, forward: bool) -> TextPosition {
+    let half = caret.h / 2.0
+    let frame = t.texts[at.text].frame
+    let y = if forward { caret.y + caret.h + half } else { caret.y - half }
+    if (if forward { y < frame.y + frame.h } else { y > frame.y }) { return t.offset_in(places, at.text, x, y) }
+    if forward {
+        for i in at.text + 1..t.texts.len() {
+            let next = t.texts[i].frame
+            if next.y >= caret.y + caret.h - LINE_OVERLAP { return t.offset_in(places, i, x, next.y + std.num.min<f64>(half, next.h / 2.0)) }
+        }
+    } else {
+        let i = at.text
+        while i > 0 {
+            i -= 1
+            let next = t.texts[i].frame
+            if next.y + next.h <= caret.y + LINE_OVERLAP { return t.offset_in(places, i, x, next.y + next.h - std.num.min<f64>(half, next.h / 2.0)) }
+        }
+    }
+    t.document_edge(.Mounted, forward)
+}
+
+/// The end of the line that `caret` is on, or its start, in the text of `at`.
+fn SelectionTexts.line_edge<P: TextPlaces>(t: SelectionTexts, places: P, at: TextPosition, caret: layout.Rect, forward: bool) -> TextPosition {
+    let frame = t.texts[at.text].frame
+    t.offset_in(places, at.text, if forward { frame.x + frame.w } else { frame.x }, caret.y + caret.h / 2.0)
+}

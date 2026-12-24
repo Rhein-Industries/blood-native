@@ -1,0 +1,127 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/character_count.rs, extensions/trailing_node.rs, extensions/clear_document.rs and view/render.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tests of counting and limits, placeholders, plain text and what keeps a document in order.
+namespace richtext
+
+test "characters and words are counted" {
+    let e = starter_editor("doc(p('Hello world') p('second line, 😀'))")?
+    // Blocks come together without anything between, and an emoji is two.
+    assert e.character_count() == 26 && e.word_count() == 4
+    e.limit.mode = .NodeSize
+    assert e.character_count() == e.doc().size()
+}
+
+test "words are counted by what is between them" {
+    let cases: Vec<(str, u64)> = [
+        ("", 0), ("  ", 0), ("one", 1), ("don't stop", 2), ("3.14 and 1,000", 3), ("a.b c", 2), ("a, b", 2), ("e\u{301}te", 1), ("你好 ok", 3), ("a-b", 2), ("snake_case", 1),
+    ]
+    for (text, count) in cases { assert "$text: ${count_words(text)}" == "$text: $count" }
+}
+
+priv fn limited(text: str, limit: CharacterLimit) -> Editor fails { Error } { starter_editor(text, ["trailingNode"], [Extension { name: "characterCount", behaviors: [.Limit { limit }] }])? }
+
+test "what makes the document too long is not typed" {
+    let e = limited("doc(p('abc<a>'))", CharacterLimit { limit: .Some(5) })?
+    assert e.type_text("de") && !e.type_text("f")
+    assert shown(e) == "doc(p('abcde<a>'))"
+    // Deleting is always allowed.
+    let tr = e.tr()
+    tr.transform.delete(e.schema(), 5, 6)?
+    e.apply(tr)?
+    // The limit can change, and go.
+    e.limit.limit = .Some(10)
+    assert e.type_text("efgh")
+    e.limit.limit = .None
+    assert e.type_text("more than ten")
+}
+
+test "of what is pasted only as much goes in as there is room for" {
+    let e = limited("doc(p('abc<a>'))", CharacterLimit { limit: .Some(6) })?
+    assert e.paste_text("defghij") && shown(e) == "doc(p('abcdef<a>'))"
+    // What it takes the place of does not count.
+    let all = limited("doc(p('hello'))", CharacterLimit { limit: .Some(4000) })?
+    assert all.run(.SelectAll) && all.paste_text("pq")
+    assert all.doc().text_content(all.schema()) == "pq"
+}
+
+test "a first document that is too long loses its start" {
+    let e = limited("doc(p('abcdefgh'))", CharacterLimit { limit: .Some(5) })?
+    assert e.doc().text_content(e.schema()) == "defgh" && !e.can(.Undo)
+    let kept = limited("doc(p('abcdefgh'))", CharacterLimit { limit: .Some(5), trims_first: false })?
+    assert kept.doc().text_content(kept.schema()) == "abcdefgh"
+    // It may get shorter, but not longer.
+    assert kept.run(.DeleteRange { from: 1, to: 2 }) && !kept.type_text("x")
+}
+
+test "a document ends with a block to type in" {
+    let e = starter_editor("doc(h('a<a>'))")?
+    assert e.type_text("b") && shown(e) == "doc(h('ab<a>') p())"
+    // Only once, and undone with what it follows.
+    assert e.type_text("c") && shown(e) == "doc(h('abc<a>') p())"
+    let tr = e.tr()
+    tr.transform.delete(e.schema(), 5, 7)?
+    tr.meta.set(SKIP_TRAILING_BLOCK_META, .Bool(true))
+    e.apply(tr)?
+    assert shown(e) == "doc(h('abc<a>'))"
+    let kit = starter_kit(StarterOptions { trailing_block: TrailingBlockOptions { node: .Some("heading"), not_after: ["codeBlock"] } })
+    let code = editor_with("doc(pre('a<a>'))", kit)?
+    assert code.type_text("b") && shown(code) == "doc(pre('ab<a>'))"
+    let other = editor_with("doc(p('a<a>'))", kit)?
+    assert other.type_text("b") && shown(other) == "doc(p('ab<a>') h())"
+}
+
+test "a plain block stays when all is deleted" {
+    let e = starter_editor("doc(h('<a>one') ul(li(p('two<b>'))))", ["trailingNode"])?
+    assert press_key(mut e, "Backspace")
+    assert shown(e) == "doc(p('<a>'))"
+    let kept = starter_editor("doc(h('<a>one<b>'))", ["trailingNode"])?
+    let tr = kept.tr()
+    tr.delete_selection(kept.schema())?
+    tr.meta.set(PREVENT_CLEAR_META, .Bool(true))
+    kept.apply(tr)?
+    assert shown(kept) == "doc(h('<a>'))"
+    // A part that is deleted leaves the block as it is.
+    let part = starter_editor("doc(h('<a>one<b>') p('two'))", ["trailingNode"])?
+    assert press_key(mut part, "Backspace") && shown(part) == "doc(h('<a>') p('two'))"
+}
+
+priv fn placeholders_of(text: str, o: PlaceholderOptions, is_editable: bool = true, is_composing: bool = false) -> str fails { Error } {
+    let e = starter_editor(text, ["trailingNode"], [Extension { name: "placeholder", behaviors: [.Placeholder { options: o.clone() }] }])?
+    e.is_editable = is_editable
+    std.text.join(e.placeholders(is_composing).map({ p => "${p.text} ${p.from}-${p.to}" }), ", ")
+}
+
+test "an empty document says something" {
+    let o = PlaceholderOptions { text: .Some("Write"), by_type: [NodePlaceholder { node: "heading", text: "Title" }] }
+    assert placeholders_of("doc(p('<a>'))", o)? == "Write 0-2"
+    assert placeholders_of("doc(p('a<a>'))", o)? == ""
+    assert placeholders_of("doc(p('a') p('<a>'))", o)? == ""
+    // A type of its own says it always.
+    assert placeholders_of("doc(p('a') h('<a>'))", o)? == "Title 3-5"
+    assert placeholders_of("doc(p('<a>'))", o, false)? == "" && placeholders_of("doc(p('<a>'))", o, true, true)? == ""
+    // In others, and not only where the cursor is.
+    assert placeholders_of("doc(h('<a>') h())", o)? == "Title 0-2"
+    let all = PlaceholderOptions { only_current: false, only_when_editable: false, includes_children: true, ..o }
+    assert placeholders_of("doc(h('<a>') q(h()))", all, false)? == "Title 0-2, Title 3-5"
+}
+
+test "content is a line for each block" {
+    let all = starter_kit()
+    all.append_move(table_kit())
+    let kit = Kit.new(all)?
+    for (text, wanted) in [
+        ("doc(p('a') p('b'))", "a\nb"), ("doc(h('a') ul(li(p('b')) li(p('c') p('d'))))", "a\nb\nc\nd"), ("doc(p('a' br 'b'))", "a\nb"),
+        ("doc(table(tr(th(p('a')) th(p('b') p('c'))) tr(td(p('d')) td(p()))))", "a\tb c\nd\t"),
+    ] { assert "$text: ${tagged(kit.schema(), text)?.doc.content.to_text(kit.schema())}" == "$text: $wanted" }
+}
+
+test "text is pasted as a block for each line" {
+    let e = starter_editor("doc(p('a<a>b'))", ["trailingNode"])?
+    assert e.paste_text("1\r\n2\n3")
+    assert shown(e) == "doc(p('a1') p('2') p('3<a>b'))"
+    // One line goes into the block that is there, with its marks.
+    let bold = starter_editor("doc(h(b('a<a>b')))", ["trailingNode"])?
+    assert bold.paste_text("x") && shown(bold) == "doc(h(b('ax<a>b')))"
+    let code = starter_editor("doc(pre('a<a>b'))", ["trailingNode"])?
+    assert code.paste_text("1\n2") && shown(code) == "doc(pre('a1\n2<a>b'))"
+    assert !code.paste_text("")
+}

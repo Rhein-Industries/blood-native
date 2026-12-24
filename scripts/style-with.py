@@ -28,7 +28,7 @@ out = ["// Written by scripts/style-with.py from the fields of the structs. Do n
 out += lines("box.", fields("packages/layout/style.blood", "Style"))
 out += lines("look.", fields("packages/style/style.blood", "Look"))
 out += lines("text.", fields("packages/style/style.blood", "TextStyle"))
-out += ["    if m.lines != 0 { s.lines = m.lines }", "    if m.nowrap { s.nowrap = true }", "    if m.selectable { s.selectable = true }", "    move s", "}", "",
+out += ["    if m.reading != .Auto { s.reading = m.reading }", "    if m.lines != 0 { s.lines = m.lines }", "    if m.nowrap { s.nowrap = true }", "    if m.selectable { s.selectable = true }", "    move s", "}", "",
   'test "a style adds to another without undoing it" {',
   "    let s = new().w(10.0).pad(4.0).bg(rgb(0x112233)).with(new().w(20.0).rounded(3.0))",
   "    assert s.box.width == .Px(20.0)", "    assert s.box.padding == edges(4.0)", "    assert s.look.bg == rgb(0x112233)", "    assert s.look.radius.tl == 3.0", "}"]

@@ -1,0 +1,239 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where the parts of a list are.
+namespace lists
+
+/// Where each part of the content starts, and how long all of it is with its padding.
+@derive(Copy, Eq, Show) pub struct Blocks { pub header: f64, pub body: f64, pub footer: f64, pub total: f64 }
+
+/// How many rows the items take.
+pub fn List.rows(l: List) -> u64 { if l.count == 0 { 0 } else { (l.count - 1) / l.options.columns + 1 } }
+
+/// The measured size of an item, or `None` while the list counts with the estimate.
+pub fn List.measured_size(l: List, index: u64) -> Option<f64> { l.sizes.get_cloned(index) }
+
+/// The start of each part of the content.
+pub fn List.blocks(l: List) -> Blocks {
+    let gap = main_gap(l)
+    let padding = main_padding(l)
+    let at = padding.start
+    let any = false
+    let header = at
+    if l.header is .Some(size) {
+        at += size
+        any = true
+    }
+    let body = at
+    let middle = if l.count > 0 { Option.Some(items_len(l)) } else { l.empty }
+    if middle is .Some(size) {
+        if any { at += gap }
+        body = at
+        at += size
+        any = true
+    }
+    let footer = at
+    if l.footer is .Some(size) {
+        if any { at += gap }
+        footer = at
+        at += size
+    }
+    Blocks { header, body, footer, total: at + padding.end }
+}
+
+/// How long the content is, as far as the list scrolls it.
+pub fn List.content_len(l: List) -> f64 {
+    let total = l.blocks().total
+    if inverted(l) {
+        // Short content lies in what the insets leave of the viewport.
+        total.max((l.viewport - l.inset.start - l.inset.end).max(0.0))
+    } else if rests_at_end(l) {
+        total.max(l.viewport)
+    } else {
+        total
+    }
+}
+
+/// Where item `index` starts, counted from the side item 0 is on.
+pub fn List.item_at(l: List, index: u64) -> f64 { l.blocks().body + row_start(l, row_of(l, index)) }
+
+/// The size of the row that item `index` is in: its largest item.
+pub fn List.row_len(l: List, index: u64) -> f64 { row_size(l, row_of(l, index)) }
+
+/// Where a stretch of `len` that starts at `at`, counted from the side of item 0, is in the content.
+pub fn List.to_content(l: List, at: f64, len: f64) -> f64 {
+    if inverted(l) { l.content_len() - at - len } else { at + leading(l) }
+}
+
+/// Where item `index` lies in the content of a list that is `cross` wide across, with its row's
+/// length along the list and its column's width across.
+pub fn List.item_rect(l: List, index: u64, cross: f64) -> layout.Rect {
+    let len = l.row_len(index)
+    let at = l.to_content(l.item_at(index), len)
+    let column = l.column(cross, index % l.options.columns, .None)
+    if l.options.horizontal {
+        layout.Rect { x: at, y: column.at, w: len, h: column.len }
+    } else {
+        layout.Rect { x: column.at, y: at, w: column.len, h: len }
+    }
+}
+
+/// Column `col` of a list that is `cross` wide across. With a `unit`, as in a terminal, a column is a
+/// whole number of units, and what is left over comes after the last one.
+pub fn List.column(l: List, cross: f64, col: u64, unit: Option<f64>) -> Stretch {
+    let padding = cross_padding(l)
+    let gap = cross_gap(l)
+    let n = l.options.columns.to_f64()
+    let len = ((cross - padding.start - padding.end - gap * (n - 1.0)) / n).max(0.0)
+    if unit is .Some(u) && u > 0.0 { len = (len / u + 0.001).floor() * u }
+    Stretch { at: padding.start + col.to_f64() * (len + gap), len }
+}
+
+/// The width of a header or footer: the content's, inside the padding.
+pub fn List.full_width(l: List, cross: f64) -> Stretch {
+    let padding = cross_padding(l)
+    Stretch { at: padding.start, len: (cross - padding.start - padding.end).max(0.0) }
+}
+
+/// The content offset that shows item `index` at `position` of the viewport (0 at its start, 1 at
+/// its end), shifted by `shift` and kept within what the list can scroll to. In a list laid out from
+/// its end, 0 is the bottom of the viewport and 1 its top.
+pub fn List.offset_for_index(l: List, index: u64, position: f64, shift: f64) -> f64 {
+    let i = std.num.min(index, l.count.saturating_sub(1))
+    let size = l.row_len(i)
+    let at = l.to_content(l.item_at(i), size)
+    let free = l.viewport - size
+    let (part, by) = (finite(position), finite(shift))
+    l.clamped(if inverted(l) { at - (1.0 - part) * free + by } else { at - part * free - by })
+}
+
+/// The offset of the last items: the end, or the top of an inverted list, where `scroll_to_end`
+/// goes back to its first items.
+pub fn List.end_offset(l: List) -> f64 {
+    if inverted(l) { -l.inset.start } else if l.options.in_page { l.clamped(l.content_len() - l.viewport) } else { own_end(l) }
+}
+
+/// The offsets the list can be scrolled to.
+pub fn List.offset_limits(l: List) -> Ends {
+    if l.options.in_page { l.limits } else { Ends { start: -l.inset.start, end: own_end(l) } }
+}
+
+pub fn List.clamped(l: List, offset: f64) -> f64 {
+    let limits = l.offset_limits()
+    offset.max(limits.start).min(limits.end)
+}
+
+/// The item the viewport starts in and how far past its start, to come back to later with
+/// `scroll_to_index(index, 0.0, -past, false)`. In a header, it is item 0 and a negative distance.
+@derive(Copy, Eq, Show) pub struct Position { pub index: u64, pub past: f64 }
+
+pub fn List.position(l: List) -> Option<Position> {
+    if l.count == 0 || l.viewport <= 0.0 { return .None }
+    let top = natural_offset(l)
+    let index = first_of_row(l, row_at(l, top - l.blocks().body))
+    .Some(Position { index, past: top - l.item_at(index) })
+}
+
+/// The first row at or before `y`, counted from the first item.
+priv fn row_at(l: List, y: f64) -> u64 { deltas_find(l.deltas, y.max(0.0), l.rows(), stride(l)) }
+
+priv fn first_of_row(l: List, row: u64) -> u64 {
+    let i = row * l.options.columns
+    if i < l.count { i } else { l.count - 1 }
+}
+
+priv fn row_of(l: List, index: u64) -> u64 { index / l.options.columns }
+
+/// What a row takes until it is measured, with the gap after it.
+priv fn stride(l: List) -> f64 { l.options.estimated + main_gap(l) }
+
+/// Where a row starts, counted from the first item.
+priv fn row_start(l: List, row: u64) -> f64 {
+    let r = std.num.min(row, l.rows())
+    r.to_f64() * stride(l) + deltas_before(l.deltas, r)
+}
+
+priv fn row_size(l: List, row: u64) -> f64 {
+    let start = row * l.options.columns
+    if start >= l.count { return 0.0 }
+    if l.sizes.is_empty() { return l.options.estimated }
+    let size = 0.0
+    for i in start..std.num.min(start + l.options.columns, l.count) { size = size.max(l.sizes.get_cloned(i) ?? l.options.estimated) }
+    size
+}
+
+/// How long the item rows are, without a gap after the last one.
+priv fn items_len(l: List) -> f64 {
+    if l.count == 0 { 0.0 } else { l.rows().to_f64() * stride(l) + deltas_total(l.deltas) - main_gap(l) }
+}
+
+/// Works out the differences from the estimate again from the measured sizes.
+priv fn rebuild_offsets(mut l: List) {
+    let entries: Vec<Entry> = []
+    let measured = l.sizes.entries_cloned()
+    for (i, _) in measured {
+        if i >= l.count { break }
+        let row = row_of(l, i)
+        if entries.len() > 0 && entries[entries.len() - 1].row == row { continue }
+        entries.push(Entry { row, by: row_size(l, row) - l.options.estimated })
+    }
+    deltas_build(mut l.deltas, entries)
+    l.dirty = true
+}
+
+priv fn update_row(mut l: List, row: u64) { deltas_set(mut l.deltas, row, row_size(l, row) - l.options.estimated) }
+
+/// The gap between rows, and the one between columns.
+priv fn main_gap(l: List) -> f64 { if l.options.horizontal { l.options.content.column_gap } else { l.options.content.row_gap } }
+priv fn cross_gap(l: List) -> f64 { if l.options.horizontal { l.options.content.row_gap } else { l.options.content.column_gap } }
+
+priv fn main_padding(l: List) -> Ends {
+    let p = l.options.content.padding
+    if !l.options.horizontal {
+        Ends { start: p.top, end: p.bottom }
+    } else if l.options.mirrored {
+        Ends { start: p.right, end: p.left }
+    } else {
+        Ends { start: p.left, end: p.right }
+    }
+}
+
+priv fn cross_padding(l: List) -> Ends {
+    let p = l.options.content.padding
+    if l.options.horizontal { Ends { start: p.top, end: p.bottom } } else { Ends { start: p.left, end: p.right } }
+}
+
+/// Where a cell of width `cell` lies in a column.
+priv fn align_cross(l: List, column: Stretch, cell: f64) -> f64 {
+    let free = column.len - cell
+    match l.options.content.align {
+        .Center => column.at + free / 2.0,
+        .End => column.at + free,
+        _ => column.at,
+    }
+}
+
+/// The free space before content that is shorter than the viewport of a list that rests at its end.
+priv fn leading(l: List) -> f64 { if rests_at_end(l) { (l.viewport - l.blocks().total).max(0.0) } else { 0.0 } }
+
+/// Where the viewport starts, counted from the side item 0 is on.
+priv fn natural_offset(l: List) -> f64 { if inverted(l) { l.content_len() - l.offset - l.viewport } else { l.offset - leading(l) } }
+
+/// The offset that shows the end of the content. Content too short to scroll rests at its start.
+priv fn own_end(l: List) -> f64 { (l.content_len() + l.inset.end - l.viewport).max(-l.inset.start) }
+
+/// The items whose rows touch the stretch from `from` to `to`.
+priv fn items_in(l: List, from: f64, to: f64) -> Option<Span> {
+    if l.count == 0 { return .None }
+    let body = l.blocks().body
+    if to < body || from > body + items_len(l) { return .None }
+    let first = row_at(l, from - body)
+    // Rows of no height share their start, and the search finds the last of them.
+    while first > 0 && row_start(l, first - 1) == row_start(l, first) { first -= 1 }
+    let last = (row_at(l, to - body) + 1) * l.options.columns - 1
+    .Some(Span { first: first * l.options.columns, last: if last < l.count { last } else { l.count - 1 } })
+}
+
+/// Whether item `index`'s row touches the stretch from `from` to `to`.
+priv fn overlaps(l: List, index: u64, from: f64, to: f64) -> bool {
+    let top = l.item_at(index)
+    top < to && top + l.row_len(index) > from
+}

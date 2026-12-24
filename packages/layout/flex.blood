@@ -1,0 +1,890 @@
+// Ported from Taffy (https://github.com/DioxusLabs/taffy, MIT) and nsh crates/nsh-core/src/core/layout_tree.rs (Apache-2.0,
+// Copyright 2026 Longbridge), changed.
+/// The flexbox algorithm: https://www.w3.org/TR/css-flexbox-1/#layout-algorithm, whose steps the
+/// numbers below are of. Where browsers agree with each other and not with it, they are followed.
+///
+/// From Native Shell, not from Taffy, and as in a browser: a container is as large as what its
+/// growing items hold, a column that turns out wider than its room is laid out at that width, and
+/// an aspect ratio follows the size an item is flexed to.
+///
+/// `_m` in a name stands for the main axis and `_c` for the cross axis. Sizes are those of border
+/// boxes, unless they are called inner.
+namespace layout
+
+/// A flex item on its way through the algorithm.
+priv struct FlexItem {
+    at: u64
+    align: Align
+    /// Whether it takes the cross size of its line, and whether it is aligned by its baseline.
+    stretch: bool
+    on_base: bool
+    /// The size, minimum and maximum of its style.
+    size_m: Option<f64>
+    size_c: Option<f64>
+    lo_m: Option<f64>
+    lo_c: Option<f64>
+    hi_m: Option<f64>
+    hi_c: Option<f64>
+    /// Those bounds with the ones that follow from the aspect ratio. They bound the hypothetical
+    /// size, but not how far the item flexes.
+    ratio_lo_m: Option<f64>
+    ratio_lo_c: Option<f64>
+    ratio_hi_m: Option<f64>
+    ratio_hi_c: Option<f64>
+    /// The main size per cross size.
+    ratio: Option<f64>
+    /// The aspect ratio, if the cross size follows from the main size the item is flexed to.
+    follows: Option<f64>
+    /// The margins at the start and end of each axis, and which of them are automatic.
+    m0: f64
+    m1: f64
+    c0: f64
+    c1: f64
+    auto_m0: bool
+    auto_m1: bool
+    auto_c0: bool
+    auto_c1: bool
+    border: Sides
+    /// Padding and border along each axis.
+    edge_m: f64
+    edge_c: f64
+    grow: f64
+    shrink: f64
+    shift: Point
+    /// The flex base size, and whether it is definite, not from the content.
+    basis: f64 = 0.0
+    firm: bool = false
+    /// The least main size, which for an automatic one comes from the content.
+    least: f64 = 0.0
+    hypo_m: f64 = 0.0
+    hypo_c: f64 = 0.0
+    used_m: f64 = 0.0
+    used_c: f64 = 0.0
+    frozen: bool = false
+    violation: f64 = 0.0
+    fraction: f64 = 0.0
+    /// From the item's upper margin edge; once it is placed, from the top of the container.
+    base: f64 = 0.0
+    /// The space in front of it, besides margins.
+    off_m: f64 = 0.0
+    off_c: f64 = 0.0
+}
+
+/// The items `from..to` of `Solver.flex_items`.
+@derive(Copy) priv struct FlexLine { from: u64, to: u64, cross: f64 = 0.0, off: f64 = 0.0 }
+
+/// What stays the same for a flex container, and its size once that is known.
+priv struct FlexBox {
+    row: bool
+    rtl: bool
+    /// Whether the main axis, and the cross axis, run backwards.
+    back: bool
+    wrap_back: bool
+    wraps: bool
+    align: Align
+    lines: Justify
+    justify: Justify
+    padding: Sides
+    border: Sides
+    bars: Size
+    /// Around the content box, and around the padding box.
+    around: Sides
+    outside: Sides
+    around_m: f64
+    around_c: f64
+    gap_m: f64
+    gap_c: f64
+    lo_m: Option<f64>
+    lo_c: Option<f64>
+    hi_m: Option<f64>
+    hi_c: Option<f64>
+    /// The size that was given, and its inside.
+    outer_m: Option<f64>
+    outer_c: Option<f64>
+    inner_m: Option<f64>
+    inner_c: Option<f64>
+    /// Whether a given size may be used for percentages and to wrap at.
+    firm_m: bool
+    firm_c: bool
+    size_m: f64 = 0.0
+    size_c: f64 = 0.0
+    room_m: Space = .MaxContent
+    room_c: Space = .MaxContent
+}
+
+/// A size of its main and cross sides.
+priv fn sized(row: bool, m: f64, c: f64) -> Size { if row { Size { w: m, h: c } } else { Size { w: c, h: m } } }
+priv fn known_of(row: bool, m: Option<f64>, c: Option<f64>) -> Known { if row { Known { w: m, h: c } } else { Known { w: c, h: m } } }
+priv fn room_of(row: bool, m: Space, c: Space) -> Room { if row { Room { w: m, h: c } } else { Room { w: c, h: m } } }
+priv fn main_of(row: bool, s: Size) -> f64 { if row { s.w } else { s.h } }
+priv fn cross_of(row: bool, s: Size) -> f64 { if row { s.h } else { s.w } }
+priv fn known_main(row: bool, k: Known) -> Option<f64> { if row { k.w } else { k.h } }
+priv fn known_cross(row: bool, k: Known) -> Option<f64> { if row { k.h } else { k.w } }
+
+/// The margins of `c` along the axes, added up.
+priv fn margin_m(c: FlexItem) -> f64 { c.m0 + c.m1 }
+priv fn margin_c(c: FlexItem) -> f64 { c.c0 + c.c1 }
+
+priv fn flex(items: Vec<Item>, mut v: Solver, at: u64, q: Input) -> Output needs { Measure } {
+    let s = items[at].style
+    let row = s.dir == .Row || s.dir == .RowReverse
+    let ask = q
+    if known_main(row, q.known).is_none() && s.wrap == .None && definite(if row { q.room.w } else { q.room.h }) is .Some(space)
+        && !(q.styled && px(if row { s.width } else { s.height }, if row { q.parent.w } else { q.parent.h }).is_some()) && flex_grows(items, v, at) {
+        // In a given room, items that grow add only their bases to the size, however much is in
+        // them. The size is that of the content, up to the room.
+        let size = Input { axis: if row { .X } else { .Y }, styled: q.styled, flows: q.flows, firm_h: q.firm_h, known: q.known, parent: q.parent, room: q.room }
+        let bases = main_of(row, flex_sized(items, mut v, at, size).size)
+        if row { size.room.w = .MaxContent } else { size.room.h = .MaxContent }
+        let content = main_of(row, flex_sized(items, mut v, at, size).size)
+        let main = big(bases, small(content, space))
+        if row { ask.known.w = .Some(main) } else { ask.known.h = .Some(main); ask.firm_h = true }
+    }
+    if !row && ask.axis != .X && ask.known.w.is_none() {
+        // Items that cannot get narrower can make a column wider than its room, and the others are
+        // then as wide as that. A column is also as wide as its items are before they flex.
+        let follows = ask.place && ratio_inside(items, v, at)
+        let space = definite(ask.room.w)
+        if follows || space.is_some() {
+            let w = run(items, mut v, at, Input { axis: .X, styled: ask.styled, flows: ask.flows, firm_h: ask.firm_h, known: ask.known, parent: ask.parent, room: ask.room }).size.w
+            if follows || w > (space ?? w) { ask.known.w = .Some(w) }
+        }
+    }
+    flex_sized(items, mut v, at, ask)
+}
+
+/// Whether an item of container `at` takes space that is left.
+priv fn flex_grows(items: Vec<Item>, v: Solver, at: u64) -> bool {
+    let i = v.nodes[at].first
+    while i != NONE {
+        if items[i].style.grow > 0.0 && items[i].style.position != .Absolute { return true }
+        i = v.nodes[i].next
+    }
+    false
+}
+
+/// The algorithm itself.
+priv fn flex_sized(items: Vec<Item>, mut v: Solver, at: u64, q: Input) -> Output needs { Measure } {
+    let s = items[at].style
+    let border = sides(s.border, q.parent.w)
+    let padding = sides(s.padding, q.parent.w)
+    let edges = sums(sides_plus(padding, border))
+    let ratio = ratio_of(s)
+    let lo = own_least(s, q.parent, edges, ratio)
+    let hi = own_most(s, q.parent, edges, ratio)
+    let own = if q.styled { known_clamped(own_size(s, q.parent, edges, ratio), lo, hi) } else { Known {} }
+    let known = known_or(q.known, known_floored(known_or(decided(lo, hi), own), edges))
+    let row = s.dir == .Row || s.dir == .RowReverse
+    if !q.place && known.w is .Some(w) && (known.h.is_some() || q.axis == .X) {
+        let h = known.h ?? 0.0
+        if row { return Output { size: Size { w, h: big(clamp(h, lo.h, hi.h), edges.h) } } }
+        return Output { size: Size { w: big(clamp(w, lo.w, hi.w), edges.w), h } }
+    }
+
+    let bars = bars_of(s)
+    let outside = sides_plus(border, bar_sides(bars, s.rtl))
+    let around = sides_plus(outside, padding)
+    let out = sums(around)
+    // Percentages of a box that is smaller than its padding are of nothing, not of less than that.
+    let inner = known_floored(known_plus(known, -out.w, -out.h), Size {})
+    let firm_h = q.firm_h || q.known.h.is_none()
+    let b = FlexBox {
+        row, rtl: s.rtl, back: s.dir == .RowReverse || s.dir == .ColumnReverse
+        wrap_back: s.wrap == .Reverse, wraps: s.wrap != .None
+        align: s.align_items, lines: s.align_content, justify: s.justify
+        padding, border, bars, around, outside
+        around_m: main_of(row, out), around_c: cross_of(row, out)
+        gap_m: if row { px0(s.gap_col, .Some(inner.w ?? 0.0)) } else { px0(s.gap_row, .Some(inner.h ?? 0.0)) }
+        gap_c: if row { px0(s.gap_row, .Some(inner.h ?? 0.0)) } else { px0(s.gap_col, .Some(inner.w ?? 0.0)) }
+        lo_m: known_main(row, lo), lo_c: known_cross(row, lo), hi_m: known_main(row, hi), hi_c: known_cross(row, hi)
+        outer_m: known_main(row, known), outer_c: known_cross(row, known)
+        inner_m: known_main(row, inner), inner_c: known_cross(row, inner)
+        firm_m: row || firm_h, firm_c: !row || firm_h
+    }
+    let room = Room {
+        w: room_floored(room_plus(room_or(known.w, q.room.w), -out.w), 0.0)
+        h: room_floored(room_plus(room_or(known.h, q.room.h), -out.h), 0.0)
+    }
+    b.room_m = if row { room.w } else { room.h }
+    b.room_c = if row { room.h } else { room.w }
+
+    let first = v.flex_items.len()
+    let first_line = v.flex_lines.len()
+    flex_gather(items, mut v, at, b)
+    flex_bases(items, mut v, b, first)
+    flex_break(mut v, b, first)
+    let result = flex_rest(items, mut v, at, b, q, first_line)
+    v.flex_items.truncate(first)
+    v.flex_lines.truncate(first_line)
+    result
+}
+
+/// The main size of a container that is given none.
+priv fn flex_outer_main(items: Vec<Item>, mut v: Solver, b: FlexBox, lines: u64) -> f64 needs { Measure } {
+    let content = flex_main_size(items, mut v, b, lines) + b.around_m
+    big(clamp(content, b.lo_m, b.hi_m), b.around_m - main_of(b.row, b.bars))
+}
+
+/// Everything from the main size of the container on (steps 4 to 16).
+priv fn flex_rest(items: Vec<Item>, mut v: Solver, at: u64, given: FlexBox, q: Input, lines: u64) -> Output needs { Measure } {
+    let b = given
+    if b.outer_m is .Some(m) {
+        b.size_m = m
+    } else {
+        b.size_m = flex_outer_main(items, mut v, b, lines)
+        b.inner_m = .Some(big(b.size_m - b.around_m, 0.0))
+        // Gaps that are a part of the size can only be told now.
+        let s = items[at].style
+        b.gap_m = px0(if b.row { s.gap_col } else { s.gap_row }, b.inner_m)
+    }
+    if !q.place && q.axis == (if b.row { Axis.X } else { Axis.Y }) { return Output { size: sized(b.row, b.size_m, 0.0) } }
+
+    let end = v.flex_lines.len()
+    for l in lines..end { flex_lengths(mut v, b, v.flex_lines[l]) }
+    let single = !b.wraps && b.outer_c.is_some()
+    for l in lines..end { flex_hypothetical_cross(items, mut v, b, v.flex_lines[l], single) }
+    if b.row {
+        for l in lines..end { flex_baselines(items, mut v, at, b, v.flex_lines[l]) }
+    }
+    flex_line_sizes(mut v, b, lines, single)
+    flex_used_cross(items, mut v, b, lines)
+    for l in lines..end { flex_justify(mut v, b, v.flex_lines[l]) }
+    for l in lines..end { flex_align(mut v, b, v.flex_lines[l]) }
+
+    // 15. The container's cross size.
+    let total: f64 = 0.0
+    for l in lines..end { total += v.flex_lines[l].cross }
+    total += gaps(b.gap_c, end - lines)
+    b.size_c = big(clamp(b.outer_c ?? (total + b.around_c), b.lo_c, b.hi_c), b.around_c - cross_of(b.row, b.bars))
+    let size = sized(b.row, b.size_m, b.size_c)
+    if !q.place { return Output { size } }
+
+    // 16. The lines in it.
+    let free = big(b.size_c - b.around_c, 0.0) - total
+    let mode = pack(b.lines, end - lines, free)
+    for l in lines..end {
+        let is_first = l == (if b.wrap_back { end - 1 } else { lines })
+        v.flex_lines[l].off = pack_offset(mode, end - lines, free, b.gap_c, b.wrap_back, is_first)
+    }
+    let result = flex_place(items, mut v, at, b, lines)
+    result.size = size
+    result
+}
+
+/// 1. The items, with what their styles say.
+priv fn flex_gather(items: Vec<Item>, mut v: Solver, at: u64, b: FlexBox) {
+    let inner = known_of(b.row, b.inner_m, b.inner_c)
+    let of = Known { w: inner.w, h: if if b.row { b.firm_c } else { b.firm_m } { inner.h } else { .None } }
+    let i = v.nodes[at].first
+    while i != NONE {
+        let s = items[i].style
+        if s.position != .Absolute {
+            let border = sides(s.border, inner.w)
+            let edges = sums(sides_plus(sides(s.padding, inner.w), border))
+            let follows = ratio_followed(s, items[at].style)
+            // Then it is not of the size in the item's style.
+            let r: Option<f64> = if follows.is_some() && ratio_waits(s, items[at].style) { .None } else { ratio_of(s) }
+            let size = own_size(s, of, edges, r)
+            let lo = own_least(s, of, edges, .None)
+            let hi = own_most(s, of, edges, .None)
+            let rlo = with_ratio(lo, r)
+            let rhi = with_ratio(hi, r)
+            let m = sides(s.margin, inner.w)
+            let align = s.align_self ?? b.align
+            let auto_c0 = is_auto(if b.row { s.margin.top } else { s.margin.left })
+            let auto_c1 = is_auto(if b.row { s.margin.bottom } else { s.margin.right })
+            let fit = if b.row { s.fit_height } else { s.fit_width }
+            let open = fit == .None && is_auto(if b.row { s.height } else { s.width })
+            v.flex_items.push(FlexItem {
+                at: i, align
+                stretch: !auto_c0 && !auto_c1 && (fit == .Stretch || (align == .Stretch && open))
+                on_base: align == .Baseline && !auto_c0 && !auto_c1
+                size_m: known_main(b.row, size), size_c: known_cross(b.row, size)
+                lo_m: known_main(b.row, lo), lo_c: known_cross(b.row, lo)
+                hi_m: known_main(b.row, hi), hi_c: known_cross(b.row, hi)
+                ratio_lo_m: known_main(b.row, rlo), ratio_lo_c: known_cross(b.row, rlo)
+                ratio_hi_m: known_main(b.row, rhi), ratio_hi_c: known_cross(b.row, rhi)
+                ratio: if r is .Some(x) && !b.row { .Some(1.0 / x) } else { r }
+                follows
+                m0: if b.row { m.left } else { m.top }
+                m1: if b.row { m.right } else { m.bottom }
+                c0: if b.row { m.top } else { m.left }
+                c1: if b.row { m.bottom } else { m.right }
+                auto_m0: is_auto(if b.row { s.margin.left } else { s.margin.top })
+                auto_m1: is_auto(if b.row { s.margin.right } else { s.margin.bottom })
+                auto_c0, auto_c1, border
+                edge_m: main_of(b.row, edges), edge_c: cross_of(b.row, edges)
+                grow: s.grow, shrink: s.shrink
+                shift: if s.anchor { shift(s, inner, b.rtl) } else { Point {} }
+            })
+        }
+        i = v.nodes[i].next
+    }
+}
+
+/// The cross size `c` is measured with while its main size is worked out, and whether it is
+/// definite. `room` is the cross room it has.
+priv fn flex_known_cross(b: FlexBox, c: FlexItem, room: Space) -> (Option<f64>, bool) {
+    if c.size_c.is_some() { return (clamped(c.size_c, c.ratio_lo_c, c.ratio_hi_c), true) }
+    if c.align != .Stretch || c.auto_c0 || c.auto_c1 { return (.None, false) }
+    (definite(room), !b.wraps && b.firm_c && b.outer_c.is_some())
+}
+
+/// The width of an item of a column that its style leaves to its content or the room. Its height
+/// depends on it. (Taffy takes the height at the width there is room for.)
+priv fn flex_fit_width(items: Vec<Item>, mut v: Solver, b: FlexBox, c: FlexItem, parent: Known) -> Option<f64> needs { Measure } {
+    match asked(items[c.at].style.fit_width, floored(plus(b.inner_c, -margin_c(c)), 0.0)) {
+        .Nothing => .None
+        .Exactly(x) => .Some(big(clamp(x, c.lo_c, c.hi_c), c.edge_c))
+        .Content(r) => {
+            let w = run(items, mut v, c.at, Input { axis: .X, parent, room: Room { w: r, h: .MaxContent } }).size.w
+            .Some(big(clamp(w, c.lo_c, c.hi_c), c.edge_c))
+        }
+    }
+}
+
+/// 3. The flex base size, the least size and the hypothetical main size of each item.
+priv fn flex_bases(items: Vec<Item>, mut v: Solver, b: FlexBox, first: u64) needs { Measure } {
+    let axis: Axis = if b.row { .X } else { .Y }
+    let of_m: Option<f64> = if b.firm_m { b.inner_m } else { .None }
+    let parent = known_of(b.row, .None, b.inner_c)
+    for i in first..v.flex_items.len() {
+        let c = v.flex_items[i]
+        let s = items[c.at].style
+        let room_c: Space = match b.room_c {
+            .Definite(x) => .Definite(clamp(big((b.inner_c ?? x) - margin_c(c), 0.0), c.ratio_lo_c, c.ratio_hi_c))
+            .MinContent => if c.ratio_lo_c is .Some(x) { .Definite(x) } else { .MinContent }
+            .MaxContent => if c.ratio_hi_c is .Some(x) { .Definite(x) } else { .MaxContent }
+        }
+        let (cross, firm_cross) = flex_known_cross(b, c, room_c)
+        if !b.row && c.size_c.is_none() && c.ratio.is_none() && flex_fit_width(items, mut v, b, c, parent) is .Some(w) { cross = .Some(w) }
+        let known = known_of(b.row, .None, cross)
+
+        // The first of these that there is: the basis, the main size, what they ask the content
+        // for, the cross size by the aspect ratio, the content.
+        let fill = floored(plus(of_m, -margin_m(c)), 0.0)
+        let ask: Asked = .Nothing
+        if s.fit_basis == .None {
+            let out = main_of(b.row, left_out(s, Size { w: if b.row { c.edge_m } else { c.edge_c }, h: if b.row { c.edge_c } else { c.edge_m } }))
+            if plus(px(s.basis, of_m), out) is .Some(x) {
+                ask = .Exactly(x)
+            } else if is_auto(s.basis) {
+                ask = if c.size_m is .Some(x) { .Exactly(x) } else { asked(if b.row { s.fit_width } else { s.fit_height }, fill) }
+            }
+        } else {
+            ask = asked(s.fit_basis, fill)
+        }
+        let room_m: Space = if b.room_m is .MinContent { .MinContent } else { .MaxContent }
+        if ask is .Content(r) { room_m = r }
+        if ask is .Exactly(x) {
+            c.basis = x
+            c.firm = true
+        } else if firm_cross && c.ratio is .Some(r) && cross is .Some(x) {
+            c.basis = x * r
+            c.firm = true
+        } else {
+            c.basis = main_of(b.row, run(items, mut v, c.at, Input { axis, known, parent, room: room_of(b.row, room_m, room_c) }).size)
+        }
+        c.basis = big(c.basis, c.edge_m)
+
+        if c.lo_m is .Some(x) {
+            c.least = x
+        } else if scrolls(if b.row { s.overflow_x } else { s.overflow_y }) {
+            c.least = 0.0
+        } else {
+            // What has its content's size and does not shrink never gets to the least one, as far as
+            // that is not larger.
+            let m = if !c.firm && c.shrink == 0.0 && !v.nodes[c.at].uneven && definite(room_m).is_none() {
+                c.basis
+            } else {
+                main_of(b.row, run(items, mut v, c.at, Input { axis, known, parent, room: room_of(b.row, .MinContent, room_c) }).size)
+            }
+            c.least = big(at_most(at_most(m, c.size_m), c.ratio_hi_m), c.edge_m)
+        }
+        c.hypo_m = big(at_most(c.basis, c.ratio_hi_m), big(at_least(c.least, c.ratio_lo_m), c.edge_m))
+        v.flex_items[i] = c
+    }
+}
+
+/// How much longer than its room a line may be. A container that is as wide as its items has a
+/// little less room for them, by rounding, once its padding is taken off again.
+priv const SLACK: f64 = 0.001
+
+/// 5. The items as lines.
+priv fn flex_break(mut v: Solver, b: FlexBox, first: u64) {
+    let end = v.flex_items.len()
+    let room = b.room_m
+    if b.hi_m is .Some(hi) {
+        let x = definite(b.room_m) ?? hi
+        if !b.firm_m || b.outer_m.is_none() { x = small(x, hi) }
+        room = .Definite(at_least(x, b.lo_m))
+    } else if !b.row && (!b.firm_m || b.outer_m.is_none()) && definite(b.room_m).is_some() {
+        // A column is as high as its content, however much room there is.
+        room = .MaxContent
+    }
+    if !b.wraps || !b.firm_m || (room is .MaxContent) {
+        v.flex_lines.push(FlexLine { from: first, to: end })
+        return
+    }
+    if room is .MinContent {
+        for i in first..end { v.flex_lines.push(FlexLine { from: i, to: i + 1 }) }
+        return
+    }
+    let limit = definite(room) ?? 0.0
+    let from = first
+    let length: f64 = 0.0
+    for i in first..end {
+        let c = v.flex_items[i]
+        let outer = c.hypo_m + margin_m(c)
+        length += outer
+        if i > from {
+            length += b.gap_m
+            if length > limit + SLACK {
+                v.flex_lines.push(FlexLine { from, to: i })
+                from = i
+                length = outer
+            }
+        }
+    }
+    if from < end { v.flex_lines.push(FlexLine { from, to: end }) }
+}
+
+/// 4. The inner main size of a container that has none: that of its content.
+/// https://www.w3.org/TR/css-flexbox-1/#intrinsic-main-sizes
+priv fn flex_main_size(items: Vec<Item>, mut v: Solver, b: FlexBox, lines: u64) -> f64 needs { Measure } {
+    let end = v.flex_lines.len()
+    let longest: f64 = 0.0
+    let room = definite(b.room_m)
+    if room.is_some() || (b.wraps && b.room_m is .MinContent) {
+        for l in lines..end {
+            let line = v.flex_lines[l]
+            let length = gaps(b.gap_m, line.to - line.from)
+            for i in line.from..line.to {
+                let c = v.flex_items[i]
+                length += big(at_least(c.basis, c.lo_m) + margin_m(c), c.edge_m)
+            }
+            if l == lines || length > longest { longest = length }
+        }
+        // Content that wraps fills the room it wraps in.
+        if room is .Some(r) && end - lines > 1 { return big(longest + b.around_m, r) - b.around_m }
+        return longest
+    }
+    for l in lines..end {
+        let line = v.flex_lines[l]
+        let length = gaps(b.gap_m, line.to - line.from)
+        let largest: f64 = 0.0
+        for i in line.from..line.to {
+            let c = v.flex_items[i]
+            let content = flex_contribution(items, mut v, b, c) - margin_m(c)
+            // How far the item has to flex to get to that size.
+            let diff = content - c.basis
+            let scaled = big(1.0, c.shrink) * (c.basis - c.edge_m)
+            let flexed: f64 = 0.0
+            if diff > 0.0 {
+                flexed = big(1.0, c.grow) * (diff / big(1.0, c.grow))
+            } else if diff < 0.0 && scaled != 0.0 {
+                flexed = scaled * (diff / scaled)
+            }
+            let grown = if diff > 0.0 && c.grow == 0.0 { 0.0 } else { flexed }
+            length += clamp(c.basis + grown, .Some(c.least), c.hi_m) + margin_m(c)
+            // A row that wraps is at least as wide as each of its items.
+            if b.wraps && b.row { largest = big(largest, c.basis + flexed + margin_m(c)) }
+        }
+        longest = big(longest, big(largest, length))
+    }
+    longest
+}
+
+/// What `c` with its margins adds to the content's main size, while that is what is asked for.
+priv fn flex_contribution(items: Vec<Item>, mut v: Solver, b: FlexBox, c: FlexItem) -> f64 needs { Measure } {
+    let margin = margin_m(c)
+    let start = if b.row { at_least(c.basis, c.size_m) } else { c.basis }
+    let lo = big(c.least, c.lo_m ?? c.least)
+    if c.shrink == 0.0 { lo = big(lo, start) }
+    let hi = c.hi_m ?? std.f64.INFINITY
+    if c.grow == 0.0 { hi = small(hi, start) }
+    if c.size_m is .Some(x) && (hi <= lo || hi <= x) { return big(small(x, hi), lo) + margin }
+    if hi <= lo { return lo + margin }
+    let s = items[c.at].style
+    if scrolls_any(s) { return c.basis + margin }
+    let size: f64 = 0.0
+    if c.size_m is .Some(x) {
+        size = big(x, c.edge_m)
+    } else {
+        let room_c = room_clamped(match b.room_c {
+            .Definite(x) => Space.Definite(big((b.inner_c ?? x) - margin_c(c), 0.0))
+            x => x
+        }, c.lo_c, c.hi_c)
+        let cross: Option<f64> = if c.size_c.is_some() { clamped(c.size_c, c.ratio_lo_c, c.ratio_hi_c) } else if c.align == .Stretch { definite(room_c) } else { .None }
+        size = main_of(b.row, run(items, mut v, c.at, Input {
+            axis: if b.row { .X } else { .Y }
+            known: known_of(b.row, .None, cross)
+            parent: known_of(b.row, b.inner_m, b.inner_c)
+            room: room_of(b.row, b.room_m, room_c)
+        }).size)
+        if c.ratio is .Some(r) && cross is .Some(x) { size = big(size, x * r) }
+    }
+    if !b.row { size = big(size, c.basis) }
+    clamp(size + margin, c.lo_m, c.hi_m)
+}
+
+/// 6. The used main sizes: what is left over or missing is shared among the items that flex, over
+/// and over until none of them runs into its bounds.
+/// https://www.w3.org/TR/css-flexbox-1/#resolve-flexible-lengths
+priv fn flex_lengths(mut v: Solver, b: FlexBox, line: FlexLine) {
+    let gap = gaps(b.gap_m, line.to - line.from)
+    let hypo = gap
+    for i in line.from..line.to {
+        let c = v.flex_items[i]
+        hypo += c.hypo_m + margin_m(c)
+    }
+    let inner = b.inner_m ?? 0.0
+    let growing = hypo < inner
+    let shrinking = hypo > inner
+    // What the items take: at their basis, or for good.
+    let used = gap
+    for i in line.from..line.to {
+        let c = v.flex_items[i]
+        let frozen = (!growing && !shrinking) || (c.grow == 0.0 && c.shrink == 0.0)
+            || (growing && c.basis > c.hypo_m) || (shrinking && c.basis < c.hypo_m)
+        v.flex_items[i].used_m = c.hypo_m
+        v.flex_items[i].frozen = frozen
+        used += (if frozen { c.hypo_m } else { c.basis }) + margin_m(c)
+    }
+    if !growing && !shrinking { return }
+    let initial = inner - used
+    while true {
+        let left = false
+        used = gap
+        let grow: f64 = 0.0
+        let shrink: f64 = 0.0
+        let scaled: f64 = 0.0
+        for i in line.from..line.to {
+            let c = v.flex_items[i]
+            used += margin_m(c)
+            if c.frozen {
+                used += c.used_m
+            } else {
+                left = true
+                used += c.basis
+                grow += c.grow
+                shrink += c.shrink
+                scaled += (c.basis - c.edge_m) * c.shrink
+            }
+        }
+        if !left { return }
+        let free = inner - used
+        // Factors that add up to less than 1 take only that part of the space.
+        if growing && grow < 1.0 { free = small(initial * grow, free) }
+        if shrinking && shrink < 1.0 { free = big(initial * shrink, free) }
+        let violation: f64 = 0.0
+        for i in line.from..line.to {
+            let c = v.flex_items[i]
+            if c.frozen { continue }
+            let want = c.used_m
+            if free != 0.0 && free.is_finite() {
+                if growing && grow > 0.0 {
+                    want = c.basis + free * (c.grow / grow)
+                } else if shrinking && scaled > 0.0 {
+                    want = c.basis + free * ((c.basis - c.edge_m) * c.shrink / scaled)
+                }
+            }
+            let got = big(clamp(want, .Some(c.least), c.hi_m), 0.0)
+            v.flex_items[i].used_m = got
+            let by = got - want
+            if by.abs() < GRAIN { by = 0.0 }
+            v.flex_items[i].violation = by
+            violation += by
+        }
+        for i in line.from..line.to {
+            let c = v.flex_items[i]
+            if c.frozen { continue }
+            v.flex_items[i].frozen = if violation > 0.0 { c.violation > 0.0 } else if violation < 0.0 { c.violation < 0.0 } else { true }
+        }
+    }
+}
+
+/// Whether percentages in `c` may use the height that it is given.
+priv fn flex_firm(b: FlexBox, c: FlexItem) -> bool {
+    if b.row { c.stretch || c.size_c.is_some() } else { (b.firm_m && b.outer_m.is_some()) || c.firm }
+}
+
+/// Likewise for its final layout: a height that is the width by its aspect ratio counts too.
+priv fn flex_firm_at_last(b: FlexBox, c: FlexItem) -> bool { flex_firm(b, c) || (b.row && c.follows.is_some()) }
+
+/// 7. The hypothetical cross sizes. With one line of a `single` known size, items that take that
+/// have no need of their own.
+priv fn flex_hypothetical_cross(items: Vec<Item>, mut v: Solver, b: FlexBox, line: FlexLine, single: bool) needs { Measure } {
+    for i in line.from..line.to {
+        let c = v.flex_items[i]
+        if single && c.stretch && !c.on_base { continue }
+        let s = items[c.at].style
+        let cross = floored(clamped(c.size_c, c.ratio_lo_c, c.ratio_hi_c), c.edge_c)
+        let room = room_floored(room_clamped(room_floored(room_plus(b.room_c, -margin_c(c)), 0.0), c.ratio_lo_c, c.ratio_hi_c), c.edge_c)
+        match asked(if b.row { s.fit_height } else { s.fit_width }, floored(plus(b.inner_c, -margin_c(c)), 0.0)) {
+            .Content(r) => { room = r }
+            .Exactly(x) => { cross = .Some(big(clamp(x, c.lo_c, c.hi_c), c.edge_c)) }
+            .Nothing => {}
+        }
+        if cross is .Some(x) {
+            c.hypo_c = x
+        } else {
+            let ask = Input {
+                axis: if b.row { .Y } else { .X }
+                known: known_of(b.row, .Some(c.used_m), .None)
+                firm_h: flex_firm(b, c)
+                parent: known_of(b.row, b.inner_m, b.inner_c)
+                room: room_of(b.row, .Definite(big(b.size_m - margin_m(c), 0.0)), room)
+            }
+            let m = if c.follows is .Some(r) { ratio_cross(items, mut v, b, c, r, move ask) } else { cross_of(b.row, run(items, mut v, c.at, ask).size) }
+            c.hypo_c = big(clamp(m, c.ratio_lo_c, c.ratio_hi_c), c.edge_c)
+        }
+        v.flex_items[i].hypo_c = c.hypo_c
+    }
+}
+
+/// The baselines of the items of row `at` that are aligned by them, if there is more than one. Only
+/// a whole layout has a baseline, so this places what is in the items even if the row is only sized.
+priv fn flex_baselines(items: Vec<Item>, mut v: Solver, at: u64, b: FlexBox, line: FlexLine) needs { Measure } {
+    let count: u64 = 0
+    for i in line.from..line.to { if v.flex_items[i].on_base { count += 1 } }
+    if count < 2 { return }
+    unplace(items, mut v, at)
+    for i in line.from..line.to {
+        let c = v.flex_items[i]
+        if !c.on_base { continue }
+        let out = run(items, mut v, c.at, Input {
+            place: true
+            known: Known { w: .Some(c.used_m), h: .Some(c.hypo_c) }
+            firm_h: flex_firm_at_last(b, c)
+            parent: Known { w: b.inner_m, h: b.inner_c }
+            room: Room {
+                w: .Definite(big(b.size_m - margin_m(c), 0.0))
+                h: room_floored(room_plus(room_or(b.outer_c, b.room_c), -margin_c(c)), 0.0)
+            }
+        })
+        let h = out.size.h
+        v.flex_items[i].base = (first_baseline(out.base, h, items[c.at].style.overflow_y) ?? h) + c.c0
+    }
+}
+
+/// 8 and 9. The cross sizes of the lines.
+priv fn flex_line_sizes(mut v: Solver, b: FlexBox, lines: u64, single: bool) {
+    let end = v.flex_lines.len()
+    if end == lines { return }
+    if single {
+        v.flex_lines[lines].cross = big(clamp(b.outer_c ?? 0.0, b.lo_c, b.hi_c) - b.around_c, 0.0)
+    } else {
+        for l in lines..end {
+            let line = v.flex_lines[l]
+            let base = flex_max_base(v, line)
+            let cross: f64 = 0.0
+            for i in line.from..line.to {
+                let c = v.flex_items[i]
+                cross = big(cross, c.hypo_c + margin_c(c) + (if c.on_base { base - c.base } else { 0.0 }))
+            }
+            v.flex_lines[l].cross = cross
+        }
+        if !b.wraps { v.flex_lines[lines].cross = clamp(v.flex_lines[lines].cross, plus(b.lo_c, -b.around_c), plus(b.hi_c, -b.around_c)) }
+    }
+    if b.lines != .Stretch { return }
+    let count = end - lines
+    let least = big(clamp(either(b.outer_c, b.lo_c) ?? 0.0, b.lo_c, b.hi_c) - b.around_c, 0.0)
+    let total = gaps(b.gap_c, count)
+    for l in lines..end { total += v.flex_lines[l].cross }
+    if total < least {
+        let more = (least - total) / count.to_f64()
+        for l in lines..end { v.flex_lines[l].cross += more }
+    }
+}
+
+priv fn flex_max_base(v: Solver, line: FlexLine) -> f64 {
+    let base: f64 = 0.0
+    for i in line.from..line.to { base = big(base, v.flex_items[i].base) }
+    base
+}
+
+/// 11. The used cross sizes. An item that stretches does so up to its own maximum, not one that
+/// follows from its aspect ratio.
+priv fn flex_used_cross(items: Vec<Item>, mut v: Solver, b: FlexBox, lines: u64) {
+    for l in lines..v.flex_lines.len() {
+        let line = v.flex_lines[l]
+        for i in line.from..line.to {
+            let c = v.flex_items[i]
+            v.flex_items[i].used_c = c.hypo_c
+            if !c.stretch { continue }
+            let s = items[c.at].style
+            let hi = plus(px(if b.row { s.max_height } else { s.max_width }, b.inner_c), if s.content_box { c.edge_c } else { 0.0 })
+            v.flex_items[i].used_c = clamp(big(line.cross - margin_c(c), 0.0), c.lo_c, hi)
+        }
+    }
+}
+
+/// 12. Free space along the line goes to automatic margins, else to where `justify` says.
+priv fn flex_justify(mut v: Solver, b: FlexBox, line: FlexLine) {
+    let n = line.to - line.from
+    let used = gaps(b.gap_m, n)
+    let autos: u64 = 0
+    for i in line.from..line.to {
+        let c = v.flex_items[i]
+        used += c.used_m + margin_m(c)
+        if c.auto_m0 { autos += 1 }
+        if c.auto_m1 { autos += 1 }
+    }
+    let free = big(b.size_m - b.around_m, 0.0) - used
+    if free > 0.0 && autos > 0 {
+        let share = free / autos.to_f64()
+        for i in line.from..line.to {
+            if v.flex_items[i].auto_m0 { v.flex_items[i].m0 = share }
+            if v.flex_items[i].auto_m1 { v.flex_items[i].m1 = share }
+        }
+        free = 0.0
+    }
+    let mode = pack(if b.justify == .Stretch { .Start } else { b.justify }, n, free)
+    for i in line.from..line.to {
+        let is_first = i == (if b.back { line.to - 1 } else { line.from })
+        v.flex_items[i].off_m = pack_offset(mode, n, free, b.gap_m, b.back, is_first)
+    }
+}
+
+/// 13 and 14. Free space across the line goes to automatic margins, else to where the item's
+/// alignment says.
+priv fn flex_align(mut v: Solver, b: FlexBox, line: FlexLine) {
+    let base = flex_max_base(v, line)
+    let below: f64 = 0.0
+    for i in line.from..line.to {
+        let c = v.flex_items[i]
+        if c.on_base { below = big(below, c.used_c + margin_c(c) - c.base) }
+    }
+    // Columns pile up from the right in right-to-left text.
+    let turned = !b.row && b.rtl
+    let far_start = b.wrap_back != turned
+    for i in line.from..line.to {
+        let c = v.flex_items[i]
+        let free = line.cross - c.used_c - margin_c(c)
+        if c.auto_c0 && c.auto_c1 {
+            v.flex_items[i].c0 = free / 2.0
+            v.flex_items[i].c1 = free / 2.0
+        } else if c.auto_c0 {
+            v.flex_items[i].c0 = free
+        } else if c.auto_c1 {
+            v.flex_items[i].c1 = free
+        } else {
+            v.flex_items[i].off_c = match c.align {
+                .Start | .Stretch => if far_start { free } else { 0.0 }
+                .End => if far_start { 0.0 } else { free }
+                .Center => free / 2.0
+                .Baseline => if !b.row {
+                    // Items of a column share no baseline: this is the start.
+                    if b.wrap_back != (turned && !b.wraps) { free } else { 0.0 }
+                } else if b.wrap_back {
+                    line.cross - below - c.base
+                } else {
+                    base - c.base
+                }
+            }
+        }
+    }
+}
+
+/// Lays out and places the items, then the absolute ones.
+priv fn flex_place(items: Vec<Item>, mut v: Solver, at: u64, b: FlexBox, lines: u64) -> Output needs { Measure } {
+    let size = sized(b.row, b.size_m, b.size_c)
+    let inside = Size { w: size.w - b.outside.left - b.outside.right, h: size.h - b.outside.top - b.outside.bottom }
+    let s = items[at].style
+    let f = Frame {
+        scrolls: scrolls_any(s), size: inside, padding: b.padding
+        from_right: (if b.row { b.back } else { b.wrap_back }) != b.rtl
+        from_bottom: if b.row { b.wrap_back } else { b.back }
+    }
+    let reach = Sides {}
+    let turned = !b.row && b.rtl
+    let cross = if turned { size.w - b.around.right } else if b.row { b.around.top } else { b.around.left }
+    let end = v.flex_lines.len()
+    for n in 0..end - lines {
+        let l = if b.wrap_back { end - 1 - n } else { lines + n }
+        let line = v.flex_lines[l]
+        if turned { cross -= line.off + line.cross }
+        let main = if b.row && b.rtl { size.w - b.around.right } else if b.row { b.around.left } else { b.around.top }
+        for k in 0..line.to - line.from {
+            let i = if b.back { line.to - 1 - k } else { line.from + k }
+            let c = v.flex_items[i]
+            let out = run(items, mut v, c.at, Input {
+                place: true
+                known: known_of(b.row, .Some(c.used_m), .Some(c.used_c))
+                firm_h: flex_firm_at_last(b, c)
+                parent: known_of(b.row, b.inner_m, b.inner_c)
+                room: room_of(b.row, .Definite(big(b.size_m - margin_m(c), 0.0)), .Definite(big(b.size_c - margin_c(c), 0.0)))
+            })
+            let start = if b.row && b.rtl { main - c.off_m - c.m1 - out.size.w } else { main + c.off_m + c.m0 }
+            let across = cross + c.off_c + c.c0 + (if turned { 0.0 } else { line.off })
+            let x = if b.row { start } else { across }
+            let y = if b.row { across } else { start }
+            let own = items[c.at].style
+            v.flex_items[i].base = y + (first_baseline(out.base, out.size.h, own.overflow_y) ?? out.size.h)
+            x += c.shift.x
+            y += c.shift.y
+            set(items, mut v, c.at, x, y, out, if b.row { b.inner_m } else { b.inner_c })
+            let step = c.off_m + margin_m(c) + main_of(b.row, out.size)
+            main = if b.row && b.rtl { main - step } else { main + step }
+            let margin = if b.row { Sides { left: c.m0, right: c.m1, top: c.c0, bottom: c.c1 } } else { Sides { left: c.c0, right: c.c1, top: c.m0, bottom: c.m1 } }
+            reach = reach_union(reach, reach_of(f, own, x - b.outside.left, y - b.outside.top, out.size, out.reach, c.border, margin))
+        }
+        if !turned { cross += line.off + line.cross }
+    }
+    if f.scrolls {
+        // The padding can be scrolled to even if nothing is in it.
+        reach = reach_union(reach, Sides {
+            left: if b.rtl { small(big(inside.w, 0.0) - b.padding.left, 0.0) } else { 0.0 }
+            right: if b.rtl { big(inside.w, 0.0) } else { b.padding.right }
+            bottom: b.padding.bottom
+        })
+    }
+    let base = flex_first_baseline(v, b, lines)
+    flex_rests(items, mut v, at, b)
+    let h = Holder { f, from: Point { x: b.outside.left, y: b.outside.top }, rtl: b.rtl, scroll_x: scrolls(s.overflow_x), scroll_y: scrolls(s.overflow_y) }
+    let all = absolutes(items, mut v, at, h, reach)
+    Output { size, reach: all, from_right: f.scrolls && f.from_right, from_bottom: f.scrolls && f.from_bottom, base }
+}
+
+/// The baseline of the line that is seen first: that of its item aligned by it, or its first item.
+priv fn flex_first_baseline(v: Solver, b: FlexBox, lines: u64) -> Option<f64> {
+    let end = v.flex_lines.len()
+    if end == lines { return .None }
+    let line = v.flex_lines[if b.wrap_back { end - 1 } else { lines }]
+    if line.from == line.to { return .None }
+    if !b.row { return .Some(v.flex_items[if b.back { line.to - 1 } else { line.from }].base) }
+    for i in line.from..line.to {
+        if v.flex_items[i].on_base { return .Some(v.flex_items[i].base) }
+    }
+    .Some(v.flex_items[line.from].base)
+}
+
+/// Where the absolute children would be if each was the only item.
+priv fn flex_rests(items: Vec<Item>, mut v: Solver, at: u64, b: FlexBox) {
+    let across: Rest = Rest { from: b.around.left, to: sized(b.row, b.size_m, b.size_c).w - b.around.right }
+    let down: Rest = Rest { from: b.around.top, to: sized(b.row, b.size_m, b.size_c).h - b.around.bottom }
+    let far_m = b.back != (b.row && b.rtl)
+    let turned = !b.row && b.rtl
+    let far_c = b.wrap_back != turned
+    let main: Edge = match b.justify {
+        .Start | .Stretch | .SpaceBetween => if far_m { .End } else { .Start }
+        .End => if far_m { .Start } else { .End }
+        .Center | .SpaceAround | .SpaceEvenly => .Center
+    }
+    let i = v.nodes[at].first
+    while i != NONE {
+        let still = v.nodes[i].still
+        if still != NONE {
+            let cross: Edge = match items[i].style.align_self ?? b.align {
+                .Start | .Stretch => if far_c { .End } else { .Start }
+                .End => if far_c { .Start } else { .End }
+                .Baseline => if turned { .End } else { .Start }
+                .Center => .Center
+            }
+            v.stills[still].x = Rest { from: across.from, to: across.to, edge: if b.row { main } else { cross } }
+            v.stills[still].y = Rest { from: down.from, to: down.to, edge: if b.row { cross } else { main } }
+        }
+        i = v.nodes[i].next
+    }
+}

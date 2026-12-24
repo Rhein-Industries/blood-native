@@ -120,19 +120,16 @@ G_GNUC_END_IGNORE_DEPRECATIONS
 }
 
 float bn_text_shift(PangoLayout *l, float room) {
-    if (pango_layout_get_width(l) >= 0) return 0;
-    PangoAlignment at = pango_layout_get_alignment(l);
-    gboolean turned;
-G_GNUC_BEGIN_IGNORE_DEPRECATIONS
-    turned = pango_find_base_dir(pango_layout_get_text(l), -1) == PANGO_DIRECTION_RTL;
-G_GNUC_END_IGNORE_DEPRECATIONS
-    int w;
-    pango_layout_get_size(l, &w, NULL);
-    float free = room - (float)w / PANGO_SCALE;
-    if (at == PANGO_ALIGN_CENTER) return free > 0 ? free / 2 : 0;
-    gboolean right = (at == PANGO_ALIGN_RIGHT) != turned;
-    /* What is too long goes on where its lines end. */
-    return right && (free > 0 || turned) ? free : 0;
+    if (pango_layout_get_width(l) >= 0) return 0; /* Pango has it in place */
+    PangoAlignment side = pango_layout_get_alignment(l);
+    gboolean rtl = pango_layout_line_get_resolved_direction(pango_layout_get_line_readonly(l, 0)) == PANGO_DIRECTION_RTL;
+    if (side != PANGO_ALIGN_CENTER && rtl != (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL)) side = side == PANGO_ALIGN_LEFT ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT;
+    PangoRectangle r;
+    pango_layout_get_extents(l, NULL, &r);
+    float spare = room - (float)r.width / PANGO_SCALE;
+    /* A text that is too long runs over at its end. */
+    if (spare < 0) return rtl ? spare : 0;
+    return side == PANGO_ALIGN_LEFT ? 0 : side == PANGO_ALIGN_CENTER ? spare / 2 : spare;
 }
 
 /* ---- sizes ---- */
@@ -258,8 +255,8 @@ static char *css_of(BnTextStyle t, uint32_t hint) {
 
 static void load_sheet(void) {
     GString *all = g_string_new(".bn-plain, .bn-plain text { background: none; } .bn-plain { padding: 0; min-height: 0; }\n"
-        /* Themes color what is selected in an entry, not in a GtkText on its own. */
-        ".bn-plain > selection { background-color: alpha(@theme_selected_bg_color, 0.35); }\n");
+        /* Themes show what is selected in a line only inside an entry of GTK's. */
+        ".bn-plain > selection { background-color: rgba(141, 141, 141, 0.5); } .bn-plain > selection:focus-within { background-color: alpha(@theme_selected_bg_color, 0.3); }\n");
     GHashTableIter i;
     gpointer r;
     g_hash_table_iter_init(&i, rules);

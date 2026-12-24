@@ -33,7 +33,11 @@ enum {
     BN_OP_HAPTIC,       /* u8 BN_TAP_* */
     BN_OP_STATUS_BAR,   /* u8: texts as the app's look asks, 1 light, 2 dark; u8 hidden; u8 animated */
     BN_OP_ORIENTATIONS, /* u32 BN_PORTRAIT and so on, 0 for all that the app allows */
-    BN_OP_APP_SETTINGS  /* opens the page for this app in the system's settings */
+    BN_OP_APP_SETTINGS, /* opens the page for this app in the system's settings */
+    /* The last selection, which X11 and Wayland keep beside the clipboard: only sent to BN_OS_LINUX. */
+    BN_OP_COPY_SELECTED,  /* the text */
+    BN_OP_PASTE_SELECTED, /* u64 the node that gets it as BN_EV_PASTE */
+    BN_OP_RESTORE         /* neither minimized nor maximized nor full screen */
 };
 enum { BN_WAIT, BN_STAY };
 enum { BN_TAP_SELECTION, BN_TAP_LIGHT, BN_TAP_MEDIUM, BN_TAP_HEAVY, BN_TAP_SOFT, BN_TAP_RIGID, BN_TAP_SUCCESS, BN_TAP_WARNING, BN_TAP_ERROR };
@@ -51,6 +55,12 @@ enum {
     /* What a finger does on a node with BN_WANTS_POINTER: see native/node.blood. */
     BN_PAN_X = 0x1000000, BN_PAN_Y = 0x2000000
 };
+/* A press on such a node sizes the window by this edge, or by the corner between two of them. */
+#define BN_RESIZE_TOP 0x10000000u
+#define BN_RESIZE_RIGHT 0x20000000u
+#define BN_RESIZE_BOTTOM 0x40000000u
+#define BN_RESIZE_LEFT 0x80000000u
+#define BN_RESIZE_ANY 0xf0000000u
 enum { BN_SHIFT = 1, BN_CTRL = 2, BN_ALT = 4, BN_SUPER = 8 };
 enum {
     BN_ROLE_NONE, BN_ROLE_BUTTON, BN_ROLE_LINK, BN_ROLE_CHECKBOX, BN_ROLE_SWITCH, BN_ROLE_RADIO,
@@ -363,7 +373,7 @@ static inline BnAccess bn_access(BnIn *in) {
     return a;
 }
 
-/* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. */
+/* Progress of a CSS cubic-bezier at time `t`, both from 0 to 1. The first can go past that on the way. */
 static inline float bn_ease(const float e[4], float t) {
     if (t <= 0) return 0;
     if (t >= 1) return 1;
@@ -373,8 +383,9 @@ static inline float bn_ease(const float e[4], float t) {
         if (x < t) lo = u; else hi = u;
         u = (lo + hi) / 2;
     }
-    float v = 1 - u;
-    return 3 * v * v * u * e[1] + 3 * v * u * u * e[3] + u * u * u;
+    float v = 1 - u, y = 3 * v * v * u * e[1] + 3 * v * u * u * e[3] + u * u * u;
+    /* A curve may go past its ends, but not to where numbers lose their meaning. */
+    return y < -20 ? -20 : y > 20 ? 20 : y;
 }
 
 static inline uint32_t bn_mix_color(uint32_t a, uint32_t b, float t) {
@@ -451,7 +462,7 @@ enum { BN_PROBE_COMPOSE = 100 };
  * system draws no title bar. With BN_ENV_CORE_KEYS the host sends every Tab as a key and moves neither
  * the focus nor what scrolls by itself: the core does. */
 enum { BN_ENV_DARK = 1, BN_ENV_LESS_MOTION = 2, BN_ENV_CONTRAST = 4, BN_ENV_RTL = 8, BN_ENV_ACTIVE = 16, BN_ENV_TOUCH = 32, BN_ENV_APPLE = 64, BN_ENV_CORE_KEYS = 128,
-    BN_ENV_MAXIMIZED = 256, BN_ENV_FULLSCREEN = 512, BN_ENV_BARE = 1024 };
+    BN_ENV_MAXIMIZED = 256, BN_ENV_FULLSCREEN = 512, BN_ENV_BARE = 1024, BN_ENV_MINIMIZED = 2048 };
 enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_WEB };
 #define BN_EVENT_HEAD (1 + 8 + 8 * 5 + 4 * 3)
 
@@ -485,6 +496,14 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - Of what BN_OP_ACCESS says, whatever the system has a word for. An empty `value` takes back the one
  *   before. When assistive technology asks a node with `ranged` for more or less, send ArrowUp or
  *   ArrowDown to it as a key that goes down.
+ * - Where there are windows: BN_WINDOW_DRAG is a title bar, with all that the system does there on a double
+ *   click or the secondary button, but what can be pressed in it is pressed. BN_RESIZE_* sizes the
+ *   window, under the system's cursor for that edge. BN_OP_RESTORE undoes minimized, maximized and full
+ *   screen at once. If a loop of the system runs while the window is sized, bn_turn lets the app answer
+ *   before the frame is painted.
+ * - A press of the main button on an empty place takes the focus out of a field, see leave_field in
+ *   gtk_input.c. For Escape desktop/run.blood sees to it.
+ * - A link that is dropped comes as BN_EV_DROP_TEXT with its address.
  * - Start and end of a text go by the system's language (BN_ENV_RTL). The core has turned them round
  *   already where a part of the window is written the other way. */
 

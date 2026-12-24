@@ -78,7 +78,7 @@ public final class AppView extends ViewGroup implements Screen {
     private int fonts;
     private Configuration config;
     private boolean byKeys, wantsKeyboard;
-    private int barsOver;
+    private int barsOver, barText;
 
     /** @param program what to show, which may have been shown by another view before */
     public AppView(Context context, Program program) {
@@ -115,8 +115,19 @@ public final class AppView extends ViewGroup implements Screen {
         removeCallbacks(frame);
         program = next;
         marks = null;
-        framing = posted = started = closed = stopped = false;
+        framing = posted = started = closed = stopped = goesBack = false;
+        listenForBack(false);
+        startSoon();
+    }
+
+    /** Has the app fill the view anew: with the next layout, or without one where the size stays as it is. */
+    private void startSoon() {
         requestLayout();
+        handler.post(() -> {
+            if (started || closed || getWidth() == 0 || getHeight() == 0) return;
+            start();
+            flush();
+        });
     }
 
     private TrapListener onTrap;
@@ -201,14 +212,24 @@ public final class AppView extends ViewGroup implements Screen {
         if (started) settle();
     }
 
-    /** Closes the topmost overlay, for the back button. Returns whether there was one. */
+    /**
+     * Lets the app go back, as with the back button: to an earlier page, or by closing what is open. Returns
+     * false if there is nothing in the app that goes back, so that the activity can do what it does then.
+     */
     public boolean back() {
-        NodeView top = overlay();
-        if (top == null) return false;
-        top.send(Events.DISMISS);
-        flush();
+        if (!goesBack || closed) return false;
+        back(Events.BACK_COMMIT, 0, 0);
         return true;
     }
+
+    /** @param side the edge where a gesture began: 1 left, 2 right, 0 for a button */
+    void back(int phase, float progress, int side) {
+        push(Events.BACK, 0, progress, side, 0, 0, 0, phase, "");
+        flush();
+    }
+
+    /** Something in the app goes back. */
+    private boolean goesBack;
 
     private boolean stopped;
 
@@ -237,11 +258,15 @@ public final class AppView extends ViewGroup implements Screen {
         painter = new LookPainter(units);
         gauge = new ControlBox.Gauge(units);
         rtl = config.getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        // The core makes texts as large as the user wants them; a different size is a different text for it.
         fonts = Objects.hash(config.densityDpi, config.fontScale, units.bolder, config.getLocales()) & 0x7fffffff;
     }
 
+    /** What the app itself wants: 0 as the system has it, 1 light, 2 dark. */
+    private int appearance;
+
     private boolean isDark() {
-        return (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
+        return appearance != 0 ? appearance == 2 : (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
     }
 
     boolean animates() {
@@ -255,7 +280,10 @@ public final class AppView extends ViewGroup implements Screen {
         boolean same = old.densityDpi == next.densityDpi && old.fontScale == next.fontScale && old.uiMode == next.uiMode
                 && old.getLayoutDirection() == next.getLayoutDirection() && old.getLocales().equals(next.getLocales())
                 && (!Newer.has(31) || Newer.bolder(old) == Newer.bolder(next));
-        if (same) return;
+        if (!same) rebuild();
+    }
+
+    private void rebuild() {
         // Widgets keep the theme they were made with, so all views are made anew. What the user did with these comes first.
         flush();
         Marks at = marks != null ? marks : Marks.of(nodes);
@@ -264,7 +292,7 @@ public final class AppView extends ViewGroup implements Screen {
         adopt();
         marks = at;
         started = false;
-        requestLayout();
+        startSoon();
     }
 
     /** Tells the app its size and how the device is set up, if that has changed. */
@@ -286,31 +314,54 @@ public final class AppView extends ViewGroup implements Screen {
         if (now.equals(env)) return;
         env = now;
         push(Events.ENV, 0, w, h, d, fonts, flags, Events.ANDROID, area);
+        tellFacts();
     }
 
     /** Has the app fill a view that shows nothing yet. It hears of the language first, to draw in it. */
     private void start() {
         started = true;
         env = "";
-        habits = Habits.of(getContext(), config.getLocales());
-        push(Events.LOCALE, Events.NEW_VIEWS, 0, 0, 0, 0, 0, 0, habits);
+        push(Events.LOCALE, Events.NEW_VIEWS, 0, 0, 0, 0, 0, 0, config.getLocales().get(0).toLanguageTag());
+        facts.clear();
+        tellFacts("clock", Surroundings.clock());
         tellEnv();
     }
 
-    /** What the app was last told of languages, time zone and hours. */
-    private String habits = "";
+    /** What the app was last told besides, by its names in the wire format. */
+    private final Map<String, String> facts = new HashMap<>();
 
-    private void tellHabits() {
+    /** Tells what has changed of the surroundings, and {@code more}: a name and its value, and so on. */
+    private void tellFacts(String... more) {
         if (closed || !started) return;
-        String now = Habits.of(getContext(), config.getLocales());
-        if (now.equals(habits)) return;
-        habits = now;
-        push(Events.LOCALE, 0, 0, 0, 0, 0, 0, 0, now);
+        Map<String, String> now = Surroundings.of(this, config);
+        now.put("reserved", avoids ? "" : Surroundings.covered(this, insets));
+        now.values().removeIf(java.util.Objects::isNull);
+        now.entrySet().removeIf(e -> e.getValue().equals(facts.get(e.getKey())));
+        facts.putAll(now);
+        for (int i = 0; i + 1 < more.length; i += 2) now.put(more[i], more[i + 1]);
+        if (now.isEmpty()) return;
+        StringBuilder text = new StringBuilder();
+        for (Map.Entry<String, String> e : now.entrySet()) text.append(text.length() > 0 ? Events.BETWEEN : "").append(e.getKey()).append(Events.BETWEEN).append(e.getValue());
+        push(Events.FACTS, 0, 0, 0, 0, 0, 0, 0, text.toString());
     }
 
     private final BroadcastReceiver clock = new BroadcastReceiver() {
-        @Override public void onReceive(Context context, Intent intent) { tellHabits(); }
+        @Override public void onReceive(Context context, Intent intent) { tellFacts("clock", Surroundings.clock()); }
     };
+
+    private final AccessibilityManager.TouchExplorationStateChangeListener reading = on -> tellFacts();
+
+    private boolean seen = true;
+
+    /** Whether the window is on the screen, as far as Android knows. */
+    boolean isSeen() {
+        return seen;
+    }
+
+    /** Whether a screen reader says what the finger is on. */
+    boolean isSpoken() {
+        return readers != null && readers.isEnabled() && readers.isTouchExplorationEnabled();
+    }
 
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         this.insets = insets;
@@ -324,7 +375,7 @@ public final class AppView extends ViewGroup implements Screen {
         // The keys that are held are let go elsewhere.
         if (!on) dropKeys();
         tellEnv();
-        tellHabits();
+        tellFacts();
         flush();
     }
 
@@ -411,23 +462,48 @@ public final class AppView extends ViewGroup implements Screen {
         try {
             wait = program.step(this, event, now());
         } catch (RuntimeException e) {
-            trapped(e);
-            return;
+            wait = failed(e);
+            if (closed) return;
         } finally {
             running = false;
         }
         if (wait >= 0 && !closed) handler.postDelayed(tick, (long) Math.ceil(wait));
     }
 
-    /** Nothing more comes from the app. What it showed last stays, so that the user sees no empty screen. */
-    private void trapped(RuntimeException e) {
-        Log.e("blood", e instanceof Trap ? "the app has stopped: " + e.getMessage() : "the app cannot go on", e);
-        close();
-        stopped = true;
+    /**
+     * An event has ended in a trap. The app goes on as it was before that event, if it can be brought back.
+     * If not, nothing more comes from it. What it showed last stays then, so that the user sees no empty screen.
+     */
+    private double failed(RuntimeException e) {
+        Log.e("blood", e instanceof Trap ? "a trap in the app: " + e.getMessage() : "the app cannot go on", e);
+        double wait = Program.OVER;
+        // More than one try, as the app may fail again where it starts. It says itself when to give up.
+        for (RuntimeException last = e; last instanceof Trap; ) {
+            Marks at = Marks.of(nodes);
+            try {
+                recovering = true;
+                wait = program.recover(this, last.getMessage(), now());
+                last = null;
+                if (wait != Program.OVER && marks == null) at.apply(nodes);
+            } catch (RuntimeException again) {
+                Log.e("blood", "a trap in the app again: " + again.getMessage(), again);
+                last = again;
+            } finally {
+                recovering = false;
+            }
+        }
+        if (wait == Program.OVER) {
+            close();
+            stopped = true;
+        }
         TrapListener listener = onTrap;
         // Not from here, as whoever sent the event may not be done yet.
         if (listener != null) handler.post(() -> listener.onTrap(this, e));
+        return wait;
     }
+
+    /** The app is brought back and starts with nothing shown: the views before go once it shows something. */
+    private boolean recovering;
 
     /** Whether the app did something with the last event. */
     private boolean answered;
@@ -458,6 +534,10 @@ public final class AppView extends ViewGroup implements Screen {
 
     @Override protected void onWindowVisibilityChanged(int visibility) {
         super.onWindowVisibilityChanged(visibility);
+        seen = visibility == VISIBLE;
+        // A good moment for the app to save.
+        tellFacts();
+        flush();
         removeCallbacks(frame);
         if (framing && visibility == VISIBLE) postOnAnimation(frame);
     }
@@ -487,20 +567,31 @@ public final class AppView extends ViewGroup implements Screen {
     private int focusings;
 
     @Override public boolean apply(byte[] ops) {
+        if (recovering) {
+            recovering = false;
+            clear();
+        }
         Wire in = new Wire(ops);
         int version = in.u32();
         if (version != Wire.VERSION) throw new IllegalStateException("the app speaks version " + version + " of the wire format, and this view " + Wire.VERSION);
         try {
+            boolean whole = true;
             for (int op; (op = in.u8()) != Wire.END; ) {
-                if (op >= Wire.FOCUS) {
-                    settle();
-                    command(op, in);
-                } else {
-                    change(op, in);
+                Wire part = in.part();
+                try {
+                    if (op >= Wire.FOCUS) {
+                        settle();
+                        command(op, part);
+                    } else {
+                        change(op, part);
+                    }
+                } catch (BufferUnderflowException e) {
+                    Log.e("blood", "an operation that is not to be read: " + op, e);
+                    whole = false;
                 }
             }
-            return true;
-        } catch (BufferUnderflowException | IllegalStateException e) {
+            return whole;
+        } catch (BufferUnderflowException e) {
             // What came before has been carried out. Nothing says where the next operation starts.
             Log.e("blood", "an update with a part that is not to be read", e);
             return false;
@@ -567,7 +658,8 @@ public final class AppView extends ViewGroup implements Screen {
                 if (v != null) v.setExtent(w, h);
                 break;
             }
-            default: throw new IllegalStateException("the unknown operation " + op);
+            // From a newer core, which does not count on it.
+            default: break;
         }
     }
 
@@ -677,7 +769,43 @@ public final class AppView extends ViewGroup implements Screen {
                     flush();
                 });
                 break;
-            default: throw new IllegalStateException("the unknown command " + op);
+            // An app on Android has no window to put away, and nobody waits for an answer.
+            case Wire.SHOW: case Wire.ANSWER: break;
+            case Wire.BACK:
+                goesBack = in.flag();
+                listenForBack(goesBack);
+                break;
+            case Wire.APPEARANCE: {
+                int now = in.u8();
+                if (now == appearance) return;
+                boolean was = isDark();
+                appearance = now;
+                // Not now, as the app is in the middle of an update of these views.
+                if (isDark() != was) handler.post(() -> { if (!closed) rebuild(); });
+                break;
+            }
+            case Wire.ANNOUNCE: {
+                boolean assertive = in.flag();
+                String text = in.str();
+                if (!isRead()) return;
+                if (assertive) readers.interrupt();
+                announceForAccessibility(text);
+                break;
+            }
+            case Wire.READER_FOCUS: {
+                NodeView v = nodes.get(in.u64());
+                if (v != null) (v.inner != null ? v.inner : v).performAccessibilityAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
+                break;
+            }
+            case Wire.HAPTIC: Actions.tap(this, in.u8()); break;
+            case Wire.STATUS_BAR:
+                barText = in.u8();
+                Actions.statusBar(this, in.flag() || fullscreen);
+                Actions.barsOver(getContext(), barsOver, barText);
+                break;
+            case Wire.ORIENTATIONS: Actions.orientations(getContext(), in.u32()); break;
+            case Wire.APP_SETTINGS: Actions.appSettings(getContext()); break;
+            default: break;
         }
     }
 
@@ -791,7 +919,6 @@ public final class AppView extends ViewGroup implements Screen {
     }
 
     private void overlaysChanged() {
-        listenForBack(overlay() != null);
         // A screen reader stays in the topmost dialog and what is in front of it.
         boolean shut = false;
         for (int i = getChildCount() - 1; i >= 0; i--) {
@@ -807,18 +934,18 @@ public final class AppView extends ViewGroup implements Screen {
         int color = bg >>> 24 == 0xff ? bg : isDark() ? 0xff000000 : 0xffffffff;
         if (color != barsOver) {
             barsOver = color;
-            Actions.barsOver(getContext(), color);
+            Actions.barsOver(getContext(), color, barText);
             invalidate();
         }
     }
 
-    /** A {@link Newer.Back} while an overlay is open. */
+    /** A {@link Newer.Back} while something in the app goes back. */
     private Object back;
 
     private void listenForBack(boolean on) {
         if (!Newer.has(33) || on == (back != null)) return;
         if (on) {
-            back = Newer.Back.listen(this, this::back);
+            back = Newer.Back.listen(this);
         } else {
             ((Newer.Back) back).stop();
             back = null;
@@ -833,7 +960,8 @@ public final class AppView extends ViewGroup implements Screen {
         // Also said when the user goes over to 12 or 24 hours.
         changes.addAction(Intent.ACTION_TIME_CHANGED);
         getContext().registerReceiver(clock, changes);
-        if (!closed) listenForBack(overlay() != null);
+        if (!closed) listenForBack(goesBack);
+        if (readers != null) readers.addTouchExplorationStateChangeListener(reading);
         if (!isInTouchMode() || findFocus() == null) requestFocus();
     }
 
@@ -841,6 +969,7 @@ public final class AppView extends ViewGroup implements Screen {
         listenForBack(false);
         getContext().getApplicationContext().unregisterComponentCallbacks(system);
         getContext().unregisterReceiver(clock);
+        if (readers != null) readers.removeTouchExplorationStateChangeListener(reading);
         touch.end();
         dropKeys();
         flush();
@@ -996,7 +1125,7 @@ public final class AppView extends ViewGroup implements Screen {
         boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
         if (code == KeyEvent.KEYCODE_BACK) {
             // Up to Android 12 back is a key.
-            if (down) heldBack = overlay() != null;
+            if (down) heldBack = goesBack;
             return heldBack && (down || e.isCanceled() || back());
         }
         View f = findFocus();

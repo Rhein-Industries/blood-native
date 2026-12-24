@@ -12,9 +12,13 @@ import java.util.ArrayDeque;
 final class Events {
     static final int PRESS = 1, CONTEXT = 2, HOVER = 3, ACTIVE = 4, FOCUS = 5, KEY = 6, POINTER = 7, WHEEL = 8, TEXT = 9,
             SELECT = 10, SUBMIT = 11, NUMBER = 12, TOGGLE = 13, SCROLL = 14, DRAG_OVER = 15, DROP_FILES = 16, DROP_TEXT = 17, DISMISS = 18,
-            ENV = 19, FRAME = 20, TYPED = 22, LINK = 23, LOCALE = 24, COMPOSE = 25, PASTE = 26, LOADED = 27;
+            ENV = 19, FRAME = 20, TYPED = 22, LINK = 23, LOCALE = 24, COMPOSE = 25, PASTE = 26, LOADED = 27, FACTS = 28, BACK = 29, ACTION = 31;
+    /** Phases of a {@link #BACK} event: a button only commits. */
+    static final int BACK_START = 0, BACK_MOVE = 1, BACK_CANCEL = 2, BACK_COMMIT = 3;
     /** A post from Java, which only {@code run.blood} knows: the code is the length of its name, which stands before its bytes. */
     static final int POST = 200;
+    /** The message of a trap, in the same way: {@link NativeProgram#recover}. */
+    static final int FAILED = 201;
     /** In place of the node of an {@link #ENV} or a {@link #LOCALE}: the app has to fill an empty view, as {@code run.blood} says. */
     static final int NEW_VIEWS = 1;
 
@@ -81,7 +85,7 @@ final class Events {
 
     /** Drops what a node had to tell. Another one may get its number. */
     void forget(long id) {
-        queue.removeIf(e -> e.id == id && e.kind != ENV && e.kind != LOCALE && e.kind != POST);
+        queue.removeIf(e -> e.id == id && e.kind != ENV && e.kind != LOCALE && e.kind != FACTS && e.kind != BACK && e.kind != POST);
     }
 
     void clear() {

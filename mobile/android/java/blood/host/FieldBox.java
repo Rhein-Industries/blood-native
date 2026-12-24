@@ -130,7 +130,7 @@ final class FieldBox extends EditText {
             setShowSoftInputOnFocus(!readOnly);
             // Android makes it as bold as the user wants.
             setTypeface(Fonts.find(units.context, style.family, style.weight, style.italic));
-            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, units.textPx(style.size));
+            setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, units.px(style.size));
             setLetterSpacing(style.spacing / style.size);
             setTextColor(style.color >>> 24 != 0 ? style.color : units.ink);
             if (hintColor >>> 24 != 0) setHintTextColor(hintColor);

@@ -20,6 +20,9 @@ import android.view.View;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
+import android.view.accessibility.AccessibilityNodeInfo;
+import android.window.BackEvent;
+import android.window.OnBackAnimationCallback;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import java.util.function.Consumer;
@@ -58,6 +61,12 @@ final class Newer {
         } else {
             c.show(WindowInsets.Type.systemBars());
         }
+    }
+
+    static void statusBar(Window w, boolean on) {
+        WindowInsetsController c = w.getInsetsController();
+        if (c == null) return;
+        if (on) c.show(WindowInsets.Type.statusBars()); else c.hide(WindowInsets.Type.statusBars());
     }
 
     static void barsOnLight(Window w, boolean light) {
@@ -121,24 +130,25 @@ final class Newer {
     // ---- Android 13, API 33 ----
 
     /**
-     * Hears of the back button while an overlay is open. The system asks beforehand who wants to
-     * know; while nobody does, it may show where back leads to.
+     * Hears of the back button and the gesture for it while something in the app goes back. The system
+     * asks beforehand who wants to know; while nobody does, it may show where back leads to. From
+     * Android 14 on the app hears of each step of the gesture.
      */
     @TargetApi(33)
     static final class Back {
         private final OnBackInvokedDispatcher to;
         private final OnBackInvokedCallback callback;
 
-        private Back(OnBackInvokedDispatcher to, Runnable then) {
+        private Back(OnBackInvokedDispatcher to, AppView view) {
             this.to = to;
-            callback = then::run;
+            callback = has(34) ? new Steps(view) : view::back;
             to.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
         }
 
         /** Returns null for a view that is in no window. */
-        static Back listen(View v, Runnable then) {
+        static Back listen(AppView v) {
             OnBackInvokedDispatcher to = v.findOnBackInvokedDispatcher();
-            return to != null ? new Back(to, then) : null;
+            return to != null ? new Back(to, v) : null;
         }
 
         void stop() {
@@ -146,10 +156,45 @@ final class Newer {
         }
     }
 
+    // ---- Android 14, API 34 ----
+
+    @TargetApi(34)
+    static final class Steps implements OnBackAnimationCallback {
+        private final AppView view;
+
+        Steps(AppView view) {
+            this.view = view;
+        }
+
+        private static int side(BackEvent e) {
+            return e.getSwipeEdge() == BackEvent.EDGE_LEFT ? 1 : e.getSwipeEdge() == BackEvent.EDGE_RIGHT ? 2 : 0;
+        }
+
+        @Override public void onBackStarted(BackEvent e) {
+            view.back(Events.BACK_START, e.getProgress(), side(e));
+        }
+
+        @Override public void onBackProgressed(BackEvent e) {
+            view.back(Events.BACK_MOVE, e.getProgress(), side(e));
+        }
+
+        @Override public void onBackCancelled() {
+            view.back(Events.BACK_CANCEL, 0, 0);
+        }
+
+        @Override public void onBackInvoked() {
+            view.back();
+        }
+    }
+
     // ---- Android 16, API 36 ----
 
-    static void require(android.view.accessibility.AccessibilityNodeInfo info) {
+    static void require(AccessibilityNodeInfo info) {
         info.setFieldRequired(true);
+    }
+
+    static void describe(AccessibilityNodeInfo info, CharSequence text) {
+        info.setSupplementalDescription(text);
     }
 
     // ---- Android 15, API 35 ----

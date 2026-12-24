@@ -82,6 +82,15 @@ final class NodeView extends ViewGroup {
         return getParent() instanceof NodeView ? (NodeView) getParent() : null;
     }
 
+    /** Does something with every node inside of this one. */
+    void eachInside(java.util.function.Consumer<NodeView> then) {
+        for (int i = firstChild(); i < getChildCount(); i++) {
+            NodeView n = (NodeView) getChildAt(i);
+            then.accept(n);
+            n.eachInside(then);
+        }
+    }
+
     /** The node that a view belongs to: itself, or the one around a widget. */
     static NodeView of(View v) {
         for (Object at = v; at instanceof View; at = ((View) at).getParent()) if (at instanceof NodeView) return (NodeView) at;

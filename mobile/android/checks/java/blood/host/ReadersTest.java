@@ -8,6 +8,8 @@ import static org.junit.Assert.assertTrue;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityManager;
 import android.view.accessibility.AccessibilityNodeInfo;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Locale;
 import org.junit.After;
 import org.junit.Before;
@@ -135,7 +137,7 @@ public class ReadersTest {
 
     /** What version 3 of the wire format says besides, in its order. */
     private static Script said(long id, int role, int facts, int pressed, String label) {
-        return new Script().u8(Wire.ACCESS).u64(id).u8(role).u32(facts).u8(0).u8(0).u8(0).u8(pressed).str(label).str("").str("");
+        return new Script().op(Wire.ACCESS).u64(id).u8(role).u32(facts).u8(0).u8(0).u8(0).u8(pressed).str(label).str("").str("");
     }
 
     @Test @SuppressWarnings("deprecation") public void aValueAmongItsEndsIsToldAndMovedWithKeys() {
@@ -169,6 +171,52 @@ public class ReadersTest {
         assertEquals(69, i.getCollectionItemInfo().getRowIndex());
         assertEquals(100000, node(1).createAccessibilityNodeInfo().getCollectionInfo().getRowCount());
         assertEquals("Wheel", i.getHintText().toString());
+    }
+
+    /** What came with version 4, behind all that stood there before. */
+    @Test public void whatAReaderMayDoIsOfferedAndTold() {
+        List<String> chosen = new ArrayList<>();
+        s.view.show(new Program() {
+            @Override public double step(Screen screen, byte[] event, double now) {
+                if (event.length > 61 && event[0] == Events.ACTION) chosen.add(new String(event, 61, event.length - 61, java.nio.charset.StandardCharsets.UTF_8));
+                return FOREVER;
+            }
+            @Override public byte[] save() { return null; }
+            @Override public void stop() {}
+        });
+        s.layout();
+        Stage.pass(50);
+        s.view.apply(new Script().create(1, 0, 0, Wire.VIEW, 0).frame(1, 0, 0, 411, 800).create(BOX, 1, 0, Wire.VIEW, 0).frame(BOX, 0, 0, 200, 40)
+                .create(WHEEL, BOX, 0, Wire.TEXT, 0).frame(WHEEL, 0, 0, 100, 20).content(WHEEL, Script.text("From Ada", 14, false))
+                .create(4, BOX, WHEEL, Wire.TEXT, 0).frame(4, 100, 0, 100, 20).content(4, Script.text("Lunch?", 14, false)).end());
+        // One thing with two actions, a menu behind it, and more to say about it.
+        s.view.apply(said(BOX, 13, 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 | 0x80000, 0, "").u8(2).u8(2).u8(1).str("Not read yet")
+                .raw(new byte[] {2, 0}).str("delete").str("Delete").str("expand").str("Show all").str("mail-1").end());
+        NodeView box = node(BOX);
+        AccessibilityNodeInfo i = box.createAccessibilityNodeInfo();
+        assertEquals("From Ada, Lunch?", i.getContentDescription().toString());
+        assertEquals("what is in it is not read by itself", android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS, node(4).getImportantForAccessibility());
+        assertEquals(android.view.View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE, box.getAccessibilityLiveRegion());
+        assertTrue(i.canOpenPopup() && i.isSelected());
+        assertEquals("mail-1", i.getViewIdResourceName());
+        if (!Newer.has(36)) assertEquals("Not read yet", i.getHintText().toString());
+        AccessibilityNodeInfo.AccessibilityAction own = null;
+        for (AccessibilityNodeInfo.AccessibilityAction a : i.getActionList()) if ("Delete".contentEquals(String.valueOf(a.getLabel()))) own = a;
+        assertTrue(box.performAccessibilityAction(own.getId(), null));
+        assertTrue(box.performAccessibilityAction(AccessibilityNodeInfo.ACTION_EXPAND, null));
+        assertEquals(java.util.Arrays.asList("delete", "expand"), chosen);
+        // Left out itself, and what is in it is there again.
+        s.view.apply(said(BOX, 13, 0x1000, 0, "Mail").end());
+        assertEquals(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO, box.getImportantForAccessibility());
+        assertEquals(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_YES, node(4).getImportantForAccessibility());
+    }
+
+    @Test public void theReaderSaysWhatTheAppHasItSay() {
+        s.view.apply(new Script().op(Wire.ANNOUNCE).u8(0).str("3 results").op(Wire.READER_FOCUS).u64(BOX).end());
+        boolean said = false;
+        for (AccessibilityEvent e : reader.getSentAccessibilityEvents()) said |= e.getEventType() == AccessibilityEvent.TYPE_ANNOUNCEMENT && e.getText().toString().contains("3 results");
+        assertTrue(said);
+        assertTrue(node(BOX).isAccessibilityFocused());
     }
 
     @Test public void whatTheKeysAreAboutIsRead() {

@@ -51,9 +51,15 @@ the middle of when Android ends the app to get memory, and brings it back later.
 
 shows what the app prints: the standard output as information, the standard error as warnings.
 
-A trap, such as an index that is too large, ends the app but not the process. Its message goes into the log
-and to the listener of the view (`AppView.setTrapListener`), and the last picture stays. `AppView.show` starts
-another program in its place. The state is lost, except for what was kept before. `AppActivity` shows the
+A trap, such as an index that is too large, ends neither the process nor the app. The app goes on as it was
+before the event that led to it, and hears of it: `v.on_failure { why => Msg.Sorry(why) }`. The message goes into
+the log, and to the listener of the view for your reports (`AppView.setTrapListener`). That takes a copy of the
+state for each event; for a very large state turn it off:
+
+    android.start<State, Msg>(State {}, recovers: false)
+
+An app that fails four times without anything going well in between is over, and so is one that does not
+recover. Its last picture stays, and `AppView.show` starts another program in its place. `AppActivity` shows the
 message and a button that starts the app anew; override `onTrap` for a page of your own.
 
 ## The whole screen
@@ -74,14 +80,15 @@ out, that can do something with that way: scroll, or take the pointer. A list on
 at its top, and then the finger moves the sheet; when the finger comes back, so does the list. A node with
 `native.WANTS_POINTER` says with `native.PAN_X` and `native.PAN_Y` which ways it leaves to what scrolls
 around it: a row to be swiped in a list says `PAN_Y`. One that says nothing, and has nothing in it that
-scrolls, gets the finger at once: a slider, or a page to draw on.
+scrolls, gets the finger at once: a slider, or a page to draw on. A thing that is picked up after a rest, as
+`base.sortable` has them, says both until then.
 
 ## Languages and the time
 
 `v.locale()` is the user's language, with what they set apart from it: `de-AT-u-hc-h12` for somebody in
 Austria who wants 12 hours. `i18n.Settings.parse` and the date components of `base` read all of that.
-`v.languages()` has the other languages, and `v.time_zone()` the zone, such as `Europe/Vienna`. The app is
-drawn anew when any of it changes. `TZ` names the zone that was set when the app started.
+`v.regional()` has the other languages and the time zone, such as `Europe/Vienna`. The app is drawn anew when any
+of it changes. `TZ` in the environment names the zone that was set when the app started.
 
 ## Words between Java and the app
 

@@ -65,7 +65,7 @@ public class AttackTest {
 
     private static void clear(Stage s) {
         Script gone = new Script();
-        for (NodeView v : s.all()) if (v.around() == null) gone.u8(Wire.REMOVE).u64(v.id);
+        for (NodeView v : s.all()) if (v.around() == null) gone.op(Wire.REMOVE).u64(v.id);
         s.view.apply(gone.end());
         assertEquals(0, s.view.getChildCount());
     }
@@ -150,8 +150,8 @@ public class AttackTest {
         long id = 1 + dice.nextInt(40), other = dice.nextInt(41);
         switch (dice.nextInt(9)) {
             case 0: case 1: out.create(id, other, dice.nextInt(41), dice.nextInt(8), other == 0 && dice.nextBoolean() ? 1 + dice.nextInt(3) : 0); break;
-            case 2: if (dice.nextInt(3) == 0) out.u8(Wire.REMOVE).u64(id); break;
-            case 3: out.u8(Wire.MOVE).u64(id).u64(other); break;
+            case 2: if (dice.nextInt(3) == 0) out.op(Wire.REMOVE).u64(id); break;
+            case 3: out.op(Wire.MOVE).u64(id).u64(other); break;
             case 4: case 5: out.frame(id, size(dice), size(dice), size(dice), size(dice)); break;
             case 6: out.wants(id, dice.nextInt()); break;
             case 7: {
@@ -162,7 +162,7 @@ public class AttackTest {
             }
             default: {
                 int op = Wire.FOCUS + dice.nextInt(5);
-                if (op == Wire.BLUR) out.u8(op); else out.u8(op).u64(id);
+                if (op == Wire.BLUR) out.op(op); else out.op(op).u64(id);
                 if (op == Wire.SCROLL_TO) out.f32(size(dice)).f32(size(dice)).u8(dice.nextInt(2));
                 if (op == Wire.SELECT) out.u64(dice.nextInt(9)).u64(dice.nextLong());
             }
@@ -254,7 +254,7 @@ public class AttackTest {
         double[] size = s.view.measure(Wire.TEXT, content, -1, -1, 400);
         assertTrue(size[0] > 300 && size[0] <= 400 && size[1] > 30000);
         s.view.apply(new Script().create(1, 0, 0, Wire.SCROLL, 0).content(1, Script.axes(false, true)).frame(1, 0, 0, 411, 700).create(2, 1, 0, Wire.TEXT, 0).frame(2, 0, 0, 400, (float) size[1]).content(2, Script.text(book, 14, false))
-                .u8(Wire.EXTENT).u64(1).f32(400).f32((float) size[1]).create(3, 0, 1, Wire.INPUT, 0).frame(3, 0, 700, 400, 100).content(3, Script.field(book, "", true)).end());
+                .op(Wire.EXTENT).u64(1).f32(400).f32((float) size[1]).create(3, 0, 1, Wire.INPUT, 0).frame(3, 0, 700, 400, 100).content(3, Script.field(book, "", true)).end());
         sound(s);
         assertEquals(book, s.kind(Wire.INPUT).field.getText().toString());
         s.kind(Wire.SCROLL).scrolling.to(0, 1e9f);

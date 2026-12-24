@@ -3,9 +3,7 @@ package blood.host;
 import android.content.Context;
 import android.content.res.TypedArray;
 import android.graphics.Typeface;
-import android.util.DisplayMetrics;
 import android.util.LruCache;
-import android.util.TypedValue;
 import android.view.View;
 import java.nio.ByteBuffer;
 
@@ -14,9 +12,10 @@ final class Units {
     final Context context;
     /** Pixels to a point. */
     final float density;
-    private final DisplayMetrics metrics;
     /** The system's text color. */
     final int ink;
+    /** The color that the user, or the maker of the device, chose for what stands out. */
+    final int accent;
     /** How much bolder than asked for the user wants all text, as a font weight. */
     final int bolder;
     /** Texts laid out with these units, for the content of their nodes. */
@@ -25,11 +24,11 @@ final class Units {
     /** @param context has the theme that the widgets are made with */
     Units(Context context) {
         this.context = context;
-        metrics = context.getResources().getDisplayMetrics();
-        density = metrics.density;
+        density = context.getResources().getDisplayMetrics().density;
         bolder = Newer.has(31) ? Newer.bolder(context.getResources().getConfiguration()) : 0;
-        TypedArray a = context.obtainStyledAttributes(new int[] {android.R.attr.textColorPrimary});
+        TypedArray a = context.obtainStyledAttributes(new int[] {android.R.attr.textColorPrimary, android.R.attr.colorAccent});
         int color = a.getColor(0, 0xff000000);
+        accent = a.getColor(1, 0);
         a.recycle();
         ink = color;
     }
@@ -42,11 +41,6 @@ final class Units {
 
     float px(float points) {
         return points * density;
-    }
-
-    /** A length of text, which grows with the text size that the user chose. */
-    float textPx(float points) {
-        return TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, points, metrics);
     }
 
     /** What {@link View#getWidth} and its like have to be. The core has put edges on whole pixels already. */

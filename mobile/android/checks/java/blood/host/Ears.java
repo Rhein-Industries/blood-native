@@ -12,7 +12,7 @@ import java.util.List;
 /** Passes events on to a program and keeps them. */
 final class Ears implements Program {
     private static final String[] KINDS = {"", "PRESS", "CONTEXT", "HOVER", "ACTIVE", "FOCUS", "KEY", "POINTER", "WHEEL", "TEXT", "SELECT", "SUBMIT", "NUMBER", "TOGGLE",
-            "SCROLL", "DRAG_OVER", "DROP_FILES", "DROP_TEXT", "DISMISS", "ENV", "FRAME", "CLOSE", "TYPED", "LINK", "LOCALE", "COMPOSE", "PASTE", "LOADED"};
+            "SCROLL", "DRAG_OVER", "DROP_FILES", "DROP_TEXT", "DISMISS", "ENV", "FRAME", "CLOSE", "TYPED", "LINK", "LOCALE", "COMPOSE", "PASTE", "LOADED", "FACTS", "BACK", "", "ACTION"};
 
     private final Program program;
     private final List<byte[]> heard = new ArrayList<>();
@@ -34,6 +34,14 @@ final class Ears implements Program {
 
     static String number(double x) {
         return x == Math.rint(x) ? String.valueOf((long) x) : String.format("%.2f", x);
+    }
+
+    /** What the app was told of its surroundings up to now, by its names. */
+    final java.util.Map<String, String> facts = new java.util.TreeMap<>();
+
+    private void facts(byte[] text) {
+        String[] all = new String(text, StandardCharsets.UTF_8).split(Events.BETWEEN, -1);
+        for (int i = 0; i + 1 < all.length; i += 2) facts.put(all[i], all[i + 1]);
     }
 
     /** The first parts of a text. */
@@ -60,8 +68,11 @@ final class Ears implements Program {
             assertFalse(in.hasRemaining());
             // Where a key is on the keyboard is for tests of its own.
             if (kind == Events.KEY) text = keep(text, 2);
-            // So is what stands behind the language.
-            if (kind == Events.LOCALE) text = keep(text, 1);
+            // So is what surrounds the app.
+            if (kind == Events.FACTS) {
+                facts(text);
+                continue;
+            }
             String name = "?";
             for (NodeView v : s.all()) if (v.id == id) name = String.valueOf(v.field != null ? v.field.getHint() : v.getContentDescription());
             out.append(KINDS[kind]).append(' ').append(id == 1 && kind < Events.ENV ? "page" : id == 0 ? "window" : name);

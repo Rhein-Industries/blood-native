@@ -47,13 +47,13 @@ final class TextStyle {
 
     /** The line height in pixels, 0 for that of the font. */
     float linePx(Units units) {
-        return lineHeight > 0 ? lineHeight * units.textPx(size) / size : 0;
+        return lineHeight > 0 ? lineHeight * units.density : 0;
     }
 
     /** Sets the font, which decides how much room the text needs. */
     void applyFont(TextPaint p, Units units) {
         p.setTypeface(units.font(family, weight, italic));
-        p.setTextSize(units.textPx(size));
+        p.setTextSize(units.px(size));
         p.setLetterSpacing(spacing / size);
         p.setFlags(p.getFlags() | Paint.ANTI_ALIAS_FLAG | Paint.SUBPIXEL_TEXT_FLAG);
     }

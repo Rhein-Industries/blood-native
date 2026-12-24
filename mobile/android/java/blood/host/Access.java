@@ -13,7 +13,7 @@ import java.util.Locale;
 final class Access extends View.AccessibilityDelegate {
     static final int BUTTON = 1, LINK = 2, CHECKBOX = 3, SWITCH = 4, RADIO = 5, SLIDER = 7, PROGRESS = 8, TEXT_FIELD = 9, IMAGE = 10,
             HEADING = 11, DIALOG = 25, ALERT_DIALOG = 26, STATUS = 28, ALERT = 29, METER = 48, SPIN_BUTTON = 49;
-    private static final int ROLES = 50;
+    private static final int ROLES = 57;
 
     /** Widgets that TalkBack knows by their class. It names them in the user's language. */
     private static final String[] CLASSES = new String[ROLES];
@@ -38,8 +38,11 @@ final class Access extends View.AccessibilityDelegate {
         CLASSES[30] = CLASSES[35] = w + "GridView";
         CLASSES[METER] = w + "ProgressBar";
         CLASSES[SPIN_BUTTON] = w + "SeekBar";
+        CLASSES[50] = w + "ImageButton";
+        CLASSES[51] = w + "Button";
+        CLASSES[52] = w + "TextView";
         String[][] names = {{"2", "link"}, {"17", "menu"}, {"18", "menu bar"}, {"19", "menu item"}, {"22", "tab"}, {"23", "tab list"}, {"25", "dialog"}, {"26", "alert"},
-                {"27", "tooltip"}, {"36", "tree"}, {"37", "tree item"}, {"38", "toolbar"}, {"42", "navigation"}, {"43", "search"}, {"44", "form"}, {"47", "figure"}};
+                {"27", "tooltip"}, {"36", "tree"}, {"37", "tree item"}, {"38", "toolbar"}, {"42", "navigation"}, {"43", "search"}, {"44", "form"}, {"47", "figure"}, {"54", "scroll bar"}, {"55", "timer"}};
         for (String[] n : names) NAMES[Integer.parseInt(n[0])] = n[1];
     }
 
@@ -57,7 +60,15 @@ final class Access extends View.AccessibilityDelegate {
     private long describedBy, active;
     /** It is on or off, and not checked or not. */
     private boolean turns;
-    private String label = "", hint = "", value = "";
+    private String label = "", hint = "", value = "", description = "", testId = "";
+    /** Left out itself, but not what is in it; and read as one, with nothing in it by itself. */
+    private boolean skipped, one;
+    /** Read when its text changes: 1 when there is time, 2 at once. */
+    private int live;
+    /** It is the one of its like that is open now, such as a page; a press on it opens something. */
+    private boolean current, opens;
+    /** Names for the app and for the user, one after the other. */
+    private String[] actions = {};
 
     Access(NodeView node, int role) {
         this.node = node;
@@ -94,7 +105,7 @@ final class Access extends View.AccessibilityDelegate {
             position = in.u32();
             count = in.u32();
         }
-        range = (f & 1024) != 0 ? new double[] {in.any(), in.any(), in.any()} : null;
+        range = (f & 1024) != 0 ? new double[] {in.f64(), in.any(), in.any()} : null;
         describedBy = active = 0;
         if ((f & 2048) != 0) {
             describedBy = in.u64();
@@ -102,9 +113,20 @@ final class Access extends View.AccessibilityDelegate {
             in.u64();
             active = in.u64();
         }
+        boolean wasOne = one;
+        skipped = (f & 0x1000) != 0;
+        one = (f & 0x2000) != 0;
+        live = (f & 0x4000) != 0 ? in.u8() : 0;
+        current = (f & 0x8000) != 0 && in.u8() != 0;
+        opens = (f & 0x10000) != 0 && in.u8() != 0;
+        description = (f & 0x20000) != 0 ? in.str() : "";
+        actions = new String[(f & 0x40000) != 0 ? 2 * in.u16() : 0];
+        for (int i = 0; i < actions.length; i++) actions[i] = in.str();
+        testId = (f & 0x80000) != 0 ? in.str() : "";
         // Read to get past it, for a node that is gone.
         if (node == null) return;
         apply();
+        if (one != wasOne) node.eachInside(n -> n.access.apply());
         if (hidden || !node.app.isRead() || !target().isShown()) return;
         // The keys go on to work here, but what they are about is there. It may be made later in the same update.
         if (active != 0 && active != wasActive) node.app.sayActive(active);
@@ -133,13 +155,13 @@ final class Access extends View.AccessibilityDelegate {
         View v = target();
         v.setAccessibilityDelegate(this);
         if (v != node) node.setImportantForAccessibility(hidden ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS : View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        v.setImportantForAccessibility(hidden || node.shut ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
-                : v != node || speaks() ? View.IMPORTANT_FOR_ACCESSIBILITY_YES : View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        v.setImportantForAccessibility(hidden || node.shut || isInOne() ? View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+                : !skipped && (v != node || speaks()) ? View.IMPORTANT_FOR_ACCESSIBILITY_YES : View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         // A field says its text, so its label goes with the hint.
         if (node.field == null && !label.isEmpty()) v.setContentDescription(label);
         else if (node.field == null && node.control == null) v.setContentDescription(null);
         v.setAccessibilityHeading(role == HEADING);
-        v.setAccessibilityLiveRegion(role == ALERT ? View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE : role == STATUS ? View.ACCESSIBILITY_LIVE_REGION_POLITE : View.ACCESSIBILITY_LIVE_REGION_NONE);
+        v.setAccessibilityLiveRegion(live == 2 || live == 0 && role == ALERT ? View.ACCESSIBILITY_LIVE_REGION_ASSERTIVE : live == 1 || live == 0 && role == STATUS ? View.ACCESSIBILITY_LIVE_REGION_POLITE : View.ACCESSIBILITY_LIVE_REGION_NONE);
         if (isDialog()) v.setAccessibilityPaneTitle(label.isEmpty() ? "dialog" : label);
         if (Newer.has(30)) Newer.describeState(v, state());
     }
@@ -168,13 +190,29 @@ final class Access extends View.AccessibilityDelegate {
         return node.text != null ? node.text.text.toString() : null;
     }
 
+    /** Whether one around it is read as one. */
+    private boolean isInOne() {
+        for (NodeView n = node.around(); n != null; n = n.around()) if (n.access != null && n.access.one) return true;
+        return false;
+    }
+
+    /** What all the texts inside say, for a node that is read as one without a label. */
+    private String all() {
+        StringBuilder out = new StringBuilder();
+        node.eachInside(n -> {
+            String s = n.access.hidden ? null : n.access.words();
+            if (s != null && !s.isEmpty()) out.append(out.length() > 0 ? ", " : "").append(s);
+        });
+        return out.toString();
+    }
+
     boolean isDialog() {
         return role == DIALOG || role == ALERT_DIALOG;
     }
 
     /** Whether there is anything to say about the node itself. A plain box only holds others. */
     private boolean speaks() {
-        return node.kind == Wire.TEXT || role != 0 || !label.isEmpty() || !hint.isEmpty() || !value.isEmpty() || node.kind == Wire.SCROLL
+        return node.kind == Wire.TEXT || role != 0 || one || actions.length > 0 || !label.isEmpty() || !hint.isEmpty() || !value.isEmpty() || node.kind == Wire.SCROLL
                 || (node.wants & (Wire.WANTS_PRESS | Wire.WANTS_CONTEXT | Wire.FOCUSABLE)) != 0;
     }
 
@@ -237,6 +275,15 @@ final class Access extends View.AccessibilityDelegate {
         }
         if (selected != 0) info.setSelected(selected == YES);
         if (expanded != 0) info.addAction(expanded == YES ? AccessibilityAction.ACTION_COLLAPSE : AccessibilityAction.ACTION_EXPAND);
+        if (one && label.isEmpty()) info.setContentDescription(all());
+        if (!description.isEmpty()) {
+            if (Newer.has(36)) Newer.describe(info, description); else if (hint.isEmpty() && node.field == null) info.setHintText(description);
+        }
+        // Android knows no page that is open, but one that is chosen.
+        if (current && selected == 0) info.setSelected(true);
+        if (opens) info.setCanOpenPopup(true);
+        if (!testId.isEmpty()) info.setViewIdResourceName(testId);
+        for (int i = 0; i + 1 < actions.length; i += 2) info.addAction(new AccessibilityAction(actionOf(i), actions[i + 1].isEmpty() ? null : actions[i + 1]));
         if (invalid) info.setContentInvalid(true);
         if (required && Newer.has(36)) Newer.require(info);
         if (readOnly && node.field == null) info.setEditable(false);
@@ -266,7 +313,30 @@ final class Access extends View.AccessibilityDelegate {
         }
     }
 
+    /** What Android calls an action, or a number of its own that no other action has. */
+    private int actionOf(int i) {
+        switch (actions[i]) {
+            case "activate": return AccessibilityNodeInfo.ACTION_CLICK;
+            case "longpress": return AccessibilityNodeInfo.ACTION_LONG_CLICK;
+            case "increment": return AccessibilityNodeInfo.ACTION_SCROLL_FORWARD;
+            case "decrement": return AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD;
+            case "expand": return AccessibilityNodeInfo.ACTION_EXPAND;
+            case "collapse": return AccessibilityNodeInfo.ACTION_COLLAPSE;
+            case "escape": return AccessibilityNodeInfo.ACTION_DISMISS;
+            default: return OWN + i / 2;
+        }
+    }
+
+    private static final int OWN = 0x02000000;
+
     @Override public boolean performAccessibilityAction(View v, int action, Bundle args) {
+        for (int i = 0; i + 1 < actions.length; i += 2) {
+            if (actionOf(i) != action) continue;
+            if (node.off()) return false;
+            node.send(Events.ACTION, 0, 0, 0, 0, 0, actions[i]);
+            node.app.flush();
+            return true;
+        }
         boolean press = action == AccessibilityNodeInfo.ACTION_CLICK || action == AccessibilityNodeInfo.ACTION_EXPAND || action == AccessibilityNodeInfo.ACTION_COLLAPSE;
         if (press && node.presses()) {
             node.app.readerPresses(node);

@@ -183,7 +183,8 @@ public class PartsTest {
         at = drag(at, 0, -60);
         still(at);
         assertTrue(list.getScrollY() > px(30));
-        assertEquals("the row has heard nothing", "", log());
+        assertTrue("the row has heard that it is not meant", log().matches("row-2:Down:\\S+ row-2:Cancel:\\S+ "));
+        int before = log().length();
         list.scrolling.stop();
         list.scrolling.to(0, 0);
         at = on("Row 2");
@@ -191,11 +192,35 @@ public class PartsTest {
         at = drag(at, 60, 5);
         s.finger(MotionEvent.ACTION_UP, at);
         assertEquals(0, list.getScrollY());
-        assertTrue(log(), log().startsWith("row-2:Down:") && log().contains("row-2:Move:") && log().contains("row-2:Up:") && !log().contains("Cancel"));
+        String log = log().substring(before);
+        assertTrue(log, log.startsWith("row-2:Down:") && log.contains("row-2:Move:") && log.contains("row-2:Up:") && !log.contains("Cancel"));
         // It starts where the finger went down, and moves as far as the finger.
-        String[] parts = log().trim().split(" ");
+        String[] parts = log.trim().split(" ");
         double from = Double.parseDouble(parts[0].split(":")[2].split(",")[0]), to = Double.parseDouble(parts[parts.length - 1].split(":")[2].split(",")[0]);
         assertEquals(60, to - from, 2);
+    }
+
+    @Test public void anItemIsDraggedAfterARestAndOtherwiseTheListScrolls() {
+        open("order");
+        NodeView list = scroller("Task 2");
+        float[] at = on("Task 4");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, -100);
+        still(at);
+        assertTrue("" + list.getScrollY(), list.getScrollY() > px(70));
+        assertEquals("", log());
+        list.scrolling.stop();
+        list.scrolling.to(0, 0);
+        Stage.pass(300);
+        at = on("Task 2");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        Stage.pass(900);
+        at = drag(at, 0, 130);
+        Stage.show(s.picture(), "order");
+        assertEquals("the list stays", 0, list.getScrollY());
+        s.finger(MotionEvent.ACTION_UP, at);
+        Stage.pass(600);
+        assertEquals("moved:2:5 ", log());
     }
 
     @Test public void aNodeOfItsOwnGetsTheFingerAtOnce() {
@@ -549,6 +574,64 @@ public class PartsTest {
         assertTrue(why[0].getMessage(), why[0].getMessage().contains("index") || why[0].getMessage().contains("bounds"));
         // The next one is none the worse for it.
         open("told");
+    }
+
+    // ---- what an app asks of the device ----
+
+    @Test public void theBackButtonGoesBackInTheAppWhileSomethingWantsIt() {
+        open("told");
+        assertFalse("nothing to go back to", s.view.back());
+        assertFalse(s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_BACK, 0, 0));
+        // The app opens a page.
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_P, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, 0);
+        Stage.idle();
+        String before = log();
+        s.view.back(Events.BACK_START, 0, 1);
+        s.view.back(Events.BACK_MOVE, 0.5f, 1);
+        s.view.back(Events.BACK_CANCEL, 0, 0);
+        assertEquals("back:0 back:50 back:0 ", log().substring(before.length()));
+        assertTrue(s.view.back());
+        assertFalse(s.view.back());
+        assertTrue(log().endsWith("gone "));
+    }
+
+    @Test @SuppressWarnings("deprecation") public void anAppHasItsOwnAppearanceBarsAndWaysToHoldTheDevice() {
+        open("told");
+        int light = s.picture().getPixel(300, 1200);
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_D, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, 0);
+        Stage.pass(50);
+        s.layout();
+        assertTrue(android.graphics.Color.luminance(light) > 0.8 && android.graphics.Color.luminance(s.picture().getPixel(300, 1200)) < 0.2);
+        TreeTest.compare(s);
+        s.view.apply(new Script().op(Wire.ORIENTATIONS).u32(12).op(Wire.STATUS_BAR).u8(1).u8(1).u8(0).op(Wire.HAPTIC).u8(6).op(Wire.APP_SETTINGS).end());
+        assertEquals(android.content.pm.ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE, s.activity().getRequestedOrientation());
+        if (!Newer.has(30)) assertTrue((s.activity().getWindow().getDecorView().getSystemUiVisibility() & View.SYSTEM_UI_FLAG_FULLSCREEN) != 0);
+        android.content.Intent page = shadowOf(s.activity()).getNextStartedActivity();
+        assertEquals(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, page.getAction());
+        assertTrue(shadowOf(s.view).lastHapticFeedbackPerformed() > 0);
+    }
+
+    @Test public void theAppHearsThatNobodySeesIt() {
+        Ears ears = new Ears(Stage.program("parts told"));
+        s = new Stage(ears);
+        ears.heard(s);
+        assertEquals("0", ears.facts.get("background"));
+        assertEquals("phone", ears.facts.get("device"));
+        assertEquals("1.0", ears.facts.get("text_scale"));
+        assertEquals("0", ears.facts.get("screen_reader"));
+        assertEquals(8, ears.facts.get("accent").length());
+        assertTrue(Math.abs(Double.parseDouble(ears.facts.get("clock").split(" ")[0]) - System.currentTimeMillis()) < 60e3 * 60 * 24 * 365 * 100);
+        s.view.dispatchWindowVisibilityChanged(View.GONE);
+        ears.heard(s);
+        assertEquals("1", ears.facts.get("background"));
+    }
+
+    @Test @Config(qualifiers = "w411dp-h823dp-xxhdpi", fontScale = 1.5f) public void textsGrowWithWhatTheUserSet() {
+        open("told");
+        NodeView n = null;
+        for (NodeView v : s.all()) if (v.text != null && v.text.text.toString().startsWith("zone")) n = v;
+        float large = n.text.fit(1e6f).getPaint().getTextSize();
+        assertEquals("once, by the core", 14 * 1.5 * 3, large, 0.1);
     }
 
     // ---- beside other views ----

@@ -45,6 +45,13 @@ public final class NativeProgram implements Program {
         return step(app, screen, event, now);
     }
 
+    @Override public double recover(Screen screen, String why, double now) {
+        if (app == 0) return OVER;
+        Events one = new Events();
+        one.push(Events.FAILED, 0, now, 0, 0, 0, 0, 0, 0, why != null ? why : "");
+        return step(app, screen, one.next(), now);
+    }
+
     @Override public byte[] save() {
         return app == 0 ? null : save(app);
     }

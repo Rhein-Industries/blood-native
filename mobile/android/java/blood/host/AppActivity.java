@@ -91,10 +91,11 @@ public class AppActivity extends Activity {
     }
 
     /**
-     * The app has stopped by itself, as {@link TrapListener} says. Shows what went wrong and offers to
-     * {@link #startAgain}. Override it to report it, or to show something of your own.
+     * There is a bug in the app, as {@link TrapListener} says. If the app cannot go on, this shows what went
+     * wrong and offers to {@link #startAgain}. Override it to report it, or to show something of your own.
      */
     protected void onTrap(RuntimeException why) {
+        if (view != null && !view.hasStopped()) return;
         TextView text = new TextView(this);
         text.setText("This app has stopped.\n\n" + why.getMessage());
         text.setTextIsSelectable(true);

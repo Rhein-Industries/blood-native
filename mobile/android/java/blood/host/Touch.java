@@ -70,8 +70,10 @@ final class Touch {
         final List<NodeView> chain = new ArrayList<>();
         /** Nodes that get what their name says. */
         NodeView press, drag, context;
-        /** Wants the pointer, but only hears of the finger once that has gone its way, or was a tap. */
+        /** Wants the pointer, but only gets the finger once that has gone its way, or was a tap. */
         NodeView tap;
+        /** It has heard that the finger is down, as nothing in it scrolls. */
+        boolean told;
         /** Text is typed into it after a tap. */
         NodeView typed;
         /** Something disabled is under the finger, which leaves nothing but scrolling. */
@@ -112,6 +114,7 @@ final class Touch {
                     // What is disabled keeps the press from what is around it.
                     off = true;
                     press = drag = context = linkOf = tap = null;
+                    told = false;
                     link = null;
                     widget = null;
                 }
@@ -132,8 +135,9 @@ final class Touch {
                     if ((n.wants & Wire.WANTS_PRESS) != 0 && n.control == null) press = n;
                     if ((n.wants & Wire.WANTS_POINTER) != 0) {
                         // It waits where the finger may be meant for something else.
-                        boolean waits = !mouse && (inside || (n.wants & (Wire.PAN_X | Wire.PAN_Y)) != 0 || press == n && outside);
-                        if (waits) tap = n; else drag = n;
+                        boolean leaves = (n.wants & (Wire.PAN_X | Wire.PAN_Y)) != 0;
+                        if (mouse || !inside && !leaves && !(press == n && outside)) drag = n; else tap = n;
+                        told = tap != null && leaves && !inside;
                     }
                 }
                 taken = widget != null || linkOf != null || press != null || drag != null || tap != null;
@@ -167,6 +171,7 @@ final class Touch {
                 keep();
                 point(Events.DOWN, e, i, count(x, y, since, mouse));
             }
+            if (told) tell(tap, Events.DOWN, x, y, count(x, y, since, mouse), e);
             if (press != null) {
                 waits = mayScroll;
                 if (waits) app.postDelayed(late, soon); else press.setActive(true);
@@ -209,10 +214,18 @@ final class Touch {
                 if (!mouse && drag == null && !held) {
                     across = Math.abs(x - x0) > Math.abs(y - y0);
                     NodeView n = taker(0, x0 - x, y0 - y, true);
+                    if (n == null && told) {
+                        // It is no tap, and nobody has a use for it.
+                        tell(tap, Events.CANCEL, x, y, 1, e);
+                        tap = null;
+                        told = false;
+                    }
                     if (n != null) {
+                        boolean knows = told && n == tap;
+                        if (knows) told = false;
                         letGo();
                         // It goes on from where the touch became a scroll.
-                        if (takes(n)) hand(n, e, i, x0, y0);
+                        if (takes(n)) hand(n, e, i, x0, y0, !knows);
                         else {
                             takeOver(n);
                             track(e, i);
@@ -244,7 +257,7 @@ final class Touch {
                         scrolls.scrolling.release(0, 0);
                         if (takes(n)) {
                             end();
-                            hand(n, e, i, x + dx, y + dy);
+                            hand(n, e, i, x + dx, y + dy, true);
                             return;
                         }
                         scrolls = n;
@@ -287,14 +300,14 @@ final class Touch {
         }
 
         /** The node gets the finger from a place on. */
-        private void hand(NodeView n, MotionEvent e, int i, float atX, float atY) {
+        private void hand(NodeView n, MotionEvent e, int i, float atX, float atY, boolean anew) {
             keep();
             drag = n;
             handed = true;
             fromX = atX;
             fromY = atY;
             way = across ? x - atX : y - atY;
-            tell(Events.DOWN, atX, atY, count(atX, atY, since, mouse), e);
+            if (anew) tell(n, Events.DOWN, atX, atY, count(atX, atY, since, mouse), e);
             point(Events.MOVE, e, i, 1);
         }
 
@@ -355,10 +368,8 @@ final class Touch {
             if (widget != null) forward(MotionEvent.ACTION_UP, e, i);
             if (drag != null) point(Events.UP, e, i, 1);
             if (tap != null) {
-                clicks = count(x, y, e.getEventTime(), mouse);
-                drag = tap;
-                tell(Events.DOWN, x0, y0, clicks, e);
-                point(Events.UP, e, i, 1);
+                if (!told) tell(tap, Events.DOWN, x0, y0, count(x, y, since, mouse), e);
+                tell(tap, Events.UP, x, y, 1, e);
             }
             if (typed != null) app.typeInto(typed);
             if (linkOf != null && linkAt(linkOf, x, y) == link) linkOf.send(Events.LINK, 0, 0, 0, 0, 0, link.url);
@@ -388,6 +399,8 @@ final class Touch {
                 float[] at = drag.local(x, y);
                 drag.send(Events.POINTER, at[0] / app.units.density, at[1] / app.units.density, 1, 0, Events.CANCEL | button << 8, "");
             }
+            if (told) tap.send(Events.POINTER, 0, 0, 1, 0, Events.CANCEL, "");
+            told = false;
             press = drag = context = linkOf = tap = typed = null;
             link = null;
             widget = null;
@@ -412,7 +425,10 @@ final class Touch {
             if (drag == n) drag = null;
             if (context == n) context = null;
             if (linkOf == n) linkOf = null;
-            if (tap == n) tap = null;
+            if (tap == n) {
+                tap = null;
+                told = false;
+            }
             if (typed == n) typed = null;
             if (n.inner != null && widget == n.inner) widget = null;
             if (scrolls == n) scrolls = null;
@@ -426,13 +442,13 @@ final class Touch {
         }
 
         private void point(int phase, MotionEvent e, int i, int clicks) {
-            tell(phase, e.getX(i), e.getY(i), clicks, e);
+            tell(drag, phase, e.getX(i), e.getY(i), clicks, e);
         }
 
-        private void tell(int phase, float x, float y, int clicks, MotionEvent e) {
-            float[] at = drag.local(x, y);
+        private void tell(NodeView n, int phase, float x, float y, int clicks, MotionEvent e) {
+            float[] at = n.local(x, y);
             float d = app.units.density;
-            drag.send(Events.POINTER, at[0] / d, at[1] / d, clicks, Keys.mods(e.getMetaState()), phase | button << 8, "");
+            n.send(Events.POINTER, at[0] / d, at[1] / d, clicks, Keys.mods(e.getMetaState()), phase | button << 8, "");
         }
 
         /** Hands the touch to a widget as if there were no other finger. */

@@ -236,29 +236,58 @@ public class FormTest {
         assertTrue(s.activity().isFinishing());
     }
 
-    @Test public void aTrapReachesAListenerAndDoesNotEndTheProcess() {
-        RuntimeException[] heard = {null};
-        int[] times = {0};
+    /** Presses the button with the bug in it, and lets what comes of that happen. */
+    private void trap() {
+        s.tap(s.find("Trap"));
+        Stage.pass(50);
+        s.layout();
+    }
+
+    @Test public void aTrapReachesAListenerAndTheAppGoesOn() {
+        java.util.List<RuntimeException> heard = new java.util.ArrayList<>();
         s.view.setTrapListener((view, why) -> {
             assertSame(s.view, view);
-            heard[0] = why;
-            times[0]++;
+            heard.add(why);
         });
+        s.tap(s.find("Press 0"));
+        s.kind(Wire.SCROLL).scrolling.to(0, 90);
         org.robolectric.shadows.ShadowLog.clear();
-        s.tap(s.find("Trap"));
-        assertTrue(heard[0] instanceof Trap);
-        assertTrue(heard[0].getMessage(), heard[0].getMessage().contains("index") || heard[0].getMessage().contains("bounds"));
-        assertTrue(s.view.hasStopped());
+        trap();
+        assertEquals(1, heard.size());
+        assertTrue(heard.get(0) instanceof Trap);
+        String why = heard.get(0).getMessage();
+        assertTrue(why, why.contains("index") || why.contains("bounds"));
         // The log of the device has it, too.
         boolean logged = false;
-        for (org.robolectric.shadows.ShadowLog.LogItem l : org.robolectric.shadows.ShadowLog.getLogsForTag("blood")) logged |= l.msg.contains(heard[0].getMessage());
+        for (org.robolectric.shadows.ShadowLog.LogItem l : org.robolectric.shadows.ShadowLog.getLogsForTag("blood")) logged |= l.msg.contains(why);
         assertTrue(logged);
+        // All is as it was before, and the app has heard of it.
+        assertFalse(s.view.hasStopped());
+        s.find("Press 1");
+        assertEquals(90, s.kind(Wire.SCROLL).getScrollY());
+        assertTrue(s.saved().split("\n")[0].endsWith("failed "));
+        TreeTest.compare(s);
+        s.tap(s.find("Press 1"));
+        s.find("Press 2");
+        s.picture();
+    }
+
+    @Test public void anAppThatFailsAgainAndAgainIsOver() {
+        boolean[] over = {false};
+        s.view.setTrapListener((view, why) -> over[0] = view.hasStopped());
+        for (int i = 0; i < 3; i++) trap();
+        assertFalse(over[0]);
+        // Something that goes well gives it new chances.
+        s.tap(s.find("Press 0"));
+        for (int i = 0; i < 3; i++) trap();
+        assertFalse(over[0]);
+        trap();
+        assertTrue(over[0]);
         // What it showed is still there, and nothing that the user does with it goes wrong.
         s.tap(s.find("Trap"));
-        s.tap(s.find("Press 0"));
+        s.tap(s.find("Press 1"));
         s.type(KeyEvent.KEYCODE_TAB);
         s.picture();
-        assertEquals(1, times[0]);
         // Another program can take its place.
         s.view.show(Stage.program(""));
         s.layout();
@@ -268,9 +297,8 @@ public class FormTest {
         s.find("Press 1");
     }
 
-    @Test public void theActivityShowsATrapAndStartsAgain() {
-        s.tap(s.find("Trap"));
-        Stage.idle();
+    @Test public void theActivityShowsAnAppThatIsOverAndStartsAgain() {
+        for (int i = 0; i < 4; i++) trap();
         android.view.ViewGroup page = s.activity().findViewById(android.R.id.content);
         java.util.ArrayList<View> texts = new java.util.ArrayList<>();
         page.findViewsWithText(texts, "This app has stopped", View.FIND_VIEWS_WITH_TEXT);

@@ -168,7 +168,7 @@ public class RulesTest {
         assertEquals("DISMISS ? 0\n", heard());
         assertEquals("8", app(OPEN));
         assertTrue(s.view.back());
-        assertEquals("DISMISS ? 0\n", heard());
+        assertEquals("the core knows what goes back", "BACK window 0 code=3\n", heard());
         assertEquals("0", app(OPEN));
     }
 

@@ -43,8 +43,9 @@ public class EventsTest {
         ByteBuffer first = ears.raw(0);
         assertEquals(24, first.get() & 0xff);
         assertEquals("the view is empty", 1, first.getLong());
-        assertEquals("en-US|" + java.util.TimeZone.getDefault().getID(), new String(first.array(), 61, first.capacity() - 61, StandardCharsets.UTF_8).replace(Events.BETWEEN, "|"));
-        ByteBuffer in = ears.raw(1);
+        assertEquals("en-US", new String(first.array(), 61, first.capacity() - 61, StandardCharsets.UTF_8));
+        assertEquals("what surrounds the app", 28, ears.raw(1).get() & 0xff);
+        ByteBuffer in = ears.raw(2);
         assertEquals(61, in.remaining());
         assertEquals(19, in.get() & 0xff);
         assertEquals(0, in.getLong());
@@ -63,8 +64,10 @@ public class EventsTest {
     }
 
     @Test @Config(qualifiers = "de-rAT-w411dp-h823dp-xhdpi-notouch") public void aTelevisionHasNoFingersAndTheLanguageIsTold() {
-        assertEquals("de-AT|" + java.util.TimeZone.getDefault().getID(), new String(ears.raw(0).array(), 61, ears.raw(0).capacity() - 61, StandardCharsets.UTF_8).replace(Events.BETWEEN, "|"));
-        assertEquals(0, ears.raw(1).getInt(49) & 32);
+        assertEquals("de-AT", new String(ears.raw(0).array(), 61, ears.raw(0).capacity() - 61, StandardCharsets.UTF_8));
+        assertEquals(0, ears.raw(2).getInt(49) & 32);
+        heard();
+        assertEquals("phone", ears.facts.get("device"));
     }
 
     // ---- fingers and mice ----
@@ -297,7 +300,7 @@ public class EventsTest {
     }
 
     @Test @Config(qualifiers = "ar-rXB-ldrtl-w411dp-h823dp-night-xhdpi") public void rightToLeftInTheDark() {
-        ByteBuffer in = ears.raw(1);
+        ByteBuffer in = ears.raw(2);
         assertEquals(2, in.getDouble(33), 0);
         assertEquals("dark, from right to left", 9, in.getInt(49) & 9);
         TreeTest.compare(s);

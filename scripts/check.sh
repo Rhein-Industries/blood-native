@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
-# Every check: types, lint, the windowless tests, then the real widgets of this platform.
+# Every check: the docs, types, lint, the windowless tests, then the real widgets of this platform.
 # On Linux without a display it uses Xvfb.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 # One after the other: two `blood` commands in one checkout cancel each other.
+scripts/docs.py --check
 blood check
 blood lint
-blood test
+# In parts, as all tests at once take more than 9 GB of memory.
+scripts/test.py --timeout 120
 # A new app, from the first command to its package.
 scripts/check-app.sh
 out=$(mktemp -d)

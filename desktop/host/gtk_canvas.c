@@ -93,14 +93,32 @@ static uint32_t color_at(const BnStop *s, int n, float t) {
     return s[n - 1].color;
 }
 
-/* Cairo has no conic gradient: a fan of narrow, evenly colored triangles stands for it. */
+/* Cairo has no conic gradient: a fan of narrow, evenly colored triangles stands for it. How long
+ * they have to be shows when it is used, so until then the pattern only carries what it is. */
+typedef struct { float from, x, y; uint16_t n; BnStop *stops; } Conic;
+static const cairo_user_data_key_t conic_key;
+
+static void free_conic(void *c) { free(((Conic *)c)->stops); g_free(c); }
+
 static cairo_pattern_t *conic(BnIn *in) {
-    float from = bn_f32(in), x = bn_f32(in), y = bn_f32(in);
-    uint16_t n;
-    BnStop *s = bn_stops(in, &n);
+    Conic *c = g_new0(Conic, 1);
+    c->from = bn_f32(in); c->x = bn_f32(in); c->y = bn_f32(in);
+    c->stops = bn_stops(in, &c->n);
+    cairo_pattern_t *p = solid(c->n ? c->stops[0].color : 0);
+    if (cairo_pattern_set_user_data(p, &conic_key, c, free_conic) != CAIRO_STATUS_SUCCESS) free_conic(c);
+    return p;
+}
+
+static cairo_pattern_t *fan(cairo_t *cr, const Conic *c) {
+    cairo_matrix_t m;
+    cairo_get_matrix(cr, &m);
+    double most = on_screen(cr, 1), least = most > 0 ? fabs(m.xx * m.yy - m.xy * m.yx) / most : 0;
+    double x = c->x, y = c->y, from = c->from, far = least > 0 ? MIN(2e4 / least, FAR / most) : 0;
+    const BnStop *s = c->stops;
+    int n = c->n;
+    keep_near(cr, &x, &y);
     cairo_pattern_t *p = cairo_pattern_create_mesh();
     const int parts = 180;
-    const double far = 1e4;
     for (int i = 0; i < parts; i++) {
         double a = from + 2 * G_PI * i / parts, b = from + 2 * G_PI * (i + 1) / parts;
         GdkRGBA ca = bn_rgba(color_at(s, n, (float)i / parts)), cb = bn_rgba(color_at(s, n, (float)(i + 1) / parts));
@@ -113,8 +131,15 @@ static cairo_pattern_t *conic(BnIn *in) {
         cairo_mesh_pattern_set_corner_color_rgba(p, 2, cb.red, cb.green, cb.blue, cb.alpha);
         cairo_mesh_pattern_end_patch(p);
     }
-    free(s);
     return p;
+}
+
+static void use(cairo_t *cr, cairo_pattern_t *p) {
+    const Conic *c = cairo_pattern_get_user_data(p, &conic_key);
+    if (!c) { cairo_set_source(cr, p); return; }
+    cairo_pattern_t *now = fan(cr, c);
+    cairo_set_source(cr, now);
+    cairo_pattern_destroy(now);
 }
 
 static cairo_pattern_t *paint(BnIn *in) {
@@ -177,7 +202,7 @@ static void end_faint(cairo_t *cr, double alpha) {
 
 static void draw_with(cairo_t *cr, cairo_pattern_t *p, double alpha, void (*draw)(cairo_t *)) {
     begin_faint(cr, alpha);
-    cairo_set_source(cr, p);
+    use(cr, p);
     draw(cr);
     end_faint(cr, alpha);
 }
@@ -267,7 +292,7 @@ static void draw_text(cairo_t *cr, BnIn *in, const State *s, PangoContext *cx) {
         draw_with(cr, s->stroke, s->alpha, stroke_path);
     } else {
         begin_faint(cr, s->alpha);
-        cairo_set_source(cr, s->fill);
+        use(cr, s->fill);
         pango_cairo_show_layout(cr, l);
         end_faint(cr, s->alpha);
     }

@@ -2,6 +2,7 @@
  * away while something happens to them, calls after the end, and memory over many updates.
  * checks/host.sh builds this with the sanitizers and runs it. */
 #include "../desktop/host/gtk_host.h"
+#include <malloc.h>
 #include <stdio.h>
 
 static int failed, passed;
@@ -23,6 +24,8 @@ static GLogWriterOutput on_log(GLogLevelFlags level, const GLogField *fields, gs
         if (strcmp(fields[i].key, "MESSAGE") == 0) text = fields[i].value;
     }
     if (!(level & (G_LOG_LEVEL_WARNING | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR)) || !domain || strcmp(domain, "Gsk") == 0) return G_LOG_WRITER_HANDLED;
+    /* Lines far lower than their letters, which GTK mentions and then shows as asked. */
+    if (strstr(text, "reported baselines")) return G_LOG_WRITER_HANDLED;
     if (complaints++ < 10) fprintf(stderr, "      %s: %s\n", domain, text);
     if (g_getenv("BN_TRAP")) G_BREAKPOINT();
     return G_LOG_WRITER_HANDLED;
@@ -528,8 +531,14 @@ static long resident(void) {
     return pages * 4; /* KiB */
 }
 
+/* What is allocated, without the gaps that the allocator keeps. */
+static long in_use(void) {
+    struct mallinfo2 m = mallinfo2();
+    return (long)((m.uordblks + m.hblkhd) / 1024);
+}
+
 static void many_updates(uint32_t updates) {
-    long at[5];
+    long at[5], used[5];
     quick = TRUE;
     for (uint32_t i = 0; i < updates; i++) {
         g_rand_set_seed(dice, i % 200);
@@ -545,15 +554,20 @@ static void many_updates(uint32_t updates) {
         u8(BN_OP_FOCUS); u64(1 + roll(24));
         end();
         poke();
-        drain(i % 50 == 0 ? 15 : 0);
+        /* Drawing takes far longer than the rest, so not every update waits for it. */
+        if (i % 10 == 0) drain(15);
         begin();
         for (uint64_t id = 1; id < 25; id++) remove_it(id);
         end();
-        drain(0);
-        if (i % (updates / 5) == updates / 5 - 1) at[i / (updates / 5)] = resident();
+        if (i % 10 == 0) drain(0);
+        if (i % (updates / 5) == updates / 5 - 1) {
+            uint32_t fifth = i / (updates / 5);
+            at[fifth] = resident();
+            used[fifth] = in_use();
+            fprintf(stderr, "      %u updates: %ld KiB resident, %ld KiB in use (%.0f ms)\n", i + 1, at[fifth], used[fifth], bn_now());
+        }
     }
-    fprintf(stderr, "      resident memory in KiB after each fifth of %u updates: %ld %ld %ld %ld %ld\n", updates, at[0], at[1], at[2], at[3], at[4]);
-    check(at[4] - at[1] < at[1] / 20, "memory levels off");
+    check(at[4] - at[1] < at[1] / 20 && used[4] - used[1] < used[1] / 50, "memory levels off");
 }
 
 /* ---- drawings ---- */
@@ -640,6 +654,10 @@ static void fills(void) {
     op(14); u8(1); f32(0); f32(0); f32(40); f32(0); u16(2); u32(RED); f32(0); u32(BLUE); f32(1);
     P(11, 0, 0, 40, 40);
     check(draw_it() && at(1, 20) >> 24 > 230 && (at(38, 20) >> 8 & 255) > 230 && about(at(19, 20), 0x82007dff), "from one color to the other");
+    begin_drawing();
+    op(14); u8(3); f32(0); f32(0.5f); f32(0.5f); u16(2); u32(RED); f32(0); u32(BLUE); f32(1);
+    P(4, 40, 40); P(11, 0, 0, 1, 1);
+    check(draw_it() && at(38, 22) >> 24 > 245 && about(at(19, 1), 0x4000bfff) && (at(38, 18) >> 8 & 255) > 240, "from one color to the other around a point");
     begin_drawing();
     op(23); f32(10); f32(10); f32(0); u32(0x00000080);
     fill_with(RED); P(11, 5, 5, 15, 15);

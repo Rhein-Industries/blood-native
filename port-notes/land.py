@@ -20,7 +20,10 @@ TRAILER = '\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>\nClaude-S
 NAMES = {'session_01KbH56zYQ5onMdxPAvJf6UH': 'A', 'session_01KbH571eirr2TaTCc6B349a': 'B',
          'session_01KbH573Cox5fxxSPbz6VWhH': 'C', 'session_01KbH56xprUpMJxrQFRLXuyS': 'D'}
 GENERATED = {'package.lock', 'examples/gallery/main.blood'}
+MEMBERS = 'workspace.blood'    # its list of members is joined name by name, not line by line
 MOST = 6    # branches in one landing
+LONG = int(os.environ.get('LAND_LONG', 1800))    # seconds of a turn
+NEED = int(os.environ.get('LAND_NEED', 720))    # what a landing needs of it
 LOOK = float(os.environ.get('LAND_LOOK', 30))    # seconds between two looks at the trunk during the tests
 
 
@@ -117,15 +120,17 @@ def fetch():
 
 
 def turn_down(seen):
-    """Tells every branch that has a conflict with the newest trunk. Files that are generated do not count."""
+    """Tells every branch that has a conflict with the newest trunk. Files that this script joins itself do not count."""
     trunk = out('rev-parse', f'refs/remotes/origin/{TRUNK}')
     for r in waiting():
         if (trunk, r['commit']) in seen:
             continue
         seen.add((trunk, r['commit']))
         m = git('merge-tree', '--write-tree', '--name-only', '--no-messages', f'refs/remotes/origin/{TRUNK}', r['commit'])
-        files = set(m.stdout.split()[1:])
-        if m.returncode == 1 and files and not files <= GENERATED:
+        files = set(m.stdout.split()[1:]) - GENERATED
+        if MEMBERS in files and members(f'refs/remotes/origin/{TRUNK}', r['commit']):
+            files.remove(MEMBERS)
+        if m.returncode == 1 and files:
             conflict(r, '\n'.join(sorted(files)))
 
 
@@ -143,11 +148,11 @@ class Order:
     """Whose turn it is among the machines: a list in a file of the helper branch on GitHub. Only one machine can move
     that branch on from a given commit, so the list never has two first ones. An entry is {who, since, first, go}:
     since when it waits, since when it is the first one, and when it last said that it is at work. The first one is
-    dropped if it says nothing for 3 minutes or works for 25. Without the helper branch everybody lands as before."""
+    dropped if it says nothing for 3 minutes or works for 35. Without the helper branch everybody lands as before."""
     BRANCH, FILE = 'nsh-port-unfinished', 'port-notes/landing-order.json'
     me = os.environ.get('LAND_NAME') or NAMES.get((re.search(r'session_\w+', TRAILER) or [''])[0], 'X')
     # Machines that may push to the trunk only read the list. Machine A keeps turns for them there, see turns.py: such a
-    # turn lasts 18 minutes or until they landed, and they begin in its first 5.
+    # turn lasts 30 minutes or until they landed, and they begin while there is time for a whole run.
     writes = os.environ.get('LAND_WRITES', 'A').split()
     mine = False
     broken = False
@@ -160,15 +165,18 @@ class Order:
             l = json.loads(out('show', f'{ref}:{o.FILE}') or '[]')
         except ValueError:
             return []
-        return l if l and time.time() - (l[0].get('go') or time.time()) < 1500 else []
+        now = time.time()  # a list that nobody keeps any more binds nobody
+        return l if l and now - l[0].get('go', now) < LONG + 300 and (l[0].get('go') or now - l[0].get('first', now) < 600) else []
 
     def wait(o):
-        """The turn of a machine that only reads. After 45 minutes it lands without one."""
+        """The turn of a machine that only reads. One that has no place in the list lands after 10 minutes without."""
         seen, start, told = set(), time.time(), False
         while pick():
             l = o.look()
             now = time.time()
-            if not l or (l[0]['who'] == o.me and now - l[0].get('go', now) < 300) or now - start > 2700:
+            if o.me in [e['who'] for e in l]:
+                start = now
+            if not l or (l[0]['who'] == o.me and now - l[0].get('go', now) < LONG - NEED) or now - start > 600:
                 o.mine = True
                 return True
             if not told:
@@ -194,7 +202,7 @@ class Order:
                 was = []
             now = time.time()
             new = [dict(e) for e in was]
-            while new and (now - new[0]['go'] > 1500 if new[0].get('go') else now - new[0].get('first', now) > 180):
+            while new and (now - new[0]['go'] > LONG + 300 if new[0].get('go') else now - new[0].get('first', now) > 180):
                 new.pop(0)
             new = how(new, now)
             if new and not new[0].get('first'):
@@ -273,16 +281,44 @@ def tail(log, n):
     return '\n'.join(lines[-n:])
 
 
+def members(ours, theirs):
+    """The workspace file of two commits as one: what each of them added to the list of members or took from it since
+    they parted. None if that is not all they changed there."""
+    form = re.compile(r'\n(?:\s*//[^\n]*\n)*\s*members: \[(.*?)\]', re.S)
+    texts = [git('show', f'{c}:{MEMBERS}').stdout for c in (out('merge-base', ours, theirs), ours, theirs)]
+    found = [form.search(t) for t in texts]
+    if not all(found):
+        return None
+    around = [form.sub('', t).split() for t in texts]
+    if around[0] != around[1] and around[0] != around[2] and around[1] != around[2]:
+        return None
+    base, one, two = [re.findall(r'"([^"]+)"', re.sub(r'//.*', '', f[1])) for f in found]
+    names = [m for m in one if m in two or m not in base] + [m for m in two if m not in base]
+    lines = ''.join(f'        "{m}",\n' for m in dict.fromkeys(names))
+    text = '\n    // One on each line, so that additions do not meet.\n    members: [\n' + lines + '    ]'
+    return form.sub(lambda _: text, texts[1 if around[0] == around[2] else 2])
+
+
 def merge(req):
     """Merges one branch into the landing folder. Says what stands in the way, or None."""
+    joined = members(out('rev-parse', 'HEAD', cwd=L), req['commit'])
     m = git('merge', '--no-ff', '-m', f"Merge {req['branch']} into {TRUNK}{TRAILER}", req['commit'], cwd=L)
+
+    def join():
+        with open(f'{L}/{MEMBERS}', 'w') as f:
+            f.write(joined)
+        git('add', MEMBERS, cwd=L)
     if m.returncode == 0:
+        if joined and joined != open(f'{L}/{MEMBERS}').read():
+            join()
+            git('commit', '-q', '--amend', '--no-edit', cwd=L)
         return None
     files = set(out('diff', '--name-only', '--diff-filter=U', cwd=L).split())
-    if files and files <= GENERATED:
-        for f in files:
+    if files and files <= GENERATED | ({MEMBERS} if joined else set()):
+        for f in files & GENERATED:
             git('checkout', '--ours', f, cwd=L)
             git('add', f, cwd=L)
+        joined and join()
         if git('commit', '-qm', f"Merge {req['branch']} into {TRUNK}{TRAILER}", cwd=L).returncode == 0:
             return None
     git('merge', '--abort', cwd=L)
@@ -303,8 +339,10 @@ def land(order):
     if not os.path.isdir(L):
         git('worktree', 'add', '-q', '--detach', L, base)
     size = subprocess.run(['du', '-sm', L + '/.blood'], text=True, capture_output=True).stdout.split()
-    if size and int(size[0]) > 9000:
-        subprocess.run(['rm', '-rf', L + '/.blood'])
+    if size and int(size[0]) > 13000:
+        # The oldest goes. Not much: without any of it a landing takes twice as long, and the 6 GB that all checkouts
+        # on this machine share count as well.
+        run([S + '/bb', 'blood', 'cache', 'prune', '--max-gb', '15'], log, 300)
     # The folder shows exactly the trunk: nothing of an earlier landing, the compiler's store kept.
     git('merge', '--abort', cwd=L)
     for step in (('reset', '-q', '--hard'), ('clean', '-qfdx', '-e', '.blood'), ('checkout', '-q', '--detach', base)):
@@ -413,8 +451,8 @@ def main():
                     print('the request is gone: call this again')
                     return 7
                 again = order.take() and land(order)
-                if order.mine and not again:
-                    order.leave()
+                if order.mine and (not again or order.me not in order.writes):
+                    order.leave()  # one that only reads looks again whether it still has the turn
         finally:
             order.mine and order.leave()
             fcntl.flock(lock, fcntl.LOCK_UN)

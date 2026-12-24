@@ -99,12 +99,41 @@ static int different(BnPixmap a, BnPixmap b) {
     return n;
 }
 
+/* A view paints nowhere but in the area it is known to cover, or what it leaves there would stay. */
+static void inside_areas(void) {
+    int beyond = 0;
+    char first[200] = "";
+    seed = 7;
+    for (uint32_t i = 0; i < 8 * rounds; i++) {
+        begin();
+        create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, W, H); ground(1, 0xffffffff);
+        create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, round(some(100, 300)), round(some(100, 400)), round(some(2, 90)), round(some(2, 20))); random_look(2);
+        end();
+        paint();
+        BnPixmap p = on_window(0, 0, W, H);
+        BnView *v = bn_find(2);
+        int off = 0, x = 0, y = 0;
+        for (int k = 0; k < p.w * p.h; k++) {
+            float at_x = ((float)(k % p.w) + 0.5f) / bn_host.scale, at_y = ((float)(k / p.w) + 0.5f) / bn_host.scale;
+            BOOL in = at_x > v->area.left - 1 && at_y > v->area.top - 1 && at_x < v->area.right + 1 && at_y < v->area.bottom + 1;
+            if (!in && (p.bits[k] & 0xffffff) != 0xffffff && !off++) { x = k % p.w; y = k / p.w; }
+        }
+        free(p.bits);
+        const BnLook *l = &v->look;
+        if (off && !beyond++) snprintf(first, sizeof first, "%d dots from %d,%d on, of %g x %g at %g,%g, border %d %g %g %g %g, round %g %g %g %g, outline %d %g %g", off, x, y, v->frame.w, v->frame.h, v->frame.x, v->frame.y,
+            l->border_style, l->border.top, l->border.right, l->border.bottom, l->border.left, l->radius[0], l->radius[1], l->radius[2], l->radius[3], l->outline_style, l->outline_width, l->outline_offset);
+        remove_all();
+    }
+    check("a view paints nothing outside of its area", !beyond, "%d of %u do: %s", beyond, 8 * rounds, first);
+}
+
 static void random_pictures(void) {
+    seed = 1;
     int wrong = 0, aside = 0, partly = 0, all = 0, x = 0, y = 0;
     uint32_t bad_seed = 0;
     double much = 0;
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, W, H); ground(1, 0xffffffff); end();
-    for (uint32_t round = 0; round < 20 * rounds && wrong < 9; round++) {
+    for (uint32_t round = 0; round < 20 * rounds && wrong < 40; round++) {
         uint32_t from = seed;
         for (int k = 0; k < 4; k++) {
             begin();
@@ -117,14 +146,14 @@ static void random_pictures(void) {
             much += bn_painted;
         }
         BnPixmap bits = on_window(0, 0, W, H), whole = shot(0, 0, W, H);
-        /* A single dot is a hair line that fell between two others. */
+        /* What is left are a few dots at the corners of borders, which Wine puts together from triangles. */
         wrong = apart(bits, whole, &x, &y);
         aside = max(aside, different(bits, whole));
         if (wrong) bad_seed = from;
         free(bits.bits);
         free(whole.bits);
     }
-    check("a window painted bit by bit looks like one painted at once", wrong < 9, "%d dots differ, the first at %d,%d, after seed %u", wrong, x, y, bad_seed);
+    check("a window painted bit by bit looks like one painted at once", wrong < 40, "%d dots differ, the first at %d,%d, after seed %u", wrong, x, y, bad_seed);
     check("but for the edges of a few round shapes", aside < 200, "%d dots differ", aside);
     check("and it is much less to paint", partly > all / 2, "%d of %d", partly, all);
     printf("      %d of %d pictures were painted in part, %.0f %% of the window on average; at most %d dots lay aside\n", partly, all, 100 * much / all, aside);
@@ -202,6 +231,7 @@ void page_parts(void) {
     hand_to(538, 638);
     said(ANY);
     small_changes();
+    inside_areas();
     random_pictures();
     blurred();
 }

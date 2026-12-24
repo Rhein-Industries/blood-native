@@ -495,7 +495,7 @@ static void places(void) {
     said(ANY);
     whole_keys = TRUE;
     static const struct { WORD vk; const char *want; } all[] = {
-        {'A', "a|a|KeyA|a"}, {VK_HOME, "Home||Home|"}, {VK_OEM_COMMA, ",|,|Comma|,"}, {VK_NUMPAD4, "4|4|Numpad4|4"}, {VK_F11, "F11||F11|"}, {VK_RETURN, "Enter||Enter|"}, {VK_RIGHT, "ArrowRight||ArrowRight|"}};
+        {'A', "a|a|KeyA|a"}, {VK_HOME, "Home||Home|"}, {VK_OEM_COMMA, ",|,|Comma|,"}, {VK_NUMPAD4, "4|4|Numpad4|4"}, {VK_F9, "F9||F9|"}, {VK_RETURN, "Enter||Enter|"}, {VK_RIGHT, "ArrowRight||ArrowRight|"}};
     for (size_t i = 0; i < ARRAYSIZE(all); i++) {
         char want[80], title[80];
         snprintf(want, sizeof want, "key #11=%s; key #11=%s up", all[i].want, all[i].want);

@@ -253,6 +253,8 @@ void bn_tab(int phase, const char *key, uint32_t mods) {
     /* Without the focus on another view, an answer means that somebody had a use for the key. */
     BnView *to = bn_host.focus, *was = tab.from ? bn_find(tab.from) : NULL;
     if (phase == BN_TAB_ANSWERED && !bn_focus_given) return;
+    /* Without an answer nobody had one, unless it was typed into a text that looks the same with it. */
+    if (phase == BN_TAB_OVER && was && was->wants & BN_WANTS_TEXT) return;
     if ((tab.from && !was) || at_link.v || (was && to && root_of(was) != root_of(to))) return;
     Stop next = {was, 0};
     if (was || !to) {

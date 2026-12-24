@@ -413,6 +413,10 @@ static void broken_side(const BnRound *mid, int side, float width, uint32_t colo
     for (int i = 0; i <= STEPS; i++) way[n++] = on_curve(p, &z, (float)i / STEPS);
     z = half_corner(mid, (side + 1) % 4, FALSE, &p);
     for (int i = 0; i <= STEPS; i++) way[n++] = on_curve(p, &z, (float)i / STEPS);
+    /* Lines of no length have no direction, and what is drawn at their ends goes anywhere. */
+    int kept = 1;
+    for (int i = 1; i < n; i++) if (hypotf(way[i].x - way[kept - 1].x, way[i].y - way[kept - 1].y) > 0.05f) way[kept++] = way[i];
+    n = kept;
     float len = 0;
     for (int i = 1; i < n; i++) len += hypotf(way[i].x - way[i - 1].x, way[i].y - way[i - 1].y);
     if (!(len > 0)) return;

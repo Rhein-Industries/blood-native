@@ -714,7 +714,10 @@ static BnRound near_part(BnRound r, BnBox seen) {
 BnGeometry *bn_round_shape(const BnRound *outer, const BnRound *hole) {
     BnMatrix back;
     BnRound cut_outer, cut_hole;
-    if (bn_invert(bn_gfx.world, &back)) {
+    /* One of a usual size is left as it is, so that its edge does not depend on what else is painted. */
+    BnBox all = bn_box_of(bn_gfx.world, outer->box);
+    BOOL huge_one = max(all.right - all.left, all.bottom - all.top) * bn_gfx.scale > 4096;
+    if (huge_one && bn_invert(bn_gfx.world, &back)) {
         BnBox seen = bn_gfx.clip;
         seen.left -= 2; seen.top -= 2; seen.right += 2; seen.bottom += 2;
         cut_outer = near_part(*outer, bn_box_of(back, seen));

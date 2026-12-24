@@ -31,6 +31,7 @@ static atomic_int woken;
 static char kept[1024];
 static size_t kept_len;
 static uint64_t focused;
+static int goes_back = -1; /* what the last BN_OP_BACK said */
 
 static Node *find(uint64_t id) {
     for (int i = 0; i < n_nodes; i++) if (nodes[i].id == id) return &nodes[i];
@@ -107,6 +108,8 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         case BN_OP_REVEAL: break;
         case BN_OP_SCROLL_TO: bn_f32(&part); bn_f32(&part); bn_u8(&part); break;
         case BN_OP_SELECT: bn_u64(&part); bn_u64(&part); break;
+        case BN_OP_TOUCH: case BN_OP_TYPING: case BN_OP_MENU: part.p = part.end; break;
+        case BN_OP_BACK: goes_back = bn_u8(&part); break;
         default: printf("steps.c: unexpected operation %d\n", op); unread++; return 0;
         }
         if (part.bad || part.p != part.end) { printf("steps.c: operation %d was not read to its end\n", op); unread++; }
@@ -244,6 +247,13 @@ int main(void) {
     tell(app, (Event){.kind = BN_EV_KEY, .id = field, .a = 1, .text = "Tab\x1f" "\x1f" "Tab\x1f"});
     CHECK(control(BN_SWITCH) && focused == id_of(control(BN_SWITCH)));
 
+    /* Escape on a keyboard that is attached ends the editing. */
+    focused = field;
+    tell(app, (Event){.kind = BN_EV_FOCUS, .id = id_of(control(BN_SWITCH)), .a = 0});
+    tell(app, (Event){.kind = BN_EV_FOCUS, .id = field, .a = 1, .b = 1});
+    tell(app, (Event){.kind = BN_EV_KEY, .id = field, .a = 1, .text = "Escape\x1f" "\x1f" "Escape\x1f"});
+    CHECK(focused == 0);
+
     /* The keyboard comes up: the list ends above it. Then it goes, and the phone is turned. */
     show(app, 0, 390, 844, "59\x1f" "0\x1f" "34\x1f" "0\x1f" "336");
     CHECK(lower_edge(of_kind(BN_KIND_SCROLL)) == 844 - 336 - 16);
@@ -272,6 +282,20 @@ int main(void) {
     tell(app, (Event){.kind = BN_EV_CONTEXT, .id = id_of(item), .a = 10, .b = 10});
     press(app, with_text(BN_KIND_CONTROL, "Take off"));
     CHECK(overlay() == NULL && with_text(BN_KIND_TEXT, "bread") == NULL);
+
+    /* A host that has a gesture to go back hears when it is wanted, and it closes what is open. */
+    tell(app, (Event){.kind = BN_EV_FACTS, .text = "device\x1fphone\x1f" "can\x1f" "back haptics"});
+    CHECK(goes_back == -1);
+    Node *other = with_text(BN_KIND_TEXT, "salt \xc3\xbc");
+    tell(app, (Event){.kind = BN_EV_CONTEXT, .id = other ? other->parent : 0});
+    CHECK(overlay() != NULL && goes_back == 1);
+    tell(app, (Event){.kind = BN_EV_BACK, .a = 1, .b = 1, .code = BN_BACK_COMMIT});
+    CHECK(overlay() == NULL && goes_back == 0);
+
+    /* The user wants larger letters. */
+    tell(app, (Event){.kind = BN_EV_FACTS, .text = "text_scale\x1f" "1.5"});
+    CHECK(updates > 0 && with_text(BN_KIND_TEXT, "salt \xc3\xbc") != NULL);
+    tell(app, (Event){.kind = BN_EV_FACTS, .text = "text_scale\x1f" "1"});
 
     /* What the system may end and bring back. */
     tell(app, (Event){.kind = BN_EV_TEXT, .id = id_of(of_kind(BN_KIND_INPUT)), .text = "egg"});
@@ -317,6 +341,21 @@ int main(void) {
     show(app, BN_NEW_VIEWS, 390, 844, NOTCH);
     CHECK(with_text(BN_KIND_TEXT, "salt \xc3\xbc") != NULL);
     bn_app_stop(app);
+
+    /* An app that failed at an event is there again as it was before that one, in an empty view. */
+    app = bn_app_start((const uint8_t *)kept, kept_len);
+    n_nodes = 0;
+    show(app, BN_NEW_VIEWS, 390, 844, NOTCH);
+    buy(app, "milk");
+    buy(app, "tea");
+    n_nodes = 0;
+    CHECK(tell(app, (Event){.kind = BN_EV_FAILED, .text = "index out of range"}) != BN_OVER);
+    CHECK(with_text(BN_KIND_TEXT, "milk") && !with_text(BN_KIND_TEXT, "tea") && with_text(BN_KIND_INPUT, "tea"));
+    buy(app, "tea");
+    CHECK(with_text(BN_KIND_TEXT, "tea") != NULL);
+    bn_app_stop(app);
+    bn_app_stop(app);
+    CHECK(blood_last_trap_code() == 0);
 
     /* A call that fails says so instead of ending the process. */
     CHECK(bn_app_step(app, (const uint8_t *)"", 0, now) == 0);

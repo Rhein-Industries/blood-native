@@ -1,0 +1,265 @@
+/// Modules with messages of their own, state of a component's own type, values handed down, and children that
+/// are wrapped.
+namespace rig
+
+// ---- a module, as somebody would write it in a package ----
+
+priv struct Counter { n: u64 = 0, log: Vec<str> = [] }
+priv enum CounterMsg { Add, Later, Due, Key, Say(str), Ran, Gone, Focus, Open }
+
+priv fn draw_counter(c: Counter, mut v: native.View<CounterMsg>) {
+    v.button("add", "Add", .Add)
+    v.button("later", "Later", .Later)
+    v.button("focus", "Focus", .Focus)
+    v.button("open", "Open", .Open)
+    v.text("n", "n ${c.n}")
+    v.field("say", native.Field {}, style.new().h(30.0)) { move t => .Say(move t) }
+    v.on_key("F2", .Key)
+    v.on_gone(.Gone)
+    note(mut v, "note", "")
+}
+
+priv fn on_counter(mut c: Counter, move msg: CounterMsg, mut cx: native.Cx<CounterMsg>) {
+    match move msg {
+        .Add => c.n += 1
+        .Later => cx.after(100.0, .Due, "due")
+        .Due => { c.n += 10; cx.title("due") }
+        .Key => c.log.push("key")
+        .Say(t) => c.log.push(move t)
+        .Ran => c.log.push("ran")
+        .Gone => c.log.push("gone")
+        .Focus => cx.focus(["add"])
+        .Open => cx.call(["note"], "write", "hello")
+    }
+}
+
+/// Something that the app around has a counter do.
+priv fn hurry(mut c: Counter, mut cx: native.Cx<CounterMsg>) { c.log.push("hurry"); cx.after(10.0, .Due, "due") }
+
+// ---- a component with state of its own ----
+
+/// What a note keeps.
+@derive(bind.Pack, Eq) priv struct Kept { text: str = "", times: u64 = 0, last: Option<f64> = .None }
+
+/// Shows what it was told, by a call or by `given`.
+priv fn note<Msg>(mut v: native.View<Msg>, key: str, given: str) {
+    let id = v.open(key, style.new())
+    let k = v.own(id, Kept {})
+    if v.called(id, "write") is .Some(text) { k = Kept { text: move text, times: k.times + 1, last: .Some(v.env().now) } }
+    if !given.is_empty() { k.text = given.clone() }
+    v.keep_own(id, k)
+    v.text("text", "${k.text} ${k.times}${if v.handed_flag("dense") { " dense" } else { "" }}")
+    v.close()
+}
+
+// ---- the app around ----
+
+priv struct Whole { left: Counter = Counter {}, many: Vec<Counter> = [Counter {}, Counter {}], gone: bool = false, own: u64 = 0 }
+priv enum WholeMsg { Left(CounterMsg), Many(u64, CounterMsg), Drop, Own, Hurry }
+
+impl App<WholeMsg> for Whole {
+    fn draw(s: Self, mut v: native.View<WholeMsg>) {
+        v.view("left", style.new()) { mut v =>
+            if !s.gone { v.view("inner", style.new()) { mut v => v.part({ move m => .Left(move m) }) { mut v => draw_counter(s.left, mut v) } } }
+        }
+        for i in 0..s.many.len() { v.view("many-$i", style.new()) { mut v => v.part({ move m => .Many(i, move m) }) { mut v => draw_counter(s.many[i], mut v) } } }
+        v.button("drop", "Drop", .Drop)
+        v.button("hurry", "Hurry", .Hurry)
+        v.on_key("F2", .Own)
+        v.on_key("F3", .Own)
+    }
+    fn on(mut s: Self, move msg: WholeMsg, mut cx: native.Cx<WholeMsg>) {
+        match move msg {
+            .Left(m) => cx.pass(["left", "inner"], move m, { move m => .Left(move m) }) { move m, mut cx => on_counter(mut s.left, move m, mut cx) }
+            .Many(i, m) => cx.pass(["many-$i"], move m, { move m => .Many(i, move m) }) { move m, mut cx => on_counter(mut s.many[i], move m, mut cx) }
+            .Drop => s.gone = true
+            .Hurry => cx.part(["left", "inner"], { move m => .Left(move m) }) { mut cx => hurry(mut s.left, mut cx) }
+            .Own => s.own += 1
+        }
+    }
+}
+
+priv fn whole() -> Rig<Whole, WholeMsg> needs { native.Gauge } { start<Whole, WholeMsg>(Whole {}, native.Env {}) }
+
+test "a module draws, hears its events and sends for itself" {
+    provide { native.Gauge.Estimate } {
+        let r = whole()
+        r.press(["left", "inner", "add"])
+        r.press(["many-1", "add"])
+        r.press(["many-1", "add"])
+        assert r.app.state.left.n == 1 && r.app.state.many[0].n == 0 && r.app.state.many[1].n == 2
+        r.send(native.id(["many-0", "say"]), .Text("hi"))
+        assert r.app.state.many[0].log == ["hi"] && r.app.state.left.log.is_empty()
+    }
+}
+
+test "timers, paths and commands of a module are its own" {
+    provide { native.Gauge.Estimate } {
+        let r = whole()
+        r.press(["many-0", "later"])
+        r.wait(50.0)
+        r.press(["many-1", "later"])
+        r.wait(60.0)
+        // The same key in both, and neither puts off the other.
+        assert r.app.state.many[0].n == 10 && r.app.state.many[1].n == 0
+        r.wait(60.0)
+        assert r.app.state.many[1].n == 10
+        assert r.asked.any({ c => c is .Title(_) })
+        r.press(["many-1", "focus"])
+        assert r.focus == .Some(native.id(["many-1", "add"]))
+    }
+}
+
+test "the app around calls a module, whose timers are the same ones" {
+    provide { native.Gauge.Estimate } {
+        let r = whole()
+        r.press(["left", "inner", "later"])
+        r.press(["hurry"])
+        assert r.app.state.left.log == ["hurry"]
+        r.wait(20.0)
+        assert r.app.state.left.n == 10
+        // It took the place of the other one.
+        r.wait(200.0)
+        assert r.app.state.left.n == 10
+    }
+}
+
+test "a key that a module wants does not reach what is around it" {
+    provide { native.Gauge.Estimate } {
+        let r = whole()
+        r.move_focus(native.id(["left", "inner", "add"]))
+        r.key("F2")
+        assert r.app.state.left.log == ["key"] && r.app.state.own == 0
+        r.key("F3")
+        assert r.app.state.own == 1
+    }
+}
+
+test "a module hears that it is gone" {
+    provide { native.Gauge.Estimate } {
+        let r = whole()
+        r.press(["drop"])
+        assert r.app.state.left.log == ["gone"] && r.app.state.many[0].log.is_empty()
+    }
+}
+
+test "on has a component do its own business, in the same update" {
+    provide { native.Gauge.Estimate } {
+        let r = whole()
+        r.press(["many-1", "open"])
+        assert r.has_text("hello 1")
+        r.press(["many-1", "open"])
+        assert r.has_text("hello 2")
+        r.press(["left", "inner", "open"])
+        assert r.has_text("hello 1") && r.has_text("hello 2")
+    }
+}
+
+// ---- without a module ----
+
+priv struct Plain { shows: bool = true, inner: bool = false, cells: u64 = 3 }
+priv enum PlainMsg { Hide, Inner, Cell(u64), Wrong }
+
+priv const BLUE: style.Color = style.Color { rgba: 0x0000ffff }
+
+/// Puts a line between what its caller declares.
+priv fn row<Msg>(mut v: native.View<Msg>, key: str, body: (mut native.View<Msg>) -> ()) {
+    let _ = v.open(key, style.new().row())
+    body(mut v)
+    let all = v.children()
+    for i in 0..all.len() { let _ = v.wrap(all[i], "cell-$i", style.new().w(50.0), native.Access { role: .Cell, position: (i + 1).to_u32(), count: all.len().to_u32() }) }
+    v.close()
+}
+
+impl App<PlainMsg> for Plain {
+    fn draw(s: Self, mut v: native.View<PlainMsg>) {
+        v.button("hide", "Hide", .Hide)
+        v.button("inner", "Inner", .Inner)
+        if s.shows {
+            v.view("dense", style.new()) { mut v =>
+                v.hand_down("dense", .Flag(true))
+                v.hand_down("unit", .Text("cm"))
+                let colors = v.colors()
+                colors.primary = BLUE
+                v.use_colors(colors)
+                note(mut v, "in", "in")
+                if s.inner {
+                    v.view("deeper", style.new()) { mut v =>
+                        v.hand_down("dense", .Flag(false))
+                        v.hand_down("gap", .Number(4.0))
+                        note(mut v, "over", "over")
+                        v.text("unit", "unit ${v.handed_text("unit")} ${v.handed_number("gap")}")
+                    }
+                    note(mut v, "behind", "behind")
+                    v.text("gap", "gap ${v.handed_number("gap", 9.0)}")
+                }
+                v.text("blue", "${v.colors().primary == BLUE}")
+            }
+        }
+        note(mut v, "out", "out")
+        v.text("plain", "plain ${v.colors().primary == BLUE} ${v.handed("unit").is_none()}")
+        row(mut v, "row") { mut v =>
+            for i in 0..s.cells { v.pressable("c$i", style.new().h(20.0), .Cell(i)) { mut v => v.text("t", "cell $i") } }
+            if s.cells > 1 { v.overlay("hint", native.Anchor { to: v.id_of("c0") }, style.new(), .Wrong) { mut v => v.text("t", "hint") } }
+        }
+    }
+    fn on(mut s: Self, move msg: PlainMsg, mut _cx: native.Cx<PlainMsg>) {
+        match move msg {
+            .Hide => s.shows = !s.shows
+            .Inner => s.inner = !s.inner
+            .Cell(i) => s.cells = i
+            .Wrong => s.cells = 99
+        }
+    }
+}
+
+priv fn plain() -> Rig<Plain, PlainMsg> needs { native.Gauge } { start<Plain, PlainMsg>(Plain {}, native.Env { width: 600.0 }) }
+
+test "what is handed down ends with its container" {
+    provide { native.Gauge.Estimate } {
+        let r = plain()
+        assert r.has_text("in 0 dense") && r.has_text("out 0") && r.has_text("true") && r.has_text("plain false true")
+        r.press(["inner"])
+        assert r.has_text("over 0") && r.has_text("unit cm 4.0") && r.has_text("behind 0 dense") && r.has_text("gap 9.0")
+        assert r.has_text("out 0") && r.has_text("plain false true")
+    }
+}
+
+test "a component keeps a value of its own type until it is gone" {
+    provide { native.Gauge.Estimate } {
+        let r = plain()
+        r.send(native.id(["out"]), .Call { name: "write", value: "x" })
+        r.press(["inner"])
+        r.press(["inner"])
+        assert r.has_text("out 1")
+        r.send(native.id(["dense", "in"]), .Call { name: "write", value: "x" })
+        assert r.has_text("in 1 dense")
+        r.press(["hide"])
+        r.press(["hide"])
+        assert r.has_text("in 0 dense")
+        // A name that it does not know is none of its business.
+        r.send(native.id(["out"]), .Call { name: "erase", value: "x" })
+        assert r.has_text("out 1") && !r.used
+    }
+}
+
+test "a component wraps each of the children that its caller declares" {
+    provide { native.Gauge.Estimate } {
+        let r = plain()
+        for i in 0..3u64 {
+            let cell = r.app.scene.find(native.id(["row", "cell-$i"])) ?? 0
+            let child = r.app.scene.find(native.id(["row", "c$i"])) ?? 0
+            assert cell != 0 && r.app.scene.nodes[child].parent == r.app.scene.nodes[cell].id
+            assert r.access(["row", "cell-$i"]) == native.Access { role: .Cell, position: (i + 1).to_u32(), count: 3 }
+            let f = r.frame(["row", "c$i"])
+            assert f.x == 50.0 * i.to_f64() && f.w == 50.0
+        }
+        assert r.has_text("hint")
+        // They hear their events as before, and stay the same nodes.
+        r.press(["row", "c2"])
+        assert r.app.state.cells == 2 && r.access(["row", "cell-1"]).count == 2
+        assert !r.shows(["row", "cell-2"])
+        r.press(["row", "c0"])
+        assert !r.shows(["row", "cell-0"])
+    }
+}

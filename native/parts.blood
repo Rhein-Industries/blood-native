@@ -9,15 +9,15 @@
 ///     pub enum Msg { Search(search.Msg), … }
 ///
 ///     // in draw
-///     v.part({ m => .Search(m) }) { mut v => search.draw(s.search, mut v) }
+///     v.part({ move m => .Search(move m) }) { mut v => search.draw(s.search, mut v) }
 ///     // in on
-///     .Search(m) => cx.part({ m => .Search(m) }) { mut cx => search.on(mut s.search, move m, mut cx) }
+///     .Search(m) => cx.pass([], move m, { move m => .Search(move m) }) { move m, mut cx => search.on(mut s.search, move m, mut cx) }
 ///
-/// A module that is there several times goes into a container for each, and its `on` gets the way there,
-/// from which its own paths and timers start:
+/// The first argument is the path of the container that the module is declared in, from which its own paths
+/// and timers count. One that is there several times goes into a container for each:
 ///
-///     v.view("list-$i", look) { mut v => v.part({ m => .List(i, m) }) { mut v => list.draw(s.lists[i], mut v) } }
-///     .List(i, m) => cx.part({ m => .List(i, m) }, at: ["list-$i"]) { mut cx => list.on(mut s.lists[i], move m, mut cx) }
+///     v.view("list-$i", look) { mut v => v.part({ move m => .List(i, move m) }) { mut v => list.draw(s.lists[i], mut v) } }
+///     .List(i, m) => cx.pass(["list-$i"], move m, { move m => .List(i, move m) }) { move m, mut cx => list.on(mut s.lists[i], move m, mut cx) }
 namespace native
 
 /// Declares what `body` does, which speaks in messages of its own, in the container being filled. `wrap`
@@ -76,15 +76,32 @@ pub fn View.part<Msg, Own>(mut v: View<Msg>, wrap: (move Own) -> Msg, body: (mut
     v.looked = looked
 }
 
-/// Gives `body`, usually the `on` of a module, a `Cx` for its own messages. `wrap` makes one of this `Cx`'s
-/// from those it sends for later. `at` is the path of the container that the module was declared in, from
-/// which its paths and the keys of its timers count.
-pub fn Cx.part<Msg, Own>(mut cx: Cx<Msg>, wrap: (move Own) -> Msg, at: [str] = [], body: (mut Cx<Own>) -> ()) {
-    let part = Cx<Own> {
+/// Hands `msg`, which came from a module, to its `on`, with a `Cx` for the module's own messages. `wrap` makes
+/// one of this `Cx`'s from those it sends for later. `at` is the path of the container that the module was
+/// declared in, from which its paths and the keys of its timers count: `[]` right in the window.
+pub fn Cx.pass<Msg, Own>(mut cx: Cx<Msg>, at: [str], move msg: Own, wrap: (move Own) -> Msg, on: (move Own, mut Cx<Own>) -> ()) {
+    let part = cx.lend<Msg, Own>(at)
+    on(move msg, mut part)
+    cx.take_back(move part, wrap)
+}
+
+/// `pass` for a function of a module that is called without a message, such as one that opens it:
+/// `cx.part([], { move m => .Search(move m) }) { mut cx => search.open(mut s.search, mut cx) }`.
+pub fn Cx.part<Msg, Own>(mut cx: Cx<Msg>, at: [str], wrap: (move Own) -> Msg, body: (mut Cx<Own>) -> ()) {
+    let part = cx.lend<Msg, Own>(at)
+    body(mut part)
+    cx.take_back(move part, wrap)
+}
+
+/// A `Cx` for a module declared at `at`, with what is in this one until `take_back`.
+priv fn Cx.lend<Msg, Own>(mut cx: Cx<Msg>, at: [str]) -> Cx<Own> {
+    Cx<Own> {
         env: cx.env, regional: std.mem.replace(mut cx.regional, Regional {}), commands: std.mem.take(mut cx.commands), later: [],
         actions: std.mem.take(mut cx.actions), stopped: [], calls: std.mem.take(mut cx.calls), at: id_in(cx.at, at),
     }
-    body(mut part)
+}
+
+priv fn Cx.take_back<Msg, Own>(mut cx: Cx<Msg>, move part: Cx<Own>, wrap: (move Own) -> Msg) {
     let Cx { regional, commands, later, actions, stopped, calls, .. } = move part
     cx.regional = move regional
     cx.commands = move commands
@@ -195,38 +212,41 @@ pub fn View.wrap<Msg>(mut v: View<Msg>, id: u64, key: str, move s: style.Style, 
 
 // ---- state of a component's own type ----
 
-/// Something of any type that a component keeps: see `View.keep_own`. A copy of it would be the same one.
-pub struct Own {
-    priv handle: u64
-    priv forget: fn(u64) -> ()
-}
+/// A value of any type that a component keeps, as bytes: see `View.keep_own`.
+@derive(Eq) pub struct Own { priv size: u64, priv bytes: Vec<u8> }
 
-priv fn forget_own<T: Storable>(handle: u64) { let _ = std.hot.try_box_drop<T>(handle) }
-
-/// Lets go of what `l` holds.
-priv fn forget_local(l: Local) {
-    if l is .Own(o) {
-        let forget = o.forget
-        forget(o.handle)
-    }
-}
-
-/// Keeps `value`, of a type of the component's own, for the node `id` until that is no longer declared:
+/// Keeps a copy of `value`, of a type of the component's own, for the node `id` until that is no longer
+/// declared:
 ///
-///     let s = v.own<Zoom, Msg>(id) ?? Zoom {}
+///     @derive(bind.Pack) pub struct Zoom { by: f64 = 1.0, at: Option<u64> = .None }
+///
+///     let z = v.own(id, Zoom {})
 ///     …
-///     v.keep_own(id, move s)
+///     v.keep_own(id, z)
 ///
-/// It is not part of the app's state, so the app can neither read nor save it.
-pub fn View.keep_own<T: Storable, Msg>(mut v: View<Msg>, id: u64, move value: T) {
-    v.keep(id, .Own(Own { handle: std.hot.box_new<T>(move value), forget: forget_own<T> }))
+/// It is written down anew each time, so it is for what a component has to remember, not for a document. It is
+/// not part of the app's state, so the app can neither read nor save it. A node has one place for it, as for
+/// `keep`; `beside` gives more.
+pub fn View.keep_own<T: bind.Pack, Msg>(mut v: View<Msg>, id: u64, value: T) {
+    let b: buf<u8> = std.buf.new()
+    value.pack(mut b)
+    v.keep(id, .Own(Own { size: std.mem.size_of<T>(), bytes: Vec { items: move b } }))
 }
 
-/// Takes out what `keep_own` stored for the node `id`, if it is a `T`. Put it back with `keep_own` when
-/// done.
-pub fn View.own<T: Storable, Msg>(mut v: View<Msg>, id: u64) -> Option<T> {
-    let handle = match v.mem.locals.get_view(id) { .Some(.Own(o)) => o.handle, _ => return .None }
-    let value: Option<T> = std.hot.try_box_into_inner<T>(handle)
-    if value.is_some() { let _ = v.mem.locals.remove(id) }
-    move value
+/// The value that `keep_own` stored for the node `id`, or `otherwise` if there is none of that type.
+pub fn View.own<T: bind.Pack, Msg>(v: View<Msg>, id: u64, move otherwise: T) -> T {
+    let kept: Option<T> = match v.mem.locals.get_view(id) { .Some(.Own(o)) => if o.size == std.mem.size_of<T>() { read_own(o.bytes) } else { .None }, _ => .None }
+    match move kept { .Some(value) => move value, .None => move otherwise }
+}
+
+priv fn read_own<T: bind.Pack>(bytes: [u8]) -> Option<T> {
+    try {
+        let r = bind.reader(bytes)?
+        let value: T = bind.Pack.unpack(bytes, mut r)?
+        bind.finished(bytes, r)?
+        Option.Some(move value)
+    } catch {
+        bind.TooLarge { .. } => .None
+        std.Malformed { .. } => .None
+    }
 }

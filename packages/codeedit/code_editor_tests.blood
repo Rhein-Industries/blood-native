@@ -1,0 +1,545 @@
+// Ported from nsh crates/nsh-base/tests/base/editor.rs and src/editor/{state,select}.rs of that crate
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+/// An editor of plain text.
+priv fn opened(text: str) -> CodeEditor { CodeEditor.new(text, editing.EditOptions {}, editing.CodeRules {}) }
+
+/// An editor of `text` in a language.
+priv fn opened_as(text: str, name: str) -> CodeEditor {
+    let found = editing.language(name)
+    CodeEditor.new(text, found.options(), found.rules.clone())
+}
+
+/// Presses the keys named, as on Linux.
+priv fn keys(mut e: CodeEditor, list: [str]) {
+    for name in list {
+        let .Some(stroke) = editing.parse_stroke(name, .Other) else { return assert false }
+        let .Some(command) = code_command(editing.KeyPress { stroke }, .Other) else { return assert false }
+        e.run_unwrapped(command)
+    }
+}
+
+/// Types char by char.
+priv fn types(mut e: CodeEditor, text: str) {
+    for c in text.chars() {
+        e.type_text(std.text.from_scalar(c))
+    }
+}
+
+priv fn whole(e: CodeEditor) -> str { e.text().to_str() }
+
+/// The selections as "line:column" or "line:column-line:column", with columns
+/// in chars.
+priv fn sel(e: CodeEditor) -> str {
+    let out = ""
+    for s in e.selections().all().view_of() {
+        if !out.is_empty() {
+            out.push(" ")
+        }
+        out.push(place(e.text(), s.anchor))
+        if !s.is_empty() {
+            out.push("-")
+            out.push(place(e.text(), s.head))
+        }
+    }
+    out
+}
+
+priv fn place(text: editing.Rope, offset: u64) -> str {
+    let line = text.line_of(offset)
+    let start = text.line_start(line)
+    let column = text.measure_to(offset).chars - text.measure_to(start).chars
+    "$line:$column"
+}
+
+/// How many matches, and which one is selected: "3 0".
+priv fn status(e: CodeEditor) -> str {
+    let s = e.search_status()
+    let current = if s.current is .Some(i) { "$i" } else { "-" }
+    "${s.count} $current"
+}
+
+// ---- Editing ----
+
+test "typing goes in at the caret" {
+    let e = opened("hello")
+    types(mut e, "Hi ")
+    assert whole(e) == "Hi hello" && sel(e) == "0:3"
+    keys(mut e, ["end"])
+    types(mut e, "!")
+    assert whole(e) == "Hi hello!"
+    // One version for each char.
+    assert e.revisions().text == 4
+}
+
+test "typing over a closed bracket moves without an edit" {
+    let e = opened("")
+    types(mut e, "[")
+    assert whole(e) == "[]" && sel(e) == "0:1"
+    let before = e.revisions()
+    types(mut e, "]")
+    assert whole(e) == "[]" && sel(e) == "0:2"
+    assert e.revisions().text == before.text && e.revisions().selections > before.selections
+    // No move to go back from.
+    assert e.run_unwrapped(.UndoSelection) == .Nothing
+}
+
+test "the language's rules and the line commands" {
+    let e = opened_as("fn main() {}", "rust")
+    keys(mut e, ["end", "left", "enter"])
+    assert whole(e) == "fn main() {\n    \n}" && sel(e) == "1:4"
+    types(mut e, "a();")
+    keys(mut e, ["ctrl+/"])
+    assert whole(e) == "fn main() {\n    // a();\n}"
+    keys(mut e, ["ctrl+/", "alt+up"])
+    assert whole(e) == "    a();\nfn main() {\n}"
+    keys(mut e, ["alt+down", "alt+shift+down", "ctrl+shift+k"])
+    assert whole(e) == "fn main() {\n    a();\n}"
+    let lines = opened("c\nb\na")
+    keys(mut lines, ["ctrl+a"])
+    lines.run_unwrapped(.Edit(.SortLines { descending: false }))
+    assert whole(lines) == "a\nb\nc"
+    lines.run_unwrapped(.Edit(.JoinLines))
+    assert whole(lines) == "a b c"
+}
+
+test "several carets edit together" {
+    let e = opened("foo bar foo")
+    keys(mut e, ["ctrl+d"])
+    assert sel(e) == "0:0-0:3"
+    keys(mut e, ["ctrl+d"])
+    assert sel(e) == "0:0-0:3 0:8-0:11"
+    types(mut e, "x")
+    assert whole(e) == "x bar x" && sel(e) == "0:1 0:7"
+    // Text as it is, no bracket closed.
+    e.insert("(")
+    assert whole(e) == "x( bar x("
+    e.insert("\r\n")
+    assert whole(e) == "x(\n bar x(\n" && sel(e) == "1:0 2:0"
+}
+
+test "undo takes back typing and redo does it again" {
+    let e = opened("x")
+    types(mut e, "abc")
+    assert e.can_undo() && !e.can_redo()
+    keys(mut e, ["ctrl+z"])
+    assert whole(e) == "x" && sel(e) == "0:0"
+    keys(mut e, ["ctrl+shift+z"])
+    assert whole(e) == "abcx"
+    // A move ends the typing: what comes after it is a step of its own.
+    keys(mut e, ["left"])
+    types(mut e, "d")
+    keys(mut e, ["ctrl+z"])
+    assert whole(e) == "abcx"
+}
+
+test "edits from the app are one step and move the selections along" {
+    let e = opened("hello world!")
+    e.set_selections([editing.Selection.of(sp(6, 11))])
+    // In any order, and one that overlaps an earlier one is left out.
+    e.edit([put(sp(6, 6), "big "), put(sp(0, 5), "goodbye"), put(sp(3, 7), "no"), put(sp(6, 6), "twice")])
+    assert whole(e) == "goodbye big world!"
+    // What goes in at a selection's edge is part of it.
+    assert e.selected_text() == "big world"
+    keys(mut e, ["ctrl+z"])
+    assert whole(e) == "hello world!"
+    assert e.edit([]) == .Nothing
+    // A range given backwards, and one past the text.
+    e.edit([put(editing.Span { start: 5, end: 0 }, "bye"), put(sp(11, 99), "?")])
+    assert whole(e) == "bye world?"
+}
+
+test "a text from the app replaces the document" {
+    let e = opened("foo bar foo")
+    e.set_search(.Some(plain("foo")))
+    keys(mut e, ["f3", "f3"])
+    assert status(e) == "2 1" && sel(e) == "0:8-0:11"
+    e.set_text("bar")
+    assert whole(e) == "bar" && status(e) == "0 -" && sel(e) == "0:3"
+    // The selections of the text before are none to go back to.
+    assert e.run_unwrapped(.UndoSelection) == .Nothing
+    assert e.set_text("bar") == .Nothing
+    keys(mut e, ["ctrl+z"])
+    assert whole(e) == "foo bar foo"
+}
+
+test "another document starts over" {
+    let e = opened("foo\nfoo")
+    e.set_search(.Some(plain("foo")))
+    e.set_diagnostics(Marks.new<Diagnostic>([says(0, 3, "", .Error)]))
+    types(mut e, "x")
+    let known = e.revisions().text
+    e.open("a foo\r\n")
+    assert whole(e) == "a foo\n" && sel(e) == "0:0" && !e.can_undo()
+    assert e.diagnostics().is_empty() && status(e) == "1 -"
+    assert e.news(known) == .Reload
+}
+
+test "a read-only editor moves, copies and finds" {
+    let e = CodeEditor.new("foo bar\nfoo", editing.EditOptions { read_only: true }, editing.CodeRules {})
+    types(mut e, "x")
+    keys(mut e, ["right", "backspace", "enter", "alt+down", "ctrl+shift+k"])
+    e.insert("x")
+    e.paste("x")
+    e.edit([put(sp(0, 1), "x")])
+    assert whole(e) == "foo bar\nfoo" && sel(e) == "0:1"
+    assert e.copy_text() == "foo bar\n"
+    let (cut, outcome) = e.cut()
+    assert cut == "foo bar\n" && outcome == .Nothing
+    e.set_search(.Some(plain("foo")))
+    keys(mut e, ["f3"])
+    assert sel(e) == "1:0-1:3"
+    // The app still can.
+    e.set_text("new")
+    assert whole(e) == "new"
+    e.set_options(editing.EditOptions {})
+    types(mut e, "x")
+    assert whole(e) == "newx"
+}
+
+test "whole lines copy without a selection and paste above" {
+    let e = opened("one\ntwo\nthree")
+    keys(mut e, ["down", "right"])
+    let clip = e.copy_text()
+    assert clip == "two\n"
+    keys(mut e, ["down"])
+    e.paste(clip)
+    assert whole(e) == "one\ntwo\ntwo\nthree"
+    // Other text goes in at the caret.
+    e.paste("X\n")
+    assert whole(e) == "one\ntwo\ntwo\ntX\nhree"
+    let (line, _) = e.cut()
+    assert line == "hree\n"
+    // A selection is copied as it is, and is no line even with its break.
+    let s = opened("a\nb")
+    s.set_selections([editing.Selection.of(sp(0, 2))])
+    let part = s.copy_text()
+    s.set_selections([editing.Selection.caret(3)])
+    s.paste(part)
+    assert whole(s) == "a\nba\n"
+}
+
+test "composing goes in once it is finished" {
+    let e = opened("ab")
+    keys(mut e, ["right"])
+    e.compose("nih", .Some(sp(3, 3)))
+    assert whole(e) == "ab" && e.composition() is .Some(_)
+    assert e.finish_composing() is .Edited(_)
+    assert whole(e) == "anihb" && e.composition() is .None
+}
+
+// ---- Selecting ----
+
+test "carets and presses" {
+    let e = opened("one two\nthree\nfour")
+    let rows = editing.LineRows { text: editing.Rope.new("one two\nthree\nfour") }
+    e.press(editing.editor_press(at_row(0, 5.0), 2, NO_MODS, true), rows)
+    assert e.selected_text() == "two" && e.is_dragging()
+    // A drag after a double click goes by words.
+    assert e.drag(at_row(1, 1.0), rows) == .Moved
+    assert e.selected_text() == "two\nthree"
+    e.release()
+    assert !e.is_dragging()
+    assert e.drag(at_row(2, 1.0), rows) == .Nothing
+    assert e.selected_text() == "two\nthree"
+    // All that the drag selected is one step.
+    e.run_unwrapped(.UndoSelection)
+    assert e.selected_text() == "two"
+    // A block, dragged with Alt and Shift.
+    e.press(editing.editor_press(at_row(0, 1.0), 1, editing.Mods { alt: true, shift: true }, false), rows)
+    e.drag(at_row(2, 3.0), rows)
+    e.release()
+    assert sel(e) == "0:1-0:3 1:1-1:3 2:1-2:3"
+    e.insert("_")
+    assert whole(e) == "o_ two\nt_ee\nf_r"
+}
+
+test "a triple click on the last line leaves the break before it" {
+    let e = opened("alpha\nbeta\ngamma")
+    let rows = editing.LineRows { text: editing.Rope.new("alpha\nbeta\ngamma") }
+    e.press(editing.editor_press(at_row(2, 2.0), 3, NO_MODS, false), rows)
+    e.release()
+    keys(mut e, ["backspace"])
+    assert whole(e) == "alpha\nbeta\n"
+}
+
+test "going back to earlier selections" {
+    let e = opened("one two three")
+    keys(mut e, ["ctrl+right", "ctrl+d"])
+    assert sel(e) == "0:0-0:3"
+    keys(mut e, ["ctrl+d"])
+    e.run_unwrapped(.UndoSelection)
+    assert sel(e) == "0:3"
+    e.run_unwrapped(.UndoSelection)
+    assert sel(e) == "0:0"
+    assert e.run_unwrapped(.UndoSelection) == .Nothing
+    e.run_unwrapped(.RedoSelection)
+    e.run_unwrapped(.RedoSelection)
+    assert sel(e) == "0:0-0:3"
+    // An edit ends it.
+    types(mut e, "x")
+    assert e.run_unwrapped(.UndoSelection) == .Nothing
+}
+
+test "expanding and shrinking a selection" {
+    let e = opened_as("f(a, \"b c\");", "rust")
+    e.set_selections([editing.Selection.caret(6)])
+    keys(mut e, ["shift+alt+right"])
+    assert e.selected_text() == "b"
+    keys(mut e, ["shift+alt+right"])
+    assert e.selected_text() == "b c"
+    keys(mut e, ["shift+alt+left"])
+    assert e.selected_text() == "b"
+}
+
+test "selections and lines from the app" {
+    let e = opened("a中b\nsecond\nthird")
+    assert e.set_selections([]) == .Nothing
+    // Inside a char is before it, past the text its end; the last is primary.
+    e.set_selections([editing.Selection.caret(99), editing.Selection.of(sp(2, 5))])
+    assert sel(e) == "0:1-0:3 2:5"
+    assert e.selected_text() == "中b"
+    assert e.go_to_line(1) == .Moved
+    assert sel(e) == "1:0"
+    assert e.go_to_line(3) == .Nothing
+    assert sel(e) == "1:0"
+}
+
+test "what shows at the carets" {
+    let e = opened_as("f(a)\nb\nc", "rust")
+    e.set_diagnostics(Marks.new<Diagnostic>([says(0, 1, "", .Warning), says(2, 3, "", .Error)]))
+    e.set_selections([editing.Selection.caret(1), editing.Selection.of(sp(5, 6)), editing.Selection.caret(8)])
+    // A selection marks no line, and a caret on a bracket its pair.
+    assert e.active_lines() == [0, 2]
+    assert e.bracket_pair() is .None
+    assert e.gutter_line(0) == GutterLine { number: 1, active: true, severity: .Some(.Error) }
+    assert e.gutter_line(1) == GutterLine { number: 2, active: true }
+    e.set_selections([editing.Selection.caret(1)])
+    assert e.bracket_pair() == .Some(editing.BracketMatch { open: 1, close: 3 })
+    assert e.gutter_line(2) == GutterLine { number: 3 }
+    e.set_selections([editing.Selection.of(sp(1, 2))])
+    assert e.bracket_pair() is .None && e.active_lines().is_empty()
+}
+
+// ---- What follows the text ----
+
+test "marks and readers follow every edit" {
+    let e = opened("one\ntwo\nthree")
+    e.set_diagnostics(Marks.new<Diagnostic>([says(4, 7, "two", .Error)]))
+    e.set_decorations(Marks.new<Decoration>([Mark { range: sp(8, 13), item: Decoration { look: 7 } }]))
+    let before = e.revisions()
+    assert e.news(before.text) == .Same
+    types(mut e, "ab")
+    keys(mut e, ["enter"])
+    let after = e.revisions()
+    assert after.text == before.text + 3 && after.marks > before.marks && after.search == before.search
+    assert e.diagnostics().all()[0].range == sp(7, 10)
+    assert e.decorations().all()[0].range == sp(11, 16)
+    // Late diagnostics, made for the text before, come up to date first.
+    let late = Marks.new<Diagnostic>([says(0, 3, "one", .Warning)])
+    let .Changed { changes, lines } = e.news(before.text) else { return assert false }
+    late.follow(changes)
+    assert lines == editing.LineSpan { first: 0, old_count: 1, new_count: 2 }
+    e.set_diagnostics(move late)
+    assert e.text().slice(e.diagnostics().all()[0].range) == "one"
+    // Undo moves them back.
+    keys(mut e, ["ctrl+z", "ctrl+z"])
+    assert whole(e) == "one\ntwo\nthree"
+    assert e.decorations().all()[0].range == sp(8, 13)
+    // Moving changes no marks.
+    let still = e.revisions()
+    keys(mut e, ["right"])
+    assert e.revisions().marks == still.marks && e.revisions().text == still.text
+}
+
+test "keys not of the editor are left to the host" {
+    let e = opened("foo")
+    let rows = editing.LineRows { text: editing.Rope.new("foo") }
+    let press = editing.KeyPress { stroke: editing.Stroke { key: .Escape } }
+    // Nothing to collapse: Escape closes the dialog around it.
+    assert e.key(press, .Other, rows) is .None
+    e.run_unwrapped(.Edit(.SelectAll))
+    assert e.can_collapse()
+    assert e.key(press, .Other, rows) == .Some(.Moved)
+    assert e.key(press, .Other, rows) is .None
+    assert e.key(editing.KeyPress { stroke: editing.Stroke { key: .Char('q') } }, .Other, rows) is .None
+    assert e.key(editing.KeyPress { stroke: editing.Stroke { key: .Left } }, .Other, rows) == .Some(.Moved)
+    // One at the start has nothing to do, but the key is the editor's.
+    e.go_to_line(0)
+    assert e.key(editing.KeyPress { stroke: editing.Stroke { key: .Left } }, .Other, rows) == .Some(.Nothing)
+}
+
+// ---- Finding and replacing ----
+
+test "finding steps through the matches" {
+    let e = opened("foo bar foo\nfoo")
+    e.set_search(.Some(plain("foo")))
+    assert status(e) == "3 -"
+    keys(mut e, ["f3"])
+    assert status(e) == "3 0" && sel(e) == "0:0-0:3"
+    keys(mut e, ["f3"])
+    assert status(e) == "3 1" && sel(e) == "0:8-0:11"
+    keys(mut e, ["shift+f3", "shift+f3"])
+    assert status(e) == "3 2" && sel(e) == "1:0-1:3"
+    assert e.replace_all("baz") == 3
+    assert whole(e) == "baz bar baz\nbaz" && status(e) == "0 -"
+    assert e.run_unwrapped(.FindNext) == .Nothing
+    keys(mut e, ["ctrl+z"])
+    assert whole(e) == "foo bar foo\nfoo" && status(e).starts_with("3 ")
+    e.set_search(.None)
+    assert e.matches().is_empty() && e.search() is .None && e.replace_all("x") == 0
+}
+
+/// Steps with F3 `steps` times and gives where each one was.
+priv fn tour(mut e: CodeEditor, key: str, steps: u64) -> str {
+    let out = ""
+    for i in 0..steps {
+        keys(mut e, [key.clone()])
+        out.push(if i > 0 { ", " } else { "" })
+        out.push("${status(e)} ${sel(e)}")
+    }
+    out
+}
+
+test "empty matches are stepped through too" {
+    let e = opened("one\ntwo\nthree")
+    e.set_search(.Some(pattern("^")))
+    assert status(e) == "3 0"
+    assert tour(mut e, "f3", 3) == "3 1 1:0, 3 2 2:0, 3 0 0:0"
+    assert tour(mut e, "shift+f3", 3) == "3 2 2:0, 3 1 1:0, 3 0 0:0"
+    e.set_search(.Some(pattern("$$")))
+    assert status(e) == "3 -"
+    assert tour(mut e, "f3", 4) == "3 0 0:3, 3 1 1:3, 3 2 2:5, 3 0 0:3"
+    assert tour(mut e, "shift+f3", 3) == "3 2 2:5, 3 1 1:3, 3 0 0:3"
+    // Several in one line of wide chars.
+    let wide = opened("中文")
+    wide.set_search(.Some(pattern("x*")))
+    assert tour(mut wide, "f3", 3) == "3 1 0:1, 3 2 0:2, 3 0 0:0"
+    assert tour(mut wide, "shift+f3", 3) == "3 2 0:2, 3 1 0:1, 3 0 0:0"
+    // Empty ones among others.
+    let mixed = opened("aab")
+    mixed.set_search(.Some(pattern("a*")))
+    assert status(mixed) == "2 -"
+    assert tour(mut mixed, "f3", 3) == "2 0 0:0-0:2, 2 1 0:3, 2 0 0:0-0:2"
+    assert tour(mut mixed, "shift+f3", 2) == "2 1 0:3, 2 0 0:0-0:2"
+}
+
+/// Finds "foo" in `text` and replaces twice, giving what each step leaves.
+priv fn replace_twice(text: str, with: str) -> Vec<str> {
+    let e = opened(text)
+    e.set_search(.Some(plain("foo")))
+    // Not on a match yet: this only finds the first one.
+    e.replace_match(with)
+    let steps = ["${status(e)} ${sel(e)}"]
+    for _ in 0..2 {
+        e.replace_match(with)
+        steps.push("${whole(e)} ${status(e)} ${sel(e)}")
+    }
+    steps
+}
+
+test "replacing goes on past what it put in" {
+    // A match at the start of the replacement.
+    assert replace_twice("foo bar foo", "foobar")
+        == ["2 0 0:0-0:3", "foobar bar foo 2 1 0:11-0:14", "foobar bar foobar 2 0 0:0-0:3"]
+    // At its end.
+    assert replace_twice("foo bar foo", "my_foo")
+        == ["2 0 0:0-0:3", "my_foo bar foo 2 1 0:11-0:14", "my_foo bar my_foo 2 0 0:3-0:6"]
+    // Its line break takes one byte in the text, not two.
+    assert replace_twice("foofoo", "foo\r\nbar")
+        == ["2 0 0:0-0:3", "foo\nbarfoo 2 1 1:3-1:6", "foo\nbarfoo\nbar 2 0 0:0-0:3"]
+    // Nothing to change: it still goes on.
+    assert replace_twice("foo bar FOO", "foo")
+        == ["2 0 0:0-0:3", "foo bar FOO 2 1 0:8-0:11", "foo bar foo 2 0 0:0-0:3"]
+}
+
+test "replacing all counts what changed" {
+    let e = opened("foo bar FOO")
+    e.set_search(.Some(plain("foo")))
+    assert e.replace_all("foo") == 1
+    assert whole(e) == "foo bar foo" && status(e) == "2 -"
+    let version = e.revisions().text
+    assert e.replace_all("foo") == 0 && e.revisions().text == version
+    // The groups of a pattern, in one step to undo.
+    let g = opened("a=1\nbb=22")
+    g.set_search(.Some(pattern("(\\w+)=(\\d+)")))
+    assert g.replace_all("$$2 = $${1}") == 2
+    assert whole(g) == "1 = a\n22 = bb"
+    keys(mut g, ["ctrl+z"])
+    assert whole(g) == "a=1\nbb=22"
+}
+
+test "a read-only editor replaces nothing" {
+    let e = CodeEditor.new("foo bar foo", editing.EditOptions { read_only: true }, editing.CodeRules {})
+    e.set_search(.Some(plain("foo")))
+    // Not even a move to the next match.
+    assert e.replace_match("baz") == .Nothing && sel(e) == "0:0"
+    keys(mut e, ["f3"])
+    assert status(e) == "2 0"
+    assert e.replace_match("baz") == .Nothing && e.replace_all("baz") == 0
+    assert whole(e) == "foo bar foo" && sel(e) == "0:0-0:3" && e.revisions().text == 0
+}
+
+test "replacing all reaches the matches past the limit" {
+    let lines = MATCH_LIMIT + 2000
+    let e = opened("x\n".repeat(lines))
+    e.set_search(.Some(plain("x")))
+    let found = e.search_status()
+    assert found.count == MATCH_LIMIT && found.capped
+    assert e.replace_all("yz") == lines
+    assert whole(e) == "yz\n".repeat(lines) && !e.search_status().capped
+    // A selection past the limit has its matches too.
+    let part = opened("x\n".repeat(lines))
+    part.set_selections([editing.Selection.of(sp((MATCH_LIMIT + 1000) * 2, lines * 2))])
+    part.set_search(.Some(Search { query: "x", in_selection: true }))
+    assert part.replace_all("y") == 1000
+    assert whole(part).starts_with("x\n") && whole(part).ends_with("y\n")
+}
+
+test "a search in the selection keeps to it" {
+    let e = opened("foo\nfoo\nfoo\nfoo")
+    e.set_selections([editing.Selection.of(sp(4, 11))])
+    e.set_search(.Some(Search { query: "foo", in_selection: true }))
+    assert status(e) == "2 -"
+    // It stays where it started as the selection moves on, and as the query changes.
+    keys(mut e, ["f3"])
+    assert sel(e) == "1:0-1:3"
+    e.set_search(.Some(Search { query: "o", in_selection: true }))
+    assert status(e) == "4 -"
+    // It grows with what is put in.
+    assert e.replace_all("00") == 4
+    assert whole(e) == "foo\nf0000\nf0000\nfoo"
+    e.set_search(.Some(Search { query: "0", in_selection: true }))
+    assert status(e).starts_with("8 ")
+    // Without it, the whole text again.
+    e.set_search(.Some(plain("f")))
+    assert status(e) == "4 -"
+}
+
+test "what a search in the selection looks in" {
+    let text = editing.Rope.new("ab\ncd")
+    let carets: Vec<editing.Selection> = [editing.Selection.caret(1), editing.Selection.caret(4)]
+    assert scope_of(text, editing.Selections.new(move carets, 0)) == [sp(0, 2), sp(3, 5)]
+    let mixed: Vec<editing.Selection> = [editing.Selection.caret(1), editing.Selection.of(sp(3, 4))]
+    assert scope_of(text, editing.Selections.new(move mixed, 0)) == [sp(3, 4)]
+}
+
+test "searching for what is selected" {
+    let e = opened("foo bar\n  ")
+    keys(mut e, ["right"])
+    assert e.search_text() == .Some("foo")
+    e.set_selections([editing.Selection.of(sp(2, 5))])
+    assert e.search_text() == .Some("o b")
+    e.set_search(.Some(Search { query: "(", regex: true, match_case: true }))
+    assert e.search_status().error is .Some(_)
+    let before = e.revisions().search
+    e.run_unwrapped(.FindSelected)
+    assert e.search().clone() == .Some(Search { query: "o b", match_case: true })
+    assert e.search_status().error is .None && status(e) == "1 0" && e.revisions().search > before
+    // Blank is nothing to search for.
+    e.set_selections([editing.Selection.of(sp(8, 10))])
+    assert e.search_text() is .None
+    e.run_unwrapped(.FindSelected)
+    assert status(e) == "1 -"
+}

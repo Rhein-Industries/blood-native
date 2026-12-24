@@ -1,0 +1,267 @@
+// Ported from nsh crates/nsh-base/src/editor/search.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+priv fn plain(query: str) -> Search { Search { query: query.clone() } }
+
+priv fn word(query: str) -> Search { Search { query: query.clone(), whole_word: true } }
+
+priv fn pattern(query: str) -> Search { Search { query: query.clone(), regex: true } }
+
+priv fn found_in(text: str, search: Search, limit: u64) -> Vec<editing.Span> fails { BadQuery } {
+    let f = Finder.new()
+    f.update(editing.Buffer.new(text), search, limit)?
+    f.matches().to_owned()
+}
+
+/// Every match.
+priv fn spans(text: str, search: Search) -> Vec<editing.Span> fails { BadQuery } { found_in(text, search, std.u64.MAX)? }
+
+/// The texts matched.
+priv fn texts(text: str, search: Search) -> Vec<str> fails { BadQuery } {
+    [text[m.start..m.end].clone() for m in spans(text, search)?]
+}
+
+test "an empty query and an empty text have no matches" {
+    assert spans("abc", plain(""))?.is_empty()
+    assert spans("", plain("a"))?.is_empty()
+    assert spans("abc", pattern(""))?.is_empty()
+}
+
+test "a plain query is found as written, in any case" {
+    assert spans("a.b aXb A.B", plain("a.b"))? == [sp(0, 3), sp(8, 11)]
+    assert texts("Foo foo FOO", plain("foo"))? == ["Foo", "foo", "FOO"]
+    assert spans("Foo foo FOO", Search { query: "foo", match_case: true })? == [sp(4, 7)]
+    assert spans("(a+b)*", plain("(a+b)"))? == [sp(0, 5)]
+    assert spans("$$1 $$1", plain("$$1"))? == [sp(0, 2), sp(3, 5)]
+    // Every char that means something in a pattern.
+    let odd = "\\.+*?()|[]{}^$$#&-~/\"'<>=!@%,:;`_ "
+    assert spans("x$odd!", plain(odd))? == [sp(1, 1 + odd.len())]
+}
+
+test "cases are alike in every script" {
+    assert texts("École école ÉCOLE", plain("école"))? == ["École", "école", "ÉCOLE"]
+    // The three sigmas.
+    assert texts("ΣΊΣΥΦΟΣ σίσυφος", plain("σίσυφοσ"))?.len() == 2
+    assert texts("Straße STRASSE", plain("straße"))? == ["Straße"]
+}
+
+test "matches are ranges of bytes" {
+    assert spans("你好，世界。世界！", plain("世界"))? == [sp(9, 15), sp(18, 24)]
+    assert spans("👋🏽 hi 👋🏽", plain("👋🏽"))? == [sp(0, 8), sp(12, 20)]
+}
+
+test "whole words" {
+    assert spans("ab xab abx ab_ ab", word("ab"))? == [sp(0, 2), sp(15, 17)]
+    // One turned down hides none that starts inside it.
+    assert spans("aaa aa", word("aa"))? == [sp(4, 6)]
+    // Punctuation at an end is a border itself.
+    assert spans("s.len() s.length", word(".len"))? == [sp(1, 5)]
+    // Letters of any script are of a word.
+    assert spans("你好世界", word("世界"))?.is_empty()
+    assert spans("你好 世界", word("世界"))? == [sp(7, 13)]
+    assert spans("café é", word("é"))? == [sp(6, 8)]
+}
+
+test "regular expressions" {
+    assert texts("a1 b22\nc333", pattern("\\d+"))? == ["1", "22", "333"]
+    assert texts("one\ntwo three\nfour", pattern("^\\w+$$"))? == ["one", "four"]
+    assert texts("ABC", pattern("[a-z]+"))? == ["ABC"]
+    // The first alternative that matches, not the longest.
+    assert texts("abc", pattern("a|abc"))? == ["a"]
+    assert texts("<a><b>", pattern("<.+?>"))? == ["<a>", "<b>"]
+}
+
+test "a query that is no pattern says where" {
+    let range = sp(9, 9)
+    try {
+        assert spans("a", pattern("(a"))?.is_empty()
+    } catch {
+        BadQuery { range: at, why } => {
+            range = at
+            assert !why.is_empty()
+        },
+    }
+    assert range.start <= range.end && range.end <= 2
+}
+
+test "empty matches come once to a place" {
+    assert spans("a\nb\n", pattern("^"))? == [sp(0, 0), sp(2, 2), sp(4, 4)]
+    assert spans("a\nb\n", pattern("$$"))? == [sp(1, 1), sp(3, 3), sp(4, 4)]
+    assert spans("", pattern("^"))? == [sp(0, 0)]
+    assert spans("aab", pattern("a*"))? == [sp(0, 2), sp(3, 3)]
+    // They step over whole chars.
+    assert spans("é", pattern("x*"))? == [sp(0, 0), sp(2, 2)]
+}
+
+test "limits and line breaks" {
+    let f = Finder.new()
+    let b = editing.Buffer.new("aaaa")
+    f.update(b, plain("a"), 2)?
+    assert f.matches().clone() == [sp(0, 1), sp(1, 2)] && !f.is_complete()
+    assert f.find_every(b).len() == 4
+    f.update(b, plain("a"), 9)?
+    assert f.is_complete() && f.matches().len() == 4
+    // A pasted line break of another system still finds the text's.
+    assert spans("a\r\nb\r\n", plain("a\r\nb"))? == [sp(0, 3)]
+    assert spans("tab\there", plain("\t"))? == [sp(3, 4)]
+    assert spans("end", plain("end"))? == [sp(0, 3)]
+}
+
+/// What replacing `ranges` puts in.
+priv fn put_in(text: str, search: Search, ranges: [editing.Span], with: str) -> Vec<str> fails { BadQuery } {
+    let b = editing.Buffer.new(text)
+    let f = Finder.new()
+    f.update(b, search, 100)?
+    [edit.text.clone() for edit in f.replacements(b, ranges, with)]
+}
+
+test "a replacement names the groups of the match" {
+    let text = "let a = 1;\nlet bb = 22;"
+    let assign = pattern("let (?P<name>\\w+) = (\\d+)")
+    let ranges = spans(text, assign)?
+    assert ranges == [sp(0, 9), sp(11, 22)]
+    assert put_in(text, assign, ranges, "$${name}=$$2")? == ["a=1", "bb=22"]
+    assert put_in(text, assign, ranges.view_of()[1..], "const $${name}: i32 = $$2 $$$$")? == ["const bb: i32 = 22 $$"]
+    // Of a plain query it goes in as written.
+    assert put_in(text, plain("a"), [sp(4, 5)], "$$1")? == ["$$1"]
+}
+
+test "a replacement sees the line around the match" {
+    let text = "xfoo\nfoo bar"
+    let start = pattern("^(foo)")
+    assert spans(text, start)? == [sp(5, 8)]
+    assert put_in(text, start, [sp(5, 8)], "[$$1]")? == ["[foo]"]
+    // Where it does not match, as written.
+    assert put_in(text, start, [sp(1, 4)], "[$$1]")? == ["[$$1]"]
+    let prefix = pattern("^")
+    let f = Finder.new()
+    let b = editing.Buffer.new(text)
+    f.update(b, prefix, 10)?
+    assert f.replacements(b, [sp(0, 0), sp(5, 5)], "// ") == [put(sp(0, 0), "// "), put(sp(5, 5), "// ")]
+}
+
+test "stepping goes round the ends" {
+    let matches = [sp(2, 4), sp(6, 8), sp(10, 12)]
+    assert next_match(matches, 0) == .Some(0)
+    assert next_match(matches, 2) == .Some(0)
+    assert next_match(matches, 3) == .Some(1)
+    assert next_match(matches, 11) == .Some(0)
+    assert previous_match(matches, 6) == .Some(0)
+    assert previous_match(matches, 7) == .Some(1)
+    assert previous_match(matches, 2) == .Some(2)
+    assert previous_match(matches, 100) == .Some(2)
+    assert next_match([], 0) is .None
+    assert previous_match([], 0) is .None
+}
+
+test "matches inside a scope" {
+    let matches = [sp(0, 2), sp(3, 5), sp(6, 8), sp(9, 9), sp(10, 12)]
+    assert within(matches, [sp(9, 12), sp(2, 6)]) == [sp(3, 5), sp(9, 9), sp(10, 12)]
+    assert within(matches, []).is_empty()
+    // A long range behind a short one still holds what the short one does not.
+    assert within(matches, [sp(0, 20), sp(3, 4)]) == matches.to_vec()
+}
+
+priv fn holds_break(query: str) -> bool fails { BadQuery } { !compiled(pattern(query))?.line_local }
+
+test "which patterns can match a line break" {
+    for query in ["foo", "\\w+", "^a.c$$", "\\bfoo\\b", "\\Afoo\\z", "[a-z]+", "straße", "\\t", "a|b"] {
+        assert !holds_break(query)?
+    }
+    let breaking = [
+        "\\s", "[^a]", "\\W", "\\D", "(?s:.)", "\n", "\\n", "a\nb", "[[:space:]]", "\\pC", "a|\\n", "(a(b|\\s))*",
+    ]
+    for query in breaking {
+        assert holds_break(query)?
+    }
+}
+
+test "a long text's matches do not depend on how the rope is cut" {
+    let line = "café foo bar\nÉcole ééé foo_bar foo\n\n  barfoo é\n"
+    let count: u64 = 60
+    let text = ""
+    for _ in 0..count {
+        text.push(line)
+    }
+    // Every line ends with a break, so each copy has the matches of one.
+    let queries = [
+        plain("foo"), word("foo"), word("é"), plain("école"), pattern("\\w+$$"), pattern("\\bfoo\\b"), plain("o\nb"),
+    ]
+    for query in queries {
+        let once = spans(line, query)?
+        let all = spans(text, query)?
+        assert all.len() == once.len() * count
+        for i in 0..all.len() {
+            let from = i / once.len() * line.len()
+            let one = once[i % once.len()]
+            assert all[i] == sp(from + one.start, from + one.end)
+        }
+    }
+    // Over the border of two copies.
+    assert spans(text, plain("é\ncafé"))?.len() == count - 1
+}
+
+/// Numbers that are the same in every run.
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+@overflow(wrap)
+priv fn roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    d.state % sides
+}
+
+/// Edits `b` at one or two places, undoes or redoes.
+priv fn shaken(mut b: editing.Buffer, mut dice: Dice) -> Vec<editing.Change> {
+    match roll(mut dice, 8) {
+        0 => if b.undo() is .Some(undone) { undone.changes.clone() } else { [] },
+        1 => if b.redo() is .Some(redone) { redone.changes.clone() } else { [] },
+        _ => {
+            let inserts = ["", "a", "foo", "\n", "a\nfoo\n", "é", "\n\n"]
+            let len = b.text.len()
+            let edits: Vec<editing.Replacement> = []
+            let floor: u64 = 0
+            for _ in 0..1 + roll(mut dice, 2) {
+                if floor > len {
+                    break
+                }
+                let start = b.text.clip(floor + roll(mut dice, len - floor + 1))
+                let end = b.text.clip(start + roll(mut dice, len - start + 1))
+                edits.push(put(sp(start, end), inserts[roll(mut dice, inserts.len())]))
+                floor = end + 1
+            }
+            change(mut b, move edits)
+        },
+    }
+}
+
+test "after an edit the matches are those of finding again" {
+    let dice = Dice { state: 0x2545f4914f6cdd1d }
+    let queries = [
+        plain("foo"), plain("a"), word("aa"), word("é"), pattern("^"), pattern("$$"), pattern("\\w+$$"),
+        pattern("\\bfoo\\b"), pattern("a*"), pattern("\\Afoo|foo\\z"),
+        // These can hold a line break: found again in the whole text.
+        pattern("a\\s+a"), plain("o\nb"),
+    ]
+    for text in ["foo bar\nbaz foo\n\nfoo", "café é\nééé é\n", "aaa\naa a\n", ""] {
+        for query in queries {
+            for limit in [std.u64.MAX, 3] {
+                let b = editing.Buffer.new(text)
+                let kept = Finder.new()
+                kept.update(b, query, limit)?
+                for _ in 0..12 {
+                    let _changes = shaken(mut b, mut dice)
+                    kept.update(b, query, limit)?
+                    let again = Finder.new()
+                    again.update(b, query, limit)?
+                    assert kept.matches().clone() == again.matches().clone()
+                    if kept.is_complete() {
+                        assert kept.matches().len() == spans(b.text.to_str(), query)?.len()
+                    }
+                }
+            }
+        }
+    }
+}

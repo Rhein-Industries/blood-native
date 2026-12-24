@@ -1,0 +1,205 @@
+// Ported from nsh crates/nsh-base/src/editor/diagnostics.rs, data.rs, hooks.rs and state.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// What a compiler or linter says of ranges of the text.
+namespace codeedit
+
+/// The most serious first.
+@derive(Copy, Eq, Show)
+enum Severity {
+    Error,
+    Warning,
+    Info,
+    Hint,
+}
+
+/// 0 for the most serious.
+fn Severity.rank(s: Severity) -> u64 {
+    match s {
+        .Error => 0,
+        .Warning => 1,
+        .Info => 2,
+        .Hint => 3,
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum DiagnosticTag {
+    /// The code does nothing: shown faded.
+    Unnecessary,
+    /// Shown struck through.
+    Deprecated,
+}
+
+/// A place that has to do with a diagnostic.
+@derive(Eq, Show)
+struct RelatedPlace {
+    /// The document it is in; None for the editor's own.
+    uri: Option<str> = .None,
+    range: Utf16Range,
+    message: str,
+}
+
+/// What is said of a range: the range is its `Mark`'s.
+@derive(Eq, Show)
+struct Diagnostic {
+    message: str,
+    severity: Severity = .Error,
+    /// Who says it: "rustc".
+    source: Option<str> = .None,
+    /// Its rule: "E0502".
+    code: Option<str> = .None,
+    /// A page about the rule.
+    code_link: Option<str> = .None,
+    tags: Vec<DiagnosticTag> = [],
+    related: Vec<RelatedPlace> = [],
+}
+
+/// How diagnostics show in the text under them.
+@derive(Copy, Eq, Show)
+struct TextNote {
+    /// The color of a wavy line under it; None for no line.
+    severity: Option<Severity> = .None,
+    faded: bool = false,
+    struck: bool = false,
+}
+
+/// How `d` shows. A hint with tags shows by those alone, without a line.
+fn Diagnostic.note(d: Diagnostic) -> TextNote {
+    TextNote {
+        severity: if d.severity == .Hint && !d.tags.is_empty() { .None } else { .Some(d.severity) },
+        faded: d.tags.contains(.Unnecessary),
+        struck: d.tags.contains(.Deprecated),
+    }
+}
+
+/// How the text under both shows, with the line of the more serious.
+fn TextNote.with(a: TextNote, b: TextNote) -> TextNote {
+    let severity = if a.severity is .Some(x) && b.severity is .Some(y) {
+        Option.Some(if y.rank() < x.rank() { y } else { x })
+    } else if a.severity is .None {
+        b.severity
+    } else {
+        a.severity
+    }
+    TextNote { severity, faded: a.faded || b.faded, struck: a.struck || b.struck }
+}
+
+/// The text that shows the diagnostic of `range`: an empty one takes the
+/// cluster after it, or at its line's end the one before. It stays empty on
+/// an empty line, where the host draws a mark of its own.
+fn marked_range(text: editing.Rope, range: editing.Span) -> editing.Span {
+    if !range.is_empty() {
+        return range
+    }
+    let line = text.line_range(text.line_of(range.start))
+    if range.start < line.end {
+        editing.Span { start: range.start, end: std.num.min(text.next_cluster(range.start), line.end) }
+    } else if range.start > line.start {
+        editing.Span { start: std.num.max(text.prev_cluster(range.start), line.start), end: range.end }
+    } else {
+        range
+    }
+}
+
+/// Where in `all()` the diagnostics of the char at `offset` are.
+fn diagnostics_at(marks: Marks<Diagnostic>, text: editing.Rope, offset: u64) -> Vec<u64> {
+    // An empty one at the line's end is about the char before it.
+    let high = std.num.max(text.line_end(text.line_of(offset)), offset)
+    let found: Vec<u64> = []
+    for i in marks.touching(offset, high) {
+        let range = marks.all()[i].range
+        let shown = marked_range(text, range)
+        if shown.contains(offset) && (!range.is_empty() || shown.start == offset) {
+            found.push(i)
+        }
+    }
+    found
+}
+
+/// A piece of the text whose diagnostics are the same all along.
+@derive(Copy, Eq, Show)
+struct NoteRun {
+    range: editing.Span,
+    note: TextNote,
+}
+
+/// The pieces of `range` with a diagnostic, in order: what to draw the text
+/// of a row with.
+fn note_runs(marks: Marks<Diagnostic>, text: editing.Rope, range: editing.Span) -> Vec<NoteRun> {
+    let over: Vec<NoteRun> = []
+    let cuts: Vec<u64> = []
+    let line_end = std.num.max(text.line_end(text.line_of(range.end)), range.end)
+    for i in marks.touching(range.start, line_end) {
+        let mark = marks.all()[i]
+        let shown = marked_range(text, mark.range)
+        let start = std.num.max(shown.start, range.start)
+        let end = std.num.min(shown.end, range.end)
+        if start < end {
+            over.push(NoteRun { range: editing.Span { start, end }, note: mark.item.note() })
+            cuts.push(start)
+            cuts.push(end)
+        }
+    }
+    cuts.sort_by { a, b => a.cmp(b) }
+    let runs: Vec<NoteRun> = []
+    for i in 1..std.num.max(cuts.len(), 1) {
+        let piece = editing.Span { start: cuts[i - 1], end: cuts[i] }
+        if piece.is_empty() {
+            continue
+        }
+        let note: Option<TextNote> = .None
+        for one in over {
+            if one.range.start <= piece.start && piece.end <= one.range.end {
+                note = .Some(if note is .Some(so_far) { so_far.with(one.note) } else { one.note })
+            }
+        }
+        if note is .Some(n) {
+            let last = runs.len()
+            if last > 0 && runs[last - 1].range.end == piece.start && runs[last - 1].note == n {
+                runs[last - 1].range.end = piece.end
+            } else {
+                runs.push(NoteRun { range: piece, note: n })
+            }
+        }
+    }
+    runs
+}
+
+/// The most serious diagnostic on a line.
+@derive(Copy, Eq, Show)
+struct LineSeverity {
+    line: u64,
+    severity: Severity,
+}
+
+/// The most serious diagnostic on each of `count` lines from `first` on that
+/// has any, by line: the marks of a gutter. One over several lines counts on
+/// its first.
+fn line_severities(marks: Marks<Diagnostic>, text: editing.Rope, first: u64, count: u64) -> Vec<LineSeverity> {
+    let last = std.num.min(first + count, text.line_count())
+    if first >= last {
+        return []
+    }
+    let low = text.line_start(first)
+    let high = text.line_end(last - 1)
+    let found: Vec<LineSeverity> = []
+    let from = marks.all().view_of().partition_point { mark => mark.range.start < low }
+    for i in from..marks.len() {
+        let mark = marks.all()[i]
+        if mark.range.start > high {
+            break
+        }
+        let line = text.line_of(mark.range.start)
+        let severity = mark.item.severity
+        let end = found.len()
+        // The marks of a line come one after another.
+        if end > 0 && found[end - 1].line == line {
+            if severity.rank() < found[end - 1].severity.rank() {
+                found[end - 1].severity = severity
+            }
+        } else {
+            found.push(LineSeverity { line, severity })
+        }
+    }
+    found
+}

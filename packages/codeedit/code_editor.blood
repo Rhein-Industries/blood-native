@@ -1,0 +1,602 @@
+// Ported from nsh crates/nsh-base/src/editor/controller.rs, state.rs, select.rs, hooks.rs and mod.rs
+// beside it (Apache-2.0, Copyright 2026 Longbridge), changed.
+// The editor of a file: `editing.Editor` with what goes along with its text.
+// nsh's reports to its app what changed; here each function gives what it
+// did, and `revisions` says which parts are new.
+namespace codeedit
+
+/// The matches a search counts and shows; replacing all goes past it.
+const MATCH_LIMIT: u64 = 10000
+
+/// Numbers that grow when a part of an editor changes: a host keeps those it
+/// has drawn, and draws what has another one now.
+@derive(Copy, Eq, Show)
+struct Revisions {
+    /// The version of the text, which `CodeEditor.news` takes.
+    text: u64 = 0,
+    selections: u64 = 0,
+    /// The diagnostics and decorations; they move with the text, so it grows
+    /// with every edit too.
+    marks: u64 = 0,
+    /// The matches, or which one is selected.
+    search: u64 = 0,
+}
+
+/// What a search found.
+@derive(Eq, Show)
+struct SearchStatus {
+    /// The matches, `MATCH_LIMIT` at most.
+    count: u64 = 0,
+    /// Which one is selected, from 0.
+    current: Option<u64> = .None,
+    /// Whether the finding stopped at that many: there may be more.
+    capped: bool = false,
+    /// Why the query finds nothing.
+    error: Option<BadQuery> = .None,
+}
+
+/// An editor of a text, and all that follows its edits.
+struct CodeEditor {
+    /// To read; it changes only by the functions of `CodeEditor`, which
+    /// keep the rest up to date.
+    priv editor: editing.Editor = editing.Editor {},
+    priv log: ChangeLog = ChangeLog {},
+    priv counts: Revisions = Revisions {},
+    priv diagnostics: Marks<Diagnostic> = Marks<Diagnostic> {},
+    priv decorations: Marks<Decoration> = Marks<Decoration> {},
+    priv search: Option<Search> = .None,
+    /// Where a search in the selection looks.
+    priv scope: Option<Vec<editing.Span>> = .None,
+    priv finder: Finder = Finder {},
+    /// The matches in the scope.
+    priv matches: Vec<editing.Span> = [],
+    priv search_error: Option<BadQuery> = .None,
+    priv trail: Trail = Trail {},
+    priv growth: Growth = Growth {},
+    priv drag: editing.EditorDrag = .None,
+    /// The whole lines last copied: pasting just that puts them above the
+    /// caret's line.
+    priv copied_lines: Option<str> = .None,
+}
+
+/// An editor of `text`, the caret at its start. `editing.language` gives the
+/// options and rules of a language.
+fn CodeEditor.new(text: str, move options: editing.EditOptions, move rules: editing.CodeRules) -> CodeEditor {
+    CodeEditor { editor: editing.Editor.new(text, options, move rules) }
+}
+
+// ---- Reading ----
+
+fn CodeEditor.text(e: CodeEditor) -> view editing.Rope from { e } { e.editor.buffer.text }
+
+fn CodeEditor.selections(e: CodeEditor) -> view editing.Selections from { e } { e.editor.selections }
+
+fn CodeEditor.options(e: CodeEditor) -> editing.EditOptions { e.editor.options }
+
+fn CodeEditor.rules(e: CodeEditor) -> view editing.CodeRules from { e } { e.editor.rules }
+
+/// What an input method is composing.
+fn CodeEditor.composition(e: CodeEditor) -> view Option<editing.Composition> from { e } { e.editor.composition }
+
+fn CodeEditor.revisions(e: CodeEditor) -> Revisions {
+    let now = e.counts
+    now.text = e.editor.buffer.version
+    now
+}
+
+/// What happened to the text since `version`, a `Revisions.text`.
+fn CodeEditor.news(e: CodeEditor, version: u64) -> TextNews { e.log.since(version) }
+
+/// The primary selection's text.
+fn CodeEditor.selected_text(e: CodeEditor) -> str { e.editor.buffer.slice(e.editor.selections.primary().range()) }
+
+fn CodeEditor.can_undo(e: CodeEditor) -> bool { e.editor.buffer.can_undo() }
+
+fn CodeEditor.can_redo(e: CodeEditor) -> bool { e.editor.buffer.can_redo() }
+
+/// The lines with a caret, in order. A selection marks none.
+fn CodeEditor.active_lines(e: CodeEditor) -> Vec<u64> {
+    let lines: Vec<u64> = []
+    for s in e.editor.selections.all().view_of() {
+        let line = e.text().line_of(s.head)
+        if s.is_empty() && !lines.contains(line) {
+            lines.push(line)
+        }
+    }
+    lines
+}
+
+/// The bracket at the primary caret and the one it pairs with.
+fn CodeEditor.bracket_pair(e: CodeEditor) -> Option<editing.BracketMatch> {
+    let primary = e.editor.selections.primary()
+    if primary.is_empty() { editing.matching_bracket(e.text(), primary.head, e.editor.rules.brackets) } else { .None }
+}
+
+/// What the gutter shows beside a line.
+@derive(Copy, Eq, Show)
+struct GutterLine {
+    /// Its number, from 1.
+    number: u64,
+    /// Whether a selection's caret is on it.
+    active: bool = false,
+    severity: Option<Severity> = .None,
+}
+
+fn CodeEditor.gutter_line(e: CodeEditor, line: u64) -> GutterLine {
+    let range = e.text().line_range(line)
+    let active = e.editor.selections.all().view_of().any({ s => range.start <= s.head && s.head <= range.end })
+    let worst = line_severities(e.diagnostics, e.text(), line, 1)
+    GutterLine { number: line + 1, active, severity: if worst.is_empty() { .None } else { .Some(worst[0].severity) } }
+}
+
+// ---- What follows a command ----
+
+/// Brings the rest up to date after a command, and gives its outcome.
+priv fn CodeEditor.settle(mut e: CodeEditor, move outcome: editing.Outcome) -> editing.Outcome {
+    match outcome {
+        .Nothing => {},
+        .Moved => {
+            e.editor.buffer.break_undo_group()
+            follow_trail(mut e.trail, e.editor.selections)
+            e.selections_moved()
+        },
+        .Edited(changes) => e.text_changed(changes),
+    }
+    outcome
+}
+
+/// As `settle`, for typing: stepping over a bracket that closed itself is
+/// not a move to go back from.
+priv fn CodeEditor.settle_typing(mut e: CodeEditor, move outcome: editing.Outcome) -> editing.Outcome {
+    match outcome {
+        .Nothing => {},
+        .Moved => e.selections_moved(),
+        .Edited(changes) => e.text_changed(changes),
+    }
+    outcome
+}
+
+priv fn CodeEditor.selections_moved(mut e: CodeEditor) {
+    e.counts.selections += 1
+    if e.search is .Some(_) {
+        e.counts.search += 1
+    }
+}
+
+priv fn CodeEditor.text_changed(mut e: CodeEditor, changes: [editing.Change]) {
+    if changes.is_empty() {
+        return
+    }
+    e.log.add(e.editor.buffer.version, changes, e.editor.buffer.last_lines)
+    e.diagnostics.follow(changes)
+    e.decorations.follow(changes)
+    e.counts.marks += 1
+    if e.scope is .Some(scope) {
+        e.scope = .Some([followed(changes, range) for range in scope])
+    }
+    e.find_again()
+    e.editor.selections = e.editor.selections.clamp(e.text().len())
+    e.trail = Trail { now: e.editor.selections.clone() }
+    e.selections_moved()
+}
+
+/// Selects just `range`, or puts the caret there.
+priv fn CodeEditor.select_range(mut e: CodeEditor, range: editing.Span) -> editing.Outcome {
+    e.editor.selections = editing.Selections.single(editing.Selection.of(range))
+    e.settle(.Moved)
+}
+
+// ---- Commands ----
+
+/// What an editor does by itself: the commands of `editing`, and those that
+/// need the search or earlier selections.
+@derive(Copy, Eq, Show)
+enum CodeCommand {
+    Edit(editing.Command),
+    /// Selects the next match of the search, around the text's end.
+    FindNext,
+    FindPrevious,
+    /// Searches for `CodeEditor.search_text`, as written: the host shows its
+    /// find bar with it.
+    FindSelected,
+    /// Back to the selections before the last move.
+    UndoSelection,
+    RedoSelection,
+    /// Grows the selections to what is around them.
+    ExpandSelection,
+    /// Back the way they grew.
+    ShrinkSelection,
+}
+
+/// Runs `command`. `rows` is the layout of the text as it is now, for the
+/// moves by rows.
+fn CodeEditor.run<L: editing.RowLayout>(mut e: CodeEditor, command: CodeCommand, rows: L) -> editing.Outcome {
+    if command is .Edit(one) {
+        let outcome = e.editor.run(one, rows)
+        return e.settle(move outcome)
+    }
+    e.run_own(command)
+}
+
+/// Runs `command` in an editor that shows each line as one row, in a
+/// fixed-width font.
+fn CodeEditor.run_unwrapped(mut e: CodeEditor, command: CodeCommand) -> editing.Outcome {
+    if command is .Edit(one) {
+        let outcome = e.editor.run_unwrapped(one)
+        return e.settle(move outcome)
+    }
+    e.run_own(command)
+}
+
+priv fn CodeEditor.run_own(mut e: CodeEditor, command: CodeCommand) -> editing.Outcome {
+    match command {
+        .Edit(_) => .Nothing,
+        .FindNext => e.find_from(true),
+        .FindPrevious => e.find_from(false),
+        .FindSelected => {
+            if e.search_text() is .Some(query) {
+                let next = e.search.clone() ?? Search {}
+                next.query = query.clone()
+                next.regex = false
+                e.set_search(.Some(move next))
+            }
+            .Nothing
+        },
+        .UndoSelection => {
+            let earlier = trail_back(mut e.trail)
+            e.restore(move earlier)
+        },
+        .RedoSelection => {
+            let later = trail_forth(mut e.trail)
+            e.restore(move later)
+        },
+        .ExpandSelection => {
+            let larger = editing.expand_all(e.editor.buffer.text, e.editor.rules, e.editor.selections)
+            if larger is .Some(next) {
+                grew(mut e.growth, e.editor.selections, next)
+            }
+            e.restore(move larger)
+        },
+        .ShrinkSelection => {
+            let smaller = shrunk(mut e.growth, e.editor.selections)
+            e.restore(move smaller)
+        },
+    }
+}
+
+/// Selects what an earlier move had, or a larger one has.
+priv fn CodeEditor.restore(mut e: CodeEditor, move selections: Option<editing.Selections>) -> editing.Outcome {
+    let .Some(found) = selections else { return .Nothing }
+    e.editor.selections = found.clamp(e.text().len())
+    e.settle(.Moved)
+}
+
+/// The time of the input that comes next (`editing.Buffer.tick`).
+fn CodeEditor.tick(mut e: CodeEditor, now_ms: f64) { e.editor.buffer.tick(now_ms) }
+
+/// Types `text` at every selection (`editing.Editor.insert`): a bracket
+/// closes itself or wraps what is selected, a line break is indented.
+fn CodeEditor.type_text(mut e: CodeEditor, text: str) -> editing.Outcome {
+    let outcome = e.editor.insert(text)
+    e.settle_typing(move outcome)
+}
+
+/// Puts `text` in at every selection as it is, without what typing adds.
+fn CodeEditor.insert(mut e: CodeEditor, text: str) -> editing.Outcome {
+    let edits = [editing.Replacement { range: s.range(), text: text.clone() } for s in e.editor.selections.all().view_of()]
+    let outcome = e.editor.replace(edits)
+    e.settle(move outcome)
+}
+
+/// An input method shows `text` before it is in the text
+/// (`editing.Editor.compose`).
+fn CodeEditor.compose(mut e: CodeEditor, text: str, selected: Option<editing.Span>) {
+    e.editor.compose(text, selected)
+    e.counts.selections += 1
+}
+
+/// Ends the composition, putting what it composed in as typed.
+fn CodeEditor.finish_composing(mut e: CodeEditor) -> editing.Outcome {
+    let outcome = e.editor.finish_composing()
+    e.settle_typing(move outcome)
+}
+
+/// What to put on the clipboard: the selections, one to a line; with only
+/// carets, their whole lines, which `paste` puts above a caret's line.
+fn CodeEditor.copy_text(mut e: CodeEditor) -> str {
+    let clip = e.editor.copied()
+    e.copied_lines = if clip.line_wise { .Some(clip.text.clone()) } else { .None }
+    clip.text.clone()
+}
+
+/// Copies, and deletes what it copied.
+fn CodeEditor.cut(mut e: CodeEditor) -> (str, editing.Outcome) {
+    let (clip, outcome) = e.editor.cut()
+    e.copied_lines = if clip.line_wise { .Some(clip.text.clone()) } else { .None }
+    let done = e.settle(move outcome)
+    (clip.text.clone(), move done)
+}
+
+/// Pastes the clipboard's text: each selection gets a line of it when there
+/// are as many, else all of it.
+fn CodeEditor.paste(mut e: CodeEditor, text: str) -> editing.Outcome {
+    let lines = if e.copied_lines is .Some(copied) { copied == text } else { false }
+    let outcome = e.editor.paste(text, lines)
+    e.settle(move outcome)
+}
+
+/// Replaces ranges of the text as one step to undo: a formatter's edits, a
+/// fix. The selections go along with their text. Edits may come in any order;
+/// one that overlaps an earlier one of the text is left out, and what is past
+/// the text's end is there.
+fn CodeEditor.edit(mut e: CodeEditor, edits: [editing.Replacement]) -> editing.Outcome {
+    let ordered: Vec<editing.Replacement> = []
+    for one in edits {
+        let a = e.text().clip(one.range.start)
+        let b = e.text().clip(one.range.end)
+        let range = editing.Span { start: std.num.min(a, b), end: std.num.max(a, b) }
+        ordered.push(editing.Replacement { range, text: one.text.clone() })
+    }
+    ordered.sort_by { a, b =>
+        if a.range.start != b.range.start { a.range.start.cmp(b.range.start) } else { a.range.end.cmp(b.range.end) }
+    }
+    let kept: Vec<editing.Replacement> = []
+    let last: Option<editing.Span> = .None
+    for one in ordered {
+        let range = one.range
+        let overlaps = if last is .Some(l) {
+            range.start < l.end || range.start == l.start && l.is_empty()
+        } else {
+            false
+        }
+        if !overlaps {
+            kept.push(one.clone())
+            last = .Some(range)
+        }
+    }
+    let outcome = e.editor.replace(kept)
+    e.settle(move outcome)
+}
+
+// ---- The text and the options as a whole ----
+
+/// Replaces the whole text as a step to undo, changing only what differs, so
+/// the marks and the carets around it stay. A read-only editor takes it: that
+/// is about who edits, not about the app.
+fn CodeEditor.set_text(mut e: CodeEditor, text: str) -> editing.Outcome {
+    let before = e.editor.selections.clone()
+    let changes = e.editor.buffer.set_text(text, before, before)
+    if changes.is_empty() {
+        return .Nothing
+    }
+    e.settle(.Edited(move changes))
+}
+
+/// Opens another document: no history, no marks, the caret at the start.
+/// The options, the rules and the search stay.
+fn CodeEditor.open(mut e: CodeEditor, text: str) {
+    e.editor.buffer.reset(text)
+    e.editor.selections = editing.Selections.single(editing.Selection {})
+    e.editor.composition = .None
+    e.trail = Trail { now: e.editor.selections.clone() }
+    e.growth = Growth {}
+    e.drag = .None
+    e.log.restart(e.editor.buffer.version)
+    e.diagnostics = Marks<Diagnostic> {}
+    e.decorations = Marks<Decoration> {}
+    e.counts.marks += 1
+    if e.scope is .Some(_) {
+        e.scope = .Some(scope_of(e.text(), e.editor.selections))
+    }
+    e.find_again()
+    e.selections_moved()
+}
+
+/// A read-only editor still moves, selects, copies and finds.
+fn CodeEditor.set_options(mut e: CodeEditor, options: editing.EditOptions) {
+    e.editor.options = options
+    if options.read_only {
+        e.editor.composition = .None
+    }
+}
+
+/// How the text is edited: its comments, brackets, words and indentation.
+fn CodeEditor.set_rules(mut e: CodeEditor, move rules: editing.CodeRules) { e.editor.rules = move rules }
+
+// ---- Selecting ----
+
+/// Selects `list`, the last one primary. Places past the text are its end;
+/// without any, nothing happens.
+fn CodeEditor.set_selections(mut e: CodeEditor, list: [editing.Selection]) -> editing.Outcome {
+    if list.is_empty() {
+        return .Nothing
+    }
+    let text = e.text()
+    let all = [editing.Selection { anchor: text.clip(s.anchor), head: text.clip(s.head) } for s in list]
+    e.editor.selections = editing.Selections.new(move all, list.len() - 1)
+    e.settle(.Moved)
+}
+
+/// Puts the caret at the start of `line`, from 0. The host shows it in the
+/// middle of the view. Nothing for a line the text does not have.
+fn CodeEditor.go_to_line(mut e: CodeEditor, line: u64) -> editing.Outcome {
+    if line >= e.text().line_count() {
+        return .Nothing
+    }
+    e.select_range(editing.Span.at(e.text().line_start(line)))
+}
+
+/// A press in the text (`editing.editor_press` makes it of the mouse's).
+fn CodeEditor.press<L: editing.RowLayout>(mut e: CodeEditor, p: editing.EditorPress, rows: L) -> editing.Outcome {
+    e.drag = e.editor.press(p, rows)
+    e.settle(.Moved)
+}
+
+/// The pointer moved to `to` with the press held.
+fn CodeEditor.drag<L: editing.RowLayout>(mut e: CodeEditor, to: editing.RowPlace, rows: L) -> editing.Outcome {
+    let outcome = e.editor.drag(e.drag, to, rows)
+    if outcome == .Moved {
+        e.selections_moved()
+    }
+    outcome
+}
+
+/// Whether a press is held.
+fn CodeEditor.is_dragging(e: CodeEditor) -> bool { e.drag != .None }
+
+/// The press ended. All that the drag selected is one step to go back from.
+fn CodeEditor.release(mut e: CodeEditor) {
+    if e.is_dragging() {
+        e.drag = .None
+        follow_trail(mut e.trail, e.editor.selections)
+    }
+}
+
+// ---- Marks ----
+
+fn CodeEditor.diagnostics(e: CodeEditor) -> view Marks<Diagnostic> from { e } { e.diagnostics }
+
+/// The marks replace those there were. They keep to their text from here on;
+/// what comes back for an older text is best brought up to date first
+/// (`CodeEditor.news`, `Marks.follow`).
+fn CodeEditor.set_diagnostics(mut e: CodeEditor, move marks: Marks<Diagnostic>) {
+    e.diagnostics = move marks
+    e.counts.marks += 1
+}
+
+fn CodeEditor.decorations(e: CodeEditor) -> view Marks<Decoration> from { e } { e.decorations }
+
+fn CodeEditor.set_decorations(mut e: CodeEditor, move marks: Marks<Decoration>) {
+    e.decorations = move marks
+    e.counts.marks += 1
+}
+
+// ---- Finding and replacing ----
+
+/// Searches for `search` from here on, or for nothing. One in the selection
+/// keeps to what was selected when it started, however the query changes.
+fn CodeEditor.set_search(mut e: CodeEditor, move search: Option<Search>) {
+    let scoped = if search is .Some(s) { s.in_selection } else { false }
+    if !scoped {
+        e.scope = .None
+    } else if e.scope is .None {
+        e.scope = .Some(scope_of(e.text(), e.editor.selections))
+    }
+    e.search = move search
+    e.find_again()
+    e.counts.search += 1
+}
+
+fn CodeEditor.search(e: CodeEditor) -> view Option<Search> from { e } { e.search }
+
+/// The matches, in order.
+fn CodeEditor.matches(e: CodeEditor) -> view Vec<editing.Span> from { e } { e.matches }
+
+/// The match the primary selection is on, where in `matches()` it is.
+fn CodeEditor.current_match(e: CodeEditor) -> Option<u64> {
+    let range = e.editor.selections.primary().range()
+    let i = e.matches.view_of().partition_point { m => m.start < range.start || m.start == range.start && m.end < range.end }
+    if i < e.matches.len() && e.matches[i] == range { .Some(i) } else { .None }
+}
+
+fn CodeEditor.search_status(e: CodeEditor) -> SearchStatus {
+    SearchStatus {
+        count: e.matches.len(),
+        current: e.current_match(),
+        capped: !e.finder.is_complete(),
+        error: e.search_error.clone(),
+    }
+}
+
+/// What to search for next: the selected text, or the word at the caret.
+/// None when that is blank.
+fn CodeEditor.search_text(e: CodeEditor) -> Option<str> {
+    let primary = e.editor.selections.primary()
+    let range = if primary.is_empty() {
+        editing.word_range(e.text(), primary.head, e.editor.rules.word_chars)
+    } else {
+        primary.range()
+    }
+    let text = e.editor.buffer.slice(range)
+    if text.trim().is_empty() { .None } else { .Some(move text) }
+}
+
+/// Finds the matches in the text as it is now.
+priv fn CodeEditor.find_again(mut e: CodeEditor) {
+    e.matches.clear()
+    e.search_error = .None
+    let .Some(search) = e.search.clone() else {
+        e.finder = Finder {}
+        return
+    }
+    try {
+        e.finder.update(e.editor.buffer, search, MATCH_LIMIT)?
+    } catch {
+        BadQuery { range, why } => {
+            e.finder = Finder {}
+            e.search_error = .Some(BadQuery { range, why })
+        },
+    }
+    e.matches = if e.scope is .Some(scope) { within(e.finder.ranges, scope) } else { e.finder.ranges.clone() }
+}
+
+/// What a search in `selections` looks in.
+priv fn scope_of(text: editing.Rope, selections: editing.Selections) -> Vec<editing.Span> {
+    if selections.only_carets() {
+        return [text.line_range(text.line_of(s.head)) for s in selections.all().view_of()]
+    }
+    [s.range() for s in selections.all().view_of() if !s.is_empty()]
+}
+
+priv fn CodeEditor.find_from(mut e: CodeEditor, forward: bool) -> editing.Outcome {
+    let from = e.editor.selections.primary().range().start
+    let index = if !forward {
+        previous_match(e.matches, from)
+    } else if e.current_match() is .Some(current) {
+        // Past an empty match too, which ends where it starts.
+        Option.Some((current + 1) % e.matches.len())
+    } else {
+        next_match(e.matches, from)
+    }
+    let .Some(i) = index else { return .Nothing }
+    let range = e.matches[i]
+    e.select_range(range)
+}
+
+/// Replaces the match that is selected and selects the next one; without one
+/// selected, only that. `with` may name the groups of a regular expression:
+/// `$1`, `$name`, `${name}`, and `$$` for a `$`.
+fn CodeEditor.replace_match(mut e: CodeEditor, with: str) -> editing.Outcome {
+    if e.editor.options.read_only {
+        return .Nothing
+    }
+    let .Some(index) = e.current_match() else { return e.find_from(true) }
+    let range = e.matches[index]
+    let edits = e.finder.replacements(e.editor.buffer, [range], with)
+    let replaced = e.editor.replace(edits)
+    let outcome = e.settle(move replaced)
+    // From the end of what was put in: a match inside it is not the next.
+    let .Some(next) = next_match(e.matches, e.editor.selections.primary().range().end) else { return outcome }
+    let after = e.matches[next]
+    e.select_range(after)
+    if outcome == .Nothing { .Moved } else { outcome }
+}
+
+/// Replaces every match, those past `MATCH_LIMIT` too, as one step to undo.
+/// Gives how many texts changed: a match that read so already is none.
+fn CodeEditor.replace_all(mut e: CodeEditor, with: str) -> u64 {
+    if e.editor.options.read_only || e.search is .None {
+        return 0
+    }
+    let ranges = e.finder.find_every(e.editor.buffer)
+    if e.scope is .Some(scope) {
+        ranges = within(ranges, scope)
+    }
+    if ranges.is_empty() {
+        return 0
+    }
+    let edits = e.finder.replacements(e.editor.buffer, ranges, with)
+    let replaced = e.editor.replace(edits)
+    let outcome = e.settle(move replaced)
+    if outcome is .Edited(changes) { changes.len() } else { 0 }
+}

@@ -58,8 +58,8 @@ final class Access extends View.AccessibilityDelegate {
     private double[] range;
     /** The node that describes this one, and the one that the focus would be on if this one did not keep it; 0 for none. */
     private long describedBy, active;
-    /** It is on or off, and not checked or not. */
-    private boolean turns;
+    /** It is on or off, and not checked or not. A button that stays down is one of them. */
+    private boolean turns, stays;
     private String label = "", hint = "", value = "", description = "", testId = "";
     /** Left out itself, but not what is in it; and read as one, with nothing in it by itself. */
     private boolean skipped, one;
@@ -87,7 +87,7 @@ final class Access extends View.AccessibilityDelegate {
         selected = in.u8();
         expanded = in.u8();
         int pressed = in.u8();
-        // A button that stays down is one that is on or off.
+        stays = pressed != 0;
         if (checked == 0) checked = pressed;
         turns = pressed != 0 || role == SWITCH;
         label = in.str();
@@ -258,7 +258,8 @@ final class Access extends View.AccessibilityDelegate {
         super.onInitializeAccessibilityNodeInfo(v, info);
         int r = role < ROLES ? role : 0;
         if (node.control == null && node.field == null) {
-            if (CLASSES[r] != null) info.setClassName(CLASSES[r]);
+            if (stays && role == BUTTON) info.setClassName("android.widget.ToggleButton");
+            else if (CLASSES[r] != null) info.setClassName(CLASSES[r]);
             else if (node.kind == Wire.TEXT) info.setClassName("android.widget.TextView");
             else if (node.kind == Wire.IMAGE) info.setClassName("android.widget.ImageView");
         }

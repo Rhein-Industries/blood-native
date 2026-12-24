@@ -160,6 +160,7 @@ public class ReadersTest {
         s.view.apply(said(BOX, Access.BUTTON, 0, 2, "Bold").end());
         AccessibilityNodeInfo i = node(BOX).createAccessibilityNodeInfo();
         assertTrue(i.isCheckable() && i.isChecked());
+        assertEquals("android.widget.ToggleButton", i.getClassName().toString());
         s.view.apply(said(BOX, Access.BUTTON, 0, 0, "Bold").end());
         assertFalse(node(BOX).createAccessibilityNodeInfo().isCheckable());
     }

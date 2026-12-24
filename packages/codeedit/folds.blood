@@ -1,0 +1,451 @@
+// Ported from nsh crates/nsh-base/src/editor/fold.rs, fold_set.rs and state.rs beside them
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Where a text can fold and what of it is folded. Without ranges of the
+// host's that goes by the indentation: a line folds the deeper ones after it.
+// Blank lines inside go along, those after its last line stay out, and the
+// line that ends the block (a closing bracket, `end`, `else:`) stays in view.
+namespace codeedit
+
+/// Lines that fold: `start` stays in view, those from the next one to `end`
+/// are hidden.
+@derive(Copy, Eq, Show)
+struct FoldRange {
+    start: u64,
+    end: u64,
+}
+
+/// The columns `line` is indented by; None for a blank one. It reads no
+/// further than that.
+priv fn indent_of(text: editing.Rope, line: u64, tab_size: u64) -> Option<u64> {
+    let tab = std.num.max(tab_size, 1)
+    let columns: u64 = 0
+    let found: Option<u64> = .None
+    text.each_char_from(text.line_start(line)) { _at, c =>
+        if c == '\n' {
+            return false
+        }
+        if !is_blank_char(c) {
+            found = .Some(columns)
+            return false
+        }
+        columns = if c == '\t' { (columns / tab + 1) * tab } else { columns + 1 }
+        true
+    }
+    found
+}
+
+/// Whether a fold can start on `line`: the next line that is not blank is
+/// indented deeper. It looks at no more than that, for a gutter that asks for
+/// each line it shows.
+fn can_fold(text: editing.Rope, line: u64, tab_size: u64) -> bool {
+    if line >= text.line_count() {
+        return false
+    }
+    let .Some(depth) = indent_of(text, line, tab_size) else { return false }
+    for next in line + 1..text.line_count() {
+        if indent_of(text, next, tab_size) is .Some(indent) {
+            return indent > depth
+        }
+    }
+    false
+}
+
+/// The fold that starts on `line`, if one can.
+fn fold_from(text: editing.Rope, line: u64, tab_size: u64) -> Option<FoldRange> {
+    if line >= text.line_count() {
+        return .None
+    }
+    let .Some(depth) = indent_of(text, line, tab_size) else { return .None }
+    let end = line
+    for next in line + 1..text.line_count() {
+        if indent_of(text, next, tab_size) is .Some(indent) {
+            if indent <= depth {
+                break
+            }
+            end = next
+        }
+    }
+    if end > line { .Some(FoldRange { start: line, end }) } else { .None }
+}
+
+/// The fold that starts on `line`, or else the innermost one it is in. It
+/// reads only the lines around it.
+fn fold_around(text: editing.Rope, line: u64, tab_size: u64) -> Option<FoldRange> {
+    if fold_from(text, line, tab_size) is .Some(fold) {
+        return .Some(fold)
+    }
+    // A blank line is in the folds that go on after it.
+    let depth: Option<u64> = .None
+    for next in line..text.line_count() {
+        depth = indent_of(text, next, tab_size)
+        if depth is .Some(_) {
+            break
+        }
+    }
+    let .Some(inside) = depth else { return .None }
+    // The nearest line above that is less indented: nothing between can end
+    // its block.
+    for k in 0..line {
+        let above = line - 1 - k
+        if indent_of(text, above, tab_size) is .Some(indent) && indent < inside {
+            return fold_from(text, above, tab_size)
+        }
+    }
+    .None
+}
+
+/// Every fold that can start on the lines from `first` to `last`, as if the
+/// text ended there: by their first line, outer ones before those inside.
+fn folds_between(text: editing.Rope, first: u64, last: u64, tab_size: u64) -> Vec<FoldRange> {
+    let found: Vec<FoldRange> = []
+    // The lines whose blocks are open, each deeper than the one before.
+    let open: Vec<(u64, u64)> = []
+    let last_text = first
+    for line in first..std.num.min(last + 1, text.line_count()) {
+        let .Some(indent) = indent_of(text, line, tab_size) else { continue }
+        close_folds(mut found, mut open, indent, last_text)
+        open.push((line, indent))
+        last_text = line
+    }
+    close_folds(mut found, mut open, 0, last_text)
+    found.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) } }
+    found
+}
+
+/// Ends the blocks that a line indented by `indent` is not in.
+priv fn close_folds(mut found: Vec<FoldRange>, mut open: Vec<(u64, u64)>, indent: u64, end: u64) {
+    while open.len() > 0 {
+        let (start, depth) = open[open.len() - 1]
+        if depth < indent {
+            return
+        }
+        open.truncate(open.len() - 1)
+        if end > start {
+            found.push(FoldRange { start, end })
+        }
+    }
+}
+
+/// Every fold of the text.
+fn fold_ranges(text: editing.Rope, tab_size: u64) -> Vec<FoldRange> {
+    folds_between(text, 0, text.line_count() - 1, tab_size)
+}
+
+// ---- Lists of folds ----
+
+/// `ranges` as `fold_ranges` gives its own: in order, outer before inner, one
+/// for a line (the outermost), none that hides nothing or goes past the last
+/// of `lines` lines (its end is moved), and each inside of those it starts in.
+/// One that goes over an earlier one's end is left out: no part of a fold can
+/// hide.
+fn tidy_folds(ranges: [FoldRange], lines: u64) -> Vec<FoldRange> {
+    let last = if lines > 0 { lines - 1 } else { 0 }
+    let sorted: Vec<FoldRange> = []
+    for range in ranges {
+        let end = std.num.min(range.end, last)
+        if range.start < end {
+            sorted.push(FoldRange { start: range.start, end })
+        }
+    }
+    sorted.sort_by { a, b => if a.start != b.start { a.start.cmp(b.start) } else { b.end.cmp(a.end) } }
+    let kept: Vec<FoldRange> = []
+    // The ends of those the last one is in.
+    let open: Vec<u64> = []
+    for range in sorted {
+        if !kept.is_empty() && kept[kept.len() - 1].start == range.start {
+            continue
+        }
+        while !open.is_empty() && open[open.len() - 1] < range.start {
+            open.truncate(open.len() - 1)
+        }
+        if !open.is_empty() && range.end > open[open.len() - 1] {
+            continue
+        }
+        open.push(range.end)
+        kept.push(range)
+    }
+    kept
+}
+
+/// How deep each of the tidy `ranges` is in others, from 1.
+fn fold_levels(ranges: [FoldRange]) -> Vec<u64> {
+    let open: Vec<u64> = []
+    let levels: Vec<u64> = []
+    for range in ranges {
+        while !open.is_empty() && open[open.len() - 1] < range.start {
+            open.truncate(open.len() - 1)
+        }
+        open.push(range.end)
+        levels.push(open.len())
+    }
+    levels
+}
+
+/// Those of the tidy `ranges` inside no other.
+fn outer_folds(ranges: [FoldRange]) -> Vec<FoldRange> {
+    let outer: Vec<FoldRange> = []
+    for range in ranges {
+        if outer.is_empty() || range.start > outer[outer.len() - 1].end {
+            outer.push(range)
+        }
+    }
+    outer
+}
+
+/// Those of the tidy `ranges` that are `outer` or inside of it.
+priv fn folds_within(ranges: [FoldRange], outer: FoldRange) -> Vec<FoldRange> {
+    let from = ranges.partition_point { range => range.start < outer.start }
+    let to = ranges.partition_point { range => range.start <= outer.end }
+    [range for range in ranges[from..to] if range.end <= outer.end]
+}
+
+/// The one of the tidy `ranges` that starts on `line`, or else the innermost
+/// it is in.
+fn fold_for(ranges: [FoldRange], line: u64) -> Option<FoldRange> {
+    let from = ranges.partition_point { range => range.start < line }
+    if from < ranges.len() && ranges[from].start == line {
+        return .Some(ranges[from])
+    }
+    for k in 0..from {
+        let range = ranges[from - 1 - k]
+        if line <= range.end {
+            return .Some(range)
+        }
+    }
+    .None
+}
+
+/// Where `range` is after an edit of the lines of `span`: it grows and shrinks
+/// with the lines inside, and an end among them stays there. None when nothing
+/// is left to hide.
+fn carry_fold(range: FoldRange, span: editing.LineSpan) -> Option<FoldRange> {
+    let old_end = span.first + span.old_count
+    if range.end < span.first {
+        return .Some(range)
+    }
+    let last = std.num.max(span.first + std.num.max(span.new_count, 1) - 1, span.first)
+    let start = if range.start >= old_end {
+        range.start + span.new_count - span.old_count
+    } else if range.start < span.first {
+        range.start
+    } else {
+        std.num.min(range.start, last)
+    }
+    let end = if range.end >= old_end {
+        range.end + span.new_count - span.old_count
+    } else {
+        std.num.min(range.end, last)
+    }
+    if end > start { .Some(FoldRange { start, end }) } else { .None }
+}
+
+// ---- What is folded ----
+
+/// The folds of an editor: the ranges that can fold, and those that are. What
+/// is folded inside of a fold stays so, and shows again when that opens. The
+/// functions that fold tell whether anything did; then `outer` is what the
+/// display map hides.
+struct Folds {
+    /// The columns between tab stops, for the indentation.
+    tab_size: u64 = 4,
+    /// The host's ranges, tidy, in place of the indentation's.
+    priv given: Option<Vec<FoldRange>> = .None,
+    /// Tidy.
+    priv folded: Vec<FoldRange> = [],
+}
+
+fn Folds.new(tab_size: u64) -> Folds { Folds { tab_size } }
+
+/// What is folded, those inside others too.
+fn Folds.folded(f: Folds) -> [FoldRange] from { f } { f.folded }
+
+/// What is folded and in no other: the lines to hide.
+fn Folds.outer(f: Folds) -> Vec<FoldRange> { outer_folds(f.folded) }
+
+/// Whether lines are folded under `line`, though it may be hidden itself.
+fn Folds.is_folded(f: Folds, line: u64) -> bool {
+    let at = f.folded.view_of().partition_point { fold => fold.start < line }
+    at < f.folded.len() && f.folded[at].start == line
+}
+
+/// Folds go by `ranges` of a language server from now on, moved along with
+/// edits until there are new ones; None: by the indentation. What is folded
+/// stays.
+fn Folds.set_ranges(mut f: Folds, ranges: Option<[FoldRange]>, lines: u64) {
+    f.given = if ranges is .Some(list) { .Some(tidy_folds(list, lines)) } else { .None }
+}
+
+/// Every range that can fold. By the indentation that reads all of the text.
+fn Folds.ranges(f: Folds, text: editing.Rope) -> Vec<FoldRange> {
+    if f.given is .Some(ranges) { ranges.clone() } else { fold_ranges(text, f.tab_size) }
+}
+
+/// Whether a fold can start on `line`.
+fn Folds.can_fold(f: Folds, text: editing.Rope, line: u64) -> bool {
+    if f.given is .Some(ranges) {
+        let from = ranges.view_of().partition_point { range => range.start < line }
+        return from < ranges.len() && ranges[from].start == line
+    }
+    codeedit.can_fold(text, line, f.tab_size)
+}
+
+/// The range to fold at `line`.
+priv fn Folds.around(f: Folds, text: editing.Rope, line: u64) -> Option<FoldRange> {
+    if f.given is .Some(ranges) { fold_for(ranges, line) } else { fold_around(text, line, f.tab_size) }
+}
+
+/// Folds at `line`: what starts there, or else the innermost range it is in.
+fn Folds.fold(mut f: Folds, text: editing.Rope, line: u64) -> bool {
+    if f.is_folded(line) {
+        return false
+    }
+    let .Some(range) = f.around(text, line) else { return false }
+    f.add([range], text.line_count())
+}
+
+/// Opens the fold of `line`, or else all that hide it.
+fn Folds.unfold(mut f: Folds, line: u64) -> bool {
+    let before = f.folded.len()
+    if f.is_folded(line) {
+        f.folded.retain { fold => fold.start != line }
+    } else {
+        f.folded.retain { fold => !(fold.start < line && line <= fold.end) }
+    }
+    f.folded.len() != before
+}
+
+/// Opens the fold of `line`, or folds there.
+fn Folds.toggle(mut f: Folds, text: editing.Rope, line: u64) -> bool {
+    if f.is_folded(line) { f.unfold(line) } else { f.fold(text, line) }
+}
+
+/// Folds at `line` and all that can inside of that.
+fn Folds.fold_deep(mut f: Folds, text: editing.Rope, line: u64) -> bool {
+    let .Some(outer) = f.around(text, line) else { return false }
+    let ranges = if f.given is .Some(all) {
+        folds_within(all, outer)
+    } else {
+        folds_between(text, outer.start, outer.end, f.tab_size)
+    }
+    f.add(ranges, text.line_count())
+}
+
+/// Opens the fold of `line` and all inside of it.
+fn Folds.unfold_deep(mut f: Folds, text: editing.Rope, line: u64) -> bool {
+    let outer: Option<FoldRange> = if f.is_folded(line) { fold_for(f.folded, line) } else { f.around(text, line) }
+    let .Some(range) = outer else { return f.unfold(line) }
+    let before = f.folded.len()
+    f.folded.retain { fold => fold.start < range.start || fold.end > range.end }
+    f.folded.len() != before
+}
+
+/// Folds all that is `level` deep: 1 for what is in no other range.
+fn Folds.fold_level(mut f: Folds, text: editing.Rope, level: u64) -> bool {
+    let ranges = f.ranges(text)
+    let levels = fold_levels(ranges)
+    let chosen: Vec<FoldRange> = [ranges[i] for i in 0..ranges.len() if levels[i] == level]
+    f.add(chosen, text.line_count())
+}
+
+fn Folds.fold_all(mut f: Folds, text: editing.Rope) -> bool {
+    let ranges = f.ranges(text)
+    f.add(ranges, text.line_count())
+}
+
+fn Folds.unfold_all(mut f: Folds) -> bool {
+    let any = !f.folded.is_empty()
+    f.folded.clear()
+    any
+}
+
+/// Folds the lines after `start` to `end` under it, whether they can or not.
+fn Folds.fold_lines(mut f: Folds, text: editing.Rope, start: u64, end: u64) -> bool {
+    f.add([FoldRange { start, end }], text.line_count())
+}
+
+/// Folds the lines of each selection that goes over several. A line that one
+/// ends at the start of is not of it.
+fn Folds.fold_selections(mut f: Folds, text: editing.Rope, selections: editing.Selections) -> bool {
+    let ranges: Vec<FoldRange> = []
+    for one in selections.all().view_of() {
+        let range = one.range()
+        ranges.push(FoldRange { start: text.line_of(range.start), end: last_line_of(text, range) })
+    }
+    ranges.retain { range => range.end > range.start }
+    f.add(ranges, text.line_count())
+}
+
+/// Folds just `ranges`, whether they can or not.
+fn Folds.set_folded(mut f: Folds, ranges: [FoldRange], lines: u64) -> bool {
+    let folded = tidy_folds(ranges, lines)
+    if folded == f.folded {
+        return false
+    }
+    f.folded = move folded
+    true
+}
+
+/// Folds `ranges`, too. Those that go over the end of what is folded are left
+/// out.
+priv fn Folds.add(mut f: Folds, ranges: [FoldRange], lines: u64) -> bool {
+    let all = f.folded.clone()
+    for range in ranges {
+        // Most of what is folded again: no look at all the others.
+        let at = f.folded.view_of().partition_point { fold => fold.start < range.start }
+        if at < f.folded.len() && f.folded[at] == range {
+            continue
+        }
+        if !f.folded.view_of().any({ fold => crosses(fold, range) }) {
+            all.push(range)
+        }
+    }
+    f.set_folded(all, lines)
+}
+
+priv fn crosses(a: FoldRange, b: FoldRange) -> bool {
+    a.start < b.start && b.start <= a.end && a.end < b.end || b.start < a.start && a.start <= b.end && b.end < a.end
+}
+
+/// Takes the folds through an edit of the lines of `span`, in a text of
+/// `lines` lines now: those it touches open, but not those inside of them it
+/// did not touch.
+fn Folds.follow(mut f: Folds, span: editing.LineSpan, lines: u64) {
+    if f.given is .Some(ranges) {
+        let kept: Vec<FoldRange> = []
+        for range in ranges {
+            if carry_fold(range, span) is .Some(carried) {
+                kept.push(carried)
+            }
+        }
+        f.given = .Some(tidy_folds(kept, lines))
+    }
+    let end = span.first + span.old_count
+    let folded: Vec<FoldRange> = []
+    for fold in f.folded {
+        if fold.end < span.first {
+            folded.push(fold)
+        } else if fold.start >= end {
+            folded.push(FoldRange {
+                start: fold.start + span.new_count - span.old_count,
+                end: fold.end + span.new_count - span.old_count,
+            })
+        }
+    }
+    f.folded = move folded
+}
+
+/// `selections` without an end in lines that `folds` (`Folds.outer`) hide:
+/// those become a caret at the end of the fold's line.
+fn out_of_folds(selections: editing.Selections, text: editing.Rope, folds: [FoldRange]) -> editing.Selections {
+    selections.map { one =>
+        let hidden = hidden_at(folds, text.line_of(one.head))
+        let fold = if hidden is .Some(_) { hidden } else { hidden_at(folds, text.line_of(one.anchor)) }
+        if fold is .Some(range) { editing.Selection.caret(text.line_end(range.start)) } else { one }
+    }
+}
+
+/// The one of `folds`, which are apart, that hides `line`.
+priv fn hidden_at(folds: [FoldRange], line: u64) -> Option<FoldRange> {
+    let at = folds.partition_point { fold => fold.end < line }
+    if at < folds.len() && folds[at].start < line { .Some(folds[at]) } else { .None }
+}

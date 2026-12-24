@@ -285,10 +285,13 @@ priv fn on_weather(mut w: Weather, move msg: Gust, mut cx: Cx<Gust>) {
     }
 }
 
-/// A host with everything it was told of each view.
-priv struct Stand { fake: Fake, views: Map<u64, Node>, focus: Option<u64> = .None, scrolled: Map<u64, layout.Point> = Map.new(), scrolls: Vec<(u64, layout.Point)> = [], unreadable: bool = false }
+/// A host with everything it was told of each view. It knows places in points of the window, which are `zoom`
+/// of the app's.
+priv struct Stand { zoom: f64 = 1.0, another_zoom: bool = false, fake: Fake, views: Map<u64, Node>, focus: Option<u64> = .None, scrolled: Map<u64, layout.Point> = Map.new(), scrolls: Vec<(u64, layout.Point)> = [], unreadable: bool = false }
 
 priv fn Stand.show(mut h: Stand, u: Update, nodes: Vec<Node>) {
+    h.another_zoom = u.zoom != h.zoom
+    h.zoom = u.zoom
     h.fake.apply(u.ops, nodes)
     let removed = false
     for op in u.ops {
@@ -324,10 +327,12 @@ priv fn Stand.show(mut h: Stand, u: Update, nodes: Vec<Node>) {
             if h.focus == .Some(id) { h.focus = .None }
         }
     }
-    for c in u.commands { if c is .ScrollTo { id, to, .. } && h.views.get_view(id) is .Some(n) { h.scrolls.push((id, within_page(n, to))) } }
-    let read = walk(encode(u.ops, nodes, u.commands).view_of().to_vec(), nodes)
+    for c in u.commands { if c is .ScrollTo { id, to, .. } && h.views.get_view(id) is .Some(n) { h.scrolls.push((id, enlarged_by(within_page(n, to), u.zoom))) } }
+    let read = walk(encode(u.ops, nodes, u.commands, u.zoom).view_of().to_vec(), nodes)
     if read.bad || read.ops != u.ops.len() { h.unreadable = true }
 }
+
+priv fn enlarged_by(at: layout.Point, zoom: f64) -> layout.Point { layout.Point { x: at.x * zoom, y: at.y * zoom } }
 
 /// As far as a view can be scrolled at most.
 priv fn within_page(n: Node, to: layout.Point) -> layout.Point {
@@ -374,7 +379,7 @@ priv fn Stand.fault(h: Stand, s: Scene) -> str {
         if n.kind == .Scroll && w.extent != n.extent { return "extent of ${n.key}" }
         if n.kind == .Scroll {
             let on = h.scrolled.lookup(n.id) ?? layout.Point {}
-            let at = s.mem.scroll(n.id)
+            let at = enlarged_by(s.mem.scroll(n.id), h.zoom)
             if !((at.x - on.x).abs() + (at.y - on.y).abs() < 0.001) { return "place that ${n.key} is scrolled to: ${on.x} ${on.y} for ${at.x} ${at.y}" }
         }
     }
@@ -533,8 +538,11 @@ priv fn Storms.check(mut s: Storms) {
         let again = false
         for k in i + 1..asked.len() { if asked[k].0 == id { again = true } }
         if again || !s.h.views.contains(id) { continue }
-        let at = s.a.scene.mem.scroll(id)
-        if (at.x - to.x).abs() + (at.y - to.y).abs() < 0.001 { s.h.scrolled.insert(id, to) } else { s.h.scrolls.push((id, to)) }
+        let at = enlarged_by(s.a.scene.mem.scroll(id), s.h.zoom)
+        if (at.x - to.x).abs() + (at.y - to.y).abs() < 0.001 { s.h.scrolled.insert(id, to); continue }
+        s.h.scrolls.push((id, to))
+        // In another size it stands at the same place of what it shows, up to where that ends.
+        if s.h.another_zoom && s.h.scrolled.contains(id) { s.h.scrolled.insert(id, at) }
     }
     let fault = s.h.fault(s.a.scene)
     if fault.is_empty() { fault = memory_fault(s.a.scene) }
@@ -552,13 +560,15 @@ priv fn Storms.rest(mut s: Storms) needs { Gauge } {
     if s.a.scene.mem.wants_frame { s.restless += 1; return }
     s.calm += 1
     let ops = s.a.scene.render(s.a.state, draw_weather)
-    let u = Update { ops: move ops, commands: std.mem.take(mut s.a.scene.mem.kept_starts) }
+    let u = Update { ops: move ops, commands: std.mem.take(mut s.a.scene.mem.kept_starts), zoom: s.h.zoom }
     if !s.a.scene.mem.wants_frame && !(u.ops.is_empty() && u.commands.is_empty()) { s.wrong("not at rest: ${u.ops.len()} changes without a reason") }
     s.h.show(u, s.a.scene.nodes)
     s.check()
     if !s.a.state.plain { return }
     // And it is what a window that never showed anything else would show, scrolled as this one is.
     let other = Scene.new(s.a.scene.mem.env)
+    let zoomed: Vec<Command> = [.Zoom(s.h.zoom)]
+    let _ = other.mem.take_own(mut zoomed)
     let _ = other.render(s.a.state, draw_weather)
     other.mem.scrolls = s.a.scene.mem.scrolls.clone()
     other.mem.starts = s.a.scene.mem.starts.clone()
@@ -598,6 +608,11 @@ priv fn weather(seed: u64, steps: u64, plain: bool, senseless: bool = false) -> 
                 env.scale = [1.0f64, 1.5, 2.0, 1.25][next(mut s.seed) % 4]
                 env.width = 100.0 + (next(mut s.seed) % 500).to_f64()
                 env.fonts = (next(mut s.seed) % 3).to_u32()
+                if next(mut s.seed) % 2 == 0 {
+                    // The app draws everything in another size.
+                    let own: Vec<Command> = [.Zoom([1.0f64, 1.5, 0.5, 3.0][next(mut s.seed) % 4])]
+                    let _ = s.a.scene.mem.take_own(mut own)
+                }
                 s.signal(.Env(env))
             }
             5 | 6 => {
@@ -621,6 +636,16 @@ priv fn weather(seed: u64, steps: u64, plain: bool, senseless: bool = false) -> 
                 if harmless { s.signal(move read) }
             }
             10 => if s.h.focus is .Some(id) { s.signal(.Input(Event { id, input: .Key(Key { key: WORDS[next(mut s.seed) % 8].clone() }) })) }
+            11 | 12 => {
+                // Something that can be scrolled, if there is any.
+                let pages: Vec<u64> = [i for i in 0..s.a.scene.nodes.len() if s.a.scene.nodes[i].kind == .Scroll]
+                if !pages.is_empty() {
+                    let far = layout.Point { x: (next(mut s.seed) % 90).to_f64(), y: (next(mut s.seed) % 90).to_f64() }
+                    let i = pages[next(mut s.seed) % pages.len()]
+                    let at = enlarged_by(within_page(s.a.scene.nodes[i], far), s.h.zoom)
+                    s.signal(.Input(Event { id: s.a.scene.nodes[i].id, input: .Scroll(at) }))
+                }
+            }
             _ => {
                 let input = random_input(mut s.seed, s.a.scene.nodes)
                 let before = s.a.state.presses

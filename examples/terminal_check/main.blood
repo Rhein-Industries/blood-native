@@ -1,0 +1,299 @@
+/// Runs three of the other terminal examples in a terminal emulator, uses them by keyboard and mouse,
+/// and checks what is on the screen. Build them first, then
+/// `blood run examples/terminal_check -- <terminal_tour> <terminal_tasks> <terminal_embed>`.
+namespace terminal_check
+
+/// A program and the terminal it runs in.
+struct Lab { p: pty.Pty, t: vt.Terminal, bytes: u64 = 0, asked: Vec<str> = [] }
+
+@derive(Copy) struct Score { passed: u64 = 0, failed: u64 = 0 }
+
+fn Score.check(mut s: Score, ok: bool, what: str, t: vt.Terminal) needs { std.sys.Stdio } {
+    if ok { s.passed += 1; std.sys.Stdio.eprintln("ok    $what"); return }
+    s.failed += 1
+    std.sys.Stdio.eprintln("FAIL  $what")
+    std.sys.Stdio.eprintln(screen(t))
+}
+
+fn screen(t: vt.Terminal) -> str {
+    let out = ""
+    for y in 0..t.rows() { out.push(t.row_text(y).trim_end()); out.push("\n") }
+    out
+}
+
+fn start(program: str, rows: u16, cols: u16, extra: Vec<(str, str)>, args: Vec<str> = []) -> Lab needs { pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let vars: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("NO_COLOR", ""), ("CONSOLE_COLORS", "")]
+    for e in extra { vars.push((e.0.clone(), e.1.clone())) }
+    let size = pty.WinSize { rows, cols, xpixel: cols * 10, ypixel: rows * 20 }
+    let p = pty.Pty.spawn(program, args, pty.SpawnOptions { env: .Overlay(move vars), size })?
+    let t = vt.Terminal.new(rows.to_u64(), cols.to_u64())
+    t.resize_with_pixels(vt.GridSize { rows: rows.to_u64(), cols: cols.to_u64() }, .Some(vt.PixelSize { width: cols.to_u32() * 10, height: rows.to_u32() * 20 }))
+    Lab { p: move p, t: move t }
+}
+
+/// Lets the program write until it is quiet for `ms`, and gives it the terminal's answers.
+fn Lab.pump(mut l: Lab, ms: i64) needs { pty.PtySys, std.os.Libc } {
+    while true {
+        let got = std.bytes.Bytes.new()
+        let n = (try l.p.read_within(mut got, std.time.millis(ms))).ok() ?? 0
+        if n == 0 { return }
+        l.bytes += n
+        l.t.feed(got.view_of())
+        let events: Vec<vt.Event> = []
+        l.t.drain_events(mut events)
+        for e in events {
+            if e is .Reply(b) { let _ = (try l.p.write_all(b.view_of())).ok() }
+            if e is .OscExt(o) { l.asked.push("$o") }
+        }
+    }
+}
+
+/// Waits until `text` is on the screen, for two seconds at most.
+fn Lab.sees(mut l: Lab, text: str) -> bool needs { pty.PtySys, std.os.Libc } {
+    for _ in 0..40 {
+        if find(l.t, text).is_some() { return true }
+        l.pump(50)
+    }
+    false
+}
+
+fn Lab.send(mut l: Lab, b: [u8]) needs { pty.PtySys, std.os.Libc } {
+    let _ = (try l.p.write_all(b)).ok()
+    l.pump(60)
+}
+
+fn Lab.key(mut l: Lab, k: vt.Key, mods: u8 = 0) needs { pty.PtySys, std.os.Libc } {
+    let b = l.t.encode_key(vt.KeyEvent { key: k, mods: vt.KeyMods.from_ui_bits(mods) }, .None)
+    l.send(b.view_of())
+}
+
+fn Lab.write(mut l: Lab, text: str) needs { pty.PtySys, std.os.Libc } {
+    let at: u64 = 0
+    while at < text.len() {
+        let c = std.text.decode_char(text, at)
+        let b = l.t.encode_key(vt.KeyEvent { key: .Char(c.c), text: text[at..at + c.len].clone() }, .None)
+        let _ = (try l.p.write_all(b.view_of())).ok()
+        at += c.len
+    }
+    l.pump(60)
+}
+
+fn Lab.mouse(mut l: Lab, button: vt.MouseButton, action: vt.MouseAction, col: u64, row: u64) needs { pty.PtySys, std.os.Libc } {
+    let b = l.t.encode_mouse(vt.MouseEvent { button, action, col, row, px_x: col.to_u32() * 10 + 5, px_y: row.to_u32() * 20 + 10 })
+    l.send(b.view_of())
+}
+
+/// The first cell where `text` stands on the screen.
+fn find(t: vt.Terminal, text: str) -> Option<(u64, u64)> {
+    let above = t.total_rows() - t.rows()
+    for m in t.find_all(text) { if m.abs_row >= above { return .Some((m.start_col, m.abs_row - above)) } }
+    .None
+}
+
+/// Presses the first place on the screen where `text` stands.
+fn Lab.click(mut l: Lab, text: str) -> bool needs { pty.PtySys, std.os.Libc } {
+    if !l.sees(text) { return false }
+    let .Some((x, y)) = find(l.t, text) else { return false }
+    l.mouse(.Left, .Press, x, y)
+    l.mouse(.Left, .Release, x, y)
+    true
+}
+
+fn tour(program: str, mut s: Score) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let l = start(program, 24, 80, [("FORCE_HYPERLINK", "1")])?
+    s.check(l.sees("Tour") && l.sees("Bold, italic, red and a link"), "the tour starts", l.t)
+    s.check(l.t.is_alt_screen(), "it has a screen of its own", l.t)
+    s.check(l.t.title() == "Tour", "it names the window", l.t)
+    s.check(!l.t.kitty_flags().is_empty(), "it asks for kitty's keyboard protocol", l.t)
+    s.check(l.t.modes().bracketed_paste, "it asks for pasted text to be marked", l.t)
+    let (lx, ly) = find(l.t, "a link") ?? (0, 0)
+    s.check(l.t.hyperlink_at(ly, lx).is_some(), "links are links of the terminal", l.t)
+    s.check(l.click("Controls") && l.sees("Your name"), "a press on a tab opens it", l.t)
+    s.check(l.click("Your name"), "the field can be pressed", l.t)
+    s.check(l.t.cursor().visible, "it shows the cursor", l.t)
+    l.write("Ann\u{e9}")
+    s.check(l.sees("Hello, Ann\u{e9}"), "typing reaches the app", l.t)
+    l.send(l.t.encode_paste(" of \u{4f60}\u{597d}").view_of())
+    s.check(l.sees("Hello, Ann\u{e9} of \u{4f60}\u{597d}"), "so does pasting", l.t)
+    l.key(.Tab)
+    l.write("abc")
+    s.check(find(l.t, "abc").is_none() && l.sees("\u{2022}\u{2022}\u{2022}"), "a password stays hidden", l.t)
+    l.key(.Tab)
+    l.key(.Tab)
+    l.key(.End)
+    s.check(l.sees("100"), "keys move the slider", l.t)
+    l.key(.Tab)
+    l.key(.Char(32))
+    s.check(l.sees("\u{25fb}") || l.sees("\u{2610}") || l.sees("[ ]"), "the space bar takes the tick off", l.t)
+    s.check(l.click("List") && l.sees("Row 1"), "the list opens", l.t)
+    let (rx, ry) = find(l.t, "Row 2") ?? (0, 0)
+    l.mouse(.WheelDown, .Press, rx, ry)
+    s.check(find(l.t, "Row 2 ").is_none() && l.t.row_text(ry).contains("Row 5"), "the wheel scrolls it", l.t)
+    s.check(l.click("Row 9"), "a row can be pressed", l.t)
+    s.check(l.t.row_text(l.t.rows() - 2).contains("Row 9"), "and the app hears which", l.t)
+    l.key(.Char(115), ui.tokens.MOD_CTRL)
+    l.write("row 77")
+    s.check(l.sees("/row 77") && l.sees("Row 77"), "Ctrl+S finds a row that is out of sight", l.t)
+    l.key(.Escape)
+    s.check(l.sees("Row 9") && find(l.t, "/row").is_none(), "Escape goes back from there", l.t)
+    s.check(l.click("Menu") && l.sees("Say goodbye"), "a menu opens over the list", l.t)
+    l.key(.Escape)
+    s.check(find(l.t, "Say goodbye").is_none(), "Escape closes it", l.t)
+    let _ = l.click("Menu")
+    s.check(l.click("Say goodbye") && find(l.t, "Say hello").is_none(), "a choice closes it too", l.t)
+    s.check(l.t.title() == "Goodbye", "the app names the window", l.t)
+    s.check(l.click("Canvas") && l.sees("Draw with"), "the drawing opens", l.t)
+    let before = l.bytes
+    l.mouse(.Left, .Press, 20, 12)
+    l.mouse(.Left, .Move, 24, 13)
+    l.mouse(.Left, .Release, 24, 13)
+    s.check(l.t.style_at(12, 20).fg != l.t.style_at(18, 60).fg, "the pointer draws on it", l.t)
+    s.check(l.bytes - before < 2000, "only what changed is sent (${l.bytes - before} bytes)", l.t)
+    let quiet = l.bytes
+    l.pump(400)
+    s.check(l.bytes == quiet, "and nothing while nothing happens", l.t)
+    let _ = (try l.p.resize(pty.WinSize { rows: 16, cols: 50, xpixel: 500, ypixel: 320 })).ok()
+    l.t.resize_with_pixels(vt.GridSize { rows: 16, cols: 50 }, .Some(vt.PixelSize { width: 500, height: 320 }))
+    l.pump(200)
+    s.check(l.t.row_text(14).contains("Goodbye"), "it follows the size of the window", l.t)
+    l.key(.Char(99), ui.tokens.MOD_CTRL)
+    l.pump(200)
+    s.check(!l.t.is_alt_screen() && l.t.cursor().visible && l.t.kitty_flags().is_empty() && !l.t.modes().bracketed_paste, "Ctrl+C ends it and gives the terminal back", l.t)
+    let Lab { p, .. } = move l
+    let end = pty.Pty.close(move p)
+    std.sys.Stdio.eprintln("ended $end")
+}
+
+/// The terminal is as before when the program is killed by a signal.
+fn killed(program: str, mut s: Score) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let l = start(program, 24, 80, [])?
+    let _ = l.sees("Tour")
+    let _ = (try l.p.signal(.Terminate)).ok()
+    l.pump(300)
+    s.check(!l.t.is_alt_screen() && l.t.cursor().visible && l.t.kitty_flags().is_empty(), "a signal that ends it gives the terminal back", l.t)
+    let Lab { p, .. } = move l
+    let _ = pty.Pty.close(move p)
+}
+
+/// What goes to standard error is in the log while the app runs, and on the terminal after it.
+fn logs(program: str, mut s: Score) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let l = start(program, 24, 80, [], ["--trace"])?
+    let _ = l.sees("Tour")
+    l.key(.Char(104), ui.tokens.MOD_CTRL)
+    l.write("e")
+    s.check(l.sees("picture 1 at") && l.sees("Esc closes"), "Ctrl+H and E opens the log", l.t)
+    l.key(.Escape)
+    s.check(l.sees("Bold, italic"), "Escape closes it", l.t)
+    let _ = l.click("Menu")
+    let _ = l.click("Break off")
+    l.pump(800)
+    s.check(!l.t.is_alt_screen() && l.t.cursor().visible, "a failure gives the terminal back", l.t)
+    s.check(find(l.t, "assert").is_some() || find(l.t, "terminal_tour/main.blood").is_some(), "and what it said is there to read", l.t)
+    let Lab { p, .. } = move l
+    let _ = pty.Pty.close(move p)
+
+    let file = "/tmp/terminal_check.log"
+    std.sys.Fs.write(file, [])?
+    let k = start(program, 24, 80, [], ["--log-file", file.clone(), "--trace", "--no-mouse", "--points-per-cell", "10x20", "--terminal-colors"])?
+    let _ = k.sees("Tour")
+    s.check(!k.click("Controls") || !k.sees("Your name"), "without the mouse a press does nothing", k.t)
+    k.key(.Char(99), ui.tokens.MOD_CTRL)
+    k.pump(300)
+    let text = std.sys.Fs.read_text(file) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    s.check(text.contains("Tour: 80 by 24 cells of 10.0 by 20.0 points") && text.contains("picture 1 at"), "the log is in the file it was told", k.t)
+    s.check(find(k.t, "picture 1").is_none(), "and not on the terminal, as nothing went wrong", k.t)
+    let Lab { p: q, .. } = move k
+    let _ = pty.Pty.close(move q)
+    std.sys.Fs.remove(file)?
+}
+
+/// An app in one area of a program that draws the rest itself.
+fn embedded(program: str, mut s: Score) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let l = start(program, 20, 76, [])?
+    s.check(l.sees("Folders") && l.sees("What needs doing?") && l.sees("F2: tasks"), "a program and an app share the screen", l.t)
+    l.key(.Down)
+    s.check((l.t.style_at(3, 3).attrs & vt.ATTR_REVERSE) != 0, "keys are the program's at first", l.t)
+    let _ = l.click("What needs doing?")
+    l.write("Bread")
+    l.key(.Enter)
+    s.check(l.sees("1 open") && l.sees("F2: folders"), "a press in the app gives it the keyboard", l.t)
+    let (x, y) = find(l.t, "Bread") ?? (0, 0)
+    s.check(x > 18 && y > 0, "it stays in its area", l.t)
+    l.key(.F(2))
+    l.write("q")
+    l.pump(200)
+    s.check(!l.t.is_alt_screen(), "and back with the program, q ends it", l.t)
+    let Lab { p, .. } = move l
+    let _ = pty.Pty.close(move p)
+}
+
+fn colors(program: str, mut s: Score) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    for (name, wide) in [("16", false), ("256", false), ("none", false), ("truecolor", true)] {
+        let l = start(program, 24, 80, [("CONSOLE_COLORS", name.clone())])?
+        let there = l.sees("Tour")
+        s.check(there, "it starts with $name colors", l.t)
+        let any = false
+        for y in 0..l.t.rows() { for x in 0..l.t.cols() { if l.t.style_at(y, x).bg.to_color() is .Rgb { .. } { any = true } } }
+        s.check(any == wide, "and uses what those are", l.t)
+        let Lab { p, .. } = move l
+        let _ = pty.Pty.kill_and_close(move p)
+    }
+}
+
+/// A picture is pixels in a terminal that takes them, and half blocks in others.
+fn pictures(program: str, mut s: Score) needs { pty.PtySys, std.os.Libc, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    let file = "/tmp/terminal_check.ppm"
+    let b: Vec<u8> = []
+    let head: [u8] = "P6\n16 16\n255\n"
+    b.push_bytes(head)
+    for y in 0..16 { for _ in 0..16 { b.push(if y < 8 { 255 } else { 0 }); b.push(0); b.push(if y < 8 { 0 } else { 255 }) } }
+    std.sys.Fs.write(file, b)?
+    let l = start(program, 24, 80, [], [file.clone()])?
+    let _ = l.click("Image")
+    l.pump(100)
+    s.check(l.t.style_at(6, 40).bg.to_color() == .Rgb { r: 255, g: 0, b: 0 } && l.t.style_at(18, 40).bg.to_color() == .Rgb { r: 0, g: 0, b: 255 }, "a picture is drawn with blocks", l.t)
+    let Lab { p, .. } = move l
+    let _ = pty.Pty.kill_and_close(move p)
+    let k = start(program, 24, 80, [("TERM", "xterm-kitty")], [file.clone()])?
+    let _ = k.click("Image")
+    k.pump(200)
+    s.check(k.t.kitty_image_count() == 1 && k.t.kitty_viewport_placeholders().len() > 0, "and with its pixels in kitty", k.t)
+    let _ = k.click("Text")
+    k.pump(100)
+    s.check(k.t.kitty_image_count() == 0, "which forgets them when they are gone", k.t)
+    let Lab { p: q, .. } = move k
+    let _ = pty.Pty.kill_and_close(move q)
+    std.sys.Fs.remove(file)?
+}
+
+fn tasks(program: str, mut s: Score) needs { pty.PtySys, std.os.Libc, std.sys.Stdio } fails { std.sys.IoError } {
+    let l = start(program, 24, 60, [])?
+    s.check(l.sees("What needs doing?"), "the task list starts", l.t)
+    let _ = l.click("What needs doing?")
+    for t in ["Bread", "Milk"] { l.write(t); l.key(.Enter) }
+    s.check(l.sees("Bread") && l.sees("Milk") && l.sees("2 open"), "Enter adds what was typed", l.t)
+    s.check(l.click("\u{22ef}") && l.sees("Delete"), "the menu of a row opens", l.t)
+    s.check(l.click("Delete") && l.sees("1 open") && find(l.t, "Bread").is_none(), "and takes the row away", l.t)
+    std.sys.Stdio.eprintln(screen(l.t))
+    let Lab { p, .. } = move l
+    let _ = pty.Pty.kill_and_close(move p)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    provide { pty.PtySys, std.os.Libc } {
+        let args = std.os.args()
+        if args.len() < 3 { std.sys.Stdio.eprintln("usage: terminal_check <terminal_tour> <terminal_tasks> <terminal_embed>"); return 2 }
+        let s = Score {}
+        try {
+            tour(args[0], mut s)?
+            killed(args[0], mut s)?
+            colors(args[0], mut s)?
+            pictures(args[0], mut s)?
+            tasks(args[1], mut s)?
+            logs(args[0], mut s)?
+            embedded(args[2], mut s)?
+        } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("cannot run the examples"); return 2 } }
+        std.sys.Stdio.eprintln("${s.passed} passed, ${s.failed} failed")
+        if s.failed == 0 { 0 } else { 1 }
+    }
+}

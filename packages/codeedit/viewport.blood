@@ -1,0 +1,249 @@
+// Ported from nsh crates/nsh-base/src/editor/layout.rs and controller.rs, hooks.rs and view.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// How an editor sizes and scrolls.
+namespace codeedit
+
+/// The least height of a mark on the overview ruler.
+const RULER_MARK_HEIGHT: f64 = 6.0
+
+/// How far a text scrolls on past its last line.
+@derive(Copy, Eq, Show)
+enum ScrollBeyond {
+    Nothing,
+    /// Until the last line is at the top.
+    Screen,
+    /// So many empty rows.
+    Rows(u64),
+}
+
+/// The room past the last row in a view `height` tall.
+fn ScrollBeyond.room(beyond: ScrollBeyond, height: f64, line_height: f64) -> f64 {
+    match beyond {
+        .Nothing => 0.0,
+        .Screen => std.num.max(height - line_height, 0.0),
+        .Rows(count) => line_height * count.to_f64(),
+    }
+}
+
+/// The part of a text's rows that shows.
+@derive(Copy, Eq, Show)
+struct Viewport {
+    /// How far the rows are scrolled.
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    width: f64 = 0.0,
+    height: f64 = 0.0,
+}
+
+/// The rows to draw: all that show some of their slot. A view that has no
+/// size yet shows the row at its top.
+fn DisplayMap.rows_in(d: DisplayMap, view_port: Viewport) -> RowSpan {
+    let top = std.num.max(view_port.y, 0.0)
+    let first = d.row_at_y(top)
+    let bottom = top + std.num.max(view_port.height, 0.0)
+    let last = d.row_at_y(bottom)
+    // The row the bottom edge is at the top of does not show.
+    let end = if d.slot_top(last) < bottom { last + 1 } else { last }
+    RowSpan { first, end: std.num.max(end, first + 1) }
+}
+
+/// The room kept between a caret's row and the edges of a view: `lines` rows,
+/// but never so much that the row has no place between them. None: a row, at
+/// most a quarter of the view.
+fn surrounding_margin(lines: Option<u64>, height: f64, line_height: f64) -> f64 {
+    let .Some(count) = lines else { return std.num.min(line_height, height / 4.0) }
+    std.num.min(line_height * count.to_f64(), std.num.max((height - line_height) / 2.0, 0.0))
+}
+
+/// Scrolls as little as it takes to show `caret` with `surrounding_margin`
+/// around it. Sideways it goes further, so that typing does not scroll at each
+/// char; not at all when the rows wrap. Whether it scrolled.
+fn Viewport.reveal(mut v: Viewport, caret: layout.Rect, line_height: f64, lines: Option<u64>, wraps: bool) -> bool {
+    if v.height <= 0.0 {
+        return false
+    }
+    let before = v
+    let margin = surrounding_margin(lines, v.height, line_height)
+    if caret.y - margin < v.y {
+        v.y = std.num.max(caret.y - margin, 0.0)
+    } else if caret.y + caret.h + margin > v.y + v.height {
+        v.y = caret.y + caret.h + margin - v.height
+    }
+    if !wraps && v.width > 0.0 {
+        let space = line_height / 2.0
+        let x = caret.x + caret.w / 2.0
+        if x - space < v.x {
+            v.x = std.num.max(x - space * 4.0, 0.0)
+        } else if x + space > v.x + v.width {
+            v.x = x + space * 4.0 - v.width
+        }
+    }
+    v != before
+}
+
+/// Scrolls so that `caret`'s row is in the middle. Whether it scrolled.
+fn Viewport.center(mut v: Viewport, caret: layout.Rect) -> bool {
+    let before = v.y
+    if v.height > 0.0 {
+        v.y = std.num.max(caret.y + caret.h / 2.0 - v.height / 2.0, 0.0)
+    }
+    v.y != before
+}
+
+/// Scrolls back to where there is something to see of `content`, the size
+/// `DisplayMap.content_size` gives. Whether it scrolled.
+fn Viewport.clamp(mut v: Viewport, content: layout.Size) -> bool {
+    let before = v
+    v.x = std.num.clamp(v.x, 0.0, std.num.max(content.w - v.width, 0.0))
+    v.y = std.num.clamp(v.y, 0.0, std.num.max(content.h - v.height, 0.0))
+    v != before
+}
+
+/// How much there is to scroll: the widest row, two spaces for the caret
+/// after it, and all rows with the room past the last.
+fn DisplayMap.content_size(mut d: DisplayMap, height: f64, beyond: ScrollBeyond) -> layout.Size {
+    let h = std.num.max(d.rows_height(), d.line_height()) + beyond.room(height, d.line_height())
+    layout.Size { w: d.widest_row() + d.space_width() * 2.0, h }
+}
+
+/// The rows of a page in a view `height` tall, for the commands that move by
+/// one: a row less than fit, to keep in sight where one was.
+fn page_rows(height: f64, line_height: f64) -> u64 {
+    let rows = (height / std.num.max(line_height, 1.0)).to_u64()
+    if rows > 2 { rows - 1 } else { 1 }
+}
+
+/// How tall an editor is that grows with its text: its rows, but at least
+/// `least` and at most `most` of them. None when neither is set.
+fn DisplayMap.grown_height(d: DisplayMap, least: Option<u64>, most: Option<u64>) -> Option<f64> {
+    if least is .None && most is .None {
+        return .None
+    }
+    let low = std.num.max(least ?? 1, 1)
+    let high = std.num.max(most ?? std.u64.MAX, low)
+    .Some(d.slot_top(std.num.clamp(d.rows.len(), low, high)))
+}
+
+/// Where a mark at `top`, `height` tall, in rows that are `content` tall is on
+/// an overview ruler `track` tall: its top and height there.
+fn ruler_place(top: f64, height: f64, content: f64, track: f64) -> (f64, f64) {
+    let scale = track / std.num.max(std.num.max(content, track), 1.0)
+    let tall = std.num.max(height * scale, RULER_MARK_HEIGHT)
+    (std.num.min(top * scale, std.num.max(track - tall, 0.0)), tall)
+}
+
+/// Which part of the ruler's width a lane is: where it starts and how wide it
+/// is, both of 1.
+fn RulerLane.share(lane: RulerLane) -> (f64, f64) {
+    match lane {
+        .Left => (0.0, 1.0 / 3.0),
+        .Center => (1.0 / 3.0, 1.0 / 3.0),
+        .Right => (2.0 / 3.0, 1.0 / 3.0),
+        .Full => (0.0, 1.0),
+    }
+}
+
+/// The digits a gutter has room for: those of the last line's number, two at
+/// least, so that it does not move while a text is short.
+fn gutter_digits(lines: u64) -> u64 { std.num.max(std.text.decimal_len(std.num.max(lines, 1)), 2) }
+
+/// The widths of a gutter's columns, from left to right.
+@derive(Copy, Eq, Show)
+struct GutterWidths {
+    /// The strip for the marks of decorations.
+    marks: f64 = 0.0,
+    numbers: f64 = 0.0,
+    folds: f64 = 0.0,
+}
+
+fn GutterWidths.total(g: GutterWidths) -> f64 { g.marks + g.numbers + g.folds }
+
+/// What a gutter shows.
+@derive(Copy, Eq, Show)
+struct GutterSettings {
+    /// How wide the strip for the marks is; 0 while there are none.
+    marks: f64 = 0.0,
+    numbers: bool = true,
+    /// The arrows that fold and unfold.
+    folds: bool = true,
+}
+
+/// How wide the parts of a gutter are. Whole points, so that a number is never
+/// cut off by a fraction.
+fn DisplayMap.gutter_widths(d: DisplayMap, shown: GutterSettings) -> GutterWidths {
+    let digits = gutter_digits(d.text.line_count()).to_f64()
+    GutterWidths {
+        marks: shown.marks,
+        numbers: if shown.numbers { (digits * d.fonts.base.width("0")).ceil() } else { 0.0 },
+        folds: if shown.folds { d.fonts.base.line_height } else { 0.0 },
+    }
+}
+
+/// A part of the gutter.
+@derive(Copy, Eq, Show)
+enum GutterPart {
+    Marks,
+    Number,
+    Fold,
+}
+
+/// What is at `p` of the gutter's box, which starts at the first row: a part
+/// and its row. None beside a block and below the last row.
+fn DisplayMap.gutter_hit(d: DisplayMap, widths: GutterWidths, p: layout.Point) -> Option<(GutterPart, u64)> {
+    if p.x < 0.0 || p.x >= widths.total() || p.y < 0.0 || p.y >= d.rows_height() || d.is_in_block(p.y) {
+        return .None
+    }
+    let part: GutterPart = if p.x < widths.marks {
+        .Marks
+    } else if p.x < widths.marks + widths.numbers {
+        .Number
+    } else {
+        .Fold
+    }
+    .Some((part, d.row_at_y(p.y)))
+}
+
+/// What the gutter shows beside a row.
+@derive(Copy, Eq, Show)
+struct GutterCell {
+    /// The line's number, on its first row only.
+    number: Option<u64> = .None,
+    /// Whether a caret is on the line.
+    active: bool = false,
+    /// Whether the line is folded; None: it cannot fold.
+    folded: Option<bool> = .None,
+    /// The worst that a diagnostic says about the line.
+    severity: Option<Severity> = .None,
+}
+
+/// What the gutter shows beside row `row` of `editor`, whose text the map has.
+/// With `foldable` a line that can fold tells so.
+fn DisplayMap.gutter_cell(d: DisplayMap, editor: CodeEditor, folds: Folds, foldable: bool, row: u64) -> GutterCell {
+    let info = d.row(row)
+    if row >= d.rows.len() || !info.first {
+        return GutterCell {}
+    }
+    let line = editor.gutter_line(info.line)
+    let folded: Option<bool> = if !foldable {
+        .None
+    } else if d.is_folded(info.line) {
+        .Some(true)
+    } else if folds.can_fold(d.text, info.line) {
+        .Some(false)
+    } else {
+        .None
+    }
+    GutterCell { number: .Some(line.number), active: line.active, folded, severity: line.severity }
+}
+
+/// What the gutter of row `row` is beside, for `gutter_marks`.
+fn DisplayMap.gutter_row(d: DisplayMap, row: u64) -> GutterRow {
+    let info = d.row(row)
+    let lines = if d.is_folded(info.line) {
+        let next = if row + 1 < d.rows.len() { d.rows[row + 1].line } else { d.text.line_count() }
+        next - info.line
+    } else {
+        1
+    }
+    GutterRow { line: info.line, lines, first: info.first, last: row + 1 >= d.rows.len() || d.rows[row + 1].first }
+}

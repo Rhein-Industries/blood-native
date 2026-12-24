@@ -13,7 +13,7 @@ namespace native
 }
 
 /// Small state a component keeps for a node, dropped when the node is no longer declared.
-pub enum Local { Flag(bool), Number(f64), Text(str), Numbers(Vec<f64>), Model(kept.Model) }
+pub enum Local { Flag(bool), Number(f64), Text(str), Numbers(Vec<f64>), Model(kept.Model), Own(Own) }
 
 pub struct Memory {
     pub env: Env = Env {}
@@ -63,8 +63,21 @@ pub struct Memory {
     priv key_holder: u64 = 0
     /// What components asked the platform for while drawing.
     priv asked: Vec<Command>
-    /// Who wants the system's back, as the last pass declared it.
+    /// What `env` is made from.
+    priv around: Surroundings = Surroundings {}
+    /// The app has been drawn before.
+    priv started: bool = false
+    /// Counts the passes over `draw`, and in which of them something was watched last: see `View.watch`.
+    priv draws: u64 = 0
+    priv watched: Map<u64, u64>
+    /// When the transitions end that a node wants to hear of.
+    priv endings: Map<u64, f64>
+    /// What the last pass declared: which moments of the app somebody hears, when it ends, who wants the
+    /// system's back, and what the platform keeps until it is told otherwise.
+    priv hears: u32 = 0
+    priv quit_mode: QuitMode = .Platform
     priv backs: Vec<u64> = []
+    priv wanted: Wanted = Wanted {}
     /// Something moves by itself: draw again on the next frame.
     pub wants_frame: bool = false
     /// Draw again at this time, for delays.
@@ -103,7 +116,18 @@ pub fn Memory.new() -> Memory {
     Memory {
         states: Map.new(), locals: Map.new(), beside: Map.new(), index: Map.new(), scrolls: Map.new(), extents: Map.new(),
         spots: Map.new(), starts: Map.new(), starts_now: Map.new(), adrift: Map.new(), followed: Set.new(), asked: [],
+        watched: Map.new(), endings: Map.new(),
     }
+}
+
+/// Starts another pass over `draw`.
+fn Memory.begin(mut m: Memory) {
+    m.draws += 1
+    m.hears = 0
+    m.quit_mode = .Platform
+    m.backs.clear()
+    m.wanted = Wanted {}
+    m.texts.factor = m.env.text_scale
 }
 
 /// How the user is touching the node `id`.
@@ -223,6 +247,7 @@ fn Memory.settle(mut m: Memory, nodes: Vec<Node>) {
     for id in m.locals.keys_view() { if !m.index.contains(m.beside.lookup(id) ?? id) { gone.push(id) } }
     for id in m.beside.keys_view() { if !m.index.contains(m.beside.lookup(id) ?? id) { gone.push(id) } }
     for id in m.scrolls.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    for id in m.endings.keys_view() { if !m.index.contains(id) { gone.push(id) } }
     for id in gone { m.drop(id) }
     let ids = m.states.keys()
     for id in ids {
@@ -253,6 +278,8 @@ fn Memory.renew(mut m: Memory, id: u64) {
 priv fn Memory.drop(mut m: Memory, id: u64) {
     let _ = m.locals.remove(id)
     let _ = m.beside.remove(id)
+    let _ = m.watched.remove(id)
+    let _ = m.endings.remove(id)
     m.renew(id)
 }
 
@@ -262,15 +289,20 @@ priv fn Memory.drop(mut m: Memory, id: u64) {
 /// one, so a text that is new is asked for, and the view is drawn again right away with its size.
 pub struct Texts {
     priv known: Map<u64, layout.Size> = Map.new()
-    priv asked: Vec<Span> = []
+    priv asked: Vec<Asked> = []
     /// What the sizes were measured with: pixels to a point, and the system's fonts.
     priv scale: f64 = 1.0
     priv fonts: u32 = 0
+    /// How many times its size a text is drawn that is asked for now: see `View.use_text_scale`.
+    priv factor: f64 = 1.0
     /// How many are kept: more than one picture needs.
     priv most: u64 = MOST_TEXTS
     /// All that is known was asked for in the update at hand.
     priv fresh: bool = true
 }
+
+/// A text to measure, and what its size is known by.
+priv struct Asked { key: u64, text: str, style: style.TextStyle }
 
 /// None yet. What lays out many texts takes the view's out of `Memory.texts`, leaves this there and
 /// puts them back.
@@ -282,9 +314,10 @@ priv const MOST_TEXTS: u64 = 16384
 priv fn one_line(text: str, s: style.TextStyle) -> Content { .Text(Text { spans: [Span { text: text.clone(), style: s.clone() }], wrap: false }) }
 
 /// Stands for a text and what its size depends on: not for its colors, for one.
-priv fn text_key(text: str, s: style.TextStyle) -> u64 {
+priv fn text_key(text: str, s: style.TextStyle, by: f64) -> u64 {
     let flags = s.weight.to_u64() * 8 + (if s.italic { 4 } else { 0 }) + match s.case { .None => 0, .Upper => 1, .Lower => 2, .Capitalize => 3 }
     let h = mix(mix(mix(s.size.to_bits(), s.line_height.to_bits()), s.spacing.to_bits()), flags)
+    if by != 1.0 { h = mix(h, by.to_bits()) }
     if !s.family.is_empty() {
         let family: [u8] = s.family
         h = std.hash.wyhash(family, h)
@@ -293,11 +326,14 @@ priv fn text_key(text: str, s: style.TextStyle) -> u64 {
     std.hash.wyhash(bytes, h)
 }
 
-/// How large a text is, or `.None` if it was not measured yet: `ask` for it then.
-pub fn Texts.size_of(t: Texts, text: str, s: style.TextStyle) -> Option<layout.Size> { t.known.lookup(text_key(text, s)) }
+/// How large a text is as it is drawn, with the size that the user set for texts, or `.None` if it was not
+/// measured yet: `ask` for it then.
+pub fn Texts.size_of(t: Texts, text: str, s: style.TextStyle) -> Option<layout.Size> { t.known.lookup(text_key(text, s, t.factor)) }
 
 /// Has `text` measured for the next pass.
-pub fn Texts.ask(mut t: Texts, text: str, s: style.TextStyle) { t.asked.push(Span { text: text.clone(), style: s.clone() }) }
+pub fn Texts.ask(mut t: Texts, text: str, s: style.TextStyle) {
+    t.asked.push(Asked { key: text_key(text, s, t.factor), text: text.clone(), style: grown(s, t.factor) })
+}
 
 /// About how large a text is, before anybody measured it.
 pub fn Texts.guess(text: str, s: style.TextStyle) -> layout.Size {
@@ -318,14 +354,12 @@ fn Texts.settle(mut t: Texts, env: Env) {
 }
 
 /// Measures what was asked for. Returns whether there was something new.
-fn Texts.measure(mut t: Texts) -> bool needs { Gauge } {
+fn Texts.measure(mut t: Texts, zoom: f64) -> bool needs { Gauge } {
     let any = false
     for a in std.mem.take(mut t.asked) {
-        let key = text_key(a.text, a.style)
-        if t.known.contains(key) { continue }
-        let content = one_line(a.text, a.style)
-        let size = Gauge.size(content, encode_content(content).view_of(), UNKNOWN, UNKNOWN, 1.0e9)
-        t.known.insert(key, layout.Size { w: size.w, h: size.h })
+        if t.known.contains(a.key) { continue }
+        let size = gauged(one_line(a.text, a.style), zoom, UNKNOWN, UNKNOWN, 1.0e9)
+        t.known.insert(a.key, layout.Size { w: size.w, h: size.h })
         any = true
     }
     if t.fresh { t.most = std.num.max(MOST_TEXTS, t.known.len() * 2) }

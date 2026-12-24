@@ -1,0 +1,326 @@
+// Ported from nsh crates/nsh-base/src/editor/highlight.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace codeedit
+
+/// All the lines there are.
+priv const ALL_LINES: u64 = 1000000
+
+/// A text and its highlighter, read to the end.
+priv struct ColorRig {
+    editor: CodeEditor,
+    colors: Highlighter,
+    hint: str,
+}
+
+priv fn color_rig(hint: str, text: str) -> ColorRig {
+    let editor = CodeEditor.new(text, editing.EditOptions {}, editing.CodeRules {})
+    let colors = Highlighter.new(hint)
+    assert colors is .Some(_)
+    let r = ColorRig { editor: move editor, colors: colors ?? Highlighter.of_host(), hint: hint.clone() }
+    let read = r.colors.advance(r.editor.text(), ALL_LINES, ALL_LINES)
+    assert read.current
+    r
+}
+
+/// Puts `text` in place of the bytes from `start` to `end`.
+priv fn ColorRig.edit(mut r: ColorRig, start: u64, end: u64, text: str) {
+    let version = r.editor.revisions().text
+    let _outcome = r.editor.edit([editing.Replacement { range: sp(start, end), text: text.clone() }])
+    r.colors.follow(r.editor.text(), r.editor.news(version))
+    r.colors.reads = 0
+}
+
+/// Reads on to the end; then the tokens are those of a text that was never
+/// edited. Gives what changed.
+priv fn ColorRig.check_fresh(mut r: ColorRig) -> Highlighted {
+    let read = r.colors.advance(r.editor.text(), ALL_LINES, ALL_LINES)
+    assert read.current
+    let fresh = color_rig(r.hint, r.editor.text().to_str())
+    let count = r.editor.text().line_count()
+    for line in 0..count {
+        assert r.colors.tokens(line) is .Some(_)
+        assert tokens_of(r.colors, line) == tokens_of(fresh.colors, line)
+        check_apart(r.editor.text(), line, tokens_of(r.colors, line))
+    }
+    assert r.colors.tokens(count) is .None
+    read
+}
+
+priv fn tokens_of(h: Highlighter, line: u64) -> Vec<TokenSpan> {
+    if h.tokens(line) is .Some(tokens) { tokens.to_vec() } else { [] }
+}
+
+/// The tokens are in order, in the line and cut no char.
+priv fn check_apart(text: editing.Rope, line: u64, tokens: [TokenSpan]) {
+    let range = text.line_range(line)
+    let at: u64 = 0
+    for one in tokens {
+        assert at <= one.start && one.start < one.end && one.end <= range.len()
+        assert text.clip(range.start + one.start) == range.start + one.start
+        assert text.clip(range.start + one.end) == range.start + one.end
+        at = one.end
+    }
+}
+
+/// What `word` of line `line` is.
+priv fn ColorRig.token_of(r: ColorRig, line: u64, word: str) -> Option<Token> {
+    let text = r.editor.text().slice(r.editor.text().line_range(line))
+    let .Some(start) = std.text.find_sub_in(text, 0, text.len(), word) else { return .None }
+    for one in tokens_of(r.colors, line) {
+        if one.start <= start && start + word.len() <= one.end {
+            return .Some(one.token)
+        }
+    }
+    .None
+}
+
+/// Where `word` is in the text.
+priv fn ColorRig.find(r: ColorRig, word: str) -> u64 {
+    let text = r.editor.text().to_str()
+    std.text.find_sub_in(text, 0, text.len(), word) ?? text.len()
+}
+
+priv fn rust_lines(count: u64) -> str {
+    let text = "fn main() {\n"
+    for i in 0..count {
+        text.push("    let x$i = $i; // 注释 👍🏽\n")
+    }
+    text.push("}")
+    text
+}
+
+test "Rust and TypeScript" {
+    let ts = color_rig("ts", """
+        // 注释 ✓ 👋🏽
+        export async function load(id: number): Promise<string> {
+            const s = "héllo";
+          return s;
+        }
+
+        """)
+    ts.check_fresh()
+    assert ts.token_of(0, "// 注释") == Option.Some(Token.Comment)
+    assert ts.token_of(1, "function") == Option.Some(Token.Keyword)
+    assert ts.token_of(1, "load") == Option.Some(Token.Title)
+    assert ts.token_of(2, "\"héllo\"") == Option.Some(Token.String)
+    // The empty line after the last break.
+    assert ts.colors.tokens(5) is .Some(_)
+    let rs = color_rig("rs", "fn main() {\n    let x: u32 = 42; // ünïcode\n}")
+    rs.check_fresh()
+    assert rs.token_of(0, "fn") == Option.Some(Token.Keyword)
+    assert rs.token_of(0, "main") == Option.Some(Token.Title)
+    assert rs.token_of(1, "u32") == Option.Some(Token.Built)
+    assert rs.token_of(1, "42") == Option.Some(Token.Number)
+    assert rs.token_of(1, "// ü") == Option.Some(Token.Comment)
+    assert rs.colors.tokens(3) is .None
+}
+
+test "empty texts, and languages nothing here reads" {
+    let r = color_rig("rust", "")
+    assert r.colors.tokens(0) is .Some(tokens) && tokens.is_empty()
+    assert r.colors.tokens(1) is .None
+    for hint in ["", "txt", "text", "no-such-language"] {
+        assert Highlighter.new(hint) is .None
+    }
+    for hint in ["rs", "tsx", "ts", "js", "sh", "py", "Rust", "Makefile", "toml"] {
+        assert Highlighter.new(hint) is .Some(_)
+    }
+}
+
+test "every language of the table with a grammar has colors" {
+    // Those left plain, for want of a reader.
+    let plain: Vec<str> = []
+    for name in editing.language_names() {
+        let hint = editing.language(name).syntax
+        if !hint.is_empty() && Highlighter.new(hint) is .None {
+            plain.push(name.clone())
+        }
+    }
+    assert std.text.join(plain, " ") == ""
+}
+
+test "an edit reads until a line starts as before" {
+    let r = color_rig("rust", rust_lines(200))
+    assert r.colors.reads == 202
+    let at = r.find("= 50;") + 2
+    r.edit(at, at + 2, "5000")
+    let read = r.check_fresh()
+    assert read.first == 51 && read.end == 52
+    // From the state kept before it to the next.
+    assert r.colors.reads <= CHECKPOINT
+    // A line more, and some lines less.
+    let line = r.find("    let x10")
+    r.edit(line, line, "    let s = \"新\";\n")
+    r.check_fresh()
+    assert r.colors.reads <= 2 * CHECKPOINT
+    r.edit(r.find("    let x3 "), r.find("    let x7 "), "")
+    r.check_fresh()
+    assert r.colors.reads <= 2 * CHECKPOINT
+    // Nothing changed: nothing to read.
+    r.colors.reads = 0
+    let idle = r.colors.advance(r.editor.text(), ALL_LINES, ALL_LINES)
+    assert idle.current && idle.is_empty()
+    assert r.colors.reads == 0
+}
+
+test "opening a comment colors the lines after it" {
+    let original = rust_lines(20)
+    let r = color_rig("rust", original)
+    let lines = r.editor.text().line_count()
+    assert r.token_of(10, "let") == Option.Some(Token.Keyword)
+    let at = r.find("    let x2 ")
+    r.edit(at, at, "/* ")
+    let read = r.check_fresh()
+    assert read.first == 3 && read.end == lines
+    for line in 3..lines {
+        assert tokens_of(r.colors, line).all({ one => one.token == .Comment })
+    }
+    r.edit(at, at + 3, "")
+    assert r.editor.text().to_str() == original
+    let closed = r.check_fresh()
+    assert closed.first == 3 && closed.end == lines
+    assert r.token_of(10, "let") == Option.Some(Token.Keyword)
+}
+
+test "a budget reads on over several calls" {
+    let r = color_rig("rust", rust_lines(50))
+    let slow = Highlighter.new("rust") ?? Highlighter.of_host()
+    let calls: u64 = 0
+    while !slow.advance(r.editor.text(), ALL_LINES, 7).current {
+        calls += 1
+    }
+    assert calls == 7
+    for line in 0..52 {
+        assert tokens_of(slow, line) == tokens_of(r.colors, line)
+    }
+    // Only up to the last line that was asked for.
+    r.colors.reset()
+    let read = r.colors.advance(r.editor.text(), 9, ALL_LINES)
+    assert read == Highlighted { first: 0, end: 10, current: true }
+    assert r.colors.tokens(9) is .Some(_) && r.colors.tokens(10) is .None
+    // An edit while lines after it are not read yet.
+    let at = r.find("    let x3 ")
+    r.edit(at, at, "/*\n")
+    r.check_fresh()
+    r.edit(r.find("    let x40 "), r.editor.text().len(), "*/ }")
+    let _read = r.check_fresh()
+}
+
+test "edits before reading came to the end of the last one" {
+    let r = color_rig("rust", rust_lines(300))
+    let at = r.find("    let x2 ")
+    r.edit(at, at, "/* ")
+    r.colors.advance(r.editor.text(), ALL_LINES, 40)
+    let line = r.find("    let x0 ")
+    r.edit(line, line, "// ")
+    let comment = r.find("/* ")
+    r.edit(comment, comment + 3, "")
+    assert !r.colors.is_current(ALL_LINES)
+    let _read = r.check_fresh()
+}
+
+test "an edit while reading goes on does not forget what was left" {
+    let r = color_rig("rust", rust_lines(100))
+    let at = r.find("    let x2 ")
+    r.edit(at, at, "/* ")
+    // The comment was followed up to here, and goes on after it.
+    r.colors.advance(r.editor.text(), ALL_LINES, 40)
+    let line = r.find("    let x0 ")
+    r.edit(line, line, "let y = 1;\n")
+    let _read = r.check_fresh()
+    assert r.token_of(90, "let") == Option.Some(Token.Comment)
+}
+
+test "random edits end in the same colors as a fresh reading" {
+    let parts: Vec<str> = ["/*", "*/", "\"", "\n", "x", "fn a() {\n", "// c\n", "\\", "r#\"", "\"#", "1", "'"]
+    let rng = std.rand.seeded(5)
+    let r = color_rig("rust", rust_lines(60))
+    for _ in 0..60 {
+        let from = r.editor.text().clip(rng.range_u64(0, r.editor.text().len() + 1))
+        let to = r.editor.text().clip(std.num.min(from + rng.range_u64(0, 40), r.editor.text().len()))
+        r.edit(from, to, parts[rng.range_u64(0, parts.len())])
+        if rng.range_u64(0, 3) == 0 {
+            let _some = r.colors.advance(r.editor.text(), ALL_LINES, rng.range_u64(1, 30))
+        } else {
+            let _all = r.check_fresh()
+        }
+    }
+    let _all = r.check_fresh()
+}
+
+test "lines far ahead are guessed until reading comes there" {
+    let r = color_rig("rust", rust_lines(1000))
+    r.colors.reset()
+    let guess = r.colors.guess(r.editor.text(), 900, 950)
+    assert guess.first == 900 - GUESS_CONTEXT && guess.end == 951
+    assert r.colors.tokens(900 - GUESS_CONTEXT - 1) is .None
+    assert r.token_of(920, "let") == Option.Some(Token.Keyword)
+    assert r.colors.guess(r.editor.text(), 900, 950).is_empty()
+    // Typing there, a line keeps its colors until it is guessed again.
+    let at = r.editor.text().line_start(945)
+    r.edit(at, at, "\"")
+    assert r.token_of(945, "let") == Option.Some(Token.Keyword)
+    assert !r.colors.guess(r.editor.text(), 900, 950).is_empty()
+    assert r.token_of(945, "let") == Option.Some(Token.String)
+    assert r.colors.guess(r.editor.text(), 900, 950).is_empty()
+    let _read = r.check_fresh()
+}
+
+test "keeping up with the view" {
+    let r = color_rig("rust", rust_lines(3000))
+    r.colors.reset()
+    // Far down: a guess at once, and some of the reading.
+    let first = r.colors.keep_up(r.editor.text(), 2000, 2040, 100)
+    assert !first.current
+    assert first.first == 0 && first.end == 2041
+    assert r.colors.read_to() == 100
+    assert r.token_of(2020, "let") == Option.Some(Token.Keyword)
+    let frames: u64 = 0
+    while !r.colors.keep_up(r.editor.text(), 2000, 2040, 100).current {
+        frames += 1
+    }
+    // To so many lines past the view.
+    assert r.colors.read_to() == 3002
+    assert frames < 30
+}
+
+test "a host's own tokens" {
+    let h = Highlighter.of_host()
+    assert h.put(1, [span_of(2, 4, .Keyword)])
+    assert !h.put(1, [span_of(2, 4, .Keyword)])
+    assert h.tokens(0) is .None
+    assert tokens_of(h, 1) == [span_of(2, 4, .Keyword)]
+    assert h.is_current(100)
+    // They go along with edits until there are others.
+    let e = CodeEditor.new("a\nb kw", editing.EditOptions {}, editing.CodeRules {})
+    let version = e.revisions().text
+    let _outcome = e.edit([editing.Replacement { range: sp(0, 2), text: "x\ny\nz" }])
+    h.follow(e.text(), e.news(version))
+    assert tokens_of(h, 2) == [span_of(3, 5, .Keyword)]
+}
+
+test "an edit as parsers want to be told of it" {
+    let old = editing.Rope.new("ab\ncd kw\nef")
+    // `cd` on line 1 becomes `x\ny`.
+    let broken = editing.Rope.new("ab\nx\ny kw\nef")
+    let one = text_edit(old, broken, [editing.Change { range: sp(3, 5), new_len: 3 }],
+        editing.LineSpan { first: 1, old_count: 1, new_count: 2 })
+    assert one == TextEdit {
+        start_byte: 3,
+        old_end_byte: 5,
+        new_end_byte: 6,
+        start: TextPoint { line: 1, column: 0 },
+        old_end: TextPoint { line: 1, column: 2 },
+        new_end: TextPoint { line: 2, column: 1 },
+    }
+    let joined = text_edit(broken, old, [editing.Change { range: sp(3, 6), new_len: 2 }],
+        editing.LineSpan { first: 1, old_count: 2, new_count: 1 })
+    assert joined.old_end == TextPoint { line: 2, column: 1 }
+    assert joined.new_end == TextPoint { line: 1, column: 2 }
+    // Several changes are one over the lines they touched.
+    let changes = [editing.Change { range: sp(3, 5), new_len: 2 }, editing.Change { range: sp(8, 8), new_len: 1 }]
+    let several = text_edit(old, editing.Rope.new("ab\nCD kw!\nef"), changes,
+        editing.LineSpan { first: 1, old_count: 1, new_count: 1 })
+    assert (several.start_byte, several.old_end_byte, several.new_end_byte) == (3, 8, 9)
+    assert several.old_end == TextPoint { line: 1, column: 5 }
+    assert several.new_end == TextPoint { line: 1, column: 6 }
+}

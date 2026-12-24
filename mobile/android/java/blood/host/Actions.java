@@ -31,6 +31,14 @@ final class Actions {
         if (board != null) board.setPrimaryClip(ClipData.newPlainText("", text));
     }
 
+    /** The text of the clipboard, or an empty one. */
+    static String pasted(Context context) {
+        ClipboardManager board = context.getSystemService(ClipboardManager.class);
+        ClipData all = board != null ? board.getPrimaryClip() : null;
+        CharSequence text = all != null && all.getItemCount() > 0 ? all.getItemAt(0).coerceToText(context) : null;
+        return text != null ? text.toString() : "";
+    }
+
     /** Opens an address in the app that is made for it. Nothing happens if there is none. */
     static void openUrl(Context context, String url) {
         Intent intent = new Intent(Intent.ACTION_VIEW, Uri.parse(url).normalizeScheme());

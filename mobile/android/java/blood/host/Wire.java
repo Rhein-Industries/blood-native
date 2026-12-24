@@ -12,12 +12,12 @@ import java.nio.charset.StandardCharsets;
  * <p>Reading past the end throws {@link java.nio.BufferUnderflowException}.
  */
 final class Wire {
-    static final int VERSION = 2;
+    static final int VERSION = 3;
 
     /** Operations of an update. */
     static final int END = 0, CREATE = 1, REMOVE = 2, MOVE = 3, FRAME = 4, LOOK = 5, CONTENT = 6, WANTS = 7, ACCESS = 8, EXTENT = 9,
             FOCUS = 20, BLUR = 21, REVEAL = 22, SCROLL_TO = 23, SELECT = 24, TITLE = 25, COPY = 26, OPEN_URL = 27, RESIZE = 28,
-            MINIMIZE = 29, MAXIMIZE = 30, FULLSCREEN = 31;
+            MINIMIZE = 29, MAXIMIZE = 30, FULLSCREEN = 31, PASTE = 32, TYPE_AT = 33;
 
     /** Kinds of nodes. */
     static final int VIEW = 0, TEXT = 1, IMAGE = 2, SCROLL = 3, INPUT = 4, CANVAS = 5, CONTROL = 6;
@@ -31,9 +31,13 @@ final class Wire {
      * More of the same. With {@code MODAL} nothing else can be used while an overlay is open,
      * {@code PASSIVE} ones are notices that a press or Escape does not close, {@code PRESS_THROUGH}
      * lets the press that closes one do something else besides, and with {@code NO_POINTER} the
-     * pointer goes through a node. {@code WANTS_SELECT} asks for what is selected in a field.
+     * pointer goes through a node. {@code WANTS_SELECT} asks for what is selected in a field,
+     * {@code WANTS_LOAD} for what came of its picture, and {@code WANTS_TEXT} for what is typed. A
+     * finger that goes sideways ({@code PAN_X}) or up and down ({@code PAN_Y}) on a node that wants the
+     * pointer scrolls what is around it: see {@link Touch}.
      */
-    static final int MODAL = 0x4000, PASSIVE = 0x10000, PRESS_THROUGH = 0x20000, NO_POINTER = 0x40000, WANTS_SELECT = 0x80000;
+    static final int MODAL = 0x4000, PASSIVE = 0x10000, PRESS_THROUGH = 0x20000, NO_POINTER = 0x40000, WANTS_SELECT = 0x80000,
+            WANTS_LOAD = 0x100000, WANTS_TEXT = 0x200000, PAN_X = 0x800000, PAN_Y = 0x1000000;
 
     /** Held modifier keys. */
     static final int SHIFT = 1, CTRL = 2, ALT = 4, SUPER = 8;
@@ -88,6 +92,12 @@ final class Wire {
     /** A color as Android has it, {@code 0xAARRGGBB}. */
     int color() {
         return Integer.rotateRight(u32(), 8);
+    }
+
+    /** A number of any size: an open end of a range is infinite. */
+    double any() {
+        double v = in.getDouble();
+        return Double.isNaN(v) ? 0 : v;
     }
 
     float[] floats(int n) {

@@ -43,7 +43,7 @@ final class Script {
 
     /** The state of a node for a screen reader. The first three are 0 for neither, 1 for no, 2 for yes, 3 for partly. */
     Script access(long id, int role, int checked, int selected, int expanded, String label, String value) {
-        return u8(Wire.ACCESS).u64(id).u8(role).u8(checked).u8(selected).u8(expanded).u8(0).u8(0).u32(0).str(label).str("").str(value);
+        return u8(Wire.ACCESS).u64(id).u8(role).u32(0).u8(checked).u8(selected).u8(expanded).u8(0).str(label).str("").str(value);
     }
 
     Script wants(long id, int wants) { return u8(Wire.WANTS).u64(id).u32(wants); }

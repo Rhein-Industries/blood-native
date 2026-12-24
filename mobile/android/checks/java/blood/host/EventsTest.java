@@ -43,7 +43,7 @@ public class EventsTest {
         ByteBuffer first = ears.raw(0);
         assertEquals(24, first.get() & 0xff);
         assertEquals("the view is empty", 1, first.getLong());
-        assertEquals("en-US", new String(first.array(), 61, first.capacity() - 61, StandardCharsets.UTF_8));
+        assertEquals("en-US|" + java.util.TimeZone.getDefault().getID(), new String(first.array(), 61, first.capacity() - 61, StandardCharsets.UTF_8).replace(Events.BETWEEN, "|"));
         ByteBuffer in = ears.raw(1);
         assertEquals(61, in.remaining());
         assertEquals(19, in.get() & 0xff);
@@ -63,7 +63,7 @@ public class EventsTest {
     }
 
     @Test @Config(qualifiers = "de-rAT-w411dp-h823dp-xhdpi-notouch") public void aTelevisionHasNoFingersAndTheLanguageIsTold() {
-        assertEquals("de-AT", new String(ears.raw(0).array(), 61, ears.raw(0).capacity() - 61, StandardCharsets.UTF_8));
+        assertEquals("de-AT|" + java.util.TimeZone.getDefault().getID(), new String(ears.raw(0).array(), 61, ears.raw(0).capacity() - 61, StandardCharsets.UTF_8).replace(Events.BETWEEN, "|"));
         assertEquals(0, ears.raw(1).getInt(49) & 32);
     }
 
@@ -243,13 +243,14 @@ public class EventsTest {
         s.drag(android.view.DragEvent.ACTION_DRAG_LOCATION, n, null);
         assertEquals("DRAG_OVER drop 1\n", heard());
         s.drag(android.view.DragEvent.ACTION_DROP, n, ClipData.newPlainText("", "some text"));
-        assertEquals("DROP_TEXT drop 0 \"some text\"\n", heard());
+        String middle = Ears.number(n.frame[2] / 2) + " " + Ears.number(n.frame[3] / 2);
+        assertEquals("the place in the node, too", "DROP_TEXT drop " + middle + " \"some text\"\n", heard());
         s.drag(android.view.DragEvent.ACTION_DRAG_LOCATION, n, null);
         heard();
         s.drag(android.view.DragEvent.ACTION_DROP, n, ClipData.newRawUri("", android.net.Uri.fromFile(file)));
         Stage.pictures();
         String got = heard();
-        assertTrue(got, got.startsWith("DROP_FILES drop 0 \"/") && got.endsWith("a b.txt\"\n"));
+        assertTrue(got, got.startsWith("DROP_FILES drop " + middle + " \"/") && got.endsWith("a b.txt\"\n"));
         String path = got.substring(got.indexOf('"') + 1, got.lastIndexOf('"'));
         assertArrayEquals("content".getBytes(StandardCharsets.UTF_8), java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path)));
     }

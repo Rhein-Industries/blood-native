@@ -236,13 +236,52 @@ public class FormTest {
         assertTrue(s.activity().isFinishing());
     }
 
-    @Test public void aTrapIsAnExceptionAndNotTheEndOfTheProcess() {
-        try {
-            s.tap(s.find("Trap"));
-            fail("nothing was thrown");
-        } catch (IllegalStateException e) {
-            assertTrue(e.getMessage(), e.getMessage().contains("index") || e.getMessage().contains("bounds"));
-        }
+    @Test public void aTrapReachesAListenerAndDoesNotEndTheProcess() {
+        RuntimeException[] heard = {null};
+        int[] times = {0};
+        s.view.setTrapListener((view, why) -> {
+            assertSame(s.view, view);
+            heard[0] = why;
+            times[0]++;
+        });
+        org.robolectric.shadows.ShadowLog.clear();
+        s.tap(s.find("Trap"));
+        assertTrue(heard[0] instanceof Trap);
+        assertTrue(heard[0].getMessage(), heard[0].getMessage().contains("index") || heard[0].getMessage().contains("bounds"));
+        assertTrue(s.view.hasStopped());
+        // The log of the device has it, too.
+        boolean logged = false;
+        for (org.robolectric.shadows.ShadowLog.LogItem l : org.robolectric.shadows.ShadowLog.getLogsForTag("blood")) logged |= l.msg.contains(heard[0].getMessage());
+        assertTrue(logged);
+        // What it showed is still there, and nothing that the user does with it goes wrong.
+        s.tap(s.find("Trap"));
+        s.tap(s.find("Press 0"));
+        s.type(KeyEvent.KEYCODE_TAB);
+        s.picture();
+        assertEquals(1, times[0]);
+        // Another program can take its place.
+        s.view.show(Stage.program(""));
+        s.layout();
+        Stage.pass(50);
+        assertFalse(s.view.hasStopped());
+        s.tap(s.find("Press 0"));
+        s.find("Press 1");
+    }
+
+    @Test public void theActivityShowsATrapAndStartsAgain() {
+        s.tap(s.find("Trap"));
+        Stage.idle();
+        android.view.ViewGroup page = s.activity().findViewById(android.R.id.content);
+        java.util.ArrayList<View> texts = new java.util.ArrayList<>();
+        page.findViewsWithText(texts, "This app has stopped", View.FIND_VIEWS_WITH_TEXT);
+        assertEquals(1, texts.size());
+        texts.clear();
+        page.findViewsWithText(texts, "Start again", View.FIND_VIEWS_WITH_TEXT);
+        assertTrue(texts.get(0).performClick());
+        s.view = ((AppActivity) s.activity()).view();
+        s.layout();
+        Stage.pass(50);
+        s.find("Press 0");
     }
 
     // ---- staying alive ----

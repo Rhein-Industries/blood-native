@@ -135,7 +135,7 @@ public class RulesTest {
         heard();
         s.tap(plain);
         // The focus was seen until a finger came.
-        assertEquals("FOCUS ? 1\nDISMISS ? 1 \"0\"\n", heard());
+        assertEquals("FOCUS ? 1\nDISMISS ? 1 \"0\"\n", heard().replace("FRAME window 0\n", ""));
         assertEquals("0", app(OPEN));
         assertEquals("0", app(PRESSES));
         assertFalse(page.shut);

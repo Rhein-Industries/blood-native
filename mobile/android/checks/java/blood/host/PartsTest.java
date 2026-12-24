@@ -1,0 +1,578 @@
+package blood.host;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+import static org.robolectric.Shadows.shadowOf;
+
+import android.content.ClipData;
+import android.content.ClipboardManager;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.text.InputType;
+import android.text.SpannableString;
+import android.text.style.BackgroundColorSpan;
+import android.view.KeyEvent;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
+import android.view.inputmethod.InputMethodManager;
+import org.junit.After;
+import org.junit.Test;
+import org.junit.runner.RunWith;
+import org.robolectric.RobolectricTestRunner;
+import org.robolectric.annotation.Config;
+import org.robolectric.annotation.GraphicsMode;
+
+/** Fingers and keyboards on components of base and on nodes that draw themselves: see parts.blood. */
+@RunWith(RobolectricTestRunner.class)
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@Config(sdk = {28, 36}, qualifiers = "w411dp-h823dp-xxhdpi")
+public class PartsTest {
+    private Stage s;
+
+    private void open(String page) {
+        s = new Stage(Stage.program("parts " + page));
+        Stage.pass(400);
+    }
+
+    @After public void close() {
+        s.close();
+    }
+
+    /** What the app has noted so far. */
+    private String log() {
+        return s.saved().split("\n")[0].split("\t", -1)[1];
+    }
+
+    private static float px(double points) {
+        return (float) points * 3;
+    }
+
+    /** The scrolling node around the text. */
+    private NodeView scroller(String inside) {
+        for (NodeView n = s.find(inside); n != null; n = n.around()) if (n.scrolling != null) return n;
+        throw new AssertionError("nothing scrolls around " + inside);
+    }
+
+    private float[] on(String text) {
+        return s.middle(s.find(text));
+    }
+
+    private static float[] by(float[] at, double x, double y) {
+        return new float[] {at[0] + px(x), at[1] + px(y)};
+    }
+
+    /** Moves the finger in steps of 10 points, as a finger does. */
+    private float[] drag(float[] from, double x, double y) {
+        int steps = (int) Math.ceil(Math.max(Math.abs(x), Math.abs(y)) / 10);
+        for (int i = 1; i <= steps; i++) {
+            Stage.pass(16);
+            s.finger(MotionEvent.ACTION_MOVE, by(from, x * i / steps, y * i / steps));
+        }
+        return by(from, x, y);
+    }
+
+    private void still(float[] at) {
+        Stage.pass(200);
+        s.finger(MotionEvent.ACTION_MOVE, at);
+        Stage.pass(200);
+        s.finger(MotionEvent.ACTION_UP, at);
+    }
+
+    // ---- pull to refresh ----
+
+    @Test public void anAreaIsPulledAtItsTopAndScrollsOtherwise() {
+        open("pull");
+        NodeView list = scroller("Row 1");
+        // Up: the rows go.
+        float[] at = on("Row 5");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, -100);
+        assertTrue("" + list.getScrollY(), list.getScrollY() >= px(80));
+        // Down again without letting go: back to the top, and on from there the whole area is pulled.
+        at = drag(at, 0, 100);
+        assertEquals(0, list.getScrollY());
+        assertEquals("", log());
+        at = drag(at, 0, 250);
+        Stage.idle();
+        assertTrue("the rows come down with the finger", list.shown().transform[1] > 20);
+        still(at);
+        assertEquals("reload ", log());
+        assertEquals(0, list.getScrollY());
+        Stage.pass(1500);
+        // From the top right away, and let go too early.
+        at = on("Row 2");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, 40);
+        assertTrue(list.shown().transform[1] > 0);
+        still(at);
+        Stage.pass(600);
+        assertEquals("reload ", log());
+        assertEquals(0, list.shown().transform[1], 0.01);
+    }
+
+    @Test public void aPullThatTurnsBackBecomesAScroll() {
+        open("pull");
+        NodeView list = scroller("Row 1");
+        float[] at = on("Row 3");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, 60);
+        assertTrue(list.shown().transform[1] > 0);
+        at = drag(at, 0, -160);
+        Stage.idle();
+        assertTrue("" + list.getScrollY(), list.getScrollY() > px(60));
+        still(at);
+        assertEquals("", log());
+    }
+
+    // ---- sheets ----
+
+    /** The top of the sheet in the view, in pixels. */
+    private float top() {
+        return s.spot(s.find("Goal"), 0, 0)[1];
+    }
+
+    @Test public void aSheetWithAListIsDraggedAndScrolled() {
+        open("sheet");
+        Stage.show(s.picture(), "sheet");
+        NodeView list = scroller("Row 1");
+        float start = top();
+        // The list goes first where it can.
+        float[] at = on("Row 3");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, -80);
+        assertTrue("" + list.getScrollY(), list.getScrollY() > px(50));
+        assertEquals("the sheet stays", start, top(), 1);
+        // Back at its top the sheet goes down with the finger.
+        at = drag(at, 0, 160);
+        assertEquals(0, list.getScrollY());
+        assertTrue("" + (top() - start), top() - start > px(40));
+        // And when the finger comes back, so does the sheet, and then the list goes on.
+        at = drag(at, 0, -160);
+        Stage.pass(600);
+        assertEquals(start, top(), 3);
+        assertTrue("" + list.getScrollY(), list.getScrollY() > px(40));
+        still(at);
+        assertEquals("", log());
+        // A button in it can be the start of a drag, but is not pressed then.
+        list.scrolling.stop();
+        list.scrolling.to(0, 0);
+        Stage.pass(200);
+        at = on("Press me");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, 500);
+        s.finger(MotionEvent.ACTION_UP, at);
+        s.watch(800);
+        assertEquals("open:false ", log());
+        s.tap(s.find("Open"));
+        Stage.pass(800);
+        s.tap(s.find("Press me"));
+        assertEquals("open:false open:true press ", log());
+    }
+
+    // ---- rows that are swiped ----
+
+    @Test public void aRowIsSwipedSidewaysAndTheListScrolls() {
+        open("swipe");
+        NodeView list = scroller("Row 1");
+        float[] at = on("Row 2");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, -60);
+        still(at);
+        assertTrue(list.getScrollY() > px(30));
+        assertEquals("the row has heard nothing", "", log());
+        list.scrolling.stop();
+        list.scrolling.to(0, 0);
+        at = on("Row 2");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 60, 5);
+        s.finger(MotionEvent.ACTION_UP, at);
+        assertEquals(0, list.getScrollY());
+        assertTrue(log(), log().startsWith("row-2:Down:") && log().contains("row-2:Move:") && log().contains("row-2:Up:") && !log().contains("Cancel"));
+        // It starts where the finger went down, and moves as far as the finger.
+        String[] parts = log().trim().split(" ");
+        double from = Double.parseDouble(parts[0].split(":")[2].split(",")[0]), to = Double.parseDouble(parts[parts.length - 1].split(":")[2].split(",")[0]);
+        assertEquals(60, to - from, 2);
+    }
+
+    @Test public void aNodeOfItsOwnGetsTheFingerAtOnce() {
+        open("swipe");
+        float[] at = s.middle(s.find("board"));
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        Stage.idle();
+        assertEquals("board:Down:100,50 ", log());
+        at = drag(at, 0, 5);
+        s.finger(MotionEvent.ACTION_UP, at);
+        Stage.idle();
+        assertEquals("board:Down:100,50 board:Move:100,55 board:Up:100,55 ", log());
+    }
+
+    // ---- what scrolls in what scrolls ----
+
+    @Test public void theInnerListHandsTheFingerOn() {
+        open("nested");
+        NodeView inner = scroller("Row 1"), outer = inner.around().scrolling != null ? inner.around() : null, side = scroller("Col 1");
+        assertNotNull(outer);
+        float[] at = on("Row 1");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, -180);
+        assertEquals("as far as it goes", px(100), inner.getScrollY(), 1);
+        assertTrue("" + outer.getScrollY(), outer.getScrollY() > px(40));
+        still(at);
+        outer.scrolling.stop();
+        outer.scrolling.to(0, 0);
+        at = on("Col 1");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, -60, 10);
+        assertTrue(side.getScrollX() > px(30));
+        assertEquals(0, outer.getScrollY());
+        still(at);
+        // Up and down it is not for the one that goes sideways.
+        int before = side.getScrollX();
+        at = on("Col 2");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 5, -60);
+        assertTrue(outer.getScrollY() > px(30));
+        assertEquals(before, side.getScrollX());
+        still(at);
+    }
+
+    // ---- menus ----
+
+    @Test public void menusOfBaseComeAsSheetsAndCanBeUsed() {
+        open("menus");
+        s.tap(s.find("Edit"));
+        Stage.pass(600);
+        Stage.show(s.picture(), "menu-sheet");
+        s.tap(s.find("Copy"));
+        Stage.pass(600);
+        assertEquals("picked:copy ", log());
+        // A long press opens the menu of an area.
+        float[] at = s.spot(s.find("Hold me"), 20, 20);
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        Stage.pass(1000);
+        s.finger(MotionEvent.ACTION_UP, at);
+        Stage.pass(600);
+        s.tap(s.find("More"));
+        Stage.pass(600);
+        s.tap(s.find("Deep"));
+        Stage.pass(600);
+        assertEquals("picked:copy picked:deep ", log());
+        // Back closes it.
+        s.tap(s.find("Edit"));
+        Stage.pass(600);
+        assertTrue(s.view.back());
+        Stage.pass(600);
+        assertFalse(s.view.back());
+        assertEquals("picked:copy picked:deep ", log());
+    }
+
+    // ---- typing into what draws itself ----
+
+    private InputConnection keyboard(NodeView n, EditorInfo info) {
+        assertTrue(n.isFocused());
+        assertTrue(n.onCheckIsTextEditor());
+        InputConnection c = n.onCreateInputConnection(info);
+        assertNotNull(c);
+        return c;
+    }
+
+    @Test public void aKeyboardTypesIntoAnEditorOfItsOwn() {
+        open("typed");
+        NodeView term = s.find("term");
+        InputMethodManager keyboards = s.activity().getSystemService(InputMethodManager.class);
+        assertFalse(shadowOf(keyboards).isSoftInputVisible());
+        s.tap(term);
+        assertTrue("a tap brings the keyboard", shadowOf(keyboards).isSoftInputVisible());
+        assertEquals("the app says where the cursor is", new android.graphics.RectF(30, 60, 33, 105), term.typesAt);
+        EditorInfo info = new EditorInfo();
+        InputConnection c = keyboard(term, info);
+        assertEquals("no keyboard may change what is a command", InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS, info.inputType & InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        c.commitText("ls", 1);
+        // Composed letter by letter, with the part at work marked, and then another word chosen.
+        c.setComposingText("\u306b", 1);
+        SpannableString marked = new SpannableString("\u306b\u307b");
+        marked.setSpan(new BackgroundColorSpan(0xff00ff00), 1, 2, 0);
+        c.setComposingText(marked, 1);
+        c.commitText("\u65e5\u672c", 1);
+        assertEquals("focus:true typed:ls compose:\u306b:3-3 compose:\u306b\u307b:3-6 compose::0-0 typed:\u65e5\u672c ", log());
+        String before = log();
+        c.commitText("a\nb", 1);
+        c.deleteSurroundingText(2, 1);
+        c.performEditorAction(EditorInfo.IME_ACTION_DONE);
+        assertEquals("typed:a key:Enter/0// typed:b key:Backspace/0// key:Backspace/0// key:Delete/0// key:Enter/0// ", log().substring(before.length()));
+        assertEquals("", c.getTextBeforeCursor(10, 0).toString());
+        // Leaving with a word half written keeps it.
+        before = log();
+        c.setComposingText("hal", 1);
+        s.tap(s.find("After"));
+        s.view.requestFocus();
+        Stage.idle();
+        assertTrue(log(), log().substring(before.length()).startsWith("compose:hal:3-3 "));
+        assertTrue(log(), log().contains("compose::0-0 typed:hal focus:false "));
+        Stage.pass(100);
+        assertFalse(shadowOf(keyboards).isSoftInputVisible());
+        // The keyboard may still say something. Nobody hears it.
+        before = log();
+        c.commitText("x", 1);
+        assertEquals(before, log());
+    }
+
+    @Test public void aHardwareKeyboardTypesPastesAndLeaves() {
+        open("typed");
+        NodeView term = s.find("term");
+        term.requestFocus();
+        Stage.idle();
+        s.type(KeyEvent.KEYCODE_A);
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_B, KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON, 0);
+        s.key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_B, KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON, 0);
+        s.type(KeyEvent.KEYCODE_SPACE);
+        s.type(KeyEvent.KEYCODE_ENTER);
+        s.type(KeyEvent.KEYCODE_DPAD_LEFT);
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_C, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, 0);
+        assertEquals("the second time to say that the focus shows", "focus:true focus:true typed:a typed:B typed:  key:Enter/0// key:ArrowLeft/0// key:c/2/KeyC/c ", log());
+        String before = log();
+        ClipboardManager board = (ClipboardManager) s.activity().getSystemService(Context.CLIPBOARD_SERVICE);
+        board.setPrimaryClip(ClipData.newPlainText("", "from beside"));
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_V, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, 0);
+        Stage.idle();
+        assertEquals("paste:from beside ", log().substring(before.length()));
+        // What it leaves is for the app, and Tab goes on.
+        before = log();
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_Q, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, 0);
+        s.type(KeyEvent.KEYCODE_TAB);
+        assertEquals("quit? focus:false ", log().substring(before.length()));
+        assertFalse(term.isFocused());
+    }
+
+    @Test public void theRichEditorIsTypedIntoAndScrollsUnderAFinger() {
+        open("letter");
+        NodeView area = s.find("Letter");
+        s.tap(area);
+        Stage.idle();
+        EditorInfo info = new EditorInfo();
+        InputConnection c = keyboard(area, info);
+        assertEquals("a letter may be corrected", 0, info.inputType & InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        for (int i = 0; i < 30; i++) c.commitText("line " + i + "\n", 1);
+        Stage.pass(300);
+        Stage.show(s.picture(), "letter");
+        String html = s.saved().split("\n")[0].split("\t", -1)[2];
+        assertTrue(html, html.startsWith("<p>line 0</p><p>line 1</p>"));
+        NodeView page = null;
+        for (NodeView n : s.all()) if (n.scrolling != null) page = n;
+        assertNotNull(page);
+        assertTrue("it follows the cursor", page.getScrollY() > 0);
+        float[] at = s.middle(area);
+        int was = page.getScrollY();
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, 80);
+        still(at);
+        assertTrue(was + " " + page.getScrollY(), page.getScrollY() < was - px(50));
+    }
+
+    // ---- long lists ----
+
+    @Test public void aListOfAHundredThousandRowsMakesOnlyThoseInSight() {
+        open("list");
+        NodeView list = scroller("File 1");
+        int views = s.all().size();
+        assertTrue("" + views, views < 200);
+        long worst = 0, all = 0;
+        int steps = 200;
+        for (int i = 1; i <= steps; i++) {
+            long since = System.nanoTime();
+            // Fast: a third of the screen for each frame.
+            list.scrolling.to(0, i * px(250));
+            Stage.pass(16);
+            long took = System.nanoTime() - since;
+            all += took;
+            if (i > 20) worst = Math.max(worst, took);
+        }
+        assertTrue(s.all().size() < 250);
+        s.find("File " + (int) (steps * 250 / 48 + 3));
+        System.out.printf("a list of 100,000 rows: %d views, %.1f ms for each frame of a fast scroll on average, %.1f ms at worst%n", s.all().size(), all / 1e6 / steps, worst / 1e6);
+        list.scrolling.to(0, list.scrolling.maxY());
+        Stage.pass(100);
+        s.find("File 99999");
+    }
+
+    // ---- what the host tells ----
+
+    private boolean shows(String part) {
+        for (NodeView n : s.all()) if (n.text != null && n.text.text.toString().contains(part)) return true;
+        return false;
+    }
+
+    @Test @Config(qualifiers = "de-rAT-w411dp-h823dp-xxhdpi") public void languageZoneAndHoursAreTold() {
+        java.util.TimeZone was = java.util.TimeZone.getDefault();
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Europe/Vienna"));
+            open("told");
+            assertTrue(shows("zone Europe/Vienna"));
+            assertTrue("as Austria does it", shows("hours false"));
+            assertTrue(shows("de-AT"));
+            android.provider.Settings.System.putString(s.activity().getContentResolver(), android.provider.Settings.System.TIME_12_24, "12");
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Tokyo"));
+            s.activity().sendBroadcast(new android.content.Intent(android.content.Intent.ACTION_TIME_CHANGED));
+            Stage.pass(50);
+            assertTrue(shows("zone Asia/Tokyo"));
+            assertTrue("as the user wants it", shows("hours true"));
+        } finally {
+            java.util.TimeZone.setDefault(was);
+        }
+    }
+
+    @Test public void filesAreKeptAndFoundAgain() throws Exception {
+        java.io.File data = java.nio.file.Files.createTempDirectory("data").toFile(), cache = java.nio.file.Files.createTempDirectory("cache").toFile();
+        Stage.program("").stop();
+        NativeProgram.setFolders(data, cache);
+        open("told");
+        assertTrue(shows(data + "/checks " + cache + "/checks " + data + "/checks/logs"));
+        NodeView field = s.find("Name");
+        field.field.requestFocus();
+        field.field.setText("Ada");
+        Stage.idle();
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_S, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, 0);
+        s.key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_S, KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON, 0);
+        assertTrue(log(), log().endsWith("stored "));
+        s.close();
+        open("told");
+        assertEquals("Ada", s.find("Name").field.getText().toString());
+    }
+
+    @Test public void shortcutsWorkBesideAndInsideOfAField() {
+        open("told");
+        int ctrl = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+        assertEquals("good:true bad:false ", sorted(log()));
+        String name = s.find("Name").field.getText().toString();
+        for (boolean inside : new boolean[] {false, true}) {
+            String before = log();
+            if (inside) s.find("Name").field.requestFocus(); else s.view.requestFocus();
+            s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_K, ctrl, 0);
+            s.key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_K, ctrl, 0);
+            assertEquals("one more key is to come", before, log());
+            s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_B, ctrl, 0);
+            s.key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_B, ctrl, 0);
+            s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_SLASH, ctrl, 0);
+            assertEquals("bold comment ", log().substring(before.length()));
+        }
+        assertEquals("nothing of it was typed", name, s.find("Name").field.getText().toString());
+    }
+
+    /** Which of the two pictures is known first is up to chance. */
+    private static String sorted(String log) {
+        return log.startsWith("bad:false ") ? "good:true bad:false " + log.substring("bad:false good:true ".length()) : log;
+    }
+
+    @Test public void postsGoBothWays() throws Exception {
+        open("told");
+        String[] back = {""};
+        s.view.setPostListener("weather", bytes -> back[0] += new String(bytes, java.nio.charset.StandardCharsets.UTF_8) + ";");
+        s.view.tell("weather", "sunny \u2600".getBytes(java.nio.charset.StandardCharsets.UTF_8));
+        s.view.tell("nobody", new byte[] {1, 2});
+        Thread other = new Thread(() -> s.view.tell("weather", "rain".getBytes()));
+        other.start();
+        other.join();
+        Stage.pass(50);
+        assertTrue(log(), log().endsWith("heard:sunny \u2600 heard:rain "));
+        assertEquals("sunny \u2600;rain;", back[0]);
+    }
+
+    @Test @Config(sdk = 36) public void anAppAsksToDrawBehindTheBars() {
+        open("told");
+        android.view.WindowInsets bars = new android.view.WindowInsets.Builder()
+                .setInsets(android.view.WindowInsets.Type.statusBars(), android.graphics.Insets.of(0, 90, 0, 0))
+                .setInsets(android.view.WindowInsets.Type.navigationBars(), android.graphics.Insets.of(0, 0, 0, 60)).build();
+        s.view.dispatchApplyWindowInsets(bars);
+        s.layout();
+        int ctrl = KeyEvent.META_CTRL_ON | KeyEvent.META_CTRL_LEFT_ON;
+        assertTrue(shows("insets 0 0 0"));
+        assertEquals(90, s.view.originY());
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_F, ctrl, 0);
+        s.layout();
+        assertTrue(shows("insets 30 20 0"));
+        assertEquals(0, s.view.originY());
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_G, ctrl, 0);
+        s.layout();
+        assertTrue(shows("insets 0 0 0"));
+        s.close();
+        // And from its first picture on.
+        s = new Stage(Stage.program("parts told behind"));
+        s.view.dispatchApplyWindowInsets(bars);
+        s.layout();
+        assertTrue(shows("insets 30 20 0"));
+    }
+
+    @Test public void namesAreCutAtTheirStartAndInTheirMiddle() {
+        open("told");
+        Bitmap b = s.picture();
+        Stage.show(b, "cut");
+        int[] at = new int[3], left = new int[3];
+        int i = 0;
+        for (NodeView n : s.all()) {
+            if (n.text == null || !n.text.text.toString().startsWith("/storage")) continue;
+            android.text.Layout l = n.text.fit(n.inside().width());
+            assertEquals(1, l.getLineCount());
+            assertTrue(l.getEllipsisCount(0) > 0);
+            assertTrue(l.getLineMax(0) <= n.getWidth() + 2);
+            at[i] = l.getEllipsisStart(0);
+            left[i++] = n.text.text.length() - at[0] - l.getEllipsisCount(0);
+        }
+        assertEquals(3, i);
+        assertTrue("at the end", at[0] > 5);
+        assertEquals("at the start", 0, at[1]);
+        assertTrue("in the middle", at[2] > 3 && at[2] < at[0]);
+    }
+
+    @Test public void memoryIsGivenBackWhenItIsShort() {
+        open("told");
+        Stage.pictures();
+        assertTrue("" + Pictures.kept(), Pictures.kept() > 0);
+        assertTrue(s.view.units.texts.size() > 0);
+        s.activity().getApplication().onTrimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+        assertEquals(0, Pictures.kept());
+        assertEquals(0, s.view.units.texts.size());
+        s.picture();
+    }
+
+    @Test public void anAppThatCannotStartSaysSo() {
+        Trap[] why = {null};
+        try {
+            Stage.program("parts stops");
+        } catch (Trap e) {
+            why[0] = e;
+        }
+        assertNotNull(why[0]);
+        assertTrue(why[0].getMessage(), why[0].getMessage().contains("index") || why[0].getMessage().contains("bounds"));
+        // The next one is none the worse for it.
+        open("told");
+    }
+
+    // ---- beside other views ----
+
+    @Test public void theTabKeyLeavesAViewAmongOthers() {
+        open("typed");
+        android.widget.LinearLayout all = new android.widget.LinearLayout(s.activity());
+        all.setOrientation(android.widget.LinearLayout.VERTICAL);
+        android.widget.Button above = new android.widget.Button(s.activity()), below = new android.widget.Button(s.activity());
+        for (View v : new View[] {above, below}) v.setFocusableInTouchMode(true);
+        ((android.view.ViewGroup) s.view.getParent()).removeView(s.view);
+        all.addView(above, 900, 150);
+        all.addView(s.view, new android.widget.LinearLayout.LayoutParams(1200, 1500));
+        all.addView(below, 900, 150);
+        s.activity().setContentView(all);
+        s.layout();
+        s.find("term").requestFocus();
+        s.type(KeyEvent.KEYCODE_TAB);
+        assertEquals("a button", Wire.VIEW, NodeView.of(s.view.findFocus()).kind);
+        assertFalse(s.find("term").isFocused());
+        s.type(KeyEvent.KEYCODE_TAB);
+        assertTrue("on to what is below", below.isFocused());
+        s.find("term").requestFocus();
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON, 0);
+        assertTrue("and back to what is above", above.isFocused());
+    }
+}

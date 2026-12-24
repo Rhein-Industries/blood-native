@@ -12,7 +12,9 @@ import java.util.ArrayDeque;
 final class Events {
     static final int PRESS = 1, CONTEXT = 2, HOVER = 3, ACTIVE = 4, FOCUS = 5, KEY = 6, POINTER = 7, WHEEL = 8, TEXT = 9,
             SELECT = 10, SUBMIT = 11, NUMBER = 12, TOGGLE = 13, SCROLL = 14, DRAG_OVER = 15, DROP_FILES = 16, DROP_TEXT = 17, DISMISS = 18,
-            ENV = 19, FRAME = 20, LINK = 23, LOCALE = 24;
+            ENV = 19, FRAME = 20, TYPED = 22, LINK = 23, LOCALE = 24, COMPOSE = 25, PASTE = 26, LOADED = 27;
+    /** A post from Java, which only {@code run.blood} knows: the code is the length of its name, which stands before its bytes. */
+    static final int POST = 200;
     /** In place of the node of an {@link #ENV} or a {@link #LOCALE}: the app has to fill an empty view, as {@code run.blood} says. */
     static final int NEW_VIEWS = 1;
 
@@ -20,7 +22,7 @@ final class Events {
     static final int DOWN = 0, MOVE = 1, UP = 2, CANCEL = 3, OVER = 4;
 
     /** Bits of an {@link #ENV} event, and the system that its code names. */
-    static final int DARK = 1, REDUCED_MOTION = 2, HIGH_CONTRAST = 4, RTL = 8, IN_FRONT = 16, TOUCH = 32, ANDROID = 4;
+    static final int DARK = 1, REDUCED_MOTION = 2, HIGH_CONTRAST = 4, RTL = 8, IN_FRONT = 16, TOUCH = 32, FULL_SCREEN = 512, ANDROID = 4;
 
     /** Stands between the parts of a text, as no key and no path has it. */
     static final String BETWEEN = "\u001f";
@@ -44,7 +46,7 @@ final class Events {
             if (last == null || kind != last.kind || id != last.id) return false;
             switch (kind) {
                 case POINTER: return code == last.code && ((code & 0xff) == MOVE || (code & 0xff) == OVER);
-                case SCROLL: case ENV: case FRAME: case TEXT: case NUMBER: case SELECT: return true;
+                case SCROLL: case ENV: case FRAME: case TEXT: case NUMBER: case SELECT: case COMPOSE: return true;
                 default: return false;
             }
         }
@@ -53,7 +55,10 @@ final class Events {
     private final ArrayDeque<Event> queue = new ArrayDeque<>();
 
     void push(int kind, long id, double now, double a, double b, double c, double d, int mods, int code, String text) {
-        byte[] t = text.getBytes(StandardCharsets.UTF_8);
+        push(kind, id, now, a, b, c, d, mods, code, text.getBytes(StandardCharsets.UTF_8));
+    }
+
+    void push(int kind, long id, double now, double a, double b, double c, double d, int mods, int code, byte[] t) {
         ByteBuffer out = ByteBuffer.allocate(HEAD + t.length).order(ByteOrder.LITTLE_ENDIAN);
         out.put((byte) kind).putLong(id).putDouble(now).putDouble(a).putDouble(b).putDouble(c).putDouble(d);
         out.putInt(mods).putInt(code).putInt(t.length).put(t);
@@ -76,7 +81,7 @@ final class Events {
 
     /** Drops what a node had to tell. Another one may get its number. */
     void forget(long id) {
-        queue.removeIf(e -> e.id == id && e.kind != ENV && e.kind != LOCALE);
+        queue.removeIf(e -> e.id == id && e.kind != ENV && e.kind != LOCALE && e.kind != POST);
     }
 
     void clear() {

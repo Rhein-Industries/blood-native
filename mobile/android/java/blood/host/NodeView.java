@@ -13,6 +13,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
 import android.view.accessibility.AccessibilityEvent;
+import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputConnection;
 import android.widget.TextView;
 
 /**
@@ -140,6 +142,33 @@ final class NodeView extends ViewGroup {
 
     private boolean hovering;
 
+    // ---- typing into a node that draws itself ----
+
+    /** Where the app says that the cursor is, in pixels from the corner of the node on, or null. */
+    RectF typesAt;
+    /** What the keyboard types with, while the node has the focus. */
+    Typing typing;
+
+    /** Whether text is typed into the node although it is no field of Android's. */
+    boolean types() {
+        return (wants & Wire.WANTS_TEXT) != 0 && field == null && !off();
+    }
+
+    @Override public boolean onCheckIsTextEditor() {
+        return types();
+    }
+
+    @Override public InputConnection onCreateInputConnection(EditorInfo info) {
+        typing = types() ? new Typing(this, info) : null;
+        return typing;
+    }
+
+    void typeAt(float x, float y, float w, float h) {
+        Units u = app.units;
+        typesAt = new RectF(u.px(x), u.px(y), u.px(x + w), u.px(y + h));
+        if (typing != null) typing.moved();
+    }
+
     void setHovering(boolean on) {
         if (hovering == on || on && (wants & Wire.WANTS_HOVER) == 0) return;
         hovering = on;
@@ -165,14 +194,23 @@ final class NodeView extends ViewGroup {
 
     @Override protected void onFocusChanged(boolean on, int direction, Rect from) {
         super.onFocusChanged(on, direction, from);
+        // What was being composed is typed, as nobody can go on with it.
+        if (!on && typing != null && !dead) typing.finishComposingText();
         focusChanged(on);
+        if (!on && typing != null) {
+            typing = null;
+            app.hideKeyboard();
+        }
     }
 
     // ---- what the core sets ----
 
     void setWants(int wants) {
-        boolean wasOff = (this.wants & Wire.DISABLED) != 0;
+        boolean wasOff = (this.wants & Wire.DISABLED) != 0, typed = types();
+        int added = wants & ~this.wants;
         this.wants = wants;
+        if (isFocused() && types() != typed) app.typingChanged(this);
+        if ((added & Wire.WANTS_LOAD) != 0 && loaded != null) send(Events.LOADED, loaded ? 1 : 0);
         boolean focusable = (wants & Wire.FOCUSABLE) != 0 && inner == null && !off();
         setFocusable(focusable);
         // Also while the user works with a finger: whether a touch gives the focus is up to Touch.
@@ -301,8 +339,12 @@ final class NodeView extends ViewGroup {
         picture = p;
         if (same) return;
         image = null;
+        loaded = null;
         imageSize = Pictures.size(app.units.context, p.uri);
-        if (imageSize.getWidth() == 0) return;
+        if (imageSize.getWidth() == 0) {
+            loaded(false);
+            return;
+        }
         Pictures.load(app.units.context, p.uri, d -> {
             if (dead || picture == null || !picture.uri.equals(p.uri)) return;
             image = d;
@@ -310,8 +352,17 @@ final class NodeView extends ViewGroup {
                 d.setCallback(this);
                 Pictures.move(d, seen);
             }
+            loaded(d != null);
             invalidate();
         });
+    }
+
+    /** Whether the picture can be shown, or null while that is not known. */
+    private Boolean loaded;
+
+    private void loaded(boolean on) {
+        loaded = on;
+        if ((wants & Wire.WANTS_LOAD) != 0) send(Events.LOADED, on ? 1 : 0);
     }
 
     @Override protected boolean verifyDrawable(Drawable d) {

@@ -1,8 +1,11 @@
 // Between Java and Blood. `blood.host.NativeProgram` calls the functions below; they call the app's
 // exports (`bn_app_*`), which call back through `bn_apply` and the like into `blood.host.Screen`.
 // All of it happens on the thread Java called from, before the first call returns.
+#define _GNU_SOURCE /* for setenv */
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include "log.h"
 #if defined(__ANDROID__) || __has_include(<jni.h>)
 #include <jni.h>
 #elif __has_include(<default-java/include/jni.h>)
@@ -25,6 +28,9 @@ void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, doubl
     (void)kind; (void)bytes; (void)len; (void)w; (void)h; (void)room_w; (void)out; (void)cap;
 }
 void bn_want_frame(void) {}
+void bn_used(void) {}
+void bn_post_out(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) { (void)of; (void)of_len; (void)bytes; (void)len; }
+void bn_behind_bars(uint32_t on) { (void)on; }
 void bn_quit(void) {}
 void bn_keep(const uint8_t *bytes, size_t len) { (void)bytes; (void)len; }
 int32_t bn_jni_load(void *vm) { (void)vm; return -1; }
@@ -43,7 +49,7 @@ WEAK void bn_app_stop(uint64_t app);
 WEAK int32_t blood_last_trap_code(void);
 WEAK const char *blood_last_trap_msg(void);
 
-static struct { jmethodID apply, measure, want_frame, quit; } methods;
+static struct { jmethodID apply, measure, want_frame, used, post, behind_bars, quit; } methods;
 
 // Whom to call back while Java waits. `kept` is what `bn_keep` handed over.
 typedef struct { JNIEnv *env; jobject screen; jbyteArray kept; } Now;
@@ -81,11 +87,30 @@ void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, doubl
 }
 
 void bn_want_frame(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.want_frame); }
+void bn_used(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.used); }
+void bn_behind_bars(uint32_t on) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.behind_bars, (jboolean)(on != 0)); }
+
+// The name is ASCII: what Java takes as UTF-8 is not quite that.
+void bn_post_out(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) {
+    if (!reachable()) return;
+    JNIEnv *env = now.env;
+    char *name = malloc(of_len + 1);
+    if (!name) return;
+    for (size_t i = 0; i < of_len; i++) name[i] = of[i] && of[i] < 128 ? (char)of[i] : '?';
+    name[of_len] = 0;
+    jstring to = (*env)->NewStringUTF(env, name);
+    free(name);
+    jbyteArray all = to ? to_java(env, bytes, len) : NULL;
+    if (all) (*env)->CallVoidMethod(env, now.screen, methods.post, to, all);
+    if (all) (*env)->DeleteLocalRef(env, all);
+    if (to) (*env)->DeleteLocalRef(env, to);
+}
+
 void bn_quit(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.quit); }
 void bn_keep(const uint8_t *bytes, size_t len) { if (now.env && !(*now.env)->ExceptionCheck(now.env)) now.kept = to_java(now.env, bytes, len); }
 
 static void fail(JNIEnv *env, const char *text) {
-    jclass type = (*env)->FindClass(env, "java/lang/IllegalStateException");
+    jclass type = (*env)->FindClass(env, "blood/host/Trap");
     if (type) (*env)->ThrowNew(env, type, text);
 }
 
@@ -96,6 +121,20 @@ static int trapped(JNIEnv *env) {
     const char *text = blood_last_trap_msg ? blood_last_trap_msg() : NULL;
     fail(env, text && *text ? text : "the app stopped with a trap");
     return 1;
+}
+
+static void set_environment(JNIEnv *env, jclass type, jobjectArray all) {
+    (void)type;
+    jsize n = (*env)->GetArrayLength(env, all);
+    for (jsize i = 0; i + 1 < n; i += 2) {
+        jstring name = (*env)->GetObjectArrayElement(env, all, i), value = (*env)->GetObjectArrayElement(env, all, i + 1);
+        const char *a = name ? (*env)->GetStringUTFChars(env, name, NULL) : NULL, *b = value ? (*env)->GetStringUTFChars(env, value, NULL) : NULL;
+        if (a && b) setenv(a, b, 1);
+        if (a) (*env)->ReleaseStringUTFChars(env, name, a);
+        if (b) (*env)->ReleaseStringUTFChars(env, value, b);
+        (*env)->DeleteLocalRef(env, name);
+        (*env)->DeleteLocalRef(env, value);
+    }
 }
 
 static jlong start(JNIEnv *env, jclass type, jbyteArray saved) {
@@ -152,9 +191,13 @@ jint bn_jni_load(JavaVM *vm) {
     methods.apply = (*env)->GetMethodID(env, screen, "apply", "([B)Z");
     methods.measure = (*env)->GetMethodID(env, screen, "measure", "(I[BDDD)[D");
     methods.want_frame = (*env)->GetMethodID(env, screen, "wantFrame", "()V");
+    methods.used = (*env)->GetMethodID(env, screen, "used", "()V");
+    methods.post = (*env)->GetMethodID(env, screen, "post", "(Ljava/lang/String;[B)V");
+    methods.behind_bars = (*env)->GetMethodID(env, screen, "behindBars", "(Z)V");
     methods.quit = (*env)->GetMethodID(env, screen, "quit", "()V");
     if ((*env)->ExceptionCheck(env)) return JNI_ERR;
     static const JNINativeMethod natives[] = {
+        {"setEnvironment", "([Ljava/lang/String;)V", (void *)set_environment},
         {"start", "([B)J", (void *)start},
         {"step", "(JLblood/host/Screen;[BD)D", (void *)step},
         {"save", "(J)[B", (void *)save},
@@ -162,6 +205,7 @@ jint bn_jni_load(JavaVM *vm) {
     };
     jclass program = (*env)->FindClass(env, "blood/host/NativeProgram");
     if (!program || (*env)->RegisterNatives(env, program, natives, sizeof natives / sizeof *natives) != JNI_OK) return JNI_ERR;
+    bn_log_open();
     return JNI_VERSION_1_6;
 }
 

@@ -59,7 +59,8 @@ final class Pictures {
 
     private static final Size NOTHING = new Size(0, 0);
     /** By memory, in kilobytes: an eighth of what the app may use. */
-    private static final LruCache<String, Bitmap> bitmaps = new LruCache<String, Bitmap>((int) (Runtime.getRuntime().maxMemory() / 8192)) {
+    private static final int SHARE = (int) (Runtime.getRuntime().maxMemory() / 8192);
+    private static final LruCache<String, Bitmap> bitmaps = new LruCache<String, Bitmap>(SHARE) {
         @Override protected int sizeOf(String uri, Bitmap b) { return b.getByteCount() / 1024 + 1; }
     };
     private static final LruCache<String, Size> sizes = new LruCache<>(512);
@@ -75,6 +76,21 @@ final class Pictures {
     private static final Handler main = new Handler(Looper.getMainLooper());
 
     private Pictures() {}
+
+    /** Keeps no more than this many kilobytes of images that nobody shows, or the usual share for a negative number. */
+    static void keep(int kilobytes) {
+        bitmaps.resize(kilobytes < 0 ? SHARE : Math.max(kilobytes, 1));
+    }
+
+    /** Gives back what can be read again: all of it, or half. What is on screen stays with its node. */
+    static void trim(boolean all) {
+        bitmaps.trimToSize(all ? 0 : bitmaps.size() / 2);
+    }
+
+    /** How many kilobytes of images are kept. */
+    static int kept() {
+        return bitmaps.size();
+    }
 
     private static ImageDecoder.Source source(Context context, String uri) throws IOException {
         if (uri.startsWith("data:")) return ImageDecoder.createSource(ByteBuffer.wrap(data(uri)));

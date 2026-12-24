@@ -51,9 +51,60 @@ final class Keys {
             int c = e.getUnicodeChar(held);
             // An accent that waits for its letter is no key of its own.
             if ((c & KeyCharacterMap.COMBINING_ACCENT) != 0) return null;
-            if (c != 0 && !Character.isISOControl(c)) return new String(Character.toChars(c));
+            if (c == 0 || Character.isISOControl(c)) continue;
+            // On a Greek or Russian keyboard, Ctrl and the key with C on it is still Ctrl+C.
+            String latin = c >= 128 && (meta & (KeyEvent.META_CTRL_MASK | KeyEvent.META_ALT_MASK | KeyEvent.META_META_MASK)) != 0 ? latin(e.getKeyCode()) : null;
+            return latin != null ? latin : new String(Character.toChars(c));
         }
         return null;
+    }
+
+    private static String latin(int code) {
+        if (code >= KeyEvent.KEYCODE_A && code <= KeyEvent.KEYCODE_Z) return String.valueOf((char) ('a' + code - KeyEvent.KEYCODE_A));
+        if (code >= KeyEvent.KEYCODE_0 && code <= KeyEvent.KEYCODE_9) return String.valueOf((char) ('0' + code - KeyEvent.KEYCODE_0));
+        return null;
+    }
+
+    /** What the key types without modifiers, or nothing. */
+    static String base(KeyEvent e) {
+        int c = e.getUnicodeChar(0);
+        return c == 0 || (c & KeyCharacterMap.COMBINING_ACCENT) != 0 || Character.isISOControl(c) ? "" : new String(Character.toChars(c));
+    }
+
+    /** What the key types with the modifiers that are held, or 0. An accent that waits for its letter has {@link KeyCharacterMap#COMBINING_ACCENT}. */
+    static int typed(KeyEvent e) {
+        if ((e.getMetaState() & (KeyEvent.META_CTRL_ON | KeyEvent.META_META_ON)) != 0) return 0;
+        int c = e.getUnicodeChar(e.getMetaState());
+        return Character.isISOControl(c & KeyCharacterMap.COMBINING_ACCENT_MASK) ? 0 : c;
+    }
+
+    /** Places on the keyboard as the web names them, by the numbers that Linux gives them. */
+    private static final String[] PLACES = new String[128];
+
+    static {
+        String all = "1 Escape Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal Backspace"
+                + " Tab KeyQ KeyW KeyE KeyR KeyT KeyY KeyU KeyI KeyO KeyP BracketLeft BracketRight Enter"
+                + " ControlLeft KeyA KeyS KeyD KeyF KeyG KeyH KeyJ KeyK KeyL Semicolon Quote Backquote"
+                + " ShiftLeft Backslash KeyZ KeyX KeyC KeyV KeyB KeyN KeyM Comma Period Slash ShiftRight"
+                + " NumpadMultiply AltLeft Space CapsLock F1 F2 F3 F4 F5 F6 F7 F8 F9 F10 NumLock ScrollLock"
+                + " Numpad7 Numpad8 Numpad9 NumpadSubtract Numpad4 Numpad5 Numpad6 NumpadAdd Numpad1 Numpad2 Numpad3 Numpad0 NumpadDecimal"
+                + " 86 IntlBackslash F11 F12 96 NumpadEnter ControlRight NumpadDivide PrintScreen AltRight"
+                + " 102 Home ArrowUp PageUp ArrowLeft ArrowRight End ArrowDown PageDown Insert Delete"
+                + " 119 Pause 125 MetaLeft MetaRight ContextMenu";
+        int at = 0;
+        for (String name : all.split(" ")) {
+            if (Character.isDigit(name.charAt(0))) at = Integer.parseInt(name); else PLACES[at++] = name;
+        }
+    }
+
+    /** The key's place on the keyboard, whatever the layout has there, or nothing if that is not known. */
+    static String place(KeyEvent e) {
+        int at = e.getScanCode(), code = e.getKeyCode();
+        if (at > 0) return at < PLACES.length && PLACES[at] != null ? PLACES[at] : "";
+        // Keys that no keyboard sent: Android's own names are those of an American keyboard.
+        String latin = latin(code);
+        if (latin == null) return code == KeyEvent.KEYCODE_SPACE ? "Space" : "";
+        return (Character.isDigit(latin.charAt(0)) ? "Digit" : "Key") + latin.toUpperCase(java.util.Locale.ROOT);
     }
 
     static boolean isModifier(int code) {

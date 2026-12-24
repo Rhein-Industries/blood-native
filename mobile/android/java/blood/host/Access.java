@@ -12,12 +12,13 @@ import java.util.Locale;
 /** What a screen reader such as TalkBack hears of a node, and what it may do with it. */
 final class Access extends View.AccessibilityDelegate {
     static final int BUTTON = 1, LINK = 2, CHECKBOX = 3, SWITCH = 4, RADIO = 5, SLIDER = 7, PROGRESS = 8, TEXT_FIELD = 9, IMAGE = 10,
-            HEADING = 11, DIALOG = 25, ALERT_DIALOG = 26, STATUS = 28, ALERT = 29;
+            HEADING = 11, DIALOG = 25, ALERT_DIALOG = 26, STATUS = 28, ALERT = 29, METER = 48, SPIN_BUTTON = 49;
+    private static final int ROLES = 50;
 
     /** Widgets that TalkBack knows by their class. It names them in the user's language. */
-    private static final String[] CLASSES = new String[48];
+    private static final String[] CLASSES = new String[ROLES];
     /** Names of what Android has no class for. */
-    private static final String[] NAMES = new String[48];
+    private static final String[] NAMES = new String[ROLES];
 
     static {
         String w = "android.widget.";
@@ -35,6 +36,8 @@ final class Access extends View.AccessibilityDelegate {
         CLASSES[20] = w + "CheckBox";
         CLASSES[21] = w + "RadioButton";
         CLASSES[30] = CLASSES[35] = w + "GridView";
+        CLASSES[METER] = w + "ProgressBar";
+        CLASSES[SPIN_BUTTON] = w + "SeekBar";
         String[][] names = {{"2", "link"}, {"17", "menu"}, {"18", "menu bar"}, {"19", "menu item"}, {"22", "tab"}, {"23", "tab list"}, {"25", "dialog"}, {"26", "alert"},
                 {"27", "tooltip"}, {"36", "tree"}, {"37", "tree item"}, {"38", "toolbar"}, {"42", "navigation"}, {"43", "search"}, {"44", "form"}, {"47", "figure"}};
         for (String[] n : names) NAMES[Integer.parseInt(n[0])] = n[1];
@@ -45,7 +48,15 @@ final class Access extends View.AccessibilityDelegate {
     private final NodeView node;
     int role;
     private int checked, selected, expanded, level;
-    private boolean disabled, hidden;
+    /** The place among others of its kind, from 1, and how many there are; 0 where Android can count itself. */
+    private int position, count;
+    private boolean disabled, hidden, readOnly, required, invalid, vertical;
+    /** The value among its ends, or null. */
+    private double[] range;
+    /** The node that describes this one, and the one that the focus would be on if this one did not keep it; 0 for none. */
+    private long describedBy, active;
+    /** It is on or off, and not checked or not. */
+    private boolean turns;
     private String label = "", hint = "", value = "";
 
     Access(NodeView node, int role) {
@@ -58,20 +69,45 @@ final class Access extends View.AccessibilityDelegate {
         int wasRole = role, wasChecked = checked, wasSelected = selected, wasExpanded = expanded;
         boolean wasDisabled = disabled;
         String wasHint = hint;
+        long wasActive = active;
         role = in.u8();
+        int f = in.u32();
         checked = in.u8();
         selected = in.u8();
         expanded = in.u8();
-        disabled = in.flag();
-        hidden = in.flag();
-        level = in.u32();
+        int pressed = in.u8();
+        // A button that stays down is one that is on or off.
+        if (checked == 0) checked = pressed;
+        turns = pressed != 0 || role == SWITCH;
         label = in.str();
         hint = in.str();
         value = in.str();
+        disabled = (f & 1) != 0;
+        hidden = (f & 2) != 0;
+        readOnly = (f & 4) != 0;
+        required = (f & 8) != 0;
+        invalid = (f & 16) != 0;
+        vertical = (f & 128) != 0;
+        level = (f & 256) != 0 ? in.u32() : 0;
+        position = count = 0;
+        if ((f & 512) != 0) {
+            position = in.u32();
+            count = in.u32();
+        }
+        range = (f & 1024) != 0 ? new double[] {in.any(), in.any(), in.any()} : null;
+        describedBy = active = 0;
+        if ((f & 2048) != 0) {
+            describedBy = in.u64();
+            // What it controls: Android has no word for that.
+            in.u64();
+            active = in.u64();
+        }
         // Read to get past it, for a node that is gone.
         if (node == null) return;
         apply();
         if (hidden || !node.app.isRead() || !target().isShown()) return;
+        // The keys go on to work here, but what they are about is there. It may be made later in the same update.
+        if (active != 0 && active != wasActive) node.app.sayActive(active);
         String says = state();
         // Newer versions tell of the words themselves.
         if (says != null && !says.equals(said)) {
@@ -108,6 +144,30 @@ final class Access extends View.AccessibilityDelegate {
         if (Newer.has(30)) Newer.describeState(v, state());
     }
 
+    /** Whether what it stands in, or holds, goes sideways. */
+    private boolean across() {
+        // Tabs, tool bars and menu bars do; everything else that is counted goes down.
+        return !vertical && (role == 22 || role == 23 || role == 38 || role == 18);
+    }
+
+    /** How many parts a list, a menu, tabs or a tree has, if they say so themselves, or 0. */
+    private int held() {
+        if (role != 12 && role != 14 && role != 17 && role != 23 && role != 36) return 0;
+        for (int i = node.firstChild(); i < node.getChildCount(); i++) {
+            Access of = ((NodeView) node.getChildAt(i)).access;
+            // A list may scroll its rows in a box of their own.
+            for (int k = 0; of.count == 0 && k < of.node.getChildCount(); k++) if (of.node.getChildAt(k) instanceof NodeView) of = ((NodeView) of.node.getChildAt(k)).access;
+            if (of.count > 0) return of.count;
+        }
+        return 0;
+    }
+
+    /** What the node says for one that it describes, or null. */
+    String words() {
+        if (!label.isEmpty()) return label;
+        return node.text != null ? node.text.text.toString() : null;
+    }
+
     boolean isDialog() {
         return role == DIALOG || role == ALERT_DIALOG;
     }
@@ -119,7 +179,7 @@ final class Access extends View.AccessibilityDelegate {
     }
 
     private String state() {
-        return States.describe(checked, expanded, value, role == SWITCH, Locale.getDefault());
+        return States.describe(checked, expanded, value, turns, Locale.getDefault());
     }
 
     /** What API 30 calls {@code CONTENT_CHANGE_TYPE_STATE_DESCRIPTION}, and screen readers know before. */
@@ -137,9 +197,9 @@ final class Access extends View.AccessibilityDelegate {
         return false;
     }
 
-    /** Whether it is a slider that the app draws and moves with keys. */
+    /** Whether it has a value that the app draws and changes with keys. */
     private boolean slides() {
-        return role == SLIDER && node.control == null && (node.wants & Wire.FOCUSABLE) != 0 && !node.off();
+        return (role == SLIDER || role == SPIN_BUTTON || range != null && role != PROGRESS && role != METER) && node.control == null && (node.wants & Wire.FOCUSABLE) != 0 && !node.off();
     }
 
     /** The key that makes a slider's value larger or smaller. */
@@ -152,13 +212,13 @@ final class Access extends View.AccessibilityDelegate {
 
     @Override public void onInitializeAccessibilityEvent(View v, AccessibilityEvent e) {
         super.onInitializeAccessibilityEvent(v, e);
-        if (node.control == null && CLASSES[role < 48 ? role : 0] != null) e.setClassName(CLASSES[role]);
+        if (node.control == null && CLASSES[role < ROLES ? role : 0] != null) e.setClassName(CLASSES[role]);
         if (checked != 0) e.setChecked(checked == YES);
     }
 
     @Override public void onInitializeAccessibilityNodeInfo(View v, AccessibilityNodeInfo info) {
         super.onInitializeAccessibilityNodeInfo(v, info);
-        int r = role < 48 ? role : 0;
+        int r = role < ROLES ? role : 0;
         if (node.control == null && node.field == null) {
             if (CLASSES[r] != null) info.setClassName(CLASSES[r]);
             else if (node.kind == Wire.TEXT) info.setClassName("android.widget.TextView");
@@ -168,6 +228,7 @@ final class Access extends View.AccessibilityDelegate {
         if (node.text != null && label.isEmpty()) info.setText(node.text.text);
         if (node.field != null && !label.isEmpty()) info.setHintText(label);
         else if (!hint.isEmpty()) info.setHintText(hint);
+        else if (describedBy != 0 && node.app.words(describedBy) != null) info.setHintText(node.app.words(describedBy));
         if (!Newer.has(30) && state() != null) info.getExtras().putCharSequence("androidx.view.accessibility.AccessibilityNodeInfoCompat.STATE_DESCRIPTION_KEY", state());
         if (disabled || node.off()) info.setEnabled(false);
         if (checked != 0) {
@@ -176,6 +237,13 @@ final class Access extends View.AccessibilityDelegate {
         }
         if (selected != 0) info.setSelected(selected == YES);
         if (expanded != 0) info.addAction(expanded == YES ? AccessibilityAction.ACTION_COLLAPSE : AccessibilityAction.ACTION_EXPAND);
+        if (invalid) info.setContentInvalid(true);
+        if (required && Newer.has(36)) Newer.require(info);
+        if (readOnly && node.field == null) info.setEditable(false);
+        if (range != null && node.control == null && !Double.isInfinite(range[1]) && !Double.isInfinite(range[2])) info.setRangeInfo(AccessibilityNodeInfo.RangeInfo.obtain(AccessibilityNodeInfo.RangeInfo.RANGE_TYPE_FLOAT, (float) range[1], (float) range[2], (float) range[0]));
+        if (position > 0) info.setCollectionItemInfo(AccessibilityNodeInfo.CollectionItemInfo.obtain(across() ? 0 : position - 1, 1, across() ? position - 1 : 0, 1, role == HEADING, selected == YES));
+        int held = held();
+        if (held > 0) info.setCollectionInfo(AccessibilityNodeInfo.CollectionInfo.obtain(across() ? 1 : held, across() ? held : 1, role == 36));
         if (level > 0) info.getExtras().putInt("blood.host.level", level);
         if (node.presses()) {
             info.setClickable(true);

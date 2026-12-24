@@ -3,10 +3,15 @@
 package blood.host;
 
 import android.annotation.SuppressLint;
+import android.content.BroadcastReceiver;
+import android.content.ComponentCallbacks2;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.graphics.Canvas;
 import android.graphics.Rect;
+import android.graphics.RectF;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -19,6 +24,7 @@ import android.util.SparseBooleanArray;
 import android.view.ContextThemeWrapper;
 import android.view.DragEvent;
 import android.view.FocusFinder;
+import android.view.KeyCharacterMap;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.PointerIcon;
@@ -30,8 +36,10 @@ import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.InputMethodManager;
 import java.nio.BufferUnderflowException;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
 /**
@@ -50,7 +58,7 @@ public final class AppView extends ViewGroup implements Screen {
     boolean rtl;
     private ControlBox.Gauge gauge;
 
-    private final Program program;
+    private Program program;
     private final Events events = new Events();
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable drain = this::drain, tick = this::tick, frame = this::frame;
@@ -96,15 +104,91 @@ public final class AppView extends ViewGroup implements Screen {
     }
 
     /**
+     * Shows another program in the place of the one before, such as the same one anew after a
+     * {@link TrapListener} has heard of a trap. The one before is not stopped.
+     */
+    public void show(Program next) {
+        touch.cancel();
+        clear();
+        events.clear();
+        handler.removeCallbacks(tick);
+        removeCallbacks(frame);
+        program = next;
+        marks = null;
+        framing = posted = started = closed = stopped = false;
+        requestLayout();
+    }
+
+    private TrapListener onTrap;
+
+    /** Whom to tell when the app has stopped by itself. The log has it in any case. */
+    public void setTrapListener(TrapListener listener) {
+        onTrap = listener;
+    }
+
+    private final Map<String, PostListener> outside = new HashMap<>();
+
+    /** Who gets what the app sends to {@code of} with {@code cx.post}, or null for nobody. */
+    public void setPostListener(String of, PostListener listener) {
+        if (listener != null) outside.put(of, listener); else outside.remove(of);
+    }
+
+    /** Tells the app something: whoever asks for {@code v.post(of)} hears it. From any thread. */
+    public void tell(String of, byte[] bytes) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            handler.post(() -> tell(of, bytes));
+            return;
+        }
+        if (closed) return;
+        byte[] name = of.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        byte[] all = java.util.Arrays.copyOf(name, name.length + bytes.length);
+        System.arraycopy(bytes, 0, all, name.length, bytes.length);
+        events.push(Events.POST, 0, now(), 0, 0, 0, 0, 0, name.length, all);
+        soon();
+    }
+
+    /**
      * Whether the app only gets the part of the view that no bar, cutout or keyboard covers, which
      * is how it starts. The rest shows the background of the page. An app that gets the whole view
-     * hears of what is covered in {@code Env.insets}.
+     * hears of what is covered in {@code Env.insets}. The app may ask for it itself, with
+     * {@code android.behind_bars}.
      */
     public void setAvoidsSystem(boolean on) {
         if (on == avoids) return;
         avoids = on;
         requestLayout();
     }
+
+    @Override public void behindBars(boolean on) {
+        setAvoidsSystem(!on);
+    }
+
+    /**
+     * How much memory the images take that no node shows, in megabytes; a negative number stands for
+     * an eighth of what the app may use, which is how it starts. It holds for all views of the process.
+     */
+    public static void setImageCache(int megabytes) {
+        Pictures.keep(megabytes < 0 ? -1 : (int) Math.min(megabytes * 1024L, Integer.MAX_VALUE));
+    }
+
+    /**
+     * Gives back memory that can be filled again: images and laid out texts. The view hears from the
+     * system when it is short of it and does so by itself.
+     *
+     * @param level one of {@link ComponentCallbacks2}
+     */
+    public void trimMemory(int level) {
+        // From here on the app is not seen, or the system is about to end others.
+        boolean all = level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN || level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL;
+        Pictures.trim(all);
+        units.texts.trimToSize(all ? 0 : units.texts.size() / 2);
+    }
+
+    private final ComponentCallbacks2 system = new ComponentCallbacks2() {
+        @Override public void onTrimMemory(int level) { trimMemory(level); }
+        @Override public void onLowMemory() { trimMemory(TRIM_MEMORY_COMPLETE); }
+        @Override public void onConfigurationChanged(Configuration next) {}
+    };
 
     /** What the program does not know, such as how far lists are scrolled, for {@link #restoreMarks}. */
     public Bundle saveMarks() {
@@ -124,6 +208,13 @@ public final class AppView extends ViewGroup implements Screen {
         top.send(Events.DISMISS);
         flush();
         return true;
+    }
+
+    private boolean stopped;
+
+    /** Whether the app has stopped by itself: see {@link TrapListener}. */
+    public boolean hasStopped() {
+        return stopped;
     }
 
     /** Stops calling the program, which goes on to exist. Nothing brings this view back to life. */
@@ -185,6 +276,7 @@ public final class AppView extends ViewGroup implements Screen {
         boolean touch = config.touchscreen == Configuration.TOUCHSCREEN_FINGER;
         int flags = (isDark() ? Events.DARK : 0) | (animates() ? 0 : Events.REDUCED_MOTION) | (contrast ? Events.HIGH_CONTRAST : 0)
                 | (rtl ? Events.RTL : 0) | (hasWindowFocus() ? Events.IN_FRONT : 0) | (touch ? Events.TOUCH : 0);
+        if (fullscreen) flags |= Events.FULL_SCREEN;
         String area = "";
         if (!avoids) {
             SafeArea s = SafeArea.of(this, insets);
@@ -200,9 +292,25 @@ public final class AppView extends ViewGroup implements Screen {
     private void start() {
         started = true;
         env = "";
-        push(Events.LOCALE, Events.NEW_VIEWS, 0, 0, 0, 0, 0, 0, config.getLocales().get(0).toLanguageTag());
+        habits = Habits.of(getContext(), config.getLocales());
+        push(Events.LOCALE, Events.NEW_VIEWS, 0, 0, 0, 0, 0, 0, habits);
         tellEnv();
     }
+
+    /** What the app was last told of languages, time zone and hours. */
+    private String habits = "";
+
+    private void tellHabits() {
+        if (closed || !started) return;
+        String now = Habits.of(getContext(), config.getLocales());
+        if (now.equals(habits)) return;
+        habits = now;
+        push(Events.LOCALE, 0, 0, 0, 0, 0, 0, 0, now);
+    }
+
+    private final BroadcastReceiver clock = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) { tellHabits(); }
+    };
 
     @Override public WindowInsets onApplyWindowInsets(WindowInsets insets) {
         this.insets = insets;
@@ -216,6 +324,7 @@ public final class AppView extends ViewGroup implements Screen {
         // The keys that are held are let go elsewhere.
         if (!on) dropKeys();
         tellEnv();
+        tellHabits();
         flush();
     }
 
@@ -242,7 +351,15 @@ public final class AppView extends ViewGroup implements Screen {
     private void keepInSight() {
         View f = findFocus();
         if (f == null || f == this) return;
-        post(() -> { if (f.isFocused()) f.requestRectangleOnScreen(new Rect(0, 0, f.getWidth(), Math.min(f.getHeight(), Math.round(units.px(48)))), true); });
+        post(() -> {
+            if (!f.isFocused()) return;
+            // The line that one types in, or as much of the top as is worth seeing.
+            Rect at = new Rect(0, 0, f.getWidth(), Math.min(f.getHeight(), Math.round(units.px(48))));
+            NodeView n = NodeView.of(f);
+            if (f instanceof FieldBox) at = ((FieldBox) f).line();
+            else if (n != null && n.types() && n.typesAt != null) n.typesAt.round(at);
+            f.requestRectangleOnScreen(at, true);
+        });
     }
 
     // ---- the program ----
@@ -255,6 +372,10 @@ public final class AppView extends ViewGroup implements Screen {
     void push(int kind, long id, double a, double b, double c, double d, int mods, int code, String text) {
         if (closed) return;
         events.push(kind, id, now(), a, b, c, d, mods, code, text);
+        soon();
+    }
+
+    private void soon() {
         if (running || posted) return;
         posted = true;
         handler.post(drain);
@@ -285,13 +406,41 @@ public final class AppView extends ViewGroup implements Screen {
     private void step(byte[] event) {
         handler.removeCallbacks(tick);
         running = true;
+        answered = false;
         double wait;
         try {
             wait = program.step(this, event, now());
+        } catch (RuntimeException e) {
+            trapped(e);
+            return;
         } finally {
             running = false;
         }
         if (wait >= 0 && !closed) handler.postDelayed(tick, (long) Math.ceil(wait));
+    }
+
+    /** Nothing more comes from the app. What it showed last stays, so that the user sees no empty screen. */
+    private void trapped(RuntimeException e) {
+        Log.e("blood", e instanceof Trap ? "the app has stopped: " + e.getMessage() : "the app cannot go on", e);
+        close();
+        stopped = true;
+        TrapListener listener = onTrap;
+        // Not from here, as whoever sent the event may not be done yet.
+        if (listener != null) handler.post(() -> listener.onTrap(this, e));
+    }
+
+    /** Whether the app did something with the last event. */
+    private boolean answered;
+
+    @Override public void used() {
+        answered = true;
+    }
+
+    @Override public void post(String of, byte[] bytes) {
+        PostListener to = outside.get(of);
+        if (to == null) Log.w("blood", "nobody takes what the app sends to " + of);
+        // It may answer, and the app is still busy.
+        else handler.post(() -> to.onPost(bytes));
     }
 
     @Override public void wantFrame() {
@@ -334,11 +483,10 @@ public final class AppView extends ViewGroup implements Screen {
 
     // ---- changes ----
 
-    /** How many updates there were, and how many of their commands were about the focus. */
-    private int updates, focusings;
+    /** How many commands there were about the focus. */
+    private int focusings;
 
     @Override public boolean apply(byte[] ops) {
-        updates++;
         Wire in = new Wire(ops);
         int version = in.u32();
         if (version != Wire.VERSION) throw new IllegalStateException("the app speaks version " + version + " of the wire format, and this view " + Wire.VERSION);
@@ -479,7 +627,7 @@ public final class AppView extends ViewGroup implements Screen {
                 focusings++;
                 if (v == null) return;
                 View to = v.inner != null ? v.inner : v;
-                if (to.requestFocus() && v.field != null) showKeyboard();
+                if (to.requestFocus() && (v.field != null || v.types())) showKeyboard();
                 break;
             }
             case Wire.BLUR: focusings++; requestFocus(); break;
@@ -505,12 +653,30 @@ public final class AppView extends ViewGroup implements Screen {
             }
             case Wire.TITLE: Actions.title(getContext(), in.str()); break;
             case Wire.COPY: Actions.copy(getContext(), in.str()); break;
+            case Wire.PASTE: {
+                NodeView v = nodes.get(in.u64());
+                if (v != null) paste(v);
+                break;
+            }
+            case Wire.TYPE_AT: {
+                NodeView v = nodes.get(in.u64());
+                float[] at = in.floats(4);
+                if (v != null) v.typeAt(at[0], at[1], at[2], at[3]);
+                break;
+            }
             case Wire.OPEN_URL: Actions.openUrl(getContext(), in.str()); break;
             // The size of an app is up to the user and the system.
             case Wire.RESIZE: in.f32(); in.f32(); break;
             case Wire.MINIMIZE: Actions.minimize(getContext()); break;
             case Wire.MAXIMIZE: break;
-            case Wire.FULLSCREEN: Actions.fullscreen(this, in.flag()); break;
+            case Wire.FULLSCREEN:
+                fullscreen = in.flag();
+                Actions.fullscreen(this, fullscreen);
+                handler.post(() -> {
+                    tellEnv();
+                    flush();
+                });
+                break;
             default: throw new IllegalStateException("the unknown command " + op);
         }
     }
@@ -527,16 +693,53 @@ public final class AppView extends ViewGroup implements Screen {
     private void showKeyboard() {
         View f = findFocus();
         wantsKeyboard = false;
-        if (!(f instanceof FieldBox)) return;
+        if (!isTyped(f)) return;
         // Android only shows it to the window in front.
-        if (hasWindowFocus()) ((FieldBox) f).showKeyboard(); else wantsKeyboard = true;
+        if (!hasWindowFocus()) wantsKeyboard = true;
+        else if (f instanceof FieldBox) ((FieldBox) f).showKeyboard();
+        else keyboard().showSoftInput(f, 0);
+    }
+
+    private boolean fullscreen;
+
+    private InputMethodManager keyboard() {
+        return getContext().getSystemService(InputMethodManager.class);
+    }
+
+    /** Whether text is typed into a view. */
+    private static boolean isTyped(View f) {
+        return f instanceof FieldBox || f instanceof NodeView && ((NodeView) f).types();
+    }
+
+    /** A tap on a node that text is typed into. */
+    void typeInto(NodeView v) {
+        if (v.requestFocus()) showKeyboard();
+    }
+
+    /** The node with the focus has started or stopped to be one that text is typed into. */
+    void typingChanged(NodeView v) {
+        if (keyboard() == null) return;
+        keyboard().restartInput(v);
+        if (!v.types()) hideKeyboard();
+    }
+
+    /** Hands the text of the clipboard to a node. */
+    void paste(NodeView v) {
+        v.send(Events.PASTE, 0, 0, 0, 0, 0, Actions.pasted(getContext()));
+    }
+
+    /** Sends a key that no keyboard has sent, once down and once up. */
+    void pressKey(NodeView v, String name, int mods) {
+        String text = name + Events.BETWEEN + Events.BETWEEN + Events.BETWEEN + (name.length() == 1 ? name : "");
+        v.send(Events.KEY, 1, 0, 0, mods, 0, text);
+        v.send(Events.KEY, 0, 0, 0, mods, 0, text);
     }
 
     /** Takes the keyboard away, unless another field has the focus by then. */
     void hideKeyboard() {
         handler.post(() -> {
-            InputMethodManager keyboard = getContext().getSystemService(InputMethodManager.class);
-            if (keyboard != null && !(findFocus() instanceof FieldBox)) keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
+            InputMethodManager keyboard = keyboard();
+            if (keyboard != null && !isTyped(findFocus())) keyboard.hideSoftInputFromWindow(getWindowToken(), 0);
         });
     }
 
@@ -625,12 +828,19 @@ public final class AppView extends ViewGroup implements Screen {
     @Override protected void onAttachedToWindow() {
         super.onAttachedToWindow();
         requestApplyInsets();
+        getContext().getApplicationContext().registerComponentCallbacks(system);
+        IntentFilter changes = new IntentFilter(Intent.ACTION_TIMEZONE_CHANGED);
+        // Also said when the user goes over to 12 or 24 hours.
+        changes.addAction(Intent.ACTION_TIME_CHANGED);
+        getContext().registerReceiver(clock, changes);
         if (!closed) listenForBack(overlay() != null);
         if (!isInTouchMode() || findFocus() == null) requestFocus();
     }
 
     @Override protected void onDetachedFromWindow() {
         listenForBack(false);
+        getContext().getApplicationContext().unregisterComponentCallbacks(system);
+        getContext().unregisterReceiver(clock);
         touch.end();
         dropKeys();
         flush();
@@ -657,6 +867,20 @@ public final class AppView extends ViewGroup implements Screen {
     /** Whether a screen reader or another service listens. */
     boolean isRead() {
         return readers != null && readers.isEnabled();
+    }
+
+    /** What a node says of itself, for one that it describes, or null. */
+    String words(long id) {
+        NodeView v = nodes.get(id);
+        return v != null ? v.access.words() : null;
+    }
+
+    /** Has a screen reader read a node that the keys are about while another one has the focus. */
+    void sayActive(long id) {
+        handler.post(() -> {
+            NodeView v = nodes.get(id);
+            if (v != null && v.isShown()) v.sendAccessibilityEvent(android.view.accessibility.AccessibilityEvent.TYPE_VIEW_SELECTED);
+        });
     }
 
     void readerPresses(NodeView v) {
@@ -787,12 +1011,15 @@ public final class AppView extends ViewGroup implements Screen {
         if (down) used.delete(code);
         NodeView at = NodeView.of(f);
         // A widget comes first, but Tab always moves on, also out of a text of many lines.
+        // With Ctrl a letter types nothing, but it may copy, paste or undo.
+        boolean chord = f instanceof FieldBox && name != null && name.codePointCount(0, name.length()) == 1 && (mods & (Wire.CTRL | Wire.SUPER)) != 0 && (mods & Wire.ALT) == 0;
         if (f != null && f != this && f != at && !tab && same) {
-            if (super.dispatchKeyEvent(e) || down && e.isCtrlPressed() && f.onKeyShortcut(code, e)) {
+            if (!chord && super.dispatchKeyEvent(e) || down && e.isCtrlPressed() && f.onKeyShortcut(code, e)) {
                 if (down) used.put(code, true); else used.delete(code);
                 return true;
             }
         }
+        if (at != null && at.types() && spaceOn == null && types(e, at)) return true;
         if (e.getAction() == KeyEvent.ACTION_MULTIPLE) return super.dispatchKeyEvent(e);
         if (name == null || e.isSystem() && code != KeyEvent.KEYCODE_MENU) return super.dispatchKeyEvent(e);
         if (!down && spaceOn != null && name.equals(" ")) {
@@ -810,13 +1037,17 @@ public final class AppView extends ViewGroup implements Screen {
             return true;
         }
         boolean types = plain && name.codePointCount(0, name.length()) == 1;
-        int before = updates, moved = focusings;
-        push(Events.KEY, at != null ? at.id : Wire.ROOT, down ? 1 : 0, e.getRepeatCount() > 0 ? 1 : 0, 0, 0, mods, 0, name + Events.BETWEEN + (types ? name : ""));
+        int moved = focusings;
+        push(Events.KEY, at != null ? at.id : Wire.ROOT, down ? 1 : 0, e.getRepeatCount() > 0 ? 1 : 0, 0, 0, mods, 0, name + Events.BETWEEN + (types ? name : "") + Events.BETWEEN + Keys.place(e) + Events.BETWEEN + Keys.base(e));
         // The app hears of the key before it does anything else, and may use it itself.
         flush();
         if (closed) return true;
-        if (down && tab && focusings == moved && modal() == null) moveFocus(at != null && !at.dead ? at : null, mods != 0);
-        if (down && updates == before) {
+        if (answered) {
+            if (down && tab && at != null && !at.dead && at.types() && focusings != moved && modal() == null) leaveAfter(at, mods != 0);
+            return true;
+        }
+        if (down && tab && focusings == moved && modal() == null) moveFocus(at != null && !at.dead ? at : null, mods != 0, false);
+        if (down) {
             // Without letters it is a remote control. Its arrows move the focus, as on every television.
             int way = Keys.way(name);
             if (way != 0 && Keys.isRemote(e) && (at == null || !at.dead && (at.field != null || !at.keepsKeys())) && step(way)) return true;
@@ -824,6 +1055,36 @@ public final class AppView extends ViewGroup implements Screen {
         }
         // Android would make other keys of some, such as back of Escape.
         return plain;
+    }
+
+    /** An accent that waits for its letter, or 0. */
+    private int accent;
+
+    /** Types a key into a node that draws its text itself. Returns whether it types anything. */
+    private boolean types(KeyEvent e, NodeView at) {
+        boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+        String text;
+        if (e.getAction() == KeyEvent.ACTION_MULTIPLE) {
+            text = e.getKeyCode() == KeyEvent.KEYCODE_UNKNOWN ? e.getCharacters() : null;
+        } else {
+            int c = Keys.typed(e);
+            if (c == 0) {
+                if (down && !Keys.isModifier(e.getKeyCode())) accent = 0;
+                return false;
+            }
+            if (!down) return true;
+            if ((c & KeyCharacterMap.COMBINING_ACCENT) != 0) {
+                accent = c & KeyCharacterMap.COMBINING_ACCENT_MASK;
+                return true;
+            }
+            int both = accent != 0 ? KeyEvent.getDeadChar(accent, c) : 0;
+            text = (accent != 0 && both == 0 ? new String(Character.toChars(accent)) : "") + new String(Character.toChars(both != 0 ? both : c));
+            accent = 0;
+        }
+        if (text == null || text.isEmpty()) return false;
+        at.send(Events.TYPED, 0, 0, 0, 0, 0, text);
+        flush();
+        return true;
     }
 
     /** Whether the key means something to the view itself. */
@@ -892,7 +1153,7 @@ public final class AppView extends ViewGroup implements Screen {
     /** Moves the focus to the next node that way, or to the first if none has it. Returns whether there was one. */
     private boolean step(int way) {
         View f = findFocus();
-        if (f == null || f == this) return moveFocus(null, false);
+        if (f == null || f == this) return moveFocus(null, false, true);
         View next = f.focusSearch(way);
         NodeView to = NodeView.of(next);
         if (to == null || to.app != this || !next.requestFocus(way)) return false;
@@ -907,15 +1168,59 @@ public final class AppView extends ViewGroup implements Screen {
         return in != null ? FocusFinder.getInstance().findNextFocus(in, focused, direction) : super.focusSearch(focused, direction);
     }
 
-    /** Goes to the next node that is a stop, in the order the app declared them. */
-    private boolean moveFocus(NodeView at, boolean back) {
+    /** What the tab key goes on to beside this view, or null. */
+    private View beside(boolean back) {
+        // For this search the view is a single stop.
+        setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
+        try {
+            View to = FocusFinder.getInstance().findNextFocus((ViewGroup) getRootView(), this, back ? FOCUS_BACKWARD : FOCUS_FORWARD);
+            return to != this ? to : null;
+        } finally {
+            setDescendantFocusability(FOCUS_BEFORE_DESCENDANTS);
+        }
+    }
+
+    /**
+     * The core has moved the focus on from a node that text is typed into. It goes round and round, but
+     * from the last stop the key leaves this view if there is something beside it.
+     */
+    private void leaveAfter(NodeView from, boolean back) {
+        List<NodeView> all = new ArrayList<>();
+        for (int i = 0; i < getChildCount(); i++) list((NodeView) getChildAt(i), all);
+        int was = all.indexOf(from), now = all.indexOf(NodeView.of(findFocus()));
+        if (back ? now < was : now > was) return;
+        View next = beside(back);
+        if (next != null) next.requestFocus(back ? FOCUS_BACKWARD : FOCUS_FORWARD);
+    }
+
+    /** The tab key comes in from beside this view: to the first stop, or backwards to the last. */
+    @Override public boolean requestFocus(int direction, Rect from) {
+        View f = findFocus();
+        if ((direction == FOCUS_FORWARD || direction == FOCUS_BACKWARD) && !isInTouchMode() && started && !closed && f == null) {
+            usesKeys(true);
+            if (moveFocus(null, direction == FOCUS_BACKWARD, true)) return true;
+        }
+        return super.requestFocus(direction, from);
+    }
+
+    /**
+     * Goes to the next node that is a stop, in the order the app declared them. After the last one it
+     * goes on to what is beside this view; without that, or if it {@code stays}, it starts again.
+     */
+    private boolean moveFocus(NodeView at, boolean back, boolean stays) {
         NodeView within = overlayOf(at);
         List<NodeView> all = new ArrayList<>();
         // An open overlay keeps the focus.
         if (within != null) list(within, all); else for (int i = 0; i < getChildCount(); i++) list((NodeView) getChildAt(i), all);
         int n = all.size(), from = at != null ? all.indexOf(at) : back ? 0 : n - 1;
         for (int i = 1; i <= n; i++) {
-            NodeView v = all.get(Math.floorMod(from + (back ? -i : i), n));
+            int to = from + (back ? -i : i);
+            if ((to < 0 || to >= n) && !stays && at != null && within == null) {
+                stays = true;
+                View next = beside(back);
+                if (next != null && next.requestFocus(back ? FOCUS_BACKWARD : FOCUS_FORWARD)) return true;
+            }
+            NodeView v = all.get(Math.floorMod(to, n));
             if (v == at || !v.isStop()) continue;
             if ((v.inner != null ? v.inner : v).requestFocus(back ? FOCUS_BACKWARD : FOCUS_FORWARD)) {
                 reveal(v);

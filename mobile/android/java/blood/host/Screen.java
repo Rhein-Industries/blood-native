@@ -21,6 +21,15 @@ public interface Screen {
     /** Asks for an event before the next frame is drawn. */
     void wantFrame();
 
+    /** The app did something with the event it was called for, so nobody else has to. */
+    void used();
+
+    /** The app sends {@code bytes} to whoever goes by the name {@code of}. */
+    void post(String of, byte[] bytes);
+
+    /** Whether the app draws behind the bars of the system and hears how much they cover, or stays clear of them. */
+    void behindBars(boolean on);
+
     /** The app is done. */
     void quit();
 }

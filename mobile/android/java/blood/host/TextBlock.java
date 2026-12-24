@@ -33,6 +33,8 @@ final class TextBlock {
     /** Room as wide as the text wants. */
     private static final double ANY = 1e8;
     private static final int START = 0, CENTER = 1, END = 2, JUSTIFY = 3;
+    /** Where an ellipsis is, as the wire format numbers it. */
+    private static final TextUtils.TruncateAt[] CUTS = {TextUtils.TruncateAt.END, TextUtils.TruncateAt.START, TextUtils.TruncateAt.MIDDLE};
 
     /** The text of a node with the given content. */
     static TextBlock of(byte[] content, Units units, boolean rtl) {
@@ -57,6 +59,7 @@ final class TextBlock {
     private final Units units;
     private final boolean rtl;
     private final int align, lines;
+    private final TextUtils.TruncateAt cutsAt;
     final boolean selectable, wrap;
     /** What a screen reader reads, with links as spans. */
     final CharSequence text;
@@ -68,10 +71,13 @@ final class TextBlock {
     private TextBlock(Wire in, Units units, boolean rtl) {
         this.units = units;
         this.rtl = rtl;
-        align = in.u8();
+        int first = in.u8(), where = first >> 4;
+        align = first & 15;
         lines = in.u32();
         selectable = in.flag();
         wrap = in.flag();
+        // Text of several lines only has it at the end.
+        cutsAt = where < CUTS.length && lines == 1 ? CUTS[where] : TextUtils.TruncateAt.END;
         SpannableStringBuilder all = new SpannableStringBuilder();
         List<Run> runs = new ArrayList<>();
         boolean fixed = false;
@@ -122,6 +128,7 @@ final class TextBlock {
         rtl = false;
         align = START;
         lines = 0;
+        cutsAt = TextUtils.TruncateAt.END;
         selectable = false;
         wrap = true;
         SpannableStringBuilder all = new SpannableStringBuilder(plain.isEmpty() ? "\u200b" : plain);
@@ -255,10 +262,12 @@ final class TextBlock {
         Layout l = make(width, width);
         int line = l.getLineCount() - 1, start = l.getLineStart(line);
         // Arabic letters take another form beside the ellipsis, which Android does not reckon with.
-        for (int tries = 0, room = width; tries < 4 && cut(l) > start && l.getLineMax(line) > width + 1; tries++) {
+        boolean end = cutsAt == TextUtils.TruncateAt.END;
+        for (int tries = 0, room = width; tries < 4 && (end ? cut(l) > start : cut(l) >= 0) && l.getLineMax(line) > width + 1; tries++) {
             room -= (int) Math.ceil(l.getLineMax(line) - width);
             l = make(width, Math.max(room, 0));
         }
+        if (!end) return l;
         int cut = cut(l), word = cut;
         while (word > start && (Character.isWhitespace(text.charAt(word - 1)) || Character.isSpaceChar(text.charAt(word - 1)))) word--;
         if (word == cut || word == start) return l;
@@ -289,7 +298,7 @@ final class TextBlock {
                 .setUseLineSpacingFromFallbacks(true);
         if (Newer.has(35)) Newer.breakByAdvance(b);
         if (align == JUSTIFY) b.setJustificationMode(Layout.JUSTIFICATION_MODE_INTER_WORD);
-        if (cut) b.setMaxLines(Math.max(1, lines)).setEllipsize(TextUtils.TruncateAt.END).setEllipsizedWidth(room);
+        if (cut) b.setMaxLines(Math.max(1, lines)).setEllipsize(cutsAt).setEllipsizedWidth(room);
         return b.build();
     }
 

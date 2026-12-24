@@ -146,6 +146,12 @@ final class Newer {
         }
     }
 
+    // ---- Android 16, API 36 ----
+
+    static void require(android.view.accessibility.AccessibilityNodeInfo info) {
+        info.setFieldRequired(true);
+    }
+
     // ---- Android 15, API 35 ----
 
     /** Has lines break by the advances of their letters, as they were measured, and not by the ink. */

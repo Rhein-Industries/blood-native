@@ -262,6 +262,14 @@ final class FieldBox extends EditText {
         return i;
     }
 
+    /** The line with the cursor, from the corner of the view on. */
+    Rect line() {
+        android.text.Layout all = getLayout();
+        if (all == null || getSelectionEnd() < 0) return new Rect(0, 0, getWidth(), getHeight());
+        int at = all.getLineForOffset(getSelectionEnd()), up = getTotalPaddingTop() - getScrollY();
+        return new Rect(0, Math.max(0, all.getLineTop(at) + up), getWidth(), Math.min(getHeight(), all.getLineBottom(at) + up));
+    }
+
     void showKeyboard() {
         InputMethodManager keyboard = getContext().getSystemService(InputMethodManager.class);
         if (!readOnly && keyboard != null) keyboard.showSoftInput(this, 0);

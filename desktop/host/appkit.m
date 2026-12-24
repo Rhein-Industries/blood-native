@@ -102,6 +102,10 @@ static void interrupt(void) {
     [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSMakePoint(0, 0) modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
 }
 
+/* Half of a letter that takes two units, as broken input can hold, becomes a mark instead of taking the
+ * whole text with it. */
+static NSData *bytes_of(NSString *s) { return [s dataUsingEncoding:NSUTF8StringEncoding] ?: [s dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES]; }
+
 void bn_push(BnEvent ev) {
     if (!bn_window || (bn_applying && is_users(ev.kind))) return;
     if (!events) events = [NSMutableArray array];
@@ -113,8 +117,8 @@ void bn_push(BnEvent ev) {
         [events addObject:q];
     }
     q->ev = ev;
-    q->ev.text = NULL;
-    q->text = ev.text ? [NSData dataWithBytes:ev.text length:strlen(ev.text)] : nil;
+    q->ev.text = nil;
+    q->text = bytes_of(ev.text);
     q->time = bn_now();
     q->born = born;
     interrupt();
@@ -313,7 +317,7 @@ void bn_sized(void) {
 
 static void push_language(void) {
     NSString *language = NSLocale.preferredLanguages.firstObject;
-    if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language.UTF8String});
+    if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .text = language});
 }
 
 /* The system's colors, or the size of a pixel, are not what they were. */
@@ -611,7 +615,7 @@ static void paste_into(BNView *v) {
     NSString *s = nil;
     @try { s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]; }
     @catch (NSException *e) { NSLog(@"Nothing was pasted: %@", e.reason); }
-    bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"").UTF8String});
+    bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"")});
 }
 
 static BOOL apply(BnIn *all) {
@@ -718,8 +722,8 @@ uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t 
         else if (what == BN_EV_LINK) done = bn_press_link(v, t);
         else if (what == BN_EV_TEXT && v->edit) done = bn_type(v, t);
         else if (what == BN_PROBE_COMPOSE && v->edit) bn_compose(v, t);
-        else if ((what == BN_EV_KEY_TEXT || what == BN_EV_COMPOSE || what == BN_EV_PASTE) && v->wants & BN_WANTS_TEXT) bn_say(v, (BnEvent){.kind = (uint8_t)what, .a = a, .b = b, .text = t.UTF8String});
-        else if (what == BN_EV_DROP_TEXT && v->wants & BN_WANTS_DROP) bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = a, .b = b, .text = t.UTF8String});
+        else if ((what == BN_EV_KEY_TEXT || what == BN_EV_COMPOSE || what == BN_EV_PASTE) && v->wants & BN_WANTS_TEXT) bn_say(v, (BnEvent){.kind = (uint8_t)what, .a = a, .b = b, .text = t});
+        else if (what == BN_EV_DROP_TEXT && v->wants & BN_WANTS_DROP) bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = a, .b = b, .text = t});
         else if (what == BN_EV_NUMBER && [v->inner isKindOfClass:[NSSlider class]]) bn_set_number(v, a);
         else if (what == BN_EV_FOCUS) done = bn_focus(v);
         else if (what == BN_EV_SCROLL && v->holder) bn_scroll_to(v, a, b, NO);

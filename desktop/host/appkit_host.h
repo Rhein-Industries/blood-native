@@ -29,6 +29,7 @@ typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAG
     NSString *plain;  /* as the app gave it */
     BOOL has_links, cut; /* `cut`: it ends in an ellipsis for lack of room */
     double w, h, baseline;
+    double left;      /* where the longest line starts: below 0 if it goes on to the left of its room */
 }
 - (instancetype)initWithText:(BnIn *)in;
 - (instancetype)initWithString:(NSString *)s style:(BnTextStyle)t align:(uint8_t)align;
@@ -53,6 +54,7 @@ typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAG
 - (NSUInteger)from:(NSUInteger)at by:(BnStep)step back:(BOOL)back across:(double *)x;
 - (BOOL)rightToLeft:(NSUInteger)at;   /* the paragraph there */
 - (NSString *)shown;
+- (BOOL)hides;                       /* more than line breaks was cut away */
 @end
 
 /* The view behind every node. Layers of its own draw its look, below and above those of its
@@ -133,7 +135,7 @@ typedef struct {
     uint64_t id;
     double a, b, c, d;
     uint32_t mods, code;
-    const char *text;
+    NSString *text;
 } BnEvent;
 
 /* appkit.m */
@@ -198,6 +200,7 @@ void bn_set_field(BNView *v, BnIn *in);
 void bn_set_control(BNView *v, BnIn *in);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 void bn_place_inner(BNView *v);
+NSText *bn_line_editor(NSText *made, id field); /* what edits `field`: `made`, a new one, or nil for AppKit's */
 BOOL bn_type(BNView *v, NSString *s); /* as the user would */
 void bn_select(BNView *v, NSUInteger from, NSUInteger to);
 /* The mouse in a field or a control that is scaled or turned, which AppKit looks for elsewhere. */

@@ -4,24 +4,61 @@
 namespace console
 
 /// The calls that lead standard error to a file.
-@target(os: "linux", os: "macos")
 pub extern service ErrorPipe {
+    @target(os: "linux", os: "macos")
     fn popen(command: std.ffi.CStr, mode: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "popen"
+    @target(os: "linux", os: "macos")
     fn pclose(f: std.ffi.Ptr<u8>) -> i32 = "pclose"
+    @target(os: "linux", os: "macos")
+    fn fileno(f: std.ffi.Ptr<u8>) -> i32 = "fileno"
+    @target(os: "linux", os: "macos")
+    fn isatty(fd: i32) -> i32 = "isatty"
+    @target(os: "linux", os: "macos")
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    @target(os: "linux", os: "macos")
+    fn getpid() -> i32 = "getpid"
     fn fopen(path: std.ffi.CStr, mode: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "fopen"
     fn fclose(f: std.ffi.Ptr<u8>) -> i32 = "fclose"
     fn fputs(text: std.ffi.CStr, f: std.ffi.Ptr<u8>) -> i32 = "fputs"
-    fn fileno(f: std.ffi.Ptr<u8>) -> i32 = "fileno"
-    fn isatty(fd: i32) -> i32 = "isatty"
-    fn dup2(from: i32, to: i32) -> i32 = "dup2"
-    fn getpid() -> i32 = "getpid"
+    @target(os: "windows")
+    fn win_popen(command: std.ffi.CStr, mode: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> = "_popen"
+    @target(os: "windows")
+    fn win_pclose(f: std.ffi.Ptr<u8>) -> i32 = "_pclose"
+    @target(os: "windows")
+    fn win_fileno(f: std.ffi.Ptr<u8>) -> i32 = "_fileno"
+    @target(os: "windows")
+    fn win_isatty(fd: i32) -> i32 = "_isatty"
+    @target(os: "windows")
+    fn win_dup(fd: i32) -> i32 = "_dup"
+    @target(os: "windows")
+    fn win_dup2(from: i32, to: i32) -> i32 = "_dup2"
+    @target(os: "windows")
+    fn win_getpid() -> i32 = "_getpid"
+    @target(os: "windows")
+    fn win_close(fd: i32) -> i32 = "_close"
 }
+
+// What each system calls them.
+priv fn is_terminal(fd: i32) -> bool needs { ErrorPipe } { if std.os.target() is .Windows { ErrorPipe.win_isatty(fd) != 0 } else { ErrorPipe.isatty(fd) != 0 } }
+priv fn own_number() -> i32 needs { ErrorPipe } { if std.os.target() is .Windows { ErrorPipe.win_getpid() } else { ErrorPipe.getpid() } }
+priv fn number_of(f: std.ffi.Ptr<u8>) -> i32 needs { ErrorPipe } { if std.os.target() is .Windows { ErrorPipe.win_fileno(f) } else { ErrorPipe.fileno(f) } }
+priv fn lead(from: i32, to: i32) needs { ErrorPipe } { let _ = if std.os.target() is .Windows { ErrorPipe.win_dup2(from, to) } else { ErrorPipe.dup2(from, to) } }
+priv fn shut(fd: i32) needs { ErrorPipe, std.os.Libc } { if std.os.target() is .Windows { let _ = ErrorPipe.win_close(fd) } else { std.os.close_quiet(move std.os.from_raw(fd)) } }
+priv fn start_shell(command: std.ffi.CStr, mode: std.ffi.CStr) -> Option<std.ffi.Ptr<u8>> needs { ErrorPipe } { if std.os.target() is .Windows { ErrorPipe.win_popen(command, mode) } else { ErrorPipe.popen(command, mode) } }
+priv fn end_shell(f: std.ffi.Ptr<u8>) needs { ErrorPipe } { let _ = if std.os.target() is .Windows { ErrorPipe.win_pclose(f) } else { ErrorPipe.pclose(f) } }
+/// Where standard error goes now, under another number, or `-1`.
+priv fn kept_error() -> i32 needs { ErrorPipe, std.os.Libc } { if std.os.target() is .Windows { ErrorPipe.win_dup(2) } else { (try std.os.Libc.fcntl(2, F_DUPFD, 3)).ok() ?? -1 } }
+/// Leaves a file out of what programs get that this one starts. On Windows they get none but the first three.
+priv fn keep_private(fd: i32) needs { std.os.Libc } { if !(std.os.target() is .Windows) { let _ = (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)).ok() } }
 
 /// The command of `fcntl` that gives a file another number, on Linux and on macOS.
 priv const F_DUPFD: i32 = 0
 
 /// Standard error on its way to a file, and the shell that prints it in the end.
 struct Errors { path: str, priv keeper: std.ffi.Ptr<u8>, priv out: i32 }
+
+/// The log file that the user named cannot be written.
+struct NoLog { path: str }
 
 /// `text` as one word for the shell.
 fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
@@ -30,43 +67,68 @@ fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
 /// gone. The user's own log is then as good as the screen, unless something went wrong. Only what came
 /// after `from` bytes is new. `\u{24}` is a dollar sign.
 fn keeper_script(path: str, from: u64, temporary: bool) -> str {
+    // As its input, so that no name is taken for a switch.
     let file = quoted(path)
-    let print = "tail -c +${from + 1} ${file} | tail -c 100000 >&2"
+    let print = "tail -c +${from + 1} < ${file} | tail -c 100000 >&2"
     if temporary { "trap '' INT TERM HUP; read -r end; ${print}; rm -f ${file}" } else { "trap '' INT TERM HUP; read -r end; [ \"\u{24}end\" = ok ] || ${print}" }
 }
 
+/// The same for the one of Windows, which prints all of the file: `set` fails where nothing comes.
+fn keeper_batch(path: str, temporary: bool) -> str {
+    let file = "\"${path.replace("/", "\\")}\""
+    if temporary { "set /p end=& type ${file} 1>&2 & del ${file}" } else { "set /p end=|| type ${file} 1>&2" }
+}
+
+/// Folders for a temporary log, the best first.
+priv fn temporary_folders() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for name in ["TMPDIR", "TEMP"] { if std.sys.Env.var(name) is .Some(v) && !v.is_empty() { out.push(v.clone()) } }
+    if !(std.os.target() is .Windows) { out.push("/tmp") }
+    out
+}
+
 /// Has standard error go to the file `log`, or to one in the temporary folder if that is empty and standard
-/// error is the terminal. Otherwise it is left as it is.
-fn Errors.keep(log: str) -> Option<Errors> needs { ErrorPipe, std.os.Libc, std.sys.Env, std.sys.Fs } {
-    if std.os.target_os() >= 2u8 || (log.is_empty() && ErrorPipe.isatty(2) == 0) { return .None }
-    let temporary = log.is_empty()
-    let path = log.clone()
-    if temporary {
-        let folder = std.sys.Env.var("TMPDIR") ?? ""
-        let name = "console-${ErrorPipe.getpid()}"
-        path = std.path.join(if folder.is_empty() { "/tmp" } else { folder }, "${name}.log")
-        // An earlier program of the same number may have been killed together with its shell.
-        for i in 1..10 { if length_of(path).is_some() { path = std.path.join(std.path.parent(path) ?? "/tmp", "${name}-${i}.log") } }
+/// error is the terminal. Otherwise it is left as it is. A `log` that cannot be written fails.
+fn Errors.keep(log: str) -> Option<Errors> needs { ErrorPipe, std.os.Libc, std.sys.Env, std.sys.Fs } fails { NoLog } {
+    if !log.is_empty() {
+        if Errors.lead_to(log, false) is .Some(e) { return .Some(move e) }
+        fail NoLog { path: log.clone() }
     }
+    if !is_terminal(2) { return .None }
+    let name = "console-${own_number()}"
+    for folder in temporary_folders() {
+        let path = std.path.join(folder, "${name}.log")
+        // An earlier program of the same number may have been killed together with its shell.
+        for i in 1..10 { if length_of(path).is_some() { path = std.path.join(folder, "${name}-${i}.log") } }
+        if Errors.lead_to(path, true) is .Some(e) { return .Some(move e) }
+    }
+    .None
+}
+
+/// `keep` for one file, `None` if it cannot be opened.
+priv fn Errors.lead_to(path: str, temporary: bool) -> Option<Errors> needs { ErrorPipe, std.os.Libc, std.sys.Fs } {
     let from = if temporary { 0 } else { length_of(path) ?? 0 }
     provide { std.mem.Arena } {
-        let command = (try std.ffi.CStr.from_str(keeper_script(path, from, temporary))).ok()
+        let script = if std.os.target() is .Windows { keeper_batch(path, temporary) } else { keeper_script(path, from, temporary) }
+        let command = (try std.ffi.CStr.from_str(script)).ok()
         let name = (try std.ffi.CStr.from_str(path)).ok()
-        // A file of that name that somebody else put there is not taken.
-        let how = (try std.ffi.CStr.from_str(if temporary { "ax" } else { "a" })).ok()
+        // A file of that name that somebody else put there is not taken. On Windows the shell would get the open
+        // file, too, and could neither read nor remove it then: `N` keeps it from that.
+        let how = (try std.ffi.CStr.from_str(if std.os.target() is .Windows { if temporary { "wN" } else { "aN" } } else if temporary { "wx" } else { "a" })).ok()
         let to = (try std.ffi.CStr.from_str("w")).ok()
         if command is .Some(c) && name is .Some(n) && how is .Some(h) && to is .Some(w) && ErrorPipe.fopen(n, h) is .Some(file) {
-            let out = (try std.os.Libc.fcntl(2, F_DUPFD, 3)).ok() ?? -1
-            let keeper: Option<std.ffi.Ptr<u8>> = if out < 0 { .None } else { ErrorPipe.popen(c, w) }
+            let out = kept_error()
+            let keeper: Option<std.ffi.Ptr<u8>> = if out < 0 { .None } else { start_shell(c, w) }
             if keeper is .Some(k) {
                 // Neither is for the programs that this one starts, or the shell would wait for them, too.
-                for fd in [out, ErrorPipe.fileno(k)] { let _ = (try std.os.Libc.fcntl(fd, std.os.F_SETFD, std.os.FD_CLOEXEC)).ok() }
-                let _ = ErrorPipe.dup2(ErrorPipe.fileno(file), 2)
+                keep_private(out)
+                keep_private(number_of(k))
+                lead(number_of(file), 2)
                 let _ = ErrorPipe.fclose(file)
-                return .Some(Errors { path, keeper: k, out })
+                return .Some(Errors { path: path.clone(), keeper: k, out })
             }
             let _ = ErrorPipe.fclose(file)
-            if out >= 0 { std.os.close_quiet(move std.os.from_raw(out)) }
+            if out >= 0 { shut(out) }
         }
     }
     .None
@@ -74,10 +136,10 @@ fn Errors.keep(log: str) -> Option<Errors> needs { ErrorPipe, std.os.Libc, std.s
 
 /// Has standard error go where it went before, and what was kept printed there.
 fn Errors.show(e: Errors) needs { ErrorPipe, std.os.Libc } {
-    let _ = ErrorPipe.dup2(e.out, 2)
-    std.os.close_quiet(move std.os.from_raw(e.out))
+    lead(e.out, 2)
+    shut(e.out)
     provide { std.mem.Arena } { if (try std.ffi.CStr.from_str("ok\n")).ok() is .Some(end) { let _ = ErrorPipe.fputs(end, e.keeper) } }
-    let _ = ErrorPipe.pclose(e.keeper)
+    end_shell(e.keeper)
 }
 
 /// The most of a log that is read for the panel.

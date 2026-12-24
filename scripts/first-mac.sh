@@ -56,7 +56,8 @@ Now by hand. Start  $out/gallery  and  $out/tasks  and look at:
  3. Input methods: add Pinyin or Hiragana. Type in a field, in a text area and on the page
     "rich_editor".
     What is composed is underlined, and the choices open right below the caret. Option+E and E give an
-    accent. Holding E opens the menu of accents.
+    accent. In a field, holding E opens the menu of accents. An editor that the app draws cannot say what
+    is before its caret, so there the menu may stay away or add the accent behind the E.
  4. Mouse: the right button, Ctrl and a click, and two fingers open menus. Hands, arrows and beams
     are where they belong. A long page glides on after a swipe and bounces at its ends.
  5. Moving the window by a title bar the app draws, a double click on it, tiling at the edges of the

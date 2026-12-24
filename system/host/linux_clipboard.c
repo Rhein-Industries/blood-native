@@ -138,7 +138,7 @@ static void on_files(GObject *from, GAsyncResult *result, gpointer data) {
 
 static void put(const char *tag, GdkContentProvider *what) {
     if (gdk_clipboard_set_content(clipboard(), what)) done(tag);
-    else failed(tag, "the clipboard did not take it");
+    else failed(tag, BN_NO_BROKEN, "the clipboard did not take it");
     g_object_unref(what);
 }
 
@@ -165,13 +165,13 @@ static void copy_image(const char *tag, In *in) {
 static void copy_files(const char *tag, In *in) {
     g_auto(GStrv) paths = in_texts(in);
     if (!paths[0]) {
-        failed(tag, "there are no files to copy");
+        failed(tag, BN_NO_INVALID, "there are no files to copy");
         return;
     }
     g_autoptr(GPtrArray) files = g_ptr_array_new_with_free_func(g_object_unref);
     for (int i = 0; paths[i]; i++) {
         if (!g_path_is_absolute(paths[i])) {
-            failed(tag, "“%s” is not an absolute path", paths[i]);
+            failed(tag, BN_NO_INVALID, "“%s” is not an absolute path", paths[i]);
             return;
         }
         g_ptr_array_add(files, g_file_new_for_path(paths[i]));

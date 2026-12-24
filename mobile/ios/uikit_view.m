@@ -38,7 +38,9 @@ static void draw_ink(BNView *v, CGContextRef c, CGRect part);
 @implementation BNView
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
+        /* The layer keeps its position, so with another anchor it would stand elsewhere. */
         self.layer.anchorPoint = CGPointMake(0, 0);
+        self.frame = f;
         self.clipsToBounds = NO;
         self.multipleTouchEnabled = YES;
         bn_look_plain(&look);

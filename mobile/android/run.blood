@@ -1,0 +1,188 @@
+/// Running an app inside an Android view. Android owns the loop, so an app is a library whose
+/// functions the view calls: `JNI_OnLoad`, `bn_app_start`, `bn_app_step`, `bn_app_stop` and, to
+/// survive the end of the process, `bn_app_save`. The functions here are their bodies;
+/// `example/main.blood` shows all.
+namespace android
+
+/// What `step` returns when nothing is due: wait for the next event.
+pub const FOREVER: f64 = -1.0
+
+/// What `step` returns when the app cannot be brought back after a trap.
+pub const OVER: f64 = -2.0
+
+/// What an event about the whole window says in place of its node when an empty view has taken the
+/// place of the one before.
+pub const NEW_VIEWS: u64 = 1
+
+/// The kinds of events that the functions here look at themselves, and where an event has its parts.
+/// The last two kinds are only for them. This one has words from Java, see `blood.host.AppView.tell`.
+priv const ENV: u8 = 19
+priv const LOCALE: u8 = 24
+priv const POST: u8 = 200
+/// A trap has ended the event before, and its message is the text.
+priv const FAILED: u8 = 201
+priv const NODE_AT: u64 = 1
+priv const CODE_AT: u64 = 53
+priv const TEXT_AT: u64 = 61
+
+/// To whom the app sends what `behind_bars` asks for.
+priv const BARS: str = "blood.host.bars"
+
+/// What a handle stands for: the box with the app, and the one with what it takes to bring it back.
+@derive(Copy) priv struct Held { app: u64, safe: u64 }
+
+/// The app, and whether it draws behind the bars, if it said so itself.
+priv struct Shown<S, Msg> { session: native.Session<S, Msg>, behind: Option<bool> = .None, recovers: bool = true }
+
+/// The app as it was before the event at work.
+priv struct Safe<S, Msg> { backup: native.Backup<S, Msg>, behind: Option<bool> }
+
+/// Tells Java where the functions of `blood.host.NativeProgram` are. Java calls `JNI_OnLoad` with its
+/// `JavaVM *` when it loads the library, and refuses the library if this returns less than zero.
+pub fn load(vm: u64) -> i32 needs { Host } { Host.load(vm) }
+
+@derive(Copy) pub struct StartOptions {
+    /// The app draws on the whole screen from its first picture on, and keeps what matters clear of
+    /// `v.env().insets`: the bars of the system, a camera, the keyboard. Otherwise it gets the part of
+    /// the screen that is free, and the bars lie on the background of its page.
+    pub behind_bars: bool = false
+    /// After a trap the app goes on as it was before the event that led to it, and hears of that:
+    /// `native.View.on_failure`. That takes a copy of the state for each event. Turn it off for a state so large
+    /// that copying it takes long: then a trap ends the app.
+    pub recovers: bool = true
+}
+
+/// Keeps an app with the given state and returns the handle that the other functions take.
+pub fn start<S: Storable, Msg: Storable>(move state: S, o: StartOptions = StartOptions {}) -> u64 {
+    let behind: Option<bool> = if o.behind_bars { .Some(true) } else { .None }
+    let session = native.Session.new<S, Msg>(move state, native.Env {})
+    let app = std.hot.box_new<Shown<S, Msg>>(Shown { session: move session, behind, recovers: o.recovers })
+    std.hot.box_new<Held>(Held { app, safe: std.hot.box_new<Option<Safe<S, Msg>>>(.None) })
+}
+
+priv fn held(handle: u64) -> Held { std.hot.with_box<Held, Held>(handle) { h => h } }
+
+/// Goes over to drawing behind the bars of the system, or back: see `StartOptions`. For an app with a picture
+/// or a map that fills the screen on one of its pages. On other systems nothing happens.
+pub fn behind_bars<Msg>(mut cx: native.Cx<Msg>, on: bool) { cx.post(BARS, [if on { 1 } else { 0 }]) }
+
+/// Lets `read` look at the app behind a handle, for tests and for exports of its own.
+pub fn peek<S: Storable, Msg: Storable, T>(app: u64, read: (native.Session<S, Msg>) -> T) -> T {
+    let at = held(app).app
+    let a = std.hot.box_take<Shown<S, Msg>>(at)
+    let out = read(a.session)
+    std.hot.box_put(at, move a)
+    out
+}
+
+/// Lets `work` change the state of the app behind a handle, for what an app may not do in `on`: call it
+/// after `step`, to save what has changed for instance. What it changes shows with the next event.
+pub fn tend<S: Storable, Msg: Storable, T>(app: u64, work: (mut S) -> T from { work }) -> T {
+    let at = held(app).app
+    let a = std.hot.box_take<Shown<S, Msg>>(at)
+    let out = work(mut a.session.state)
+    std.hot.box_put(at, move a)
+    out
+}
+
+/// Lets the app work off one event at the time `now`, in milliseconds; no bytes mean that only time
+/// has passed. Returns in how many milliseconds to call again, or `FOREVER`.
+///
+/// `draw` declares the view for the state. `on` changes the state for each message.
+pub fn step<S: Storable + std.Clone, Msg: Storable + std.Clone>(
+    app: u64, event: [u8], now: f64, draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> f64 needs { Host } {
+    let h = held(app)
+    let kind = if event.len() >= TEXT_AT { event[0] } else { 0 }
+    if kind == FAILED && !come_back<S, Msg>(h, std.text.from_utf8_lossy(event[TEXT_AT..event.len()])) { return OVER }
+    let a = std.hot.box_take<Shown<S, Msg>>(h.app)
+    if (kind == ENV || kind == LOCALE) && std.bytes.load_u64_le(event, NODE_AT) == NEW_VIEWS {
+        forget_views(mut a.session.scene)
+        // A frame that the view before was asked for does not come.
+        a.session.framed = false
+        if a.behind is .Some(behind) { Host.behind_bars(if behind { 1 } else { 0 }) }
+    }
+    if a.recovers {
+        let _ = std.hot.box_take<Option<Safe<S, Msg>>>(h.safe)
+        std.hot.box_put<Option<Safe<S, Msg>>>(h.safe, .Some(Safe { backup: a.session.backup(), behind: a.behind }))
+    }
+    let wait = provide { Sizes } { work(mut a, if kind == FAILED { event[0..0] } else { event }, now, draw, on) }
+    std.hot.box_put(h.app, move a)
+    wait
+}
+
+/// How often in a row an app is brought back, without anything that the user did going well in between.
+priv const MOST_FAILURES: u32 = 3
+
+/// Puts the app back as it was before the event that ended in a trap, with nothing shown. Returns whether
+/// there is still hope for it.
+priv fn come_back<S: Storable + std.Clone, Msg: Storable + std.Clone>(h: Held, why: str) -> bool {
+    let safe = std.hot.with_box_mut<Option<Safe<S, Msg>>, Option<Safe<S, Msg>>>(h.safe) { mut s => std.mem.replace(mut s, .None) }
+    let .Some(Safe { backup, behind }) = move safe else { return false }
+    if backup.failures >= MOST_FAILURES { return false }
+    // It went with the event, unless the trap came later.
+    let _ = std.hot.try_box_take<Shown<S, Msg>>(h.app)
+    std.hot.box_put(h.app, Shown<S, Msg> { session: backup.restore(why), behind })
+    true
+}
+
+priv fn work<S, Msg: Storable>(
+    mut app: Shown<S, Msg>, event: [u8], now: f64,
+    draw: (S, mut native.View<Msg>) -> (), on: (mut S, move Msg, mut native.Cx<Msg>) -> (),
+) -> f64 needs { Host, native.Gauge } {
+    let u = app.session.handle(read(event), now, draw, on)
+    if u.used { Host.used() }
+    carry_out(mut app, u)
+    if u.quit { Host.quit(); return FOREVER }
+    let more = app.session.catch_up(now, draw, on)
+    carry_out(mut app, more)
+    if more.quit { Host.quit(); return FOREVER }
+    if app.session.needs_frame() { Host.want_frame() }
+    app.session.patience(now)
+}
+
+/// Reads an event as Java writes it, posts among them.
+priv fn read(event: [u8]) -> native.Signal {
+    if event.len() < TEXT_AT || event[0] != POST { return native.read_signal(event) }
+    let to = std.num.min(TEXT_AT + std.bytes.load_u32_le(event, CODE_AT).to_u64(), event.len())
+    .Post(native.Post { of: std.text.from_utf8_lossy(event[TEXT_AT..to]), bytes: event[to..event.len()].to_vec() })
+}
+
+/// Shows an update and sends its posts.
+priv fn carry_out<S, Msg>(mut app: Shown<S, Msg>, u: native.Update) needs { Host } {
+    show(app.session.scene.nodes, u)
+    for c in u.commands {
+        if c is .Post(p) {
+            if p.of != BARS { Host.post(p.of, p.bytes.view_of()); continue }
+            let on = !p.bytes.is_empty() && p.bytes[0] == 1
+            app.behind = .Some(on)
+            Host.behind_bars(if on { 1 } else { 0 })
+        }
+    }
+}
+
+/// The next update declares every node anew. Nobody touches the new view yet, which gives the focus
+/// back itself.
+priv fn forget_views(mut s: native.Scene) {
+    for n in std.mem.take(mut s.nodes) {
+        s.mem.note(native.Event { id: n.id, input: .Hover(false) })
+        s.mem.note(native.Event { id: n.id, input: .Active(false) })
+        s.mem.note(native.Event { id: n.id, input: .Focus { on: false, visible: false } })
+        s.mem.note(native.Event { id: n.id, input: .DragOver(false) })
+    }
+}
+
+/// Hands what `pack` makes of the state to Android, which gives it to `bn_app_start` when it brings
+/// the app back after ending its process. Keep it small: Android allows an app about a megabyte.
+pub fn save<S: Storable, Msg: Storable>(app: u64, pack: (S) -> str) needs { Host } {
+    let text = peek<S, Msg, str>(app) { a => pack(a.state) }
+    Host.keep(text)
+}
+
+/// Ends the app and drops its state.
+pub fn stop<S: Storable, Msg: Storable>(app: u64) {
+    let h = held(app)
+    let _ = std.hot.try_box_drop<Shown<S, Msg>>(h.app)
+    let _ = std.hot.try_box_drop<Option<Safe<S, Msg>>>(h.safe)
+    let _ = std.hot.try_box_drop<Held>(app)
+}

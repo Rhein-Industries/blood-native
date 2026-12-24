@@ -3,15 +3,14 @@ namespace css
 
 /// What a declaration may depend on that is not in its own list.
 pub struct Around {
-    /// The color of the text around the box, for `currentColor`.
-    pub color: style.Color = style.Color { rgba: 0x000000ff }
+    /// The color of the text around the box, for `currentColor`. Without it, what has the text's color gets it when the
+    /// box is declared, but `color-mix()` cannot mix it.
+    pub color: style.Color = style.Color.current()
     /// The size of the text around the box, for `em` and percentages.
     pub font_size: f64 = REM
-    /// The size of the box. Without it, a value that depends on it is reported and not set.
+    /// The size of the box, which only round corners in percent take. Everything else that depends on it is
+    /// worked out after the layout.
     pub size: Option<layout.Size> = .None
-    /// The names of the lines of the grid that the box is in, as `lay_out` gives them.
-    pub col_names: Vec<Vec<str>> = []
-    pub row_names: Vec<Vec<str>> = []
     /// The lengths behind `env()`, in points. The safe area's and the keyboard's insets are 0 if they
     /// are not listed.
     pub env: Vec<(str, f64)> = []
@@ -38,26 +37,30 @@ pub struct Problem { pub name: str, pub value: str, pub trouble: Trouble }
 ///
 /// Later declarations win over earlier ones, and those with `!important` over all others. Names may also
 /// be written as `paddingLeft`. `em` and `currentColor` go by the size and the color that the list itself
-/// sets, wherever it does. `inherit`, `initial`, `unset` and `var()` are not supported.
+/// sets, wherever it does. `var()` is not supported.
+///
+/// `initial` puts a property back to what a box has, and `unset` and `inherit` leave one of the text to what is around
+/// it. Longhands do not win over shorthands behind them, as they do in Native Shell: a list has an order.
 ///
 /// Different from CSS: a box is a column until `display: flex` or `flex-direction` says otherwise,
-/// borders and outlines are solid unless `none` hides them, and left stands for the start of a line.
+/// and borders and outlines are solid unless `none` hides them.
 pub fn apply(mut s: style.Style, decls: str, around: Around = Around {}) -> Vec<Problem> {
     let problems: Vec<Problem> = []
     let list = declarations(decls, around, mut problems)
     let d = draft(s, around, list)
-    // Tracks that repeat to fill a box take the room that padding and borders leave.
-    for late in [false, true] {
-        for x in list {
-            if x.name.starts_with("grid-template-") != late { continue }
-            d.trouble = .InvalidValue
-            // `font-size` and the size in `font` are measured by the text around the box.
-            let own = x.name == "font-size" || x.name == "font" || x.name == "font-family"
-            let value = if own { x.value.clone() } else { with_ems(x.value, d.font_size) }
-            if set(mut s, mut d, around, x.name, value) is .Some(true) { continue }
-            let trouble = if d.trouble is .InvalidValue && is_general(x.value) { Trouble.Unsupported } else { d.trouble }
-            problems.push(Problem { name: x.name.clone(), value: x.written.clone(), trouble })
+    for x in list {
+        d.trouble = .InvalidValue
+        // `font-size` and the size in `font` are measured by the text around the box, and room between letters
+        // goes on with the size of the text.
+        let own = x.name == "font-size" || x.name == "font" || x.name == "font-family" || x.name == "letter-spacing"
+        let value = if own { x.value.clone() } else { with_ems(x.value, d.font_size) }
+        if set(mut s, mut d, around, x.name, value) is .Some(true) {
+            s.note(props_of(x.name))
+            continue
         }
+        if set_general(mut s, x.name, x.value) { continue }
+        let trouble = if d.trouble is .InvalidValue && is_general(x.value) { Trouble.Unsupported } else { d.trouble }
+        problems.push(Problem { name: x.name.clone(), value: x.written.clone(), trouble })
     }
     finish(mut s, d)
     problems
@@ -252,27 +255,23 @@ priv struct Draft {
     /// Borders from the top clockwise: how wide they are when they show, and whether they do.
     widths: [f64; 4]
     shown: [bool; 4]
-    /// The sides that the list gives a width or a style, and those that it gives a color.
-    lined: [bool; 4] = [false, false, false, false]
-    colored: [bool; 4] = [false, false, false, false]
     outline_width: f64
     outline_shown: bool
-    outline_lined: bool = false
-    outline_colored: bool = false
     /// Text that is cut off is to end in an ellipsis.
     ellipsis: bool = false
     turns: Turns = Turns {}
     /// The transform that the style had before.
-    before: style.Transform
+    before: Vec<style.Step>
+    center: style.Spot
 }
 
 /// The properties that make up a transform. `.None` is for those that the list does not set.
 priv struct Turns {
-    translate: Option<Vec<Step>> = .None
-    rotate: Option<Vec<Step>> = .None
-    scale: Option<Vec<Step>> = .None
-    transform: Option<Vec<Step>> = .None
-    origin: Option<Spot> = .None
+    translate: Option<Vec<style.Step>> = .None
+    rotate: Option<Vec<style.Step>> = .None
+    scale: Option<Vec<style.Step>> = .None
+    transform: Option<Vec<style.Step>> = .None
+    origin: Option<style.Spot> = .None
 }
 
 priv fn draft(s: style.Style, around: Around, list: Vec<Declaration>) -> Draft {
@@ -285,7 +284,8 @@ priv fn draft(s: style.Style, around: Around, list: Vec<Declaration>) -> Draft {
         shown: [shown, shown, shown, shown]
         outline_width: s.look.outline.width
         outline_shown: !(s.look.outline.style is .None)
-        before: s.look.transform.clone()
+        before: s.look.transform.steps(s.look.effects_of().steps)
+        center: s.look.transform.origin()
     }
     for x in list {
         match x.name {
@@ -306,7 +306,7 @@ priv fn points_of(x: layout.Length) -> f64 { if x is .Px(n) { n } else { 0.0 } }
 
 /// Sets one property. `.Some(true)` if it did; what is wrong is in `d.trouble` otherwise.
 priv fn set(mut s: style.Style, mut d: Draft, around: Around, name: str, v: str) -> Option<bool> {
-    if set_box(mut s.box, mut d, around, name, v)? {
+    if set_box(mut s, mut d, name, v)? {
         if name.starts_with("overflow") { s.look.clip = s.box.overflow_x != .Visible || s.box.overflow_y != .Visible }
         return .Some(true)
     }
@@ -314,6 +314,7 @@ priv fn set(mut s: style.Style, mut d: Draft, around: Around, name: str, v: str)
     if set_look(mut s, mut d, around, name, v)? { return .Some(true) }
     if set_text(mut s.text, mut d, around, name, v)? { return .Some(true) }
     if set_lines(mut s, mut d, name, v)? { return .Some(true) }
+    if set_effect(mut s, mut d, around, name, v)? { return .Some(true) }
     refuse(mut d, if is_known(name) { .Unsupported } else { .UnknownProperty })
 }
 
@@ -324,6 +325,7 @@ priv fn refuse(mut d: Draft, why: Trouble) -> Option<bool> {
 
 /// Whether a property that nothing here sets is one that CSS or Native Shell has.
 priv fn is_known(name: str) -> bool {
+    if props_of(name).len() > 0 { return true }
     for start in KNOWN_STARTS { if name.starts_with(start) { return true } }
     for x in KNOWN { if x == name { return true } }
     false
@@ -331,30 +333,26 @@ priv fn is_known(name: str) -> bool {
 
 priv const KNOWN_STARTS: [str; 10] = ["--", "-webkit-", "-moz-", "-ms-", "animation-", "column-rule", "mask-", "overscroll-", "scroll-", "stroke-"]
 
-priv const KNOWN: [str; 85] = [
-    "accent-color", "all", "animation", "appearance", "backdrop-filter", "backface-visibility", "background-attachment",
-    "background-blend-mode", "background-origin", "background-position", "background-repeat", "background-size", "border-curve",
-    "border-image", "caret-color",
-    "clear", "clip-path", "column-count", "columns", "contain", "content", "content-visibility", "counter-increment", "counter-reset",
-    "direction", "fill", "float", "font-feature-settings", "font-kerning", "font-optical-sizing", "font-smoothing", "font-stretch",
-    "font-variant", "font-variant-numeric", "font-variation-settings", "glass-effect", "glass-tint-color", "grid", "grid-template",
-    "grid-template-areas", "hyphens", "image-rendering", "isolation", "line-break", "list-style", "mask", "mix-blend-mode", "object-fit",
-    "object-position", "order", "overflow-anchor", "overflow-wrap", "perspective", "perspective-origin", "placeholder-color", "quotes",
-    "resize", "selection-color", "stroke", "tab-size", "text-align-last", "text-align-vertical", "text-decoration-color",
-    "text-decoration-skip-ink", "text-decoration-style", "text-decoration-thickness", "text-emphasis", "text-indent", "text-justify",
-    "text-rendering", "text-shadow", "text-underline-offset", "tint-color", "touch-action", "transform-box", "transform-style",
-    "unicode-bidi", "vertical-align", "will-change", "word-break", "word-spacing", "word-wrap", "writing-direction", "writing-mode", "zoom",
+priv const KNOWN: [str; 51] = [
+    "all", "appearance", "background-attachment", "background-blend-mode", "background-origin", "background-position",
+    "background-repeat", "background-size", "border-image", "clear", "column-count", "columns", "contain", "content",
+    "content-visibility", "counter-increment", "counter-reset", "float", "font-kerning", "font-optical-sizing",
+    "font-stretch", "grid", "grid-template", "grid-template-areas", "hyphens", "isolation", "line-break", "list-style",
+    "mask", "order", "overflow-anchor", "overflow-wrap", "perspective-origin", "quotes", "resize", "tab-size",
+    "text-align-last", "text-decoration-skip-ink", "text-emphasis", "text-justify", "text-rendering", "touch-action",
+    "transform-box", "transform-style", "unicode-bidi", "will-change", "word-break", "word-spacing", "word-wrap",
+    "writing-mode", "zoom",
 ]
 
-/// What takes the whole list to know: the color of lines that it draws in none, which is the text's, and
-/// whether text on one line ends in an ellipsis.
+/// What takes the whole list to know: whether text on one line ends in an ellipsis. Lines that the list draws have the
+/// color of its text where none is given.
 priv fn finish(mut s: style.Style, d: Draft) {
-    let look = s.look.clone()
-    if d.lined[0] && !d.colored[0] && look.border_top.is_clear() { s.look.border_top = d.color }
-    if d.lined[1] && !d.colored[1] && look.border_right.is_clear() { s.look.border_right = d.color }
-    if d.lined[2] && !d.colored[2] && look.border_bottom.is_clear() { s.look.border_bottom = d.color }
-    if d.lined[3] && !d.colored[3] && look.border_left.is_clear() { s.look.border_left = d.color }
-    if d.outline_lined && !d.outline_colored && look.outline.color.is_clear() { s.look.outline.color = d.color }
+    let (b, none) = (s.box.border, layout.Length.Px(0.0))
+    if b.top != none { s.look.border_top = s.look.border_top.or_text(d.color) }
+    if b.right != none { s.look.border_right = s.look.border_right.or_text(d.color) }
+    if b.bottom != none { s.look.border_bottom = s.look.border_bottom.or_text(d.color) }
+    if b.left != none { s.look.border_left = s.look.border_left.or_text(d.color) }
+    if s.look.outline.width > 0.0 { s.look.outline.color = s.look.outline.color.or_text(d.color) }
     if d.ellipsis && s.nowrap && s.lines == 0 && !(s.box.overflow_x is .Visible) { s.lines = 1 }
 }
 
@@ -368,7 +366,7 @@ priv fn after_word(name: str, start: str) -> Option<str> {
     .Some(name[start.len() + 1..name.len()].clone())
 }
 
-/// The sides that a property's name says, from the top clockwise.
+/// The sides that a property's name says, from the top clockwise. Start and end are where left and right are.
 priv fn sides_named(s: str) -> Option<[bool; 4]> {
     match s {
         "" => .Some([true, true, true, true])
@@ -381,6 +379,14 @@ priv fn sides_named(s: str) -> Option<[bool; 4]> {
         _ => .None
     }
 }
+
+/// The side at a place from the top clockwise, and whether a name means where lines start and end.
+priv fn side_at(i: u64, by_reading: bool) -> style.Side {
+    match i { 0 => .Top, 1 => if by_reading { .End } else { .Right }, 2 => .Bottom, _ => if by_reading { .Start } else { .Left } }
+}
+
+/// Whether the sides in a name go by where lines start: `inline` too, as it can have two values.
+priv fn is_by_reading(side: str) -> bool { side is "start" | "end" | "inline-start" | "inline-end" | "inline" }
 
 /// The values for all four sides, from as many as those sides take: four, two for a pair, or one.
 priv fn spread_sides<T: std.Clone>(v: Vec<T>, on: [bool; 4]) -> Option<Vec<T>> {

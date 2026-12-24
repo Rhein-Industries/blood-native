@@ -1,426 +1,188 @@
-// Ported from nsh crates/nsh-base/src/rich_editor/commands/base.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
-/// What keys and buttons do to blocks: joining, lifting, splitting, wrapping and changing their type.
-///
-/// Every command looks at the state and adds to a transaction for it. It tells whether it applies;
-/// when it does not, the transaction is as it was, so that the next one can be tried.
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/{mod,tiptap}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What the buttons of an editor do, by names that do not depend on the types of a schema.
 namespace prose
 
-/// The cursor when it is at the start of a textblock.
-priv fn cursor_at_start(state: richtext.EditorState) -> Option<richtext.ResolvedPos> fails { richtext.Error } {
-    let .Some(at) = state.selection().cursor() else { return .None }
-    let p = state.doc().resolve(at)?
-    if p.parent_offset > 0 { .None } else { .Some(p) }
+/// What a document can be turned into, block by block.
+@derive(Copy, Eq, Show) pub enum BlockKind {
+    Paragraph
+    /// `level` is 1, the largest, to 6.
+    Heading { level: u64 }
+    Code
+    Quote
+    List { kind: ListKind }
 }
 
-/// The cursor when it is at the end of a textblock.
-priv fn cursor_at_end(state: richtext.EditorState) -> Option<richtext.ResolvedPos> fails { richtext.Error } {
-    let .Some(at) = state.selection().cursor() else { return .None }
-    let p = state.doc().resolve(at)?
-    if p.parent_offset < p.parent().content().size() { .None } else { .Some(p) }
+@derive(Copy, Eq, Show) pub enum Align { Start, Center, End }
+
+/// What a key or a button does.
+@derive(Eq) pub enum Command {
+    /// A new paragraph, list item or line of code. In an empty one it goes out of the list or quote.
+    Enter
+    /// A new line in the same paragraph.
+    LineBreak
+    Backspace
+    Delete
+    DeleteWordBackward
+    DeleteWordForward
+    /// Deletes what is selected.
+    DeleteSelection
+    /// Tab: indents list items, and goes on to the next cell of a table.
+    Indent
+    Outdent
+    Undo
+    Redo
+    SelectAll
+    /// Turns a style on for what is selected or typed next, or off.
+    Format { format: Format }
+    /// Turns the selected blocks into a kind, or back into paragraphs when they are of it.
+    Block { kind: BlockKind }
+    Align { align: Align }
+    /// Takes away styles, headings, lists and quotes.
+    ClearFormatting
+    /// Links what is selected, or changes the link at the cursor. Elsewhere the address goes in as its own text.
+    Link { href: str }
+    Unlink
+    /// A color for text, as `#rrggbb`. `.None` takes it back.
+    TextColor { color: Option<str> }
+    Rule
+    /// `src` is an address or a file; `alt` says what it shows.
+    Image { src: str, alt: str }
+    /// The language of the block of code the selection is in.
+    CodeLanguage { language: str }
+    /// Ticks the task that starts at `pos`, or not.
+    Check { pos: u64, checked: bool }
+    /// A table with a header row.
+    Table { rows: u64, columns: u64 }
+    RowAbove
+    RowBelow
+    ColumnBefore
+    ColumnAfter
+    DeleteRow
+    DeleteColumn
+    DeleteTable
+    /// Makes the first row of a table its header, or a row like others.
+    HeaderRow
+    HeaderColumn
+    /// Makes the selected cells one.
+    MergeCells
+    /// Makes a merged cell the ones it was made of.
+    SplitCell
+    /// Any command of `richtext`, for the many that have no name here.
+    Do { command: richtext.Command }
 }
 
-/// The place between what is before the block that holds `p` and that block's outermost node that
-/// starts there. None at the start of the document or of an isolating node.
-priv fn cut_before(p: richtext.ResolvedPos) -> Option<u64> {
-    if p.parent().kind().is_isolating() { return .None }
-    let depth = p.depth
-    while depth > 0 {
-        depth -= 1
-        if p.index(depth) > 0 { return .Some(p.before(depth + 1)) }
-        if p.node(depth).kind().is_isolating() { return .None }
-    }
-    .None
+/// How a command is done.
+priv enum Way { Key { chord: Chord }, Core { command: richtext.Command }, Change { tr: richtext.Transaction }, None }
+
+/// Whether a command would do something now.
+pub fn Editor.can(e: Editor, command: Command) -> bool {
+    match e.way(command) { .Key { chord } => e.takes(chord), .Core { command: core } => e.core.can(core), .Change { .. } => true, .None => false }
 }
 
-/// As `cut_before`, after it.
-priv fn cut_after(p: richtext.ResolvedPos) -> Option<u64> {
-    if p.parent().kind().is_isolating() { return .None }
-    let depth = p.depth
-    while depth > 0 {
-        depth -= 1
-        if p.index(depth) + 1 < p.node(depth).len() { return .Some(p.after(depth + 1)) }
-        if p.node(depth).kind().is_isolating() { return .None }
-    }
-    .None
-}
-
-/// Whether a node is a textblock, or its last (or first) child is one, and so on down. With `only`
-/// none of them may have another child.
-priv fn has_text_at(n: richtext.Node, at_end: bool, only: bool = false) -> bool {
-    if n.is_textblock() { return true }
-    if n.len() == 0 || (only && n.len() != 1) { return false }
-    has_text_at(n.child(if at_end { n.len() - 1 } else { 0 }), at_end, only)
-}
-
-/// Whether a step takes away more than it puts in.
-priv fn is_deletion(step: richtext.Step) -> bool {
-    step is .Replace { from, to, slice, .. } && slice.size() < to - from
-}
-
-/// The type a new textblock gets where `m` is.
-priv fn plain_block(m: richtext.ContentMatch, s: richtext.Schema) -> Option<richtext.NodeType> {
-    for i in 0..m.edge_count(s) {
-        let kind = m.edge(s, i).kind
-        if kind.is_textblock() && !kind.has_required_attrs() { return .Some(kind) }
-    }
-    .None
-}
-
-priv fn lift_around(state: richtext.EditorState, mut tr: richtext.Transaction, p: richtext.ResolvedPos) -> bool fails { richtext.Error } {
-    let .Some(range) = p.block_range(p) else { return false }
-    let .Some(target) = richtext.lift_target(state.doc(), state.schema(), range) else { return false }
-    tr.transform.lift(state.schema(), range, target)?
-    true
-}
-
-/// Takes the blocks of the selection out of the node around them.
-priv fn lift(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let selection = state.selection()
-    let from = state.doc().resolve(selection.from())?
-    let .Some(range) = from.block_range(state.doc().resolve(selection.to())?) else { return false }
-    let .Some(target) = richtext.lift_target(state.doc(), state.schema(), range) else { return false }
-    tr.transform.lift(state.schema(), range, target)?
-    true
-}
-
-priv fn delete_selection(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    if state.selection().is_empty() { return false }
-    if clear_cells(state, mut tr)? { return true }
-    tr.delete_selection(state.schema())?
-    true
-}
-
-/// At the start of a block: joins it to the one before, or takes it out of what is around it.
-priv fn join_backward(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let .Some(cursor) = cursor_at_start(state)? else { return false }
-    let .Some(cut_pos) = cut_before(cursor) else { return lift_around(state, mut tr, cursor)? }
-    let cut = state.doc().resolve(cut_pos)?
-    let .Some(before) = cut.node_before() else { return false }
-    if delete_barrier(state, mut tr, cut, false)? { return true }
-    let takes_cursor = has_text_at(before, true)
-    if cursor.parent().content().is_empty() && (takes_cursor || before.kind().is_selectable()) {
-        // The block is empty, so it goes, with what would be empty around it.
-        let depth = cursor.depth
-        while depth > 0 {
-            if richtext.replace_step(state.doc(), s, cursor.before(depth), cursor.after(depth), richtext.Slice.empty()) is .Some(step) && is_deletion(step) {
-                tr.transform.step(s, step.clone())?
-                let at = if takes_cursor { richtext.Selection.find_from(tr.doc(), tr.transform.mapping().map(cut_pos, .Before), .Backward) }
-                    else { richtext.Selection.node_at(tr.doc(), cut_pos - before.size()) }
-                if at is .Some(next) { tr.set_selection(next)? }
-                return true
-            }
-            if cursor.node(depth - 1).len() > 1 { break }
-            depth -= 1
+priv fn run_command(mut e: Editor, command: Command) -> bool {
+    match e.way(command) {
+        .Key { chord } => press_key(mut e, chord),
+        .Core { command: core } => e.core.run(core),
+        .Change { tr } => {
+            let own = tr.clone()
+            own.origin = .Some(.User)
+            own.is_scrolling = true
+            e.put(own)
         }
+        .None => false,
     }
-    if before.is_atom() && cut.depth + 1 == cursor.depth {
-        tr.transform.delete(s, cut_pos - before.size(), cut_pos)?
-        return true
-    }
-    false
 }
 
-/// At the end of a block: joins what comes after it.
-priv fn join_forward(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let .Some(cursor) = cursor_at_end(state)? else { return false }
-    let .Some(cut_pos) = cut_after(cursor) else { return false }
-    let cut = state.doc().resolve(cut_pos)?
-    let .Some(after) = cut.node_after() else { return false }
-    if delete_barrier(state, mut tr, cut, true)? { return true }
-    let takes_cursor = has_text_at(after, false)
-    if cursor.parent().content().is_empty() && (takes_cursor || after.kind().is_selectable()) {
-        let gone = richtext.replace_step(state.doc(), s, cursor.before(cursor.depth), cursor.after(cursor.depth), richtext.Slice.empty())
-        if gone is .Some(step) && is_deletion(step) {
-            tr.transform.step(s, step.clone())?
-            let at = tr.transform.mapping().map(cut_pos, .After)
-            let next = if takes_cursor { richtext.Selection.find_from(tr.doc(), at, .Forward) } else { richtext.Selection.node_at(tr.doc(), at) }
-            if next is .Some(selection) { tr.set_selection(selection)? }
-            return true
+priv fn with_key(key: str, main: bool = false, shift: bool = false) -> Way { .Key { chord: Chord { key: key.clone(), main, shift } } }
+priv fn of_core(move command: richtext.Command) -> Way { .Core { command } }
+
+/// Takes styles, and then what is around the blocks.
+priv fn clear_formatting() -> richtext.Command { .Chain { commands: [.UnsetAllMarks, .ClearNodes] } }
+
+priv fn Editor.way(e: Editor, command: Command) -> Way {
+    match command {
+        .Enter => with_key("Enter"),
+        .LineBreak => with_key("Enter", false, true),
+        .Backspace => with_key("Backspace"),
+        .Delete => with_key("Delete"),
+        .DeleteWordBackward => with_key("Backspace", true),
+        .DeleteWordForward => with_key("Delete", true),
+        .DeleteSelection => of_core(.DeleteSelection),
+        .Indent => with_key("Tab"),
+        .Outdent => with_key("Tab", false, true),
+        .Undo => of_core(.Undo),
+        .Redo => of_core(.Redo),
+        .SelectAll => of_core(.SelectAll),
+        .Format { format } => of_core(.ToggleMark { mark: mark_name(format) }),
+        .Block { kind } => match kind {
+            .Paragraph => of_core(.SetNode { node: "paragraph" }),
+            .Heading { level } => of_core(.ToggleNode { node: "heading", attrs: no_attrs().with_u64("level", std.num.clamp<u64>(level, 1, 6)) }),
+            .Code => of_core(.ToggleNode { node: "codeBlock" }),
+            .Quote => of_core(.ToggleWrap { node: "blockquote" }),
+            .List { kind: list } => of_core(match list {
+                .Bullets => .ToggleList { list: "bulletList" },
+                .Numbers => .ToggleList { list: "orderedList" },
+                .Tasks => .ToggleList { list: "taskList", item: "taskItem" },
+            }),
+        },
+        .Align { align } => of_core(.AlignText { align: match align { .Start => .None, .Center => .Some("center"), .End => .Some("right") } }),
+        .ClearFormatting => of_core(clear_formatting()),
+        .Link { href } => e.link_way(href),
+        .Unlink => if e.status().link is .Some(_) { of_core(.UnsetLink) } else { .None },
+        .TextColor { color } => of_core(.Chain { commands: [
+            .SetMark { mark: "textStyle", attrs: no_attrs().with("color", if color is .Some(c) { .Str(c.clone()) } else { .Null }) }, .RemoveEmptyTextStyle,
+        ] }),
+        .Rule => of_core(.InsertDivider),
+        .Image { src, alt } => {
+            if src.is_empty() { return .None }
+            let attrs = no_attrs().with_str("src", src)
+            if !alt.is_empty() { attrs.set("alt", .Str(alt.clone())) }
+            match (try e.schema().node("image", attrs, richtext.Fragment.new(), [])) { .Ok(n) => of_core(.InsertNodes { nodes: richtext.Fragment.of([n]) }), .Err(_) => .None }
         }
-    }
-    if after.is_atom() && cut.depth + 1 == cursor.depth {
-        tr.transform.delete(s, cut_pos, cut_pos + after.size())?
-        return true
-    }
-    false
-}
-
-/// Joins the last textblock before `cut_pos` and the first after it, however deep they are.
-priv fn join_texts(state: richtext.EditorState, mut tr: richtext.Transaction, cut_pos: u64) -> bool fails { richtext.Error } {
-    let doc = state.doc()
-    let from = cut_pos
-    let to = cut_pos
-    loop {
-        let p = doc.resolve(from)?
-        if p.parent().is_textblock() { break }
-        let .Some(before) = p.node_before() else { return false }
-        if before.kind().is_isolating() || before.is_leaf() { return false }
-        from -= 1
-    }
-    loop {
-        let p = doc.resolve(to)?
-        if p.parent().is_textblock() { break }
-        let .Some(after) = p.node_after() else { return false }
-        if after.kind().is_isolating() || after.is_leaf() { return false }
-        to += 1
-    }
-    let .Some(step) = richtext.replace_step(doc, state.schema(), from, to, richtext.Slice.empty()) else { return false }
-    let fits = match step {
-        .Replace { from: start, to: end, slice, .. } => start == from && slice.size() < end - start,
-        .ReplaceAround { from: start, .. } => start == from,
-        _ => false,
-    }
-    if !fits { return false }
-    tr.transform.step(state.schema(), step.clone())?
-    tr.set_selection(richtext.Selection.cursor_at(from))?
-    true
-}
-
-/// Next to a node that cannot be joined, such as an image: selects it.
-priv fn select_beside(state: richtext.EditorState, mut tr: richtext.Transaction, forward: bool) -> bool fails { richtext.Error } {
-    let .Some(cursor) = (if forward { cursor_at_end(state)? } else { cursor_at_start(state)? }) else { return false }
-    let .Some(cut_pos) = (if forward { cut_after(cursor) } else { cut_before(cursor) }) else { return false }
-    let cut = state.doc().resolve(cut_pos)?
-    let .Some(node) = (if forward { cut.node_after() } else { cut.node_before() }) else { return false }
-    if !node.kind().is_selectable() { return false }
-    let .Some(selection) = richtext.Selection.node_at(state.doc(), if forward { cut_pos } else { cut_pos - node.size() }) else { return false }
-    tr.set_selection(selection)?
-    true
-}
-
-/// Lets the two blocks at `cut` meet: joins them, moves the later one into the earlier one, or lifts
-/// it out of what keeps them apart.
-priv fn delete_barrier(state: richtext.EditorState, mut tr: richtext.Transaction, cut: richtext.ResolvedPos, forward: bool) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let .Some(before) = cut.node_before() else { return false }
-    let .Some(after) = cut.node_after() else { return false }
-    let is_isolated = before.kind().is_isolating() || after.kind().is_isolating()
-    if !is_isolated && join_same(state, mut tr, cut, before, after)? { return true }
-
-    let index = cut.index(cut.depth)
-    let can_go = !is_isolated && cut.parent().can_replace(s, index, index + 1, richtext.Fragment.new(), 0, 0)
-    if can_go && move_into(state, mut tr, cut.pos, before, after)? { return true }
-
-    // Take what is after the cut out of the nodes around it.
-    if !after.kind().is_isolating() && !(forward && is_isolated) && richtext.Selection.find_from(state.doc(), cut.pos, .Forward) is .Some(next) {
-        let start = state.doc().resolve(next.from())?
-        if start.block_range(state.doc().resolve(next.to())?) is .Some(range)
-            && richtext.lift_target(state.doc(), s, range) is .Some(target) && target >= cut.depth {
-            tr.transform.lift(s, range, target)?
-            return true
+        .CodeLanguage { language } => {
+            if e.status().block != .Code { return .None }
+            of_core(.UpdateAttrs { name: "codeBlock", attrs: no_attrs().with("language", if language.is_empty() { .Null } else { .Str(language.clone()) }) })
         }
-    }
-    can_go && has_text_at(after, false, true) && has_text_at(before, true) && join_deep(state, mut tr, cut.pos, before, after)?
-}
-
-/// Joins two nodes whose content goes together, or takes the first away when it is empty.
-priv fn join_same(state: richtext.EditorState, mut tr: richtext.Transaction, cut: richtext.ResolvedPos, before: richtext.Node, after: richtext.Node) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let index = cut.index(cut.depth)
-    if !before.kind().compatible_content(s, after.kind()) { return false }
-    if before.content().is_empty() && cut.parent().can_replace(s, index - 1, index, richtext.Fragment.new(), 0, 0) {
-        tr.transform.delete(s, cut.pos - before.size(), cut.pos)?
-        return true
-    }
-    if !cut.parent().can_replace(s, index, index + 1, richtext.Fragment.new(), 0, 0)
-        || !(after.is_textblock() || richtext.can_join(state.doc(), s, cut.pos)) { return false }
-    tr.transform.join(s, cut.pos)?
-    true
-}
-
-/// Makes the node after `pos` the last one in the node before it, wrapped in what it needs there.
-priv fn move_into(state: richtext.EditorState, mut tr: richtext.Transaction, pos: u64, before: richtext.Node, after: richtext.Node) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let .Some(end_match) = before.content_match_at(s, before.len()) else { return false }
-    let .Some(wrappers) = end_match.find_wrapping(s, after.kind()) else { return false }
-    let first = if wrappers.is_empty() { after.kind() } else { wrappers[0] }
-    if !(end_match.match_type(s, first) is .Some(next) && next.valid_end(s)) { return false }
-    let end = pos + after.size()
-    let wrap = richtext.Fragment.new()
-    for i in 0..wrappers.len() { wrap = richtext.Fragment.of([wrappers[wrappers.len() - 1 - i].create(s, no_attrs(), wrap, [])?]) }
-    let slice = richtext.Slice.new(richtext.Fragment.of([before.with_content(wrap)]), 1, 0)
-    tr.transform.step(s, .ReplaceAround { from: pos - 1, to: end, gap_from: pos, gap_to: end, slice, insert: wrappers.len(), structure: true })?
-    let join_at = end + 2 * wrappers.len()
-    let next = tr.doc().resolve(join_at)?.node_after()
-    if next is .Some(n) && n.kind() == before.kind() && richtext.can_join(tr.doc(), s, join_at) { tr.transform.join(s, join_at)? }
-    true
-}
-
-/// Puts the text of the node after `pos` at the end of the last textblock of the node before it.
-priv fn join_deep(state: richtext.EditorState, mut tr: richtext.Transaction, pos: u64, before: richtext.Node, after: richtext.Node) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let wrap: Vec<richtext.Node> = []
-    let last: view richtext.Node = before
-    loop {
-        wrap.push(last.with_content(richtext.Fragment.new()))
-        if last.is_textblock() { break }
-        last = last.child(last.len() - 1)
-    }
-    let depth: u64 = 1
-    let first: view richtext.Node = after
-    while !first.is_textblock() {
-        depth += 1
-        first = first.child(0)
-    }
-    if !last.can_replace(s, last.len(), last.len(), first.content(), 0, first.len()) { return false }
-    let around = richtext.Fragment.new()
-    for i in 0..wrap.len() { around = richtext.Fragment.of([wrap[wrap.len() - 1 - i].with_content(around)]) }
-    let slice = richtext.Slice.new(around, wrap.len(), 0)
-    tr.transform.step(s, .ReplaceAround {
-        from: pos - wrap.len(), to: pos + after.size(), gap_from: pos + depth, gap_to: pos + after.size() - depth,
-        slice, insert: 0, structure: true,
-    })?
-    true
-}
-
-priv fn newline_in_code(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let selection = state.selection()
-    let from = state.doc().resolve(selection.from())?
-    if !from.parent().kind().is_code() || !from.same_parent(state.doc().resolve(selection.to())?) { return false }
-    tr.insert_text(state.schema(), "\n")?
-    true
-}
-
-/// Goes on below a block of code in a new paragraph.
-priv fn exit_code(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let selection = state.selection()
-    let head = state.doc().resolve(selection.head())?
-    if !head.parent().kind().is_code() || !head.same_parent(state.doc().resolve(selection.anchor())?) { return false }
-    let above = head.node(head.depth - 1)
-    let index = head.index_after(head.depth - 1)
-    let .Some(here) = above.content_match_at(s, index) else { return false }
-    let .Some(kind) = plain_block(here, s) else { return false }
-    if !above.can_replace_with(s, index, index, kind, []) { return false }
-    let .Some(block) = kind.create_and_fill(s, no_attrs(), richtext.Fragment.new(), []) else { return false }
-    let pos = head.after(head.depth)
-    tr.transform.insert(s, pos, [block.clone()])?
-    tr.set_selection(richtext.Selection.near(tr.doc(), pos))?
-    true
-}
-
-/// Beside a selected block, or in a gap between blocks: a new paragraph.
-priv fn paragraph_beside(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let selection = state.selection()
-    if selection is .All { .. } { return false }
-    let from = state.doc().resolve(selection.from())?
-    let to = state.doc().resolve(selection.to())?
-    if from.parent().is_textblock() || to.parent().is_textblock() { return false }
-    let .Some(here) = to.parent().content_match_at(s, to.index_after(to.depth)) else { return false }
-    let .Some(kind) = plain_block(here, s) else { return false }
-    let .Some(block) = kind.create_and_fill(s, no_attrs(), richtext.Fragment.new(), []) else { return false }
-    let side = if from.parent_offset == 0 && to.index(to.depth) < to.parent().len() { from.pos } else { to.pos }
-    tr.transform.insert(s, side, [block.clone()])?
-    tr.set_selection(richtext.Selection.cursor_at(side + 1))?
-    true
-}
-
-/// In an empty block that is not the last in the node around it: splits that node, or lifts the
-/// block out of it.
-priv fn lift_empty(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let .Some(at) = state.selection().cursor() else { return false }
-    let cursor = state.doc().resolve(at)?
-    if !cursor.parent().content().is_empty() { return false }
-    if cursor.depth > 1 && cursor.after(cursor.depth) != cursor.end(cursor.depth - 1) {
-        let before = cursor.before(cursor.depth)
-        if richtext.can_split(state.doc(), state.schema(), before) {
-            tr.transform.split(state.schema(), before)?
-            return true
+        .Check { pos, checked } => {
+            if !(e.doc().node_at(pos) is .Some(n) && is_a(n, e.schema(), "taskItem")) { return .None }
+            let tr = e.core.tr()
+            if (try tr.transform.set_node_attr(e.schema(), pos, "checked", .Bool(checked))) is .Err(_) { return .None }
+            .Change { tr }
         }
+        .Table { rows, columns } => of_core(.InsertTable { rows, columns }),
+        .RowAbove => of_core(.AddRowBefore),
+        .RowBelow => of_core(.AddRowAfter),
+        .ColumnBefore => of_core(.AddColumnBefore),
+        .ColumnAfter => of_core(.AddColumnAfter),
+        .DeleteRow => of_core(.DeleteRow),
+        .DeleteColumn => of_core(.DeleteColumn),
+        .DeleteTable => of_core(.DeleteTable),
+        .HeaderRow => of_core(.ToggleHeaderRow),
+        .HeaderColumn => of_core(.ToggleHeaderColumn),
+        .MergeCells => of_core(.MergeCells),
+        .SplitCell => of_core(.SplitCell),
+        .Do { command: core } => of_core(core.clone()),
     }
-    lift_around(state, mut tr, cursor)?
 }
 
-/// Splits the block the selection is in, after deleting what is selected. The new block after a
-/// heading is a paragraph.
-priv fn split_block(state: richtext.EditorState, mut tr: richtext.Transaction) -> bool fails { richtext.Error } {
-    let s = state.schema()
-    let selection = state.selection()
-    let from = state.doc().resolve(selection.from())?
-    if selection is .Node { .. } && !from.parent().is_textblock() {
-        if from.parent_offset == 0 || !richtext.can_split(state.doc(), s, from.pos) { return false }
-        tr.transform.split(s, from.pos)?
-        return true
-    }
-    if from.depth == 0 { return false }
-    // How deep to split: up to the innermost node that is a block.
-    let depth = from.depth
-    while from.node(depth).is_inline() && depth > 1 { depth -= 1 }
-    let node = from.node(depth)
-    let levels = from.depth - depth + 1
-    let is_at_end = from.end(depth) == from.pos + (levels - 1)
-    let is_at_start = from.start(depth) + (levels - 1) == from.pos
-    let plain: Option<richtext.NodeType> = match from.node(depth - 1).content_match_at(s, from.index_after(depth - 1)) {
-        .Some(m) => plain_block(m, s),
-        .None => .None,
-    }
-    let shape: Option<richtext.NodeShape> = match plain {
-        .Some(kind) => .Some(richtext.NodeShape { kind, attrs: kept_attrs(node, kind, s) }),
-        .None => .None,
-    }
-    let after: Vec<Option<richtext.NodeShape>> = [if is_at_end { shape.clone() } else { .None }]
-    for _ in 1..levels { after.push(.None) }
-
-    if !selection.is_empty() { tr.delete_selection(s)? }
-    let pos = tr.transform.mapping().map(from.pos, .After)
-    if !richtext.can_split(tr.doc(), s, pos, levels, after) {
-        after[0] = shape
-        if !richtext.can_split(tr.doc(), s, pos, levels, after) { fail .Replace { message: "The block cannot be split here" } }
-    }
-    tr.transform.split(s, pos, levels, after)?
-    // Enter at the start of a heading leaves a paragraph above it.
-    if !is_at_end && is_at_start && plain is .Some(kind) && node.kind() != kind {
-        let first = tr.transform.mapping().map(from.before(depth), .After)
-        let index = from.index(depth - 1)
-        if from.node(depth - 1).can_replace_with(s, index, index + 1, kind, []) {
-            tr.transform.set_node_markup(s, first, no_attrs(), .Some(kind))?
-        }
-    }
-    true
-}
-
-/// The attributes a block of type `kind` takes over when it goes on after `node`.
-priv fn kept_attrs(node: richtext.Node, kind: richtext.NodeType, s: richtext.Schema) -> richtext.Attrs {
-    let kept = node.kind().split_attrs(s, node.attrs())
-    let out = no_attrs()
-    for spec in kind.spec(s).attrs {
-        if kept.get_view(spec.name) is .Some(value) { out.set(spec.name, value.to_owned()) }
-    }
-    out
-}
-
-/// The marks that text gets after a split: those at the start of the selection, but for the ones that
-/// do not go on.
-priv fn marks_to_keep(state: richtext.EditorState) -> Option<Vec<richtext.Mark>> fails { richtext.Error } {
-    if state.stored_marks() is .Some(marks) { return .Some(richtext.marks_kept_on_split(marks)) }
-    let selection = state.selection()
-    if state.doc().resolve(selection.to())?.parent_offset == 0 { return .None }
-    .Some(richtext.marks_kept_on_split(state.doc().resolve(selection.from())?.marks()))
-}
-
-/// Whether a textblock between two positions can become a `kind`.
-priv fn can_become(state: richtext.EditorState, kind: richtext.NodeType, attrs: richtext.Attrs) -> bool {
-    let s = state.schema()
-    let selection = state.selection()
-    let walk = state.doc().walk(selection.from(), std.num.max<u64>(selection.to(), selection.from()))
-    while walk.next() {
-        let node = walk.node()
-        if !node.is_textblock() || node.has_markup(kind, attrs, []) { continue }
-        if node.kind() == kind { return true }
-        if walk.parent() is .Some(parent) && parent.can_replace_with(s, walk.index(), walk.index() + 1, kind, []) { return true }
-    }
-    false
-}
-
-/// Puts the blocks of the selection in a `kind`.
-priv fn wrap_in(state: richtext.EditorState, mut tr: richtext.Transaction, kind: richtext.NodeType) -> bool fails { richtext.Error } {
-    let selection = state.selection()
-    let from = state.doc().resolve(selection.from())?
-    let .Some(range) = from.block_range(state.doc().resolve(selection.to())?) else { return false }
-    let .Some(wrappers) = richtext.find_wrapping(state.doc(), state.schema(), range, kind) else { return false }
-    tr.transform.wrap(state.schema(), range, wrappers)?
-    true
+/// Links what is selected, the whole link that the cursor is in, or the address itself.
+priv fn Editor.link_way(e: Editor, address: str) -> Way {
+    let href = std.text.trim(address)
+    if href.is_empty() || !is_safe_link(href) { return .None }
+    if !e.selection().is_empty() { return of_core(.SetLink { href }) }
+    if e.status().link is .Some(_) { return of_core(.Chain { commands: [.ExtendMarkRange { mark: "link" }, .SetLink { href }] }) }
+    let s = e.schema()
+    let .Some(at) = e.selection().cursor() else { return .None }
+    let p = e.doc().resolve(at) ?? return .None
+    let .Some(kind) = s.mark_type("link") else { return .None }
+    if !p.parent().kind().allows_mark_type(s, kind) { return .None }
+    let .Some(mark) = (try kind.create(s, no_attrs().with_str("href", href))).ok() else { return .None }
+    let marks = mark.add_to_set(s, e.state().stored_marks() ?? p.marks())
+    if !mark.is_in_set(marks) { return .None }
+    let tr = e.core.tr()
+    if (try tr.transform.insert(s, at, [s.text(href, marks)])) is .Err(_) { return .None }
+    if (try tr.set_selection(richtext.Selection.cursor_at(at + richtext.utf16_len(href)))) is .Err(_) { return .None }
+    // What is typed after it is no part of it.
+    tr.remove_stored_mark(s, .Type { kind })
+    .Change { tr }
 }

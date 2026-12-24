@@ -14,8 +14,8 @@ pub struct RichEditorOptions {
     pub toolbar: bool = true
     /// Shown while nothing is written.
     pub placeholder: str = ""
-    /// What a screen reader calls it.
-    pub label: str = "Text"
+    /// What a screen reader calls it. Without one that is the placeholder.
+    pub label: str = ""
     /// Sizes and colors of the document. Without one they come from the colors around it.
     pub theme: Option<prose.Theme> = .None
     /// With one of these the editor is as high as its text, between the two. Otherwise it takes the room it
@@ -26,15 +26,21 @@ pub struct RichEditorOptions {
     pub framed: bool = true
     /// Between the edge and the text.
     pub pad: f64 = 16.0
+    /// A position in the document that gets a node with the key `anchor`, on the page in the editor: for a
+    /// menu of the app's own beside the selection, or below what is typed after an `@`.
+    /// [[rich_anchor]] tells its id.
+    pub anchor: Option<u64> = .None
     /// Files with the images that the document names by an address: the address, then the path. An
     /// image without one shows its description.
     pub images: Vec<(str, str)> = []
-    /// Marks every place where this stands. `doc.select_match` goes from one to the next.
-    pub search: Option<prose.Search> = .None
     pub style: style.Style = style.Style {}
 }
 
-/// Shows `doc` and sends what the user does with it. The app applies that: `s.doc.apply(action)`.
+/// The node at the position `RichEditorOptions.anchor` of the editor `id`, to open a popup at.
+pub fn rich_anchor(id: u64) -> u64 { native.child_id(native.child_id(native.child_id(native.child_id(id, "text", 0), "scroll", 0), "page", 0), "anchor", 0) }
+
+/// Shows `doc` and sends what the user does with it. The app applies that: `s.doc.apply(action)`. What
+/// `doc.core.look_for` finds is marked, and `doc.core.find` goes from one to the next.
 pub fn rich_editor<Msg>(mut v: native.View<Msg>, key: str, doc: prose.Editor, move o: RichEditorOptions = RichEditorOptions {}, send: (prose.Action) -> Msg) {
     let c = v.colors()
     let id = v.id_of(key)
@@ -66,6 +72,8 @@ priv struct Sheet {
     focused: bool
     /// Whether the user can change it.
     edits: bool
+    /// The selected cells of a table, from the first.
+    cells: Vec<u64>
     images: Vec<(str, str)>
     touch: bool
 }
@@ -83,9 +91,10 @@ priv fn rich_text<Msg>(mut v: native.View<Msg>, doc: prose.Editor, o: RichEditor
     let area = v.id_of("text")
     let theme = if o.theme is .Some(own) { own.clone() } else { prose.Theme.of(c) }
     let m = match v.model(area) { .Some(.Prose(m)) => move m, _ => prose.Reader.new(theme) }
-    let edits = o.enabled && !o.read_only
+    let edits = o.enabled && !o.read_only && doc.core.is_editable
+    let label = if !o.label.is_empty() { o.label } else if !o.placeholder.is_empty() { o.placeholder } else { "Text" }
     let wants = native.WANTS_KEYS | native.WANTS_FOCUS | (if edits { native.WANTS_TEXT } else { 0 }) | (if o.enabled { native.FOCUSABLE | native.TAB_STOP } else { native.DISABLED })
-    let access = native.Access { role: if o.read_only { .Document } else { .TextField }, label: o.label.clone(), disabled: !o.enabled }
+    let access = native.Access { role: if o.read_only { .Document } else { .TextField }, label: label.clone(), disabled: !o.enabled }
     let _ = v.open("text", (if o.min_h == 0.0 && o.max_h == 0.0 { style.new().col().grow(1.0).min_h(0.0) } else { style.new().col().shrink(0.0) }), wants, move access)
     match v.take(area) {
         .Some(.Typed(text)) => if edits {
@@ -110,7 +119,7 @@ priv fn rich_text<Msg>(mut v: native.View<Msg>, doc: prose.Editor, o: RichEditor
 priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEditorOptions, theme: prose.Theme, own: u64, area: u64, mut m: prose.Reader, mut deeds: Vec<prose.Deed>) {
     let env = v.env()
     let c = v.colors()
-    let edits = o.enabled && !o.read_only
+    let edits = o.enabled && !o.read_only && shown.core.is_editable
     let scroll = v.id_of("scroll")
     let page_id = native.child_id(scroll, "page", 0)
     let room = v.size_of(scroll) ?? layout.Size { w: 640.0, h: 400.0 }
@@ -134,7 +143,10 @@ priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEdit
     m.revision = .Some(shown.revision())
     if focused && edits && caret is .Some(r) { v.ask(.TypeAt { id: area, at: layout.Rect { x: r.x + o.pad, y: r.y + o.pad - offset.y, w: 1.0, h: r.h } }) }
 
-    let sheet = Sheet { c, theme: theme.clone(), pad: o.pad, top: offset.y - o.pad - SPARE, bottom: offset.y - o.pad + room.h + SPARE, focused, edits, images: o.images.clone(), touch: env.touch }
+    let selection = shown.selection()
+    let cells = if selection is .Cells { .. } { selection.cell_positions(shown.doc()) } else { [] }
+    cells.sort()
+    let sheet = Sheet { cells, c, theme: theme.clone(), pad: o.pad, top: offset.y - o.pad - SPARE, bottom: offset.y - o.pad + room.h + SPARE, focused, edits, images: o.images.clone(), touch: env.touch }
     // An editor as high as its text must not be held open by its own height.
     let grows = o.min_h > 0.0 || o.max_h > 0.0
     let box = style.new()
@@ -154,17 +166,23 @@ priv fn rich_page<Msg>(mut v: native.View<Msg>, shown: prose.Editor, o: RichEdit
         _ => ()
     }
     if m.drag is .Some(d) && d.beyond != 0.0 { drag_on(mut v, shown, mut m, d, offset.y, room.h, high, scroll, o.pad, mut deeds) }
-    if o.search is .Some(search) { draw_matches(mut v, shown, m.page, sheet, search) }
+    draw_found(mut v, shown, m.page, sheet)
     let sizes: Vec<(str, layout.Size)> = []
     draw_page(mut v, shown, m.page, sheet, mut sizes, mut deeds)
     for (src, size) in sizes { if m.page.set_image_size(src, size) { v.animate() } }
-    if shown.is_empty() && !o.placeholder.is_empty() {
-        let hint = style.new().absolute().top(o.pad).left(o.pad).right(o.pad).truncate().color(c.muted_foreground).font_size(sheet.theme.size).line_height(std.f64.round(sheet.theme.size * sheet.theme.line_height))
-        v.text("placeholder", o.placeholder, move hint)
-    }
+    let hints = shown.core.placeholders(m.composing is .Some(_))
+    if hints.is_empty() && shown.is_empty() && !o.placeholder.is_empty() { hints.push(richtext.ShownPlaceholder { from: 0, to: 2, text: o.placeholder.clone() }) }
+    for i in 0..hints.len() { draw_hint(mut v, m.page, sheet, if i == 0 { "placeholder" } else { "placeholder$i" }, hints[i]) }
+    if edits && m.composing is .None { draw_grips(mut v, shown, mut m, sheet, mut deeds) }
     if focused { draw_cursor(mut v, shown, m, sheet, caret) }
+    if o.anchor is .Some(pos) {
+        let place = m.page.caret(pos, .Downstream) { text, look => v.width_of(text, look) ?? m.page.widths.about(text, look) }
+        if place is .Some(r) { let _ = v.add("anchor", .View, over(sheet, r), .None, native.NO_POINTER) }
+    }
     let tools = native.child_id(own, "tools", 0)
     if v.model(tools) is .Some(.ProseTools(t)) {
+        // A panel does not come back by itself when the editor may be written in again.
+        if !edits { t.open = .None }
         if t.open is .Some(_) && t.near != 0 && caret is .Some(r) { let _ = v.add("spot", .View, over(sheet, r), .None, native.NO_POINTER) }
         v.keep(tools, .Model(.ProseTools(move t)))
     }
@@ -207,6 +225,7 @@ priv fn caret_of<Msg>(mut v: native.View<Msg>, page: prose.Page, doc: prose.Edit
     match selection {
         .Gap { pos } => page.gap(pos),
         .Node { .. } => page.bounds(selection.from(), selection.to()),
+        .Cells { head, .. } => page.cell(head),
         _ => page.caret(selection.head(), selection.affinity()) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) },
     }
 }
@@ -240,24 +259,144 @@ priv fn draw_page<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.P
         }
         return
     }
+    // Selected cells are drawn as such.
+    if selection is .Cells { .. } { return }
     let boxes = page.selected(selection.from(), selection.to(), p.top, p.bottom) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) }
     for i in 0..boxes.len() { let _ = v.add("selected$i", .View, over(p, boxes[i]).bg(tint), .None, native.NO_POINTER) }
 }
 
-/// Marks what a search found, stronger where it is selected.
-priv fn draw_matches<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, p: Sheet, search: prose.Search) {
+/// Marks what a search found, stronger where it is selected, and what is typed for a menu.
+priv fn draw_found<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, p: Sheet) {
     let (first, end) = page.between(p.top, p.bottom)
     if first >= end { return }
     let last: view prose.Section = page.sections[end - 1]
+    let (from, to) = (page.sections[first].pos, last.pos + last.size())
     let selection = doc.selection()
     let n: u64 = 0
-    for m in doc.find_between(search, page.sections[first].pos, last.pos + last.size()) {
+    let found: view Vec<richtext.SearchMatch> = doc.core.search.matches()
+    for i in 0..found.len() {
+        let m = found[i]
+        if m.to < from { continue }
+        // They come in the order of the text.
+        if m.from > to { break }
         let is_now = m.from == selection.from() && m.to == selection.to()
-        let boxes = page.selected(m.from, m.to, p.top, p.bottom) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) }
-        for r in boxes {
-            let _ = v.add("match$n", .View, over(p, r).bg(p.theme.found.opacity(if is_now { 0.7 } else { 0.3 })).rounded(2.0), .None, native.NO_POINTER)
-            n += 1
+        n = mark_range(mut v, page, p, m.from, m.to, p.theme.found.opacity(if is_now { 0.7 } else { 0.3 }), n)
+    }
+    for g in doc.core.suggestions { if g.is_active { n = mark_range(mut v, page, p, g.range.from, g.range.to, p.c.primary.opacity(0.12), n) } }
+}
+
+/// Puts a color behind a range of the text. Counts the boxes from `n` on.
+priv fn mark_range<Msg>(mut v: native.View<Msg>, page: prose.Page, p: Sheet, from: u64, to: u64, color: style.Color, n: u64) -> u64 {
+    let boxes = page.selected(from, to, p.top, p.bottom) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) }
+    for i in 0..boxes.len() { let _ = v.add("match${n + i}", .View, over(p, boxes[i]).bg(color).rounded(2.0), .None, native.NO_POINTER) }
+    n + boxes.len()
+}
+
+/// What an empty block says, where its text will be.
+priv fn draw_hint<Msg>(mut v: native.View<Msg>, page: prose.Page, p: Sheet, key: str, hint: richtext.ShownPlaceholder) {
+    let Some(spot) = page.spot_of(hint.from + 1) else { return }
+    let section: view prose.Section = page.sections[spot.section]
+    let part: view prose.Part = section.parts[spot.part]
+    let .Text { block } = part.kind else { return }
+    let look = over(p, layout.Rect { x: part.x, y: section.y + part.y, w: part.w, h: part.h }).truncate().color(p.c.muted_foreground).font_size(block.base.size).weight(block.base.weight).line_height(part.h)
+    v.text(key, hint.text, look.text_align(match block.align { .Center => .Center, .End => if block.is_rtl { .Start } else { .End }, .Start => if block.is_rtl { .End } else { .Start } }))
+}
+
+// ---- tables ----
+
+/// How far from the border of a column or row it still counts as the border.
+priv const BORDER_REACH: f64 = 3.0
+/// The grip of a column or row, along the border it is on and across.
+priv const GRIP: (f64, f64) = (24.0, 12.0)
+/// How far a grip has to be dragged before its row or column goes with it.
+priv const GRIP_SLOP: f64 = 4.0
+
+/// What tables are changed with: borders that can be dragged, and grips at the row and the column of the
+/// cell that the cursor is in, which select them and drag them to another place.
+priv fn draw_grips<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Reader, p: Sheet, mut deeds: Vec<prose.Deed>) {
+    let (first, end) = m.page.between(p.top, p.bottom)
+    if !p.touch {
+        for i in first..end {
+            for k in 0..m.page.sections[i].grids.len() { draw_borders(mut v, m, p, "$i-$k", m.page.sections[i].grids[k], m.page.sections[i].pos, m.page.sections[i].y) }
         }
+    }
+    if m.moving is .Some(g) && g.has_moved && g.to != g.from && m.page.grid(g.table) is .Some((grid, y)) {
+        // It drops at the border on the far side of where the pointer is.
+        let at = if g.to > g.from { g.to + 1 } else { g.to }
+        let (left, wide) = (std.num.min<f64>(grid.xs[0], grid.xs[grid.xs.len() - 1]), std.f64.abs(grid.xs[grid.xs.len() - 1] - grid.xs[0]))
+        let line = if g.axis == .Horizontal { layout.Rect { x: grid.xs[at] - 1.0, y: y + grid.ys[0], w: 2.0, h: grid.ys[grid.ys.len() - 1] - grid.ys[0] } } else { layout.Rect { x: left, y: y + grid.ys[at] - 1.0, w: wide, h: 2.0 } }
+        let _ = v.add("drop", .View, over(p, line).bg(p.c.primary), .None, native.NO_POINTER)
+    }
+    if !p.focused || !doc.state().is_in_table() { return }
+    let Some(now) = doc.state().current_cell() else { return }
+    let Some((table, cell)) = m.page.cell_of(now) else { return }
+    let Some((grid, y)) = m.page.grid(table) else { return }
+    let (x, w) = grid.column(cell.rect.left)
+    let row = cell.rect.top
+    let left = std.num.min<f64>(grid.xs[0], grid.xs[grid.xs.len() - 1])
+    let start = if v.env().rtl { std.num.max<f64>(grid.xs[0], grid.xs[grid.xs.len() - 1]) } else { left }
+    let above = layout.Rect { x: x + (w - GRIP.0) / 2.0, y: y + grid.ys[0] - GRIP.1 / 2.0, w: GRIP.0, h: GRIP.1 }
+    let beside = layout.Rect { x: start - GRIP.1 / 2.0, y: y + (grid.ys[row] + grid.ys[row + 1] - GRIP.0) / 2.0, w: GRIP.1, h: GRIP.0 }
+    let (from_row, from_column) = (row, cell.rect.left)
+    draw_grip(mut v, doc, mut m, p, "grip-column", table, .Horizontal, from_column, above, mut deeds)
+    draw_grip(mut v, doc, mut m, p, "grip-row", table, .Vertical, from_row, beside, mut deeds)
+}
+
+/// The borders of a table: the pointer shows that they can be dragged, and a line which one it has.
+priv fn draw_borders<Msg>(mut v: native.View<Msg>, m: prose.Reader, p: Sheet, key: str, grid: prose.Grid, base: u64, y: f64) {
+    if !grid.is_resizable { return }
+    let (columns, rows) = (grid.xs.len() - 1, grid.ys.len() - 1)
+    let (top, bottom) = (y + grid.ys[0], y + grid.ys[rows])
+    if top > p.bottom || bottom < p.top { return }
+    let table = base + grid.from
+    let left = std.num.min<f64>(grid.xs[0], grid.xs[columns])
+    let wide = std.f64.abs(grid.xs[columns] - grid.xs[0])
+    for vertical in [false, true] {
+        for i in 0..(if vertical { rows } else { columns }) {
+            if !vertical && i + 1 == columns && !grid.is_last_resizable { continue }
+            let place = if vertical { layout.Rect { x: left, y: y + grid.ys[i + 1] - BORDER_REACH, w: wide, h: 2.0 * BORDER_REACH } } else { layout.Rect { x: grid.xs[i + 1] - BORDER_REACH, y: top, w: 2.0 * BORDER_REACH, h: bottom - top } }
+            if place.y > p.bottom || place.y + place.h < p.top { continue }
+            let name = "$key-${if vertical { "row" } else { "column" }}$i"
+            let axis: richtext.Axis = if vertical { .Vertical } else { .Horizontal }
+            let is_held = m.resizing is .Some(r) && r.was.table == table && r.was.axis == axis && r.was.index == i
+            let _ = v.open(name, over(p, place).center().cursor(if vertical { .RowResize } else { .ColResize }), native.WANTS_HOVER, native.Access { hidden: true })
+            if is_held || (m.resizing is .None && v.mem.state(v.here()).hovered) { let _ = v.add("line", .View, style.new().size(if vertical { place.w } else { 2.0 }, if vertical { 2.0 } else { place.h }).shrink(0.0).bg(p.c.primary)) }
+            v.close()
+        }
+    }
+}
+
+/// A grip: a press selects its column or row, and dragging takes that to another place.
+priv fn draw_grip<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.Reader, p: Sheet, key: str, table: u64, axis: richtext.Axis, index: u64, place: layout.Rect, mut deeds: Vec<prose.Deed>) {
+    let along = axis == .Horizontal
+    let id = v.open(key, over(p, place).center().cursor(.Grab), native.WANTS_POINTER | native.WANTS_HOVER, native.Access { hidden: true })
+    let _ = v.add("bar", .View, style.new().size(if along { 16.0 } else { 4.0 }, if along { 4.0 } else { 16.0 }).shrink(0.0).rounded(2.0).bg(p.c.muted_foreground.opacity(if v.mem.state(v.here()).hovered { 1.0 } else { 0.6 })))
+    v.close()
+    let .Some(.Pointer(e)) = v.take(id) else { return }
+    let at = if along { place.x + e.at.x } else { place.y + e.at.y }
+    match e.phase {
+        .Down => {
+            if e.button != 0 { return }
+            m.moving = .Some(prose.Moving { table, axis, from: index, to: index, at })
+            if m.page.line_selection(doc.doc(), table, axis, index) is .Some(selection) { deeds.push(.Select { selection }) }
+        }
+        .Move => {
+            let .Some(g) = m.moving else { return }
+            if !g.has_moved && std.f64.abs(at - g.at) < GRIP_SLOP { return }
+            g.has_moved = true
+            g.to = m.page.line_near(g.table, g.axis, at) ?? g.to
+            m.moving = .Some(g)
+        }
+        .Up => {
+            let was = m.moving
+            m.moving = .None
+            if was is .Some(g) && g.has_moved && g.to != g.from {
+                let command: richtext.Command = if g.axis == .Horizontal { .MoveColumn { from: g.from, to: g.to, table: .Some(g.table) } } else { .MoveRow { from: g.from, to: g.to, table: .Some(g.table) } }
+                deeds.push(.Run { command: .Do { command } })
+            }
+        }
+        .Cancel => m.moving = .None
+        .Hover => ()
     }
 }
 
@@ -297,11 +436,25 @@ priv fn draw_part<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.P
             // The border of a cell covers that of the one before it.
             let look = at.size(part.w + 1.0, part.h + 1.0).border(1.0, p.theme.border)
             let _ = v.add(key, .View, if is_header { look.bg(p.theme.surface) } else { look })
+            if !p.cells.is_empty() && is_in(p.cells, base + part.from) {
+                let _ = v.add("$key-chosen", .View, over(p, layout.Rect { x: part.x, y, w: part.w, h: part.h }).bg(c.primary.opacity(if p.focused { 0.2 } else { 0.1 })), .None, native.NO_POINTER)
+            }
         }
         .Image { src, alt, is_sized } => draw_picture(mut v, p, key, part, at, src, alt, is_sized, mut sizes)
         .Other { name } => v.text(key, "[$name]", at.color(p.theme.muted).font_size(p.theme.size).truncate())
         .Text { block } => draw_block(mut v, page, p, key, part, at, block, y)
     }
+}
+
+/// Whether a number is among others that go up.
+priv fn is_in(sorted: Vec<u64>, x: u64) -> bool {
+    let (low, high): (u64, u64) = (0, sorted.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if sorted[middle] == x { return true }
+        if sorted[middle] < x { low = middle + 1 } else { high = middle }
+    }
+    false
 }
 
 /// An image from its file, or what it shows in words. Until the platform has said how large it is, it
@@ -381,6 +534,10 @@ priv fn rich_pointer<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: pro
             v.ask(.Focus(area))
             m.goal = .None
             m.moved_at = env.now
+            if p.edits && !env.touch && e.clicks < 2 && m.page.border_at(x, y, BORDER_REACH) is .Some(border) {
+                m.resizing = .Some(prose.Resizing { was: border, at: if border.axis == .Horizontal { x } else { y } })
+                return
+            }
             let hit = m.page.hit(x, y) { text, look => v.width_of(text, look) ?? m.page.widths.about(text, look) }
             match hit {
                 .Some(.Text { pos, side }) => {
@@ -400,6 +557,11 @@ priv fn rich_pointer<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: pro
             }
         }
         .Move => {
+            if m.resizing is .Some(r) {
+                m.page.set_resize(.Some(m.page.resized(r.was, (if r.was.axis == .Horizontal { x } else { y }) - r.at)))
+                v.animate()
+                return
+            }
             let .Some(drag) = m.drag else { return }
             // A finger that moves scrolls.
             if env.touch { return }
@@ -411,6 +573,14 @@ priv fn rich_pointer<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: pro
             select_to(mut v, doc, m.page, drag, x, seen, mut deeds)
         }
         .Up => {
+            if m.resizing is .Some(r) {
+                let now = m.page.resized(r.was, (if r.was.axis == .Horizontal { x } else { y }) - r.at)
+                end_resize(mut m)
+                if now.size == std.f64.round(r.was.size) { return }
+                let command: richtext.Command = if now.axis == .Horizontal { .SetColumnWidth { column: now.index, width: .Some(now.size), table: .Some(now.table) } } else { .SetRowHeight { row: now.index, height: .Some(now.size), table: .Some(now.table) } }
+                deeds.push(.Run { command: .Do { command } })
+                return
+            }
             let was = m.drag
             m.drag = .None
             let is_click = e.button == 0 && e.clicks == 1 && was is .Some(d) && d.from == d.to && doc.selection().is_empty()
@@ -418,9 +588,17 @@ priv fn rich_pointer<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: pro
             let hit = m.page.hit(x, y) { text, look => v.width_of(text, look) ?? m.page.widths.about(text, look) }
             if hit is .Some(.Text { pos, .. }) && prose.link_at(doc.doc(), doc.schema(), pos) is .Some(link) && prose.is_safe_link(link.href) { v.ask(.OpenUrl(link.href.clone())) }
         }
-        .Cancel => m.drag = .None
+        .Cancel => {
+            m.drag = .None
+            end_resize(mut m)
+        }
         .Hover => ()
     }
+}
+
+priv fn end_resize(mut m: prose.Reader) {
+    m.resizing = .None
+    m.page.set_resize(.None)
 }
 
 /// Selects from where the pointer went down to where it is.
@@ -504,31 +682,36 @@ priv fn rich_key<Msg>(mut v: native.View<Msg>, doc: prose.Editor, mut m: prose.R
     let control = env.apple && k.mods & native.CTRL != 0
     // While an input method composes, its keys are its own.
     if m.composing is .Some(_) { return false }
-    if rich_move(mut v, doc, mut m, k, high) is .Some(selection) {
-        if selection != doc.selection() { deeds.push(.Select { selection }) } else {
-            m.moved_at = env.now
-            m.reveals = true
-        }
-        return true
-    }
+    let chord = prose.Chord { key: k.key.clone(), main, shift, alt, control, apple: env.apple }
+    if edits && doc.captures(chord) { return rich_press(mut m, chord, mut deeds) }
     let key = std.text.lower(k.key)
-    let is_copy = (main && !alt && (key == "c" || key == "insert")) || (main && key == "x") || (shift && key == "delete" && !env.apple)
+    let is_copy = (main && !alt && (key == "c" || key == "insert")) || (main && !alt && key == "x") || (shift && !main && key == "delete" && !env.apple)
     if is_copy {
         if doc.selection().is_empty() { return true }
         copy_selected(mut v, doc)
         if edits && key != "c" && key != "insert" { deeds.push(.Run { command: .DeleteSelection }) }
         return true
     }
-    if (main && key == "v") || (shift && key == "insert") {
+    if (main && !alt && key == "v") || (shift && !main && key == "insert") {
         if edits { v.ask(.Paste(area)) }
         return edits
     }
-    let .Some(command) = prose.command_of(prose.Chord { key: k.key.clone(), main, shift, alt, control, apple: env.apple }) else { return false }
-    if !edits && !(command is .SelectAll) { return false }
-    // Tab leaves the text where it indents nothing.
-    if command is .Indent | .Outdent && !doc.can(command) { return false }
+    if !edits && ((main && !alt && key == "a") || (key == "escape" && !doc.selection().is_empty())) { return rich_press(mut m, chord, mut deeds) }
+    // Up and Down stay in the column of a table that they are in, which only the page knows.
+    let is_on_page = chord.is_plain() && (key == "arrowup" || key == "arrowdown") && doc.selection() is .Text { .. } && doc.state().is_in_table()
+    if edits && !is_on_page && doc.takes(chord) { return rich_press(mut m, chord, mut deeds) }
+    let selection = rich_move(mut v, doc, mut m, k, high) ?? return false
+    if selection != doc.selection() { deeds.push(.Select { selection }) } else {
+        m.moved_at = env.now
+        m.reveals = true
+    }
+    true
+}
+
+/// Sends a key on to the document.
+priv fn rich_press(mut m: prose.Reader, chord: prose.Chord, mut deeds: Vec<prose.Deed>) -> bool {
     m.goal = .None
-    deeds.push(.Run { command })
+    deeds.push(.Key { chord: chord.clone() })
     true
 }
 

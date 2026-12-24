@@ -234,7 +234,9 @@ static void zooms(void) {
     check(bn_wheel_zooms(150, 150, 0, 1, FALSE) && about((double)bn_find(1)->zoom, 3 / 1.1, 0.01), "and so does the wheel with Ctrl");
     heard(NULL);
     x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Control_L), 1, 0); point_at(3, 50, 50); turn(-1); x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Control_L), 0, 0); XSync(screen, False);
-    expect("1 key ctrl-Control, 3 wheel -1", "which goes to a view that asks for pinches");
+    Got w = {0};
+    while (w.kind != BN_EV_WHEEL && (w = next(300)).kind) {}
+    check(w.kind == BN_EV_WHEEL && w.id == 3 && w.b == -1 && !strcmp(w.text, "50\x1f" "50\x1f" "370\x1f" "50"), "which goes to a view that asks for pinches, with its place");
     bn_pad_pinch(BN_PINCH_START, 340, 50, 1, 0); bn_pad_pinch(BN_PINCH_MOVE, 340, 50, 1.5, 10); bn_pad_pinch(BN_PINCH_MOVE, 340, 50, 2, 5); bn_pad_pinch(BN_PINCH_END, 340, 50, 1, 0);
     expect("3 pinch 0 1.00 0, 3 pinch 1 2.00 15, 3 pinch 2 2.00 15", "a pinch on a touchpad comes with how far it turned");
     bn_pad_pinch(BN_PINCH_START, 150, 150, 1, 0); bn_pad_pinch(BN_PINCH_MOVE, 150, 150, 0.01, 0); bn_pad_pinch(BN_PINCH_END, 150, 150, 1, 0);

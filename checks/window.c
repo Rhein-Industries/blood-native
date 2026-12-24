@@ -792,6 +792,47 @@ static void drops(const char *program) {
     drags(program, "slow", "", "a view that is gone before the other program answers hears nothing");
 }
 
+/* Waits for what was offered last. */
+static Got last_offer(void) {
+    Got g, last = {0};
+    double from = bn_now();
+    while (bn_now() - from < 5000 && ((g = next(300)).kind || !last.kind)) if (g.kind == BN_EV_OFFER) last = g;
+    return last;
+}
+
+/* While something is over a view that says what it is, and may be let go if the app agrees. */
+static void hovers(const char *program) {
+    begin(); place(1, 10, 10, 200, 120); create(2, 0, 1, BN_KIND_INPUT, 0); place(2, 10, 150, 200, 40); field(2, FALSE, ""); wants(2, BN_FOCUSABLE); end();
+    GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, program, "source", "files", NULL);
+    char line[8] = "";
+    if (p) g_input_stream_read(g_subprocess_get_stdout_pipe(p), line, 6, NULL, NULL);
+    rest();
+    x_move(screen, -1, 800, 200, 0); XSync(screen, False); drain(100);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { x_move(screen, -1, 800 - i * 10, 200 - i * 2, 0); XSync(screen, False); spin(30); }
+    for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 40); spin(40); }
+    Got g = last_offer();
+    check(g_str_has_prefix(g.text, "fa b.txt\x1f/tmp/a b.txt\x1ftext/plain\x1f") && fabs(g.a - 65) < 1 && fabs(g.b - 40) < 1, "files are known by name while they are dragged, and where they are");
+    begin(); tell(BN_OP_TAKE_DROP); u8(0); end();
+    spin(200); button(1, FALSE);
+    expect("1 out", "what the app does not take cannot be let go there");
+    if (p) { g_subprocess_force_exit(p); g_subprocess_wait(p, NULL, NULL); g_object_unref(p); }
+    p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, program, "source", "text", NULL);
+    if (p) g_input_stream_read(g_subprocess_get_stdout_pipe(p), line, 6, NULL, NULL);
+    rest();
+    x_move(screen, -1, 800, 200, 0); XSync(screen, False); drain(100);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { x_move(screen, -1, 800 - i * 10, 200 - i * 2, 0); XSync(screen, False); spin(30); }
+    for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 40); spin(40); }
+    g = last_offer();
+    check(strstr(g.text, "ktext/plain;charset=utf-8") != NULL, "of a text only its kind is");
+    for (int i = 0; i < 6; i++) { point_at(2, 60 + (float)i, 20); spin(40); }
+    button(1, FALSE);
+    expect("1 out, 2 text some words", "which goes into a field by itself");
+    if (p) { g_subprocess_force_exit(p); g_subprocess_wait(p, NULL, NULL); g_object_unref(p); }
+    begin(); remove_it(2); end();
+}
+
 static void take(uint64_t from, uint64_t to, float to_x, const char *what, const char *name) {
     rest();
     point_at(from, 20, 20); drain(50);
@@ -904,7 +945,7 @@ int main(int argc, char **argv) {
         drain(100);
         if (!has_input()) return 2;
         if (!strcmp(mode, "asked")) { bars(); inside_a_bar(); edges(); }
-        else if (!strcmp(mode, "drop")) { drops(argv[0]); carries(); }
+        else if (!strcmp(mode, "drop")) { drops(argv[0]); hovers(argv[0]); carries(); }
         else { beside_a_field(); inside_a_card(); selections(); other_letters(); own_font(); fonts(); looks(); }
         bn_close();
     }

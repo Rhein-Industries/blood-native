@@ -637,17 +637,17 @@ gboolean bn_wheel_zooms(double x, double y, double dx, double dy, gboolean preci
 
 /* ---- where all of it comes from ---- */
 
-/* A point of an event in the stage. */
+graphene_point_t bn_pointer_place(void) { return GRAPHENE_POINT_INIT((float)mouse.x, (float)mouse.y); }
+
+/* The point of an event in the stage. That of a wheel does not say on X11, so it is where the pointer was last. */
 static graphene_point_t place_of(GdkEvent *e) {
     double x = 0, y = 0, left, top;
     graphene_point_t at;
-    gdk_event_get_position(e, &x, &y);
+    if (!gdk_event_get_position(e, &x, &y) || isnan(x) || isnan(y)) return bn_pointer_place();
     gtk_native_get_surface_transform(GTK_NATIVE(bn_window), &left, &top);
     graphene_point_t p = GRAPHENE_POINT_INIT((float)(x - left), (float)(y - top));
     return gtk_widget_compute_point(bn_window, GTK_WIDGET(bn_stage), &p, &at) ? at : p;
 }
-
-graphene_point_t bn_pointer_place(void) { return GRAPHENE_POINT_INIT((float)mouse.x, (float)mouse.y); }
 
 /* A pen moves the mouse, but its events say what it is. */
 static BnHow how_of(GdkEvent *e) {
@@ -682,6 +682,7 @@ gboolean bn_pointer_event(GdkEvent *e) {
     if (t == GDK_GRAB_BROKEN) { bn_pointers_lost(); return FALSE; }
     if (t == GDK_LEAVE_NOTIFY) { mouse.inside = FALSE; return FALSE; }
     gboolean touch = t == GDK_TOUCH_BEGIN || t == GDK_TOUCH_UPDATE || t == GDK_TOUCH_END || t == GDK_TOUCH_CANCEL;
+    if (t == GDK_ENTER_NOTIFY) { graphene_point_t p = place_of(e); mouse.x = (double)p.x; mouse.y = (double)p.y; return FALSE; }
     if (!touch && t != GDK_BUTTON_PRESS && t != GDK_BUTTON_RELEASE && t != GDK_MOTION_NOTIFY && t != GDK_SCROLL && t != GDK_TOUCHPAD_PINCH) return FALSE;
     graphene_point_t p = place_of(e);
     double x = (double)p.x, y = (double)p.y, time = gdk_event_get_time(e);

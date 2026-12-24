@@ -309,21 +309,21 @@ void page_input(void) {
 
     /* A finger, which only a touch screen has. */
     float fx = (float)inner->x + 50, fy = (float)inner->y + 60;
-    bn_touch(0, fx, fy);
-    for (int i = 1; i <= 6; i++) { bn_touch(1, fx, fy - 8.0f * (float)i); Sleep(16); }
+    bn_touched(0, fx, fy);
+    for (int i = 1; i <= 6; i++) { bn_touched(1, fx, fy - 8.0f * (float)i); Sleep(16); }
     double dragged = in->at_y;
-    bn_touch(2, fx, fy - 48);
+    bn_touched(2, fx, fy - 48);
     check("a finger drags what is under it", dragged > 25 && dragged <= 48, "by %g", dragged);
     said(0);
     check("and it runs on when let go", in->at_y > dragged, "at %g after %g", in->at_y, dragged);
     middle_of("button", &x, &y);
     said(ANY);
-    bn_touch(0, (float)x, (float)y);
-    bn_touch(2, (float)x, (float)y);
+    bn_touched(0, (float)x, (float)y);
+    bn_touched(2, (float)x, (float)y);
     check("a tap presses", strstr(said(MAIN), "press button=1") != NULL, "%s", said_text);
-    bn_touch(0, (float)x, (float)y);
+    bn_touched(0, (float)x, (float)y);
     const char *all = said_for(700, MAIN);
-    bn_touch(2, (float)x, (float)y);
+    bn_touched(2, (float)x, (float)y);
     check("a finger that stays opens the menu", strncmp(all, "context button=", 15) == 0 && !*said(MAIN), "%s %s", all, said_text);
     check_drops();
     check_settings();

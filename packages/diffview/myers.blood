@@ -1,0 +1,291 @@
+// Ported from imara-diff 0.2.0 (Apache-2.0, Copyright Pascal Kuthe), changed; nsh diffs words with it.
+/// Myers' O(ND) diff in linear space, with git's limits that keep a search from running long.
+namespace diffview
+
+/// A run of equal pieces longer than this is a good place to split at.
+priv const SNAKE: i64 = 20
+/// Edits before the search settles for a good place, or for the farthest one.
+priv const MIN_COST: i64 = 256
+priv const SNAKE_WEIGHT: i64 = 4
+
+/// Counts of each distinct piece, kept between runs.
+priv struct Myers { old_count: Vec<u32>, new_count: Vec<u32> }
+
+/// One side without the pieces that cannot match: the rest, and where each was.
+priv struct Kept { ids: Vec<u32> = [], at: Vec<u64> = [] }
+
+priv fn myers(distinct: u64) -> Myers {
+    Myers { old_count: [0 for _ in 0..distinct], new_count: [0 for _ in 0..distinct] }
+}
+
+/// Diffs by Myers' algorithm.
+priv fn shortest(t: Tokens) -> Changes {
+    let out = Changes { old: [false for _ in t.old], new: [false for _ in t.new] }
+    let part = common_edges(t.old, t.new, Part { old: span(0, t.old.len()), new: span(0, t.new.len()) })
+    let m = myers(t.indents.len())
+    myers_diff(mut m, t, part, mut out)
+    move out
+}
+
+priv fn myers_diff(mut m: Myers, t: Tokens, part: Part, mut out: Changes) {
+    for i in part.old.start..part.old.end { m.old_count[t.old[i].to_u64()] += 1 }
+    for i in part.new.start..part.new.end { m.new_count[t.new[i].to_u64()] += 1 }
+    let old = matchable(t.old, part.old, m.new_count, mut out.old)
+    let new = matchable(t.new, part.new, m.old_count, mut out.new)
+    for i in part.old.start..part.old.end { m.old_count[t.old[i].to_u64()] = 0 }
+    for i in part.new.start..part.new.end { m.new_count[t.new[i].to_u64()] = 0 }
+    let search = Search.new(old.ids.len(), new.ids.len())
+    let work: Vec<Box> = [Box { old: span(0, old.ids.len()), new: span(0, new.ids.len()), exact: false }]
+    while work.len() > 0 {
+        let box = work[work.len() - 1]
+        work.truncate(work.len() - 1)
+        let left = common_edges(old.ids, new.ids, Part { old: box.old, new: box.new })
+        if left.old.is_empty() || left.new.is_empty() {
+            for i in left.old.start..left.old.end { out.old[old.at[i]] = true }
+            for i in left.new.start..left.new.end { out.new[new.at[i]] = true }
+            continue
+        }
+        let cut = search.split(old.ids, new.ids, left, box.exact)
+        let x = left.old.start + cut.old
+        let y = left.new.start + cut.new
+        work.push(Box { old: span(x, left.old.end), new: span(y, left.new.end), exact: cut.exact_after })
+        work.push(Box { old: span(left.old.start, x), new: span(left.new.start, y), exact: cut.exact_before })
+    }
+}
+
+@derive(Copy)
+priv struct Box { old: Span, new: Span, exact: bool }
+
+/// How often the other side has a piece.
+@derive(Copy, Eq)
+priv enum Match { Never, Some, Common }
+
+/// The pieces of `at` worth searching. One the other side lacks is changed, and so is a very common
+/// one between such pieces.
+priv fn matchable(ids: Vec<u32>, at: Span, other: Vec<u32>, mut changed: Vec<bool>) -> Kept {
+    let common = std.num.min(root(at.len()), 1024)
+    let found: Vec<Match> = Vec.with_capacity(at.len())
+    for i in at.start..at.end {
+        let n = other[ids[i].to_u64()].to_u64()
+        found.push(if n == 0 { .Never } else if n >= common { .Common } else { .Some })
+    }
+    let out = Kept {}
+    for i in 0..found.len() {
+        let skip = match found[i] {
+            .Never => true
+            .Some => false
+            .Common => is_noise(found, i)
+        }
+        if skip {
+            changed[at.start + i] = true
+        } else {
+            out.ids.push(ids[at.start + i])
+            out.at.push(at.start + i)
+        }
+    }
+    move out
+}
+
+/// Whether a common piece stands among pieces that match nothing: far more of those than of common
+/// ones, on both sides, within a hundred.
+priv fn is_noise(found: Vec<Match>, at: u64) -> bool {
+    let never: u64 = 0
+    let common: u64 = 0
+    let i = at
+    let floor = if at > 100 { at - 100 } else { 0 }
+    while i > floor && found[i - 1] != .Some {
+        i -= 1
+        if found[i] == .Never { never += 1 } else { common += 1 }
+    }
+    if never == 0 { return false }
+    let before = never
+    let end = std.num.min(found.len(), at + 100)
+    i = at
+    while i < end && found[i] != .Some {
+        if found[i] == .Never { never += 1 } else { common += 1 }
+        i += 1
+    }
+    never > before && never > 3 * common
+}
+
+/// Roughly the square root, a power of two.
+priv fn root(n: u64) -> u64 {
+    let bits: u64 = 0
+    let x = n
+    while x > 0 {
+        x >>= 1
+        bits += 1
+    }
+    1u64 << (bits / 2)
+}
+
+/// The farthest point reached on each diagonal, from the start and from the end.
+priv struct Search {
+    from_start: Vec<i64>
+    from_end: Vec<i64>
+    /// Index of diagonal 0.
+    zero: i64
+    max_cost: i64
+}
+
+/// Where to cut both sides, and whether each half still needs the exact search.
+@derive(Copy)
+priv struct Cut { old: u64, new: u64, exact_before: bool, exact_after: bool }
+
+/// The diagonals a direction covers: `lo` to `hi`, every second one.
+@derive(Copy)
+priv struct Reach { lo: i64, hi: i64 }
+
+priv fn Search.new(old: u64, new: u64) -> Search {
+    let size = old + new + 3
+    Search {
+        from_start: [0 for _ in 0..size]
+        from_end: [0 for _ in 0..size]
+        zero: new.to_i64() + 1
+        max_cost: std.num.max(root(size).to_i64(), MIN_COST)
+    }
+}
+
+priv fn at_diagonal(xs: Vec<i64>, zero: i64, k: i64) -> i64 { xs[(k + zero).to_u64()] }
+
+/// Widens `r` by a diagonal each way, or narrows it at the box's corners. `out` stands for "not
+/// reached" next to it.
+priv fn widen(mut r: Reach, mut xs: Vec<i64>, zero: i64, lo: i64, hi: i64, out: i64) {
+    if r.lo > lo {
+        r.lo -= 1
+        xs[(r.lo - 1 + zero).to_u64()] = out
+    } else {
+        r.lo += 1
+    }
+    if r.hi < hi {
+        r.hi += 1
+        xs[(r.hi + 1 + zero).to_u64()] = out
+    } else {
+        r.hi -= 1
+    }
+}
+
+/// A point on a path with few edits through the box, found where the searches from both ends meet.
+priv fn Search.split(mut s: Search, old: Vec<u32>, new: Vec<u32>, part: Part, exact: bool) -> Cut {
+    let n = part.old.len().to_i64()
+    let m = part.new.len().to_i64()
+    let zero = s.zero
+    let far: i64 = 1 << 60
+    let fore = Reach { lo: 0, hi: 0 }
+    let back = Reach { lo: n - m, hi: n - m }
+    s.from_start[zero.to_u64()] = 0
+    s.from_end[(n - m + zero).to_u64()] = n
+    let cost: i64 = 0
+    while exact || cost <= s.max_cost {
+        let snake = false
+        widen(mut fore, mut s.from_start, zero, -m, n, -far)
+        let k = fore.hi
+        while k >= fore.lo {
+            let left = at_diagonal(s.from_start, zero, k - 1)
+            let right = at_diagonal(s.from_start, zero, k + 1)
+            let x = if left >= right { left + 1 } else { right }
+            let y = x - k
+            let from = x
+            while x < n && y < m && old[part.old.start + x.to_u64()] == new[part.new.start + y.to_u64()] {
+                x += 1
+                y += 1
+            }
+            if x - from > SNAKE { snake = true }
+            s.from_start[(k + zero).to_u64()] = x
+            k -= 2
+        }
+        widen(mut back, mut s.from_end, zero, -m, n, far)
+        k = back.hi
+        while k >= back.lo {
+            let left = at_diagonal(s.from_end, zero, k - 1)
+            let right = at_diagonal(s.from_end, zero, k + 1)
+            let x = if left < right { left } else { right - 1 }
+            let y = x - k
+            let from = x
+            while x > 0 && y > 0 && old[part.old.start + x.to_u64() - 1] == new[part.new.start + y.to_u64() - 1] {
+                x -= 1
+                y -= 1
+            }
+            if from - x > SNAKE { snake = true }
+            s.from_end[(k + zero).to_u64()] = x
+            if k >= fore.lo && k <= fore.hi && x <= at_diagonal(s.from_start, zero, k) {
+                return Cut { old: x.to_u64(), new: y.to_u64(), exact_before: true, exact_after: true }
+            }
+            k -= 2
+        }
+        if exact { continue }
+        if snake && cost > MIN_COST {
+            if good_snake(s.from_start, zero, fore, old, new, part, cost, false) is .Some(p) {
+                return Cut { old: p.old, new: p.new, exact_before: true, exact_after: false }
+            }
+            if good_snake(s.from_end, zero, back, old, new, part, cost, true) is .Some(p) {
+                return Cut { old: p.old, new: p.new, exact_before: false, exact_after: true }
+            }
+        }
+        cost += 1
+    }
+    // Too many edits: cut at the farthest point either search reached.
+    let ahead = farthest(s.from_start, zero, fore, n, m, false)
+    let behind = farthest(s.from_end, zero, back, n, m, true)
+    if ahead.old + ahead.new + behind.old + behind.new > part.old.len() + part.new.len() {
+        Cut { old: ahead.old, new: ahead.new, exact_before: true, exact_after: false }
+    } else {
+        Cut { old: behind.old, new: behind.new, exact_before: false, exact_after: true }
+    }
+}
+
+/// A point far along that follows a long run of equal pieces, when one is good enough for `cost`.
+priv fn good_snake(xs: Vec<i64>, zero: i64, r: Reach, old: Vec<u32>, new: Vec<u32>, part: Part, cost: i64, back: bool) -> Option<Shared> {
+    let n = part.old.len().to_i64()
+    let m = part.new.len().to_i64()
+    let best: i64 = 0
+    let out = Shared {}
+    let k = r.hi
+    while k >= r.lo {
+        let x = at_diagonal(xs, zero, k)
+        let y = x - k
+        let inside = if back { x >= 0 && x < n - SNAKE && y >= 0 && y < m - SNAKE } else { x >= SNAKE && x < n && y >= SNAKE && y < m }
+        if inside {
+            let way = if back { n - x + m - y } else { x + y }
+            let score = way + (if k < 0 { -k } else { k })
+            if score > SNAKE_WEIGHT * cost && score > best {
+                let i = part.old.start + (if back { x } else { x - SNAKE }).to_u64()
+                let j = part.new.start + (if back { y } else { y - SNAKE }).to_u64()
+                let same = true
+                for d in 0..SNAKE.to_u64() { if old[i + d] != new[j + d] { same = false } }
+                if same {
+                    best = score
+                    out = Shared { old: x.to_u64(), new: y.to_u64() }
+                }
+            }
+        }
+        k -= 2
+    }
+    if best > 0 { .Some(out) } else { .None }
+}
+
+/// The point of `r` farthest from where its search began, inside the box.
+priv fn farthest(xs: Vec<i64>, zero: i64, r: Reach, n: i64, m: i64, back: bool) -> Shared {
+    let best: i64 = if back { 1 << 60 } else { -1 }
+    let out = Shared {}
+    let k = r.hi
+    while k >= r.lo {
+        let x = at_diagonal(xs, zero, k)
+        if back { if x < 0 { x = 0 } } else if x > n { x = n }
+        let y = x - k
+        if back && y < 0 {
+            x = k
+            y = 0
+        }
+        if !back && y > m {
+            x = m + k
+            y = m
+        }
+        if (if back { x + y < best } else { x + y > best }) {
+            best = x + y
+            out = Shared { old: x.to_u64(), new: y.to_u64() }
+        }
+        k -= 2
+    }
+    out
+}

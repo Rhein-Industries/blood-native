@@ -1,0 +1,448 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/commands/list.rs and commands/tiptap.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The commands of prosemirror-schema-list, and turning blocks into lists and back.
+namespace richtext
+
+priv fn run_wrap_in_list(s: EditorState, list: NodeType, attrs: Attrs, mut out: Out) -> bool {
+    let .Some(range) = selected_blocks(s) else { return false }
+    let .Some(plan) = plan_list(s.doc, s.schema, range, list, attrs) else { return false }
+    if out.is_run {
+        let tr = s.tr()
+        if !wrap_in_list(mut tr.transform, s.schema, plan, list) { return false }
+        send(mut out, move tr)
+    }
+    true
+}
+
+/// How blocks go in a list.
+priv struct ListPlan {
+    range: NodeRange
+    wrappers: Vec<NodeShape>
+    /// Whether they join the item before the one they are in.
+    joins_before: bool = false
+}
+
+priv fn plan_list(doc: Node, schema: Schema, range: NodeRange, list: NodeType, attrs: Attrs) -> Option<ListPlan> {
+    let inner = range
+    let outer = range
+    let joins_before = false
+    let from = resolve_in(doc, range.from)
+    if range.depth >= 2 && from.node(range.depth - 1).kind.compatible_content(schema, list) && range.start_index == 0 {
+        // At the start of a list item: they become a list in the item before.
+        if from.index(range.depth - 1) == 0 { return .None }
+        let before = resolve_in(doc, range.start - 2)
+        outer = NodeRange.around(before, before, range.depth)
+        if range.end_index < from.node(range.depth).len() {
+            inner = NodeRange.around(from, resolve_in(doc, resolve_in(doc, range.to).end(range.depth)), range.depth)
+        }
+        joins_before = true
+    }
+    let wrappers = find_wrapping(doc, schema, outer, list, attrs, .Some(inner)) ?? return .None
+    .Some(ListPlan { range: inner, wrappers, joins_before })
+}
+
+/// Puts the blocks in a list, each in an item of its own.
+priv fn wrap_in_list(mut t: Transform, schema: Schema, plan: ListPlan, list: NodeType) -> bool {
+    let range = plan.range
+    let count = plan.wrappers.len()
+    let content = Fragment.new()
+    for i in 0..count {
+        let w = plan.wrappers[count - 1 - i].clone()
+        let .Some(n) = (try w.kind.create(schema, w.attrs, content, [])).ok() else { return false }
+        content = Fragment.of([n])
+    }
+    let sizes: Vec<u64> = []
+    let parent = resolve_in(t.doc, range.from).node(range.depth)
+    for i in range.start_index..range.end_index { sizes.push(parent.child(i).size()) }
+    let shift: u64 = if plan.joins_before { 2 } else { 0 }
+    let step = Step.ReplaceAround {
+        from: range.start - shift, to: range.end, gap_from: range.start, gap_to: range.end, slice: Slice.new(content, 0, 0), insert: count, structure: true,
+    }
+    if (try t.step(schema, step)) is .Err(_) { return false }
+    let found: u64 = 0
+    for i in 0..count { if plan.wrappers[i].kind == list { found = i + 1 } }
+    let depth = count - found
+    let pos = range.start + count - shift
+    for i in 0..sizes.len() {
+        if i > 0 && depth > 0 && can_split(t.doc, schema, pos, depth) {
+            if (try t.split(schema, pos, depth)) is .Err(_) { return false }
+            pos += 2 * depth
+        }
+        pos += sizes[i]
+    }
+    true
+}
+
+/// Splits the item that the selection is in, as Enter does. In an empty item at the end of a nested
+/// list, it is an item of the outer list that is made.
+priv fn run_split_list_item(s: EditorState, item: NodeType, attrs: Option<Attrs>, keep: bool, mut out: Out) -> bool {
+    let schema: view Schema = s.schema
+    let from = resolve_in(s.doc, s.selection.from())
+    let to = resolve_in(s.doc, s.selection.to())
+    if s.selection.selected_node(s.doc) is .Some(n) && n.is_block() { return false }
+    let d = from.depth
+    if d < 2 || !from.same_parent(to) { return false }
+    let around = from.node(d - 1)
+    if around.kind != item { return false }
+    if from.parent().content.size == 0 && around.len() == from.index_after(d - 1) {
+        if d <= 3 || from.node(d - 3).kind != item || from.index(d - 2) != from.node(d - 2).len() - 1 { return false }
+        if !out.is_run { return true }
+        let made = item_after_nested(s, item, from) ?? return false
+        send(mut out, move made)
+        if keep { keep_marks(s, mut out) }
+        return true
+    }
+    let next: Option<NodeType> = if to.pos == from.end(d) && around.content_match_at(schema, 0) is .Some(m) { m.default_type(schema) } else { .None }
+    let tr = s.tr()
+    if (try tr.transform.delete(schema, from.pos, to.pos)) is .Err(_) { return false }
+    let item_shape = NodeShape { kind: item, attrs: match attrs { .Some(a) => a.clone(), .None => item.split_attrs(schema, around.attrs) } }
+    let text: Option<NodeShape> = if next is .Some(k) { .Some(NodeShape { kind: k, attrs: from.parent().kind.split_attrs(schema, from.parent().attrs) }) } else { .None }
+    let types: Vec<Option<NodeShape>> = [.Some(item_shape), text]
+    if !can_split(tr.doc(), schema, from.pos, 2, types) { return false }
+    if out.is_run {
+        if (try tr.transform.split(schema, from.pos, 2, types)) is .Err(_) { return false }
+        send(mut out, move tr)
+        if keep { keep_marks(s, mut out) }
+    }
+    true
+}
+
+/// Takes the empty last item of a nested list out, and makes one after the outer item instead.
+priv fn item_after_nested(s: EditorState, item: NodeType, from: ResolvedPos) -> Option<Transaction> {
+    let d = from.depth
+    let depth_before: u64 = if from.index(d - 1) > 0 { 1 } else if from.index(d - 2) > 0 { 2 } else { 3 }
+    let wrap = Fragment.new()
+    let depth = d - depth_before + 1
+    while depth > d - 3 {
+        depth -= 1
+        wrap = Fragment.of([from.node(depth).with_content(wrap)])
+    }
+    let depth_after: u64 = if from.index_after(d - 1) < from.node(d - 2).len() { 1 } else if from.index_after(d - 2) < from.node(d - 3).len() { 2 } else { 3 }
+    wrap.append(Fragment.of([item.create_and_fill(s.schema, Attrs.new(), Fragment.new(), []) ?? return .None]))
+    let start = from.before(d - (depth_before - 1))
+    let tr = s.tr()
+    if (try tr.transform.replace(s.schema, start, from.after(d - depth_after), Slice.new(wrap, 4 - depth_before, 0))) is .Err(_) { return .None }
+    let place: Option<u64> = .None
+    let w = tr.doc().walk(start, tr.doc().content.size)
+    while w.next() {
+        if w.node().is_textblock() && w.node().content.size == 0 {
+            place = .Some(w.pos() + 1)
+            break
+        }
+    }
+    if place is .Some(at) {
+        let near = Selection.near(tr.doc(), at)
+        select_in(mut tr, near)
+    }
+    .Some(move tr)
+}
+
+/// The items of a list that both positions are in or between.
+priv fn item_range(doc: Node, from: u64, to: u64, item: NodeType) -> Option<NodeRange> {
+    resolve_in(doc, from).block_range_where(resolve_in(doc, to)) { n => n.len() > 0 && n.child(0).kind == item }
+}
+
+priv fn run_lift_list_item(s: EditorState, item: NodeType, mut out: Out) -> bool {
+    let .Some(range) = item_range(s.doc, s.selection.from(), s.selection.to(), item) else { return false }
+    if !out.is_run { return true }
+    let tr = s.tr()
+    if !lift_items(mut tr.transform, s.schema, item, range) { return false }
+    send(mut out, move tr)
+    true
+}
+
+/// Moves items one list out, or out of lists. The transform has no steps yet.
+priv fn lift_items(mut t: Transform, schema: Schema, item: NodeType, range: NodeRange) -> bool {
+    if resolve_in(t.doc, range.from).node(range.depth - 1).kind == item { lift_to_outer_list(mut t, schema, item, range) } else { lift_out_of_list(mut t, schema, range) }
+}
+
+priv fn lift_to_outer_list(mut t: Transform, schema: Schema, item: NodeType, first: NodeRange) -> bool {
+    let range = first
+    let end = range.end
+    let end_of_list = resolve_in(t.doc, range.to).end(range.depth)
+    if end < end_of_list {
+        // The items after become a list in the last of the ones that are lifted.
+        let list = resolve_in(t.doc, range.from).node(range.depth).with_content(Fragment.new())
+        let .Some(around) = (try item.create(schema, Attrs.new(), Fragment.of([list]), [])).ok() else { return false }
+        let step = Step.ReplaceAround {
+            from: end - 1, to: end_of_list, gap_from: end, gap_to: end_of_list, slice: Slice.new(Fragment.of([around]), 1, 0), insert: 1, structure: true,
+        }
+        if (try t.step(schema, step)) is .Err(_) { return false }
+        range = NodeRange.around(resolve_in(t.doc, range.from), resolve_in(t.doc, end_of_list), range.depth)
+    }
+    let .Some(target) = lift_target(t.doc, schema, range) else { return false }
+    if (try t.lift(schema, range, target)) is .Err(_) { return false }
+    let after = t.mapping.map(end, .Before) - 1
+    let p = resolve_in(t.doc, after)
+    if can_join(t.doc, schema, after) && kind_before(p) == kind_after(p) { if (try t.join(schema, after)) is .Err(_) { return false } }
+    true
+}
+
+priv fn lift_out_of_list(mut t: Transform, schema: Schema, range: NodeRange) -> bool {
+    let list = resolve_in(t.doc, range.from).node(range.depth).to_owned()
+    // One item of all.
+    let pos = range.end
+    let i = range.end_index
+    while i > range.start_index + 1 {
+        i -= 1
+        pos -= list.child(i).size()
+        if (try t.delete(schema, pos - 1, pos + 1)) is .Err(_) { return false }
+    }
+    let start = resolve_in(t.doc, range.start)
+    let .Some(one) = start.node_after() else { return false }
+    if t.mapping.map(range.end, .After) != range.start + one.size() { return false }
+    let at_start = range.start_index == 0
+    let at_end = range.end_index == list.len()
+    let parent = start.node(start.depth - 1)
+    let index = start.index(start.depth - 1)
+    let replacement = one.content.clone()
+    if !at_end { replacement.append(Fragment.of([list.clone()])) }
+    if !parent.can_replace(schema, index + (if at_start { 0 } else { 1 }), index + 1, replacement, 0, replacement.len()) { return false }
+    let from = start.pos
+    let end = from + one.size()
+    let open_start: u64 = if at_start { 0 } else { 1 }
+    let open_end: u64 = if at_end { 0 } else { 1 }
+    // What is left of the list before and after them.
+    let around = Fragment.new()
+    if !at_start { around.append(Fragment.of([list.with_content(Fragment.new())])) }
+    if !at_end { around.append(Fragment.of([list.with_content(Fragment.new())])) }
+    let step = Step.ReplaceAround {
+        from: from - (1 - open_start),
+        to: end + (1 - open_end),
+        gap_from: from + 1,
+        gap_to: end - 1,
+        slice: Slice.new(around, open_start, open_end),
+        insert: open_start,
+        structure: false,
+    }
+    !((try t.step(schema, step)) is .Err(_))
+}
+
+/// Makes the selected items a list in the item before them.
+priv fn run_sink_list_item(s: EditorState, item: NodeType, mut out: Out) -> bool {
+    let .Some(range) = item_range(s.doc, s.selection.from(), s.selection.to(), item) else { return false }
+    if range.start_index == 0 { return false }
+    let parent = resolve_in(s.doc, range.from).node(range.depth)
+    let before = parent.child(range.start_index - 1)
+    if before.kind != item { return false }
+    if !out.is_run { return true }
+    let nested = before.len() > 0 && before.child(before.len() - 1).kind == parent.kind
+    let inner: Vec<Node> = []
+    if nested { inner.push((try item.create(s.schema, Attrs.new(), Fragment.new(), [])).ok() ?? return false) }
+    let list = (try parent.kind.create(s.schema, Attrs.new(), Fragment.of(inner), [])).ok() ?? return false
+    let around = (try item.create(s.schema, Attrs.new(), Fragment.of([list]), [])).ok() ?? return false
+    let open: u64 = if nested { 3 } else { 1 }
+    let tr = s.tr()
+    let step = Step.ReplaceAround {
+        from: range.start - open, to: range.end, gap_from: range.start, gap_to: range.end, slice: Slice.new(Fragment.of([around]), open, 0), insert: 1, structure: true,
+    }
+    if !step_in(mut tr, s.schema, step) { return false }
+    send(mut out, move tr)
+    true
+}
+
+// Turning blocks into lists and back.
+
+/// Whether a node is a list, of items of a type or of any.
+priv fn is_list(schema: Schema, n: Node, item: NodeType) -> bool {
+    if n.kind.is_in_group(schema, "list") { return true }
+    if n.is_textblock() || n.len() == 0 { return false }
+    for c in n.content.nodes { if c.kind != item { return false } }
+    true
+}
+
+/// Whether two lists of a type are of the same kind of numbering.
+priv fn lists_fit(a: Node, b: Node) -> bool { list_numbering(a) == list_numbering(b) }
+
+priv fn list_numbering(n: Node) -> std.json.Value {
+    let .Some(v) = n.attrs.get_view("type") else { return .Null }
+    if v.as_str() == .Some("1") { .Null } else { v.to_owned() }
+}
+
+/// Joins the list that the selection is in with one like it right before it and right after it.
+priv fn join_lists(mut tr: Transaction, schema: Schema, list: NodeType) {
+    let .Some(pos) = parent_where(tr.doc(), tr.selection(schema).from()) { n => n.kind == list } else { return }
+    let ends: Vec<u64> = [pos]
+    if tr.doc().node_at(pos) is .Some(n) { ends.push(pos + n.size()) }
+    // The one after first, so that the place before stays.
+    for i in 0..ends.len() {
+        let at = ends[ends.len() - 1 - i]
+        let q = resolve_in(tr.doc(), at)
+        let fits = false
+        if q.node_before() is .Some(before) && q.node_after() is .Some(after) { fits = before.kind == list && after.kind == list && lists_fit(before, after) }
+        if fits && can_join(tr.doc(), schema, at) { if (try tr.transform.join(schema, at)) is .Err(_) { return } }
+    }
+}
+
+/// A list with its items, and those of lists in them, made items of another type.
+priv fn converted_list(schema: Schema, n: Node, list: NodeType, item: NodeType, attrs: Attrs) -> Option<Node> {
+    if n.len() == 0 { return .None }
+    let source = n.child(0).kind
+    let items: Vec<Node> = []
+    for i in n.content.nodes {
+        let content: Vec<Node> = []
+        for c in i.content.nodes {
+            if is_list(schema, c, source) { content.push(converted_list(schema, c, list, item, Attrs.new()) ?? return .None) } else { content.push(c.clone()) }
+        }
+        let f = Fragment.of(content)
+        if !item.valid_content(schema, f) { return .None }
+        items.push((try item.create(schema, Attrs.new(), f, [])).ok() ?? return .None)
+    }
+    let f = Fragment.of(items)
+    if !list.valid_content(schema, f) { return .None }
+    (try list.create(schema, attrs.clone(), f, [])).ok()
+}
+
+/// Where the text of each textblock starts.
+priv fn textblock_starts(doc: Node) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let w = doc.walk_all()
+    while w.next() {
+        if w.node().is_textblock() {
+            out.push(w.pos() + 1)
+            w.skip()
+        }
+    }
+    out
+}
+
+/// A position as the textblock it is in or after and the offset from there.
+@derive(Copy) priv struct TextPlace { index: u64, offset: u64 }
+
+priv fn place_in_text(pos: u64, starts: Vec<u64>) -> TextPlace {
+    let i: u64 = 0
+    while i + 1 < starts.len() && starts[i + 1] <= pos { i += 1 }
+    TextPlace { index: i, offset: if starts.len() == 0 { pos } else { pos.saturating_sub(starts[i]) } }
+}
+
+/// How often a block is lifted out of a list before giving up.
+priv const MAX_LIST_DEPTH: u64 = 64
+
+/// Takes the selected blocks out of all lists they are in, and joins what lists are left.
+priv fn run_lift_out_of_lists(s: EditorState, item: NodeType, mut out: Out) -> bool {
+    let schema: view Schema = s.schema
+    if item_range(s.doc, s.selection.from(), s.selection.to(), item) is .None { return false }
+    if !out.is_run { return true }
+    let starts = textblock_starts(s.doc)
+    let first = place_in_text(s.selection.from(), starts).index
+    let last = place_in_text(s.selection.to(), starts).index
+    let anchor = place_in_text(s.selection.anchor(), starts)
+    let head = place_in_text(s.selection.head(), starts)
+    let whole = s.tr()
+    for index in first..last + 1 {
+        for _ in 0..MAX_LIST_DEPTH {
+            let now = textblock_starts(whole.doc())
+            if index >= now.len() { break }
+            if parent_where(whole.doc(), now[index], { n => n.kind == item }) is .None { break }
+            let .Some(range) = item_range(whole.doc(), now[index], now[index], item) else { break }
+            let lifted = Transform.new(whole.doc().to_owned())
+            if !lift_items(mut lifted, schema, item, range) { break }
+            for step in lifted.steps() { if !step_in(mut whole, schema, step.clone()) { return false } }
+        }
+    }
+    loop {
+        let .Some(at) = adjacent_lists(whole.doc(), schema, item, 0) else { break }
+        if !can_join(whole.doc(), schema, at) || (try whole.transform.join(schema, at)) is .Err(_) { break }
+    }
+    let now = textblock_starts(whole.doc())
+    if anchor.index < now.len() && head.index < now.len() {
+        let size = whole.doc().content.size
+        let found = Selection.text(std.num.min<u64>(now[anchor.index] + anchor.offset, size), std.num.min<u64>(now[head.index] + head.offset, size))
+        select_in(mut whole, found)
+    }
+    put(mut out, move whole)
+    true
+}
+
+/// Where two lists that fit meet in a node whose content starts at `start`.
+priv fn adjacent_lists(n: Node, schema: Schema, item: NodeType, start: u64) -> Option<u64> {
+    let at = start
+    for i in 0..n.len() {
+        let child = n.child(i)
+        if i > 0 && n.child(i - 1).kind == child.kind && is_list(schema, child, item) && lists_fit(n.child(i - 1), child) { return .Some(at) }
+        if !child.is_textblock() && !child.is_leaf() {
+            if adjacent_lists(child, schema, item, at + 1) is .Some(found) { return .Some(found) }
+        }
+        at += child.size()
+    }
+    .None
+}
+
+/// Makes the selected blocks a list, a list of another type one of this, or a list of this type
+/// blocks again.
+priv fn run_toggle_list(s: EditorState, list: NodeType, item: NodeType, keeps_marks: bool, attrs: Attrs, mut out: Out) -> bool {
+    let schema: view Schema = s.schema
+    let from = resolve_in(s.doc, s.selection.from())
+    let .Some(range) = from.block_range(resolve_in(s.doc, s.selection.to())) else { return false }
+    let is_all = s.selection.from() == 0 && s.selection.to() == s.doc.content.size
+    let is_whole = is_all && s.doc.len() == 1 && is_list(schema, s.doc.child(0), item)
+    // The innermost list around the selection.
+    let depth = range.depth
+    while depth > 0 && !is_list(schema, from.node(depth), item) { depth -= 1 }
+    let is_inside = depth > 0 && range.depth <= depth + 1
+    if is_inside || is_whole {
+        let pos: u64 = if depth > 0 { from.before(depth) } else { 0 }
+        let current = if depth > 0 { from.node(depth).to_owned() } else { s.doc.child(0).to_owned() }
+        if current.kind == list {
+            if !is_whole { return run_lift_out_of_lists(s, item, mut out) }
+            let inner = state_at(s, s.doc, Selection.between(s.doc, 1, current.size() - 1))
+            return run_lift_out_of_lists(inner, item, mut out)
+        }
+        if list.valid_content(schema, current.content) { return retype_lists(s, from, depth, pos, current, list, item, mut out) }
+        if current.len() > 0 && current.child(0).kind != item { return convert_lists(s, pos, current, list, item, attrs, mut out) }
+    }
+    let marks: Option<Vec<Mark>> = if keeps_marks { typed_marks(s) } else { .None }
+    let tr = s.tr()
+    let trial = Out { is_run: false }
+    if !run_wrap_in_list(s, list, attrs, mut trial) { clear_nodes(mut tr, s) }
+    let selection = tr.selection(schema)
+    let .Some(blocks) = resolve_in(tr.doc(), selection.from()).block_range(resolve_in(tr.doc(), selection.to())) else { return false }
+    let .Some(plan) = plan_list(tr.doc(), schema, blocks, list, attrs) else { return false }
+    if !out.is_run { return true }
+    if !wrap_in_list(mut tr.transform, schema, plan, list) { return false }
+    join_lists(mut tr, schema, list)
+    if marks is .Some(kept) { tr.ensure_marks(schema, kept) }
+    send(mut out, move tr)
+    true
+}
+
+/// Makes a list and those around it and in it lists of another type with the same items.
+priv fn retype_lists(s: EditorState, from: ResolvedPos, depth: u64, pos: u64, current: Node, list: NodeType, item: NodeType, mut out: Out) -> bool {
+    let schema: view Schema = s.schema
+    let root_pos = pos
+    let root = current.clone()
+    let d = depth
+    while d >= 3 && !is_list(schema, from.node(d - 1), item) && is_list(schema, from.node(d - 2), item) { d -= 2 }
+    if d > 0 {
+        root_pos = from.before(d)
+        root = from.node(d).to_owned()
+    }
+    let targets: Vec<u64> = []
+    if root.kind != list { targets.push(root_pos) }
+    let w = root.walk_all()
+    while w.next() {
+        if is_list(schema, w.node(), item) && w.node().kind != list && list.valid_content(schema, w.node().content) { targets.push(root_pos + 1 + w.pos()) }
+    }
+    let tr = s.tr()
+    for at in targets { if (try tr.transform.set_node_markup(schema, at, Attrs.new(), .Some(list))) is .Err(_) { return false } }
+    if !out.is_run { return true }
+    join_lists(mut tr, schema, list)
+    put(mut out, move tr)
+    true
+}
+
+/// Makes a list one of another type whose items are of another type too.
+priv fn convert_lists(s: EditorState, pos: u64, current: Node, list: NodeType, item: NodeType, attrs: Attrs, mut out: Out) -> bool {
+    let .Some(made) = converted_list(s.schema, current, list, item, attrs) else { return false }
+    let tr = s.tr()
+    if (try tr.transform.replace_with(s.schema, pos, pos + current.size(), [made])) is .Err(_) { return false }
+    if !out.is_run { return true }
+    // Every position is where it was: only the types of nodes around the text changed.
+    let anchor = s.selection.anchor()
+    let head = s.selection.head()
+    if resolve_in(s.doc, anchor).parent().inline_content() && resolve_in(s.doc, head).parent().inline_content() && anchor > pos && head > pos {
+        select_in(mut tr, Selection.text(anchor, head))
+    }
+    join_lists(mut tr, s.schema, list)
+    put(mut out, move tr)
+    true
+}

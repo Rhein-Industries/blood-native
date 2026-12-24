@@ -1,0 +1,140 @@
+// Ported from nsh crates/nsh-core/src/platform/clipboard.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What the first bytes of an image file tell, and images written as `data:` URLs.
+namespace appdata
+
+/// The kind of an image and its size in pixels.
+@derive(Eq, Show)
+pub struct ImageInfo { pub mime_type: str, pub width: u32, pub height: u32 }
+
+/// Reads the header of a PNG, JPEG, GIF, BMP or WebP file. The rest of `bytes` is not looked at.
+pub fn ImageInfo.of(bytes: [u8]) -> Option<ImageInfo> {
+    let mime_type = image_mime(bytes)?
+    let (width, height) = image_size(bytes, mime_type)?
+    .Some(ImageInfo { mime_type, width, height })
+}
+
+/// The MIME type of an image file by its first bytes. This one also knows TIFF.
+pub fn image_mime(bytes: [u8]) -> Option<str> {
+    if begins(bytes, 0, b"\x89PNG") { return .Some("image/png") }
+    if begins(bytes, 0, b"\xff\xd8\xff") { return .Some("image/jpeg") }
+    if begins(bytes, 0, b"GIF8") { return .Some("image/gif") }
+    if begins(bytes, 0, b"BM") { return .Some("image/bmp") }
+    if begins(bytes, 0, b"RIFF") && begins(bytes, 8, b"WEBP") { return .Some("image/webp") }
+    if begins(bytes, 0, b"II*\x00") || begins(bytes, 0, b"MM\x00*") { return .Some("image/tiff") }
+    .None
+}
+
+priv fn image_size(bytes: [u8], mime: str) -> Option<(u32, u32)> {
+    match mime {
+        "image/png" => .Some((big(bytes, 16, 4)?, big(bytes, 20, 4)?)),
+        "image/gif" => .Some((little(bytes, 6, 2)?, little(bytes, 8, 2)?)),
+        "image/bmp" => .Some((without_sign(little(bytes, 18, 4)?), without_sign(little(bytes, 22, 4)?))),
+        "image/webp" => webp_size(bytes),
+        "image/jpeg" => jpeg_size(bytes),
+        _ => .None,
+    }
+}
+
+/// A WebP file is of one of three kinds, and each keeps its size elsewhere.
+priv fn webp_size(bytes: [u8]) -> Option<(u32, u32)> {
+    if begins(bytes, 12, b"VP8 ") { return .Some((little(bytes, 26, 2)? & 0x3fff, little(bytes, 28, 2)? & 0x3fff)) }
+    if begins(bytes, 12, b"VP8L") {
+        let both = little(bytes, 21, 4)?
+        return .Some(((both & 0x3fff) + 1, ((both >> 14) & 0x3fff) + 1))
+    }
+    if begins(bytes, 12, b"VP8X") { return .Some((little(bytes, 24, 3)? + 1, little(bytes, 27, 3)? + 1)) }
+    .None
+}
+
+/// A JPEG file is a row of segments. The first that starts a frame has the size.
+priv fn jpeg_size(bytes: [u8]) -> Option<(u32, u32)> {
+    let at: u64 = 2
+    while at + 9 < bytes.len {
+        if bytes[at] != 0xff { return .None }
+        let marker = bytes[at + 1]
+        // More than one 0xff may stand before a marker.
+        if marker == 0xff {
+            at += 1
+            continue
+        }
+        if marker >= 0xc0 && marker <= 0xcf && marker != 0xc4 && marker != 0xc8 && marker != 0xcc {
+            return .Some((big(bytes, at + 7, 2)?, big(bytes, at + 5, 2)?))
+        }
+        at += 2 + big(bytes, at + 2, 2)?.to_u64()
+    }
+    .None
+}
+
+/// A BMP file that is stored from the top has its height below zero.
+priv fn without_sign(n: u32) -> u32 { if n >> 31 == 1 { (n ^ 0xffff_ffff) + 1 } else { n } }
+
+/// The number in the `len` bytes at `at`, the highest first.
+priv fn big(bytes: [u8], at: u64, len: u64) -> Option<u32> {
+    if bytes.len < at + len { return .None }
+    let out: u32 = 0
+    for i in at..at + len { out = (out << 8) | bytes[i].to_u32() }
+    .Some(out)
+}
+
+/// The number in the `len` bytes at `at`, the lowest first.
+priv fn little(bytes: [u8], at: u64, len: u64) -> Option<u32> {
+    if bytes.len < at + len { return .None }
+    let out: u32 = 0
+    for i in 0..len { out = (out << 8) | bytes[at + len - 1 - i].to_u32() }
+    .Some(out)
+}
+
+priv fn is_blank(c: u8) -> bool { c == ' ' || (c >= '\t' && c <= '\r') }
+
+priv fn begins(bytes: [u8], at: u64, with: [u8]) -> bool { bytes.len >= at + with.len && bytes[at..at + with.len] == with }
+
+/// A `data:` URL that holds `bytes`.
+pub fn data_url(mime: str, bytes: [u8]) -> str {
+    let out = "data:${mime};base64,"
+    std.enc.push_base64(mut out, bytes, bytes.len, .Standard)
+    out
+}
+
+/// What a `data:` URL holds.
+@derive(Eq, Show)
+pub struct DataUrl { pub mime_type: str, pub bytes: Vec<u8> }
+
+/// Reads a `data:` URL that is written in base64. White space in it does not count, `=` may be
+/// missing at its end, and the letters may be those of URLs. `.None` for another URL.
+pub fn DataUrl.parse(url: str) -> Option<DataUrl> {
+    let comma = base64_comma(url)?
+    let digits = std.bytes.Bytes.with_capacity(url.len() - comma)
+    let written: [u8] = url[comma + 1..]
+    for c in written {
+        if c == '=' || is_blank(c) { continue }
+        digits.push_byte(if c == '-' { '+' } else if c == '_' { '/' } else { c })
+    }
+    let bytes = try { std.enc.base64_decode_vec_with(digits.view_of(), .StandardNoPad, .Lenient)? } catch { std.Malformed { .. } => return .None }
+    .Some(DataUrl { mime_type: url[DATA.len()..comma - BASE64.len()].clone(), bytes })
+}
+
+/// How many bytes [[DataUrl.parse]] finds in a `data:` URL, without decoding it. 0 for a URL that is
+/// not written in base64.
+pub fn data_url_len(url: str) -> u64 {
+    let comma = base64_comma(url) ?? return 0
+    let written: [u8] = url[comma + 1..]
+    let digits: u64 = 0
+    for c in written { if c != '=' && !is_blank(c) { digits += 1 } }
+    digits * 3 / 4
+}
+
+priv const DATA: str = "data:"
+priv const BASE64: str = ";base64"
+
+/// Where the data of a `data:` URL in base64 starts, at its comma.
+priv fn base64_comma(url: str) -> Option<u64> {
+    let comma = first_of(url, 0, ",")
+    if comma == url.len() || comma < DATA.len() + BASE64.len() { return .None }
+    if has_word(url, 0, DATA) && has_word(url, comma - BASE64.len(), BASE64) { .Some(comma) } else { .None }
+}
+
+/// Whether `word`, in lower case, stands at `at` of `text` in any case.
+priv fn has_word(text: str, at: u64, word: str) -> bool {
+    for i in 0..word.len() { if std.text.ascii_lower(text.byte(at + i)) != word.byte(i) { return false } }
+    true
+}

@@ -1,0 +1,743 @@
+// Ported from nsh crates/nsh-base/src/editor/commands.rs and its folder commands
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace editing
+
+priv fn rust_rules() -> CodeRules {
+    CodeRules {
+        line_comment: .Some("//"),
+        block_comment: .Some(BlockComment { open: "/*", close: "*/" }),
+        auto_close: [
+            Brackets { open: '(', close: ')' }, Brackets { open: '[', close: ']' },
+            Brackets { open: '{', close: '}' }, Brackets { open: '"', close: '"' },
+        ],
+        string_quotes: "\"",
+    }
+}
+
+/// An editor written as text: `ˇ` a caret, `«…»` a selection with its caret
+/// at `»`; the last one is primary.
+priv fn marked(text: str, move rules: CodeRules) -> Editor {
+    let plain = ""
+    let list: Vec<Selection> = []
+    let anchor: u64 = 0
+    for c in text.chars() {
+        if c == 0x02C7 {
+            list.push(Selection.caret(plain.len()))
+        } else if c == 0x00AB {
+            anchor = plain.len()
+        } else if c == 0x00BB {
+            list.push(Selection { anchor, head: plain.len() })
+        } else {
+            std.text.push_scalar(mut plain, c)
+        }
+    }
+    let e = Editor.new(plain, EditOptions { page_rows: 3 }, move rules)
+    let primary = if list.is_empty() { 0 } else { list.len() - 1 }
+    e.selections = Selections.new(move list, primary)
+    e
+}
+
+priv fn plain(text: str) -> Editor { marked(text, CodeRules {}) }
+
+priv fn rust(text: str) -> Editor { marked(text, rust_rules()) }
+
+priv fn css(text: str) -> Editor { marked(text, CodeRules { line_comment: .None, ..rust_rules() }) }
+
+/// The editor written as `marked` reads it.
+priv fn state(e: Editor) -> str {
+    let text = e.buffer.text.to_str()
+    let out = ""
+    let at: u64 = 0
+    for s in e.selections.all().view_of() {
+        let range = s.range()
+        out.push(text[at..range.start])
+        if s.is_empty() { out.push("ˇ") } else { out.push("«${text[range.start..range.end]}»") }
+        at = range.end
+    }
+    out.push(text[at..])
+    out
+}
+
+priv fn text_of(e: Editor) -> str { e.buffer.text.to_str() }
+
+/// What `command` makes of a plain text.
+priv fn after(text: str, command: Command) -> str {
+    let e = plain(text)
+    e.run_unwrapped(command)
+    state(e)
+}
+
+priv fn after_rust(text: str, command: Command) -> str {
+    let e = rust(text)
+    e.run_unwrapped(command)
+    state(e)
+}
+
+priv fn typed(move e: Editor, text: str) -> str {
+    e.insert(text)
+    state(e)
+}
+
+test "typing at every caret" {
+    let e = plain("aˇ\nbˇ\ncˇ")
+    e.insert("x")
+    assert state(e) == "axˇ\nbxˇ\ncxˇ"
+    e.insert("日本")
+    assert state(e) == "ax日本ˇ\nbx日本ˇ\ncx日本ˇ"
+    assert typed(plain("«ab»\n«cd»"), "é") == "éˇ\néˇ"
+    assert typed(plain("ˇ"), "a\r\nb") == "a\nbˇ"
+    let nothing = plain("aˇ")
+    assert nothing.insert("") == .Nothing
+}
+
+test "typed pairs close themselves and are stepped over" {
+    let e = rust("fn fˇ")
+    e.insert("(")
+    assert state(e) == "fn f(ˇ)"
+    e.insert(")")
+    assert state(e) == "fn f()ˇ"
+    let quoted = rust("let s = ˇ")
+    quoted.insert("\"")
+    assert state(quoted) == "let s = \"ˇ\""
+    quoted.insert("a")
+    quoted.insert("\"")
+    assert state(quoted) == "let s = \"a\"ˇ"
+    // Not before a word.
+    assert typed(rust("ˇfoo"), "(") == "(ˇfoo"
+    // A selection is wrapped and stays selected.
+    assert typed(rust("«foo» «日本»"), "[") == "[«foo»] [«日本»]"
+    let two = rust("aˇ\nbˇ")
+    two.insert("{")
+    assert state(two) == "a{ˇ}\nb{ˇ}"
+    two.run_unwrapped(.Backspace)
+    assert state(two) == "aˇ\nbˇ"
+    let off = rust("fn fˇ")
+    off.options.auto_close = false
+    assert typed(move off, "(") == "fn f(ˇ"
+}
+
+test "a new line keeps and adds indentation" {
+    assert after_rust("fn main() {ˇ}", .Newline) == "fn main() {\n    ˇ\n}"
+    assert typed(rust("    let a = 1;ˇ"), "\n") == "    let a = 1;\n    ˇ"
+    let tabs = rust("\tif x {ˇ}")
+    tabs.options.hard_tabs = true
+    tabs.run_unwrapped(.Newline)
+    assert state(tabs) == "\tif x {\n\t\tˇ\n\t}"
+    assert after("  aˇ", .Newline) == "  a\n  ˇ"
+    let off = plain("  aˇ")
+    off.options.auto_indent = false
+    off.run_unwrapped(.Newline)
+    assert state(off) == "  a\nˇ"
+    // In the indentation, only what is before the caret carries over.
+    assert after("  ˇ  a", .Newline) == "  \n  ˇ  a"
+}
+
+test "a closing bracket goes out to its opening one" {
+    assert typed(rust("fn f() {\n    if x {\n        ˇ"), "}") == "fn f() {\n    if x {\n    }ˇ"
+    // Without an opening bracket, one level out.
+    assert typed(rust("      ˇ"), ")") == "    )ˇ"
+}
+
+test "Backspace takes indentation and clusters" {
+    assert after("        ˇx", .Backspace) == "    ˇx"
+    assert after("      ˇ", .Backspace) == "    ˇ"
+    assert after("  aˇ", .Backspace) == "  ˇ"
+    assert after("a👍🏽ˇ", .Backspace) == "aˇ"
+    assert after("a\nˇb", .Backspace) == "aˇb"
+    let e = plain("ˇ")
+    assert e.run_unwrapped(.Backspace) == .Nothing
+    assert e.run_unwrapped(.Delete) == .Nothing
+    // Carets whose deletions meet.
+    assert after("abˇcˇd", .Backspace) == "aˇd"
+}
+
+test "deleting words and parts of lines" {
+    assert after("foo barˇ", .DeleteWordLeft) == "foo ˇ"
+    assert after("ˇfoo bar", .DeleteWordRight) == "ˇ bar"
+    let e = plain("a\nbcˇd")
+    e.run_unwrapped(.DeleteToLineStart)
+    assert state(e) == "a\nˇd"
+    e.run_unwrapped(.DeleteToLineStart)
+    assert state(e) == "aˇd"
+    let f = plain("aˇb\nc")
+    f.run_unwrapped(.DeleteToLineEnd)
+    assert state(f) == "aˇ\nc"
+    f.run_unwrapped(.DeleteToLineEnd)
+    assert state(f) == "aˇc"
+}
+
+test "commenting lines out and in" {
+    let e = rust("    «a\n      b»")
+    e.run_unwrapped(.ToggleComment)
+    assert text_of(e) == "    // a\n    //   b"
+    e.run_unwrapped(.ToggleComment)
+    assert text_of(e) == "    a\n      b"
+    let blank = rust("«a\n\nb»")
+    blank.run_unwrapped(.ToggleComment)
+    assert text_of(blank) == "// a\n\n// b"
+    // Partly commented lines get commented.
+    let part = rust("«// a\nb»")
+    part.run_unwrapped(.ToggleComment)
+    assert text_of(part) == "// // a\n// b"
+    let first = rust("«a\n// b»")
+    first.run_unwrapped(.ToggleComment)
+    assert text_of(first) == "// a\n// // b"
+    assert after_rust("aˇ", .ToggleComment) == "// aˇ"
+    // A selection that ends at a line's start leaves that line out.
+    let whole = rust("«a\n»b")
+    whole.run_unwrapped(.ToggleComment)
+    assert text_of(whole) == "// a\nb"
+    let none = plain("aˇ")
+    assert none.run_unwrapped(.ToggleComment) == .Nothing
+}
+
+test "moving lines" {
+    let e = plain("aˇ\nb\nc")
+    e.run_unwrapped(.MoveLinesDown)
+    assert state(e) == "b\naˇ\nc"
+    e.run_unwrapped(.MoveLinesDown)
+    assert state(e) == "b\nc\naˇ"
+    assert e.run_unwrapped(.MoveLinesDown) == .Nothing
+    e.run_unwrapped(.MoveLinesUp)
+    assert state(e) == "b\naˇ\nc"
+    let two = plain("«a\nb»\nc")
+    two.run_unwrapped(.MoveLinesDown)
+    assert state(two) == "c\n«a\nb»"
+    two.run_unwrapped(.MoveLinesUp)
+    assert state(two) == "«a\nb»\nc"
+    // Carets on separate lines each move theirs.
+    assert after("aˇ\nb\ncˇ\nd", .MoveLinesDown) == "b\naˇ\nd\ncˇ"
+    let empty = plain("ˇ")
+    assert empty.run_unwrapped(.MoveLinesUp) == .Nothing
+}
+
+test "copying lines above and below" {
+    assert after("aˇb\nc", .DuplicateLinesDown) == "ab\naˇb\nc"
+    assert after("aˇb\nc", .DuplicateLinesUp) == "aˇb\nab\nc"
+    assert after("«a\nb»", .DuplicateLinesDown) == "a\nb\n«a\nb»"
+}
+
+test "deleting and joining lines, swapping chars" {
+    assert after("a\nbˇc\nd", .DeleteLine) == "a\ndˇ"
+    assert after("ab\ncˇd", .DeleteLine) == "aˇb"
+    let e = plain("ˇ")
+    assert e.run_unwrapped(.DeleteLine) == .Nothing
+    assert after("aˇ  \n    b", .JoinLines) == "aˇ b"
+    assert after("«a\n\n  b»", .JoinLines) == "«ab»"
+    assert after("abˇc", .TransposeChars) == "acbˇ"
+    assert after("x\n日本ˇ", .TransposeChars) == "x\n本日ˇ"
+    assert after("x\naˇ", .TransposeChars) == "x\naˇ"
+}
+
+test "indenting and outdenting" {
+    assert after("ˇa", .Indent) == "    ˇa"
+    assert after("  ˇa", .Indent) == "    ˇa"
+    assert after("日ˇ", .Indent) == "日   ˇ"
+    let e = plain("«a\n\nb»")
+    e.run_unwrapped(.Indent)
+    assert text_of(e) == "    a\n\n    b"
+    e.run_unwrapped(.Outdent)
+    assert text_of(e) == "a\n\nb"
+    assert after("\t  ˇa", .Outdent) == "  ˇa"
+}
+
+test "new lines below and above" {
+    assert after("    aˇb", .NewlineBelow) == "    ab\n    ˇ"
+    assert after("    aˇb", .NewlineAbove) == "    ˇ\n    ab"
+    assert after_rust("fn f() {ˇ", .NewlineBelow) == "fn f() {\n    ˇ"
+    assert after_rust("{\n}ˇ", .NewlineAbove) == "{\n    ˇ\n}"
+}
+
+test "selecting occurrences" {
+    let e = plain("ˇfoo bar foo foo")
+    e.run_unwrapped(.SelectNextOccurrence)
+    assert state(e) == "«foo» bar foo foo"
+    e.run_unwrapped(.SelectNextOccurrence)
+    assert state(e) == "«foo» bar «foo» foo"
+    e.run_unwrapped(.SelectNextOccurrence)
+    e.run_unwrapped(.SelectNextOccurrence)
+    assert state(e) == "«foo» bar «foo» «foo»"
+    assert e.run_unwrapped(.SelectNextOccurrence) == .Nothing
+    assert typed(move e, "x") == "xˇ bar xˇ xˇ"
+    // One already selected is passed over.
+    let far = plain("foo foo foo")
+    far.selections = Selections.new([sel(0, 3), sel(4, 7)], 0)
+    far.run_unwrapped(.SelectNextOccurrence)
+    assert state(far) == "«foo» «foo» «foo»"
+    assert far.selections.primary_index() == 2
+    let all = plain("foo bar fˇoo")
+    all.run_unwrapped(.SelectAllOccurrences)
+    assert state(all) == "«foo» bar «foo»"
+    assert all.selections.primary().range().start == 8
+}
+
+test "selecting the occurrence before" {
+    let e = plain("foo bar foo fˇoo")
+    e.run_unwrapped(.SelectPreviousOccurrence)
+    assert state(e) == "foo bar foo «foo»"
+    e.run_unwrapped(.SelectPreviousOccurrence)
+    assert state(e) == "foo bar «foo» «foo»"
+    e.run_unwrapped(.SelectPreviousOccurrence)
+    assert state(e) == "«foo» bar «foo» «foo»"
+    assert e.selections.primary().range().start == 0
+    assert e.run_unwrapped(.SelectPreviousOccurrence) == .Nothing
+    // Goes on from the text's end.
+    assert after("«ab» x ab", .SelectPreviousOccurrence) == "«ab» x «ab»"
+}
+
+test "selecting lines and words" {
+    let e = plain("aˇb\ncd\nef")
+    e.run_unwrapped(.SelectLine)
+    assert state(e) == "«ab\n»cd\nef"
+    e.run_unwrapped(.SelectLine)
+    assert state(e) == "«ab\ncd\n»ef"
+    e.run_unwrapped(.SelectLine)
+    assert state(e) == "«ab\ncd\nef»"
+    assert after("foo bˇar", .SelectWord) == "foo «bar»"
+    assert after("foo bˇar", .SelectAll) == "«foo bar»"
+}
+
+test "whole lines are copied, cut and pasted from carets" {
+    let e = plain("aˇb\ncd")
+    assert e.copied() == Clip { text: "ab\n", line_wise: true }
+    let (clip, outcome) = e.cut()
+    assert clip == Clip { text: "ab\n", line_wise: true }
+    assert outcome is .Edited(_)
+    assert state(e) == "cˇd"
+    e.paste("ab\n", true)
+    assert state(e) == "ab\ncˇd"
+    // The last line has no line break.
+    let last = plain("a\nbˇ")
+    let (cut, _outcome) = last.cut()
+    assert cut.text == "b\n"
+    assert state(last) == "aˇ"
+}
+
+test "copying and pasting several selections" {
+    let e = plain("«ab» «cd»")
+    assert e.copied() == Clip { text: "ab\ncd" }
+    let (_clip, _outcome) = e.cut()
+    assert state(e) == "ˇ ˇ"
+    // A line per caret when there are as many.
+    let spread = plain("ˇ\nˇ")
+    spread.paste("x\ny", false)
+    assert state(spread) == "xˇ\nyˇ"
+    let more = plain("ˇ\nˇ")
+    more.paste("x\ny\nz", false)
+    assert state(more) == "x\ny\nzˇ\nx\ny\nzˇ"
+    let lines = plain("aˇ\nbˇ")
+    lines.paste("1\n2\n", true)
+    assert state(lines) == "1\naˇ\n2\nbˇ"
+}
+
+test "undo and redo put the selections back" {
+    let e = plain("aˇ\nbˇ")
+    e.insert("x")
+    e.insert("y")
+    assert state(e) == "axyˇ\nbxyˇ"
+    assert e.run_unwrapped(.Undo) is .Edited(_)
+    assert state(e) == "aˇ\nbˇ"
+    assert e.run_unwrapped(.Redo) is .Edited(_)
+    assert state(e) == "axyˇ\nbxyˇ"
+    e.run_unwrapped(.Undo)
+    assert e.run_unwrapped(.Undo) == .Nothing
+}
+
+test "a read-only editor moves but never edits" {
+    let e = rust("aˇb\nc")
+    e.options.read_only = true
+    assert e.insert("x") == .Nothing
+    for command in [Command.Backspace, .DeleteLine, .ToggleComment, .Newline, .SortLines { descending: true }] {
+        assert e.run_unwrapped(command) == .Nothing
+    }
+    assert e.paste("x", false) == .Nothing
+    let (clip, outcome) = e.cut()
+    assert clip == Clip { text: "ab\n", line_wise: true }
+    assert outcome == .Nothing
+    assert text_of(e) == "ab\nc"
+    assert e.run_unwrapped(.Right { select: false }) == .Moved
+    assert state(e) == "abˇ\nc"
+}
+
+test "moves and the x they keep" {
+    let e = plain("abcdˇ\nx\nabcd")
+    e.run_unwrapped(.Down { select: false })
+    assert state(e) == "abcd\nxˇ\nabcd"
+    e.run_unwrapped(.Down { select: false })
+    assert state(e) == "abcd\nx\nabcdˇ"
+    e.run_unwrapped(.Left { select: false })
+    assert e.selections.primary().goal is .None
+    assert after("a«bc»d", .Left { select: false }) == "aˇbcd"
+    let f = plain("aˇb")
+    f.run_unwrapped(.Right { select: true })
+    assert state(f) == "a«b»"
+    f.run_unwrapped(.TextStart { select: false })
+    assert state(f) == "ˇab"
+}
+
+test "adding carets and going back to one" {
+    let e = plain("aˇb\ncd")
+    e.run_unwrapped(.AddCaretBelow)
+    assert state(e) == "aˇb\ncˇd"
+    assert e.run_unwrapped(.AddCaretBelow) == .Nothing
+    e.run_unwrapped(.SingleSelection)
+    assert state(e) == "ab\ncˇd"
+    assert after("a«b»", .SingleSelection) == "abˇ"
+}
+
+/// Where a vertical move takes `list` in `text`.
+priv fn vertical_of(text: str, move list: Vec<Selection>, command: Command) -> Vec<Selection> {
+    let e = plain(text)
+    e.selections = Selections.new(move list, 0)
+    e.run_unwrapped(command)
+    e.selections.all().view_of().to_vec()
+}
+
+priv fn kept(anchor: u64, head: u64, goal: f64) -> Selection { Selection { anchor, head, goal: .Some(goal) } }
+
+test "vertical moves leave a selection on the side they go to" {
+    let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff"
+    for s in [sel(6, 23), sel(23, 6)] {
+        assert vertical_of(text, [s], .Up { select: false }) == [kept(1, 1, 1.0)]
+        assert vertical_of(text, [s], .Down { select: false }) == [kept(28, 28, 3.0)]
+    }
+    // An x kept from before counts no more.
+    let long = "0123456789\nabcdefghij\nABCDEFGHIJ"
+    for s in [kept(13, 16, 8.0), kept(16, 13, 8.0)] {
+        assert vertical_of(long, [s], .Up { select: false }) == [kept(2, 2, 2.0)]
+        assert vertical_of(long, [s], .Down { select: false }) == [kept(27, 27, 5.0)]
+    }
+    let short = "abcd\nefgh\nijkl"
+    assert vertical_of(short, [sel(1, 7)], .Up { select: false }) == [kept(0, 0, 1.0)]
+    assert vertical_of(short, [sel(13, 7)], .Down { select: false }) == [kept(14, 14, 3.0)]
+}
+
+test "page moves leave a selection on the side they go to" {
+    let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh"
+    for s in [sel(6, 28), sel(28, 6)] {
+        assert vertical_of(text, [s], .PageUp { select: false }) == [kept(0, 0, 1.0)]
+        assert vertical_of(text, [s], .PageDown { select: false }) == [kept(39, 39, 3.0)]
+    }
+}
+
+test "extending vertical moves go on from the caret and keep the x" {
+    let text = "0123456789\n1234567890\nabcdefghij\nABCDEFGHIJ\nklmnopqrst\nuvwxyzABCD\nEFGHIJKLMN\nOPQRSTUVWX"
+    let forward = kept(13, 37, 6.0)
+    let backward = kept(37, 13, 6.0)
+    assert vertical_of(text, [forward], .Up { select: true }) == [kept(13, 28, 6.0)]
+    assert vertical_of(text, [forward], .PageUp { select: true }) == [kept(13, 6, 6.0)]
+    assert vertical_of(text, [backward], .Down { select: true }) == [kept(37, 28, 6.0)]
+    assert vertical_of(text, [backward], .PageDown { select: true }) == [kept(37, 50, 6.0)]
+}
+
+test "vertical moves act on each selection, and carets that meet are one" {
+    let text = "aaaa\nbbbb\ncccc\ndddd\neeee\nffff\ngggg\nhhhh"
+    assert vertical_of(text, [sel(1, 17), sel(36, 22)], .Up { select: false }) == [kept(0, 0, 1.0), kept(17, 17, 2.0)]
+    assert vertical_of(text, [sel(1, 17), sel(36, 22)], .Down { select: false }) ==
+        [kept(22, 22, 2.0), kept(39, 39, 1.0)]
+    let short = "abcd\nefgh\nij\nkl"
+    let up = vertical_of(short, [sel(0, 2), sel(5, 11)], .Up { select: false })
+    assert up.len() == 1 && up[0].head == 0
+    let down = vertical_of(short, [sel(15, 13), sel(13, 1)], .Down { select: false })
+    assert down.len() == 1 && down[0].head == 15
+}
+
+test "the matching bracket and back" {
+    let e = rust("ˇ(a)")
+    e.run_unwrapped(.MatchingBracket)
+    assert state(e) == "(aˇ)"
+    e.run_unwrapped(.MatchingBracket)
+    assert state(e) == "ˇ(a)"
+    let wide = CodeRules { brackets: [Brackets { open: 0xFF08, close: 0xFF09 }] }
+    let turns = [
+        ("ˇ()", "(ˇ)"), ("(ˇ)", "ˇ()"), ("()ˇ", "ˇ()"),
+        ("ˇ{}", "{ˇ}"), ("{ˇ}", "ˇ{}"), ("{}ˇ", "ˇ{}"),
+        // Between two pairs, the second one.
+        ("ˇ()()", "(ˇ)()"), ("()ˇ()", "()(ˇ)"), ("()()ˇ", "()ˇ()"),
+        ("ˇ(())", "(()ˇ)"), ("(()ˇ)", "ˇ(())"), ("(ˇ())", "((ˇ))"), ("((ˇ))", "(ˇ())"), ("(())ˇ", "ˇ(())"),
+        ("(ˇfoo)", "(fooˇ)"), ("(foo)ˇ", "ˇ(foo)"), ("(fˇoo)", "(fˇoo)"),
+        ("ˇ（）", "（ˇ）"), ("（ˇ）", "ˇ（）"), ("（）ˇ", "ˇ（）"), ("（ˇ中）", "（中ˇ）"), ("（中）ˇ", "ˇ（中）"),
+    ]
+    for turn in turns {
+        let e = marked(turn.0, if turn.0.contains("（") { wide.clone() } else { rust_rules() })
+        e.run_unwrapped(.MatchingBracket)
+        assert state(e) == turn.1
+    }
+}
+
+test "selections follow edits next to them" {
+    let e = plain("a«bc»dˇef«gh»i")
+    e.replace([swap(0, 1, "α"), swap(1, 1, "("), swap(3, 3, ")"), swap(4, 4, "!"), swap(5, 7, "x"), swap(7, 8, "yz")])
+    assert state(e) == "α«(bc)»d!ˇe«xyz»i"
+    e.run_unwrapped(.Undo)
+    assert state(e) == "a«bc»dˇef«gh»i"
+    let f = plain("aˇbc")
+    f.replace([swap(0, 1, "xyz")])
+    assert state(f) == "xyzˇbc"
+    f.replace([swap(3, 5, "")])
+    assert state(f) == "xyzˇ"
+    // A caret before what is replaced stays before it; a selection that starts in it takes all of the new text.
+    let g = plain("aˇbcd")
+    g.replace([swap(1, 3, "xy")])
+    assert state(g) == "aˇxyd"
+    let h = plain("a«bc»")
+    h.replace([swap(0, 2, "xy")])
+    assert state(h) == "«xyc»"
+    let k = plain("«ab»cd")
+    k.replace([swap(1, 3, "xy")])
+    assert state(k) == "«axy»d"
+}
+
+test "replacing at ten thousand selections" {
+    let count: u64 = 10000
+    let e = plain(std.text.repeat("«a» ", count))
+    let edits: Vec<Replacement> = []
+    for i in 0..count {
+        edits.push(swap(2 * i, 2 * i + 1, "abc"))
+    }
+    e.replace(edits)
+    assert e.selections.len() == count
+    assert e.selections.primary().range() == span(4 * count - 4, 4 * count - 1)
+}
+
+test "moves by parts of words and by paragraphs" {
+    let e = plain("ˇfooBar_baz")
+    e.run_unwrapped(.SubwordRight { select: false })
+    assert state(e) == "fooˇBar_baz"
+    e.run_unwrapped(.SubwordRight { select: true })
+    assert state(e) == "foo«Bar»_baz"
+    e.run_unwrapped(.SubwordLeft { select: false })
+    assert state(e) == "fooˇBar_baz"
+    let f = plain("aˇ\nb\n\nc")
+    f.run_unwrapped(.ParagraphDown { select: false })
+    assert state(f) == "a\nb\nˇ\nc"
+    f.run_unwrapped(.ParagraphDown { select: true })
+    assert state(f) == "a\nb\n«\nc»"
+    f.run_unwrapped(.ParagraphUp { select: false })
+    assert state(f) == "a\nb\nˇ\nc"
+}
+
+test "sorting lines" {
+    let e = plain("x\n«c\na\nb»\nw")
+    e.run_unwrapped(.SortLines { descending: false })
+    assert state(e) == "x\n«a\nb\nc»\nw"
+    e.run_unwrapped(.SortLines { descending: true })
+    assert state(e) == "x\n«c\nb\na»\nw"
+    // A caret alone sorts every line.
+    let all = plain("b\naˇ\nc")
+    all.run_unwrapped(.SortLines { descending: false })
+    assert text_of(all) == "a\nb\nc"
+    // Sorted already, or on one line: nothing to do.
+    for text in ["«a\nb»", "«b» a\nc", "ˇ", "ˇ\n", "\nˇ", "aˇ", "ˇa\n", "a\nˇ"] {
+        let e = plain(text)
+        assert e.run_unwrapped(.SortLines { descending: false }) == .Nothing
+        assert state(e) == text
+    }
+    let out = plain("«日本\nab\n»0")
+    out.run_unwrapped(.SortLines { descending: false })
+    assert text_of(out) == "ab\n日本\n0"
+    // Carets stay between chars.
+    assert after("日ˇ本\nbˇ", .SortLines { descending: false }) == "b\nˇ日本ˇ"
+}
+
+test "sorting keeps the last line break last" {
+    let up = Command.SortLines { descending: false }
+    let down = Command.SortLines { descending: true }
+    assert after("ˇb\na\n", up) == "ˇa\nb\n"
+    assert after("ˇa\nb\n", down) == "ˇb\na\n"
+    assert after("b\na\nˇ", up) == "a\nb\nˇ"
+    assert after("ˇb\na\n\n", up) == "ˇ\na\nb\n"
+    assert after("ˇ\na\nb\n", down) == "ˇb\na\n\n"
+    assert after("日本\nab\nˇ", up) == "ab\n日本\nˇ"
+    assert after("日本\naˇb\n", up) == "ab\n日ˇ本\n"
+    assert after("«b\na\n»", up) == "«a\nb\n»"
+    assert after("z\n«b\na\n»", up) == "z\n«a\nb\n»"
+    assert after("ˇb\na", up) == "ˇa\nb"
+}
+
+test "changing case" {
+    let e = plain("«hello world» foo")
+    e.run_unwrapped(.ChangeCase(.Upper))
+    assert state(e) == "«HELLO WORLD» foo"
+    e.run_unwrapped(.ChangeCase(.Title))
+    assert state(e) == "«Hello World» foo"
+    e.run_unwrapped(.ChangeCase(.Lower))
+    assert state(e) == "«hello world» foo"
+    // A caret changes its word and stays in place.
+    assert after("one twˇo", .ChangeCase(.Upper)) == "one TWˇO"
+    // The length may change: the selection covers the new text.
+    assert after("«xıx»", .ChangeCase(.Upper)) == "«XIX»"
+    assert after("«Straße»", .ChangeCase(.Upper)) == "«STRASSE»"
+    assert after("«don't stop»", .ChangeCase(.Title)) == "«Don't Stop»"
+    let same = plain("«ABC»")
+    assert same.run_unwrapped(.ChangeCase(.Upper)) == .Nothing
+    assert title_case("foo_bar-baz it's 2nd éCOLE") == "Foo_Bar-Baz It's 2nd École"
+}
+
+test "trimming the spaces at the ends of lines" {
+    let e = plain("a  \n\t\nb ˇ \nc")
+    e.run_unwrapped(.TrimTrailingSpaces)
+    assert state(e) == "a\n\nbˇ\nc"
+    assert e.run_unwrapped(.TrimTrailingSpaces) == .Nothing
+}
+
+test "block comments" {
+    let e = rust("    aˇ")
+    e.run_unwrapped(.ToggleBlockComment)
+    assert state(e) == "    /* a */ˇ"
+    e.run_unwrapped(.ToggleBlockComment)
+    assert state(e) == "    aˇ"
+    let part = rust("x «a + b» y")
+    part.run_unwrapped(.ToggleBlockComment)
+    assert text_of(part) == "x /* a + b */ y"
+    let none = plain("aˇ")
+    assert none.run_unwrapped(.ToggleBlockComment) == .Nothing
+    // Both commands, in a language without line comments.
+    for command in [Command.ToggleComment, .ToggleBlockComment] {
+        let cases = [
+            ("«/* a */»", "a"), ("/* a */ˇ", "a"),
+            // Text between two comments is not in one.
+            ("«/* a */ x /* b */»", "/* /* a */ x /* b */ */"),
+            ("/* a */ x /* b */ˇ", "/* /* a */ x /* b */ */"),
+            // An opening mark inside the first comment.
+            ("«/* src/*.css */ x /* b */»", "/* /* src/*.css */ x /* b */ */"),
+            // The second comment has one in it.
+            ("«/* a */ x /* b /* c */ d */»", "/* /* a */ x /* b /* c */ d */ */"),
+        ]
+        for one in cases {
+            let e = css(one.0)
+            e.run_unwrapped(command)
+            assert text_of(e) == one.1
+        }
+    }
+}
+
+test "a block comment put on and taken off leaves the text" {
+    // The last has a closing mark that ends no comment.
+    for text in ["x /* a */ y", "/* a */ x /* b */", "[\"**/*.ts\", \"**/*.tsx\"]"] {
+        let e = rust("«$text»")
+        e.run_unwrapped(.ToggleBlockComment)
+        assert text_of(e) == "/* $text */"
+        e.run_unwrapped(.SelectAll)
+        e.run_unwrapped(.ToggleBlockComment)
+        assert text_of(e) == text
+    }
+}
+
+test "a selection split into its lines" {
+    let e = plain("a«bc\n\nde»f\nˇg")
+    e.run_unwrapped(.SplitSelectionIntoLines)
+    assert state(e) == "a«bc»\nˇ\n«de»f\nˇg"
+    assert e.selections.primary().head == 9
+    let whole = plain("«ab\ncd\n»ef")
+    whole.run_unwrapped(.SplitSelectionIntoLines)
+    assert state(whole) == "«ab»\n«cd»\nef"
+    assert whole.selections.primary().range().start == 3
+    let one = plain("a«b»c")
+    assert one.run_unwrapped(.SplitSelectionIntoLines) == .Nothing
+}
+
+test "random commands keep the text and the selections sound" {
+    let dice = Dice { seed: 77 }
+    let commands: Vec<Command> = [
+        .Left { select: true }, .Right { select: true }, .Up { select: true }, .Down { select: false },
+        .WordRight { select: true }, .LineEnd { select: false }, .SelectLine, .AddCaretBelow, .AddCaretAbove,
+        .SelectNextOccurrence, .SplitSelectionIntoLines, .Backspace, .Delete, .DeleteWordLeft, .DeleteLine, .Newline,
+        .NewlineAbove, .Indent, .Outdent, .ToggleComment, .ToggleBlockComment, .MoveLinesUp, .MoveLinesDown,
+        .DuplicateLinesUp, .JoinLines, .TransposeChars, .SortLines { descending: true }, .ChangeCase(.Upper),
+        .TrimTrailingSpaces, .SingleSelection,
+    ]
+    for round in 0..8 {
+        let e = rust("fn main() {ˇ\n    let 名 = \"x\";\n}\n")
+        let start = text_of(e)
+        for _step in 0..60 {
+            let before = text_of(e)
+            let outcome = if dice.roll(4) == 0 {
+                e.insert(["(", "}", "é", "\n", "ab", "\""][dice.roll(6)])
+            } else {
+                e.run_unwrapped(commands[dice.roll(commands.len())])
+            }
+            let text = text_of(e)
+            // What changed is told exactly.
+            if outcome is .Edited(changes) {
+                assert text.len() == map_offset(changes, before.len(), .Right)
+            } else {
+                assert text == before
+            }
+            let last: u64 = 0
+            for s in e.selections.all().view_of() {
+                let range = s.range()
+                assert range.start >= last && range.end <= text.len()
+                assert text.is_char_boundary(range.start) && text.is_char_boundary(range.end)
+                last = range.end
+            }
+            if text.len() > 4000 {
+                break
+            }
+        }
+        while e.buffer.can_undo() {
+            e.run_unwrapped(.Undo)
+        }
+        assert text_of(e) == start
+        assert round < 8
+    }
+}
+
+test "the next occurrence never overlaps the first" {
+    // "aba" is at 0, 2 and 4; what is selected is the one at 2.
+    let next = Command.SelectNextOccurrence
+    let e = plain("abababa")
+    e.selections = Selections.single(Selection { anchor: 2, head: 5 })
+    e.run_unwrapped(next)
+    assert state(e) == "ab«aba»ba"
+    let far = plain("abababaXaba")
+    far.selections = Selections.single(Selection { anchor: 2, head: 5 })
+    far.run_unwrapped(next)
+    assert state(far) == "ab«aba»baX«aba»"
+    // From the last around to the first, skipping those selected.
+    let round = plain("x x x")
+    round.selections = Selections.single(Selection { anchor: 2, head: 3 })
+    round.run_unwrapped(next)
+    round.run_unwrapped(next)
+    assert state(round) == "«x» «x» «x»"
+    round.run_unwrapped(next)
+    assert round.selections.len() == 3
+}
+
+test "commands on nothing do nothing or little" {
+    for command in [
+        Command.Backspace, .Delete, .DeleteWordLeft, .DeleteWordRight, .DeleteLine, .DeleteToLineStart,
+        .DeleteToLineEnd, .JoinLines, .TransposeChars, .MoveLinesUp, .MoveLinesDown, .DuplicateLinesUp,
+        .DuplicateLinesDown, .Indent, .Outdent, .ToggleComment, .ToggleBlockComment, .SortLines { descending: false },
+        .TrimTrailingSpaces, .ChangeCase(.Upper), .SelectAll, .SelectLine, .SelectWord, .SelectNextOccurrence,
+        .SelectPreviousOccurrence, .SelectAllOccurrences, .SplitSelectionIntoLines, .AddCaretAbove, .AddCaretBelow,
+        .MatchingBracket, .Undo, .Redo, .Newline, .NewlineAbove, .NewlineBelow, .PageDown { select: true },
+        .WordLeft { select: false }, .SubwordRight { select: false }, .ParagraphDown { select: true },
+    ] {
+        for text in ["", "\n", "a", "\u{301}", "👩‍👩‍👧"] {
+            let e = marked(text, rust_rules())
+            e.run_unwrapped(command)
+            let len = e.buffer.text.len()
+            assert e.selections.all().all({ s => s.range().end <= len })
+        }
+    }
+}
+
+test "what an input method composes is not in the text yet" {
+    let e = plain("abˇ")
+    e.compose("にほ", .Some(span(0, 1)))
+    assert text_of(e) == "ab"
+    assert e.composition is .Some(c) && c.text == "にほ" && c.cursor == "に".len()
+    e.insert("日本")
+    assert state(e) == "ab日本ˇ" && e.composition is .None
+    e.compose("ご", .None)
+    e.finish_composing()
+    assert state(e) == "ab日本ごˇ"
+    assert e.finish_composing() == .Nothing
+    e.compose("x", .None)
+    e.compose("", .None)
+    assert e.composition is .None && text_of(e) == "ab日本ご"
+    let fixed = Editor.new("a", EditOptions { read_only: true }, CodeRules {})
+    fixed.compose("x", .None)
+    assert fixed.composition is .None
+}

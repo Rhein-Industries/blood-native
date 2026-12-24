@@ -1,0 +1,123 @@
+// Ported from nsh crates/nsh-updater/src/lib.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// An app at 1.2.0 that updates from GitHub, without a key.
+priv fn test_config() -> Config {
+    Config { id: "com.example.app", version: "1.2.0", name: .None, github: .Some("owner/repo"), url: .None, source: .None, channels: std.Map.new(), public_key: .None }
+}
+
+priv fn test_public() -> Option<str> { .Some(test_key().public().to_base64()) }
+
+/// The same app with its own signed feed.
+priv fn signed_config() -> Config {
+    Config { github: .None, url: .Some("https://dl.example.com/app/latest.json"), public_key: test_public(), ..test_config() }
+}
+
+priv fn runtime_config(allow_http: bool) -> Config {
+    Config { github: .None, source: .Some(.Runtime), allow_http, public_key: test_public(), ..test_config() }
+}
+
+priv fn with_channel(name: str, url: str) -> Config {
+    let config = Config { public_key: test_public(), ..test_config() }
+    config.channels.insert(name.clone(), url.clone())
+    config
+}
+
+priv fn is_good(config: Config) -> bool { (try config.validate()) is .Ok(_) }
+
+test "github reads the latest release without the api" {
+    let feed = test_config().feed()?
+    assert feed.url == "https://github.com/owner/repo/releases/latest/download/latest.json"
+    assert feed.signature_url() is .None
+}
+
+test "a config has one good source" {
+    assert is_good(test_config())
+    for repo in ["owner", "a/b/c", "a/", "/b", "a/b?c", "../b c"] {
+        assert !is_good(Config { github: .Some(repo.clone()), ..test_config() })
+    }
+    assert !is_good(Config { github: .None, ..test_config() })
+    let both = Config { url: .Some("https://x.dev/latest.json"), public_key: test_public(), ..test_config() }
+    assert !is_good(both)
+    assert !is_good(Config { source: .Some(.Runtime), ..both.clone() })
+    for version in ["", "1", "1.2", "v1.2.0", "1.2.0.1", "01.2.0"] {
+        assert !is_good(Config { version: version.clone(), ..test_config() })
+    }
+}
+
+test "a custom host needs a key and https" {
+    assert !is_good(Config { public_key: .None, ..signed_config() })
+    assert !is_good(Config { url: .Some("http://x.dev/latest.json"), ..signed_config() })
+    assert !is_good(Config { url: .Some("http://localhost.evil.dev/l.json"), ..signed_config() })
+    assert is_good(signed_config())
+    assert signed_config().feed()?.signature_url() == .Some("https://dl.example.com/app/latest.json.sig")
+}
+
+test "a key that can't be read is refused" {
+    for key in ["", "not base64!", "AQEB"] {
+        assert !is_good(Config { public_key: .Some(key.clone()), ..test_config() })
+    }
+}
+
+test "channels need names, https and a key" {
+    assert is_good(with_channel("beta", "https://x.dev/beta/latest.json"))
+    assert !is_good(with_channel("beta", "http://x.dev/beta/latest.json"))
+    for name in ["", "a b", "a/b"] { assert !is_good(with_channel(name, "https://x.dev/l.json")) }
+    assert !is_good(Config { public_key: .None, ..with_channel("beta", "https://x.dev/beta/latest.json") })
+}
+
+test "the packaged file keeps every field and ignores ones it doesn't know" {
+    let beta = with_channel("beta", "https://x.dev/beta/latest.json")
+    assert Config.parse(std.json.encode(beta))? == beta
+    let plain = std.json.encode(test_config())
+    assert !plain.contains("channels") && !plain.contains("publicKey") && !plain.contains("source")
+    let runtime = std.json.encode(runtime_config(true))
+    assert runtime.contains(r#""source":"runtime""#) && runtime.contains(r#""allowHttp":true"#)
+    assert Config.parse(runtime)? == runtime_config(true)
+    let newer = r#"{"id":"a.b","version":"1.0.0","github":"o/r","later":{"x":1},"build":7}"#
+    assert Config.parse(newer)?.github == .Some("o/r")
+    for bad in [r#"{"id":"a.b","version":"1.0.0","github":"o/r","source":"elsewhere"}"#, r#"{"id":"a.b","github":"o/r"}"#, "[]", ""] {
+        assert (try Config.parse(bad)) is .Err(.Config { .. })
+    }
+}
+
+test "a channel is chosen by a declared name only" {
+    let config = with_channel("beta", "https://x.dev/beta/latest.json")
+    let beta = config.channel("beta")?
+    assert beta.url == "https://x.dev/beta/latest.json"
+    assert beta.signature_url() == .Some("https://x.dev/beta/latest.json.sig")
+    assert (try config.channel("nightly")) is .Err(_)
+    assert (try config.channel("https://evil.dev/latest.json")) is .Err(_)
+    // The default stays the package's own.
+    assert config.feed()?.url == "https://github.com/owner/repo/releases/latest/download/latest.json"
+}
+
+test "a feed named at run time needs a key and the app's opt-in" {
+    assert is_good(runtime_config(false)) && is_good(runtime_config(true))
+    assert !is_good(Config { public_key: .None, ..runtime_config(false) })
+    // Plain HTTP is only for feeds named at run time.
+    assert !is_good(Config { allow_http: true, ..signed_config() })
+    let feed = runtime_config(false).feed_at("https://a.example/updates/latest.json")?
+    assert feed.url == "https://a.example/updates/latest.json"
+    assert feed.signature_url() == .Some("https://a.example/updates/latest.json.sig")
+    assert (try signed_config().feed_at("https://a.example/latest.json")) is .Err(_)
+    // It has no feed of its own to fall back to.
+    assert (try runtime_config(false).feed()) is .Err(_)
+}
+
+test "a feed named at run time is https, or plain http where the app allows it" {
+    assert (try runtime_config(false).feed_at("http://10.0.0.2/latest.json")) is .Err(.Config { why }) && why.contains("allowHttp")
+    assert (try runtime_config(false).feed_at("http://127.0.0.1:8080/latest.json")) is .Ok(_)
+    assert (try runtime_config(true).feed_at("http://10.0.0.2:8080/latest.json")) is .Ok(_)
+    let bad: Vec<str> = [
+        "ftp://10.0.0.2/latest.json",
+        "file:///etc/latest.json",
+        "http:///latest.json",
+        "http://user:pass@10.0.0.2/latest.json",
+        "https://token@a.example/latest.json",
+        "http://10.0.0.2\\@evil.dev/latest.json",
+        "latest.json",
+        "",
+    ]
+    for url in bad { assert (try runtime_config(true).feed_at(url)) is .Err(_) }
+}

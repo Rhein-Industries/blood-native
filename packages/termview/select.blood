@@ -1,0 +1,267 @@
+/// Selecting text with the pointer: by character, word, line or as a block. nsh leaves this to the
+/// platform's text views, so the rules here are those of terminals.
+namespace termview
+
+/// What a selection grows by.
+@derive(Copy, Eq, Show) pub enum Unit { Character, Word, Line }
+
+/// A place between two cells of a row. Rows count from the first line there ever was, so that a
+/// place stays valid while old lines are dropped.
+@derive(Copy, Eq) priv struct Cut { row: u64, col: u64 }
+
+priv fn Cut.is_before(a: Cut, b: Cut) -> bool { a.row < b.row || a.row == b.row && a.col < b.col }
+
+priv fn earlier(a: Cut, b: Cut) -> Cut { if b.is_before(a) { b } else { a } }
+priv fn later(a: Cut, b: Cut) -> Cut { if a.is_before(b) { b } else { a } }
+
+/// A selection being made. What was first pressed, from `from` up to `to`, stays in it.
+@derive(Copy) priv struct Selecting { from: Cut, to: Cut, unit: Unit, block: bool, epoch: u64 }
+
+/// Rows joined where a line was too long for one.
+priv struct Joined {
+    /// The first of its rows.
+    row: u64
+    text: str
+    /// For each cell, row after row, where its character starts in `text`.
+    starts: Vec<u64>
+}
+
+/// How many rows of one line are looked at, to each side.
+priv const JOIN_MOST: u64 = 256
+
+/// The whole line that `row` is part of.
+priv fn joined(s: vt.Screen, row: u64) -> Joined {
+    let first = row
+    while first > 0 && row - first < JOIN_MOST && s.row_meta(first - 1).is_wrapped() { first -= 1 }
+    let out = Joined { row: first, text: "", starts: [] }
+    let at = first
+    loop {
+        let l = line_of(s, at)
+        add_line(mut out, l, s.cols)
+        if !l.wrapped || at >= row + JOIN_MOST || at + 1 >= s.pages.total_rows { break }
+        at += 1
+    }
+    out
+}
+
+priv fn add_line(mut out: Joined, l: Line, cols: u64) {
+    let filled = out.starts.len()
+    for r in l.runs {
+        let from = out.text.len()
+        out.text.push(r.text)
+        if r.glyphs.is_empty() {
+            for i in 0..r.text.len() { out.starts.push(from + i) }
+            continue
+        }
+        let start = 0
+        for g in r.glyphs {
+            for _ in 0..g.cols { out.starts.push(from + start) }
+            start = g.end
+        }
+    }
+    // A row that goes on in the next is full. A blank at its end is one that a wide character did
+    // not fit in, and no part of the text.
+    if l.wrapped {
+        while out.starts.len() < filled + cols { out.starts.push(out.text.len()) }
+    }
+}
+
+/// The cells of bytes `from` up to `to`: the first and the one after the last.
+priv fn joined_cells(j: Joined, from: u64, to: u64) -> (u64, u64) {
+    let start = 0
+    while start < j.starts.len() && j.starts[start] < from { start += 1 }
+    let end = start
+    while end < j.starts.len() && j.starts[end] < to { end += 1 }
+    (start, end)
+}
+
+/// What kind of character is at a cell: words, blanks and other signs are selected apart.
+@derive(Copy, Eq) priv enum Kind { Blank, Word, Sign }
+
+priv fn Joined.kind(j: Joined, cell: u64, extra: str) -> Kind {
+    let at = j.starts[cell]
+    if at >= j.text.len() { return .Blank }
+    let c: u32 = std.text.decode_char(j.text, at).c
+    if c <= 32 || c == 0xa0 || c == 0x3000 { return .Blank }
+    if c < 128 {
+        let b = c.to_u8()
+        if std.text.is_ascii_alnum(b) { return .Word }
+        for i in 0..extra.len() { if extra.byte(i) == b { return .Word } }
+        return .Sign
+    }
+    // Lines and blocks of drawings, and the punctuation of Asian scripts.
+    if c >= 0x2500 && c <= 0x259f || c >= 0x3001 && c <= 0x3011 || c == 0xff0c || c == 0xff1a { .Sign } else { .Word }
+}
+
+/// The word at a cell, or the blanks or signs, across rows of one line.
+priv fn word_at(s: vt.Screen, row: u64, col: u64, extra: str) -> (Cut, Cut) {
+    let j = joined(s, row)
+    let cell = (row - j.row) * s.cols + col
+    if cell >= j.starts.len() { return blanks_at(j, s, row) }
+    let kind = j.kind(cell, extra)
+    let from = cell
+    while from > 0 && j.kind(from - 1, extra) == kind { from -= 1 }
+    let to = cell + 1
+    while to < j.starts.len() && j.kind(to, extra) == kind { to += 1 }
+    (cut_before(j, s.cols, from), cut_after(j, s.cols, to))
+}
+
+/// The unwritten cells after a line.
+priv fn blanks_at(j: Joined, s: vt.Screen, row: u64) -> (Cut, Cut) {
+    let start = Cut { row, col: j.starts.len() - (row - j.row) * s.cols }
+    (start, Cut { row, col: s.cols })
+}
+
+priv fn cut_before(j: Joined, cols: u64, cell: u64) -> Cut { Cut { row: j.row + cell / cols, col: cell % cols } }
+priv fn cut_after(j: Joined, cols: u64, cell: u64) -> Cut { Cut { row: j.row + (cell - 1) / cols, col: (cell - 1) % cols + 1 } }
+
+/// The whole line at a row, across the rows it takes.
+priv fn whole_line(s: vt.Screen, row: u64) -> (Cut, Cut) {
+    let first = line_start(s, row)
+    let last = row
+    while last + 1 < s.pages.total_rows && s.row_meta(last).is_wrapped() { last += 1 }
+    (Cut { row: first, col: 0 }, Cut { row: last, col: s.cols })
+}
+
+/// The character over a cell: where it starts, and how many cells it takes.
+priv fn glyph_at(s: vt.Screen, row: u64, col: u64) -> (u64, u64) {
+    if row >= s.pages.total_rows || col >= s.cols { return (col, 1) }
+    let at = s.pages.locate(row)
+    let wide = vt.Cell.from_raw(std.buf.get<u64>(s.pages.pages[at.page_id.to_u64()].cells, at.cell_off + col)).width_bits()
+    if wide == vt.WIDE_TAIL && col > 0 { (col - 1, 2) } else if wide == vt.WIDE_PRIMARY { (col, 2) } else { (col, 1) }
+}
+
+/// Calls `f` with the screen the program shows.
+priv fn on_screen<R>(t: vt.Terminal, f: vt.Screen -> R) -> R { if t.is_alt_screen() { f(t.alt) } else { f(t.primary) } }
+
+/// How many of the shown screen's rows were dropped so far.
+priv fn dropped_rows(v: View) -> u64 { on_screen(v.term) { s => s.evicted_rows } }
+
+/// Changes when rows are not what they were: with another size, a reset and the other screen.
+priv fn epoch_of(t: vt.Terminal) -> u64 { on_screen(t) { s => s.reflow_gen } * 2 + if t.is_alt_screen() { 1 } else { 0 } }
+
+/// The first row the view shows, in the shown screen.
+priv fn first_row(v: View) -> u64 { v.term.total_rows() - v.term.rows() - v.term.viewport_offset() }
+
+/// The place between two characters nearest to a point.
+priv fn View.cut_at(v: View, at: layout.Point) -> Cut {
+    let spot = v.grid.spot(at)
+    let row = first_row(v) + spot.row
+    let (start, cols) = on_screen(v.term) { s => glyph_at(s, row, spot.col) }
+    let middle = v.grid.frame.x + v.grid.cell.w * (start.to_f64() + cols.to_f64() / 2.0)
+    Cut { row: row + dropped_rows(v), col: if at.x < middle { start } else { start + cols } }
+}
+
+/// The word or line at a point, or for characters the place there.
+priv fn View.unit_at(v: View, at: layout.Point, unit: Unit) -> (Cut, Cut) {
+    if unit == .Character {
+        let cut = v.cut_at(at)
+        return (cut, cut)
+    }
+    let spot = v.grid.spot(at)
+    let row = first_row(v) + spot.row
+    let extra = v.options.word_characters
+    let (from, to) = on_screen(v.term) { s => if unit == .Word { word_at(s, row, spot.col, extra) } else { whole_line(s, row) } }
+    let gone = dropped_rows(v)
+    (Cut { row: from.row + gone, col: from.col }, Cut { row: to.row + gone, col: to.col })
+}
+
+/// Selects what is between two places, or nothing when they are the same.
+priv fn View.select_cuts(mut v: View, first: Cut, last: Cut, block: bool) {
+    let from = first
+    let to = last
+    let gone = dropped_rows(v)
+    let cols = v.term.cols()
+    if from.row < gone { from = Cut { row: gone, col: if block { from.col } else { 0 } } }
+    if to.row < gone { to = Cut { row: gone, col: if block { to.col } else { 0 } } }
+    if block {
+        let left = std.num.min(from.col, to.col)
+        let right = std.num.max(from.col, to.col)
+        if left == right { return v.clear_selection() }
+        return v.select_cells(from.row - gone, left, to.row - gone, right - 1, .Block)
+    }
+    if !from.is_before(to) { return v.clear_selection() }
+    // Past the last cell of a row is the start of the next, and before the first the end of the last.
+    let start = if from.col >= cols { Cut { row: from.row + 1, col: 0 } } else { from }
+    let end = if to.col == 0 { Cut { row: to.row - 1, col: cols } } else { to }
+    if !start.is_before(end) { return v.clear_selection() }
+    v.select_cells(start.row - gone, start.col, end.row - gone, end.col - 1, .Char)
+}
+
+/// Both cells are in the selection.
+priv fn View.select_cells(mut v: View, row: u64, col: u64, end_row: u64, end_col: u64, kind: vt.SelectionKind) {
+    v.term.set_selection(vt.Selection {
+        anchor: vt.AbsPoint.new(row, col)
+        focus: vt.AbsPoint.new(end_row, end_col)
+        kind
+    })
+}
+
+/// A selection once the first `count` rows are gone: what is left of it.
+priv fn without_rows(sel: vt.Selection, count: u64) -> Option<vt.Selection> {
+    let (a, b) = sel.ordered()
+    if b.abs_row < count { return .None }
+    let start = if a.abs_row >= count { vt.AbsPoint.new(a.abs_row - count, a.col) } else { vt.AbsPoint.new(0, if sel.kind == .Block { a.col } else { 0 }) }
+    .Some(vt.Selection { anchor: start, focus: vt.AbsPoint.new(b.abs_row - count, b.col), kind: sel.kind })
+}
+
+/// Starts a selection at a point.
+priv fn start_selecting(mut v: View, at: layout.Point, unit: Unit, block: bool) {
+    let (from, to) = v.unit_at(at, unit)
+    v.mouse.selecting = .Some(Selecting { from, to, unit, block, epoch: epoch_of(v.term) })
+    v.select_cuts(from, to, block)
+}
+
+/// Takes the selection from where it started to a point.
+priv fn extend_selecting(mut v: View, at: layout.Point) {
+    let .Some(s) = v.mouse.selecting else { return }
+    if s.epoch != epoch_of(v.term) { return start_selecting(mut v, at, s.unit, s.block) }
+    let (from, to) = v.unit_at(at, s.unit)
+    if s.block { return v.select_cuts(s.from, to, true) }
+    v.select_cuts(earlier(s.from, from), later(s.to, to), false)
+}
+
+/// Selects the word at a point, in the view's coordinates, or the line.
+pub fn View.select_at(mut v: View, at: layout.Point, unit: Unit) { start_selecting(mut v, at, unit, false) }
+
+/// Selects every line, scrollback and screen.
+pub fn View.select_all(mut v: View) {
+    drop_selecting(mut v.mouse)
+    v.select_cells(0, 0, v.term.total_rows() - 1, v.term.cols() - 1, .Char)
+}
+
+pub fn View.clear_selection(mut v: View) {
+    v.term.clear_selection()
+}
+
+pub fn View.has_selection(v: View) -> bool { v.term.selection().is_some() }
+
+/// The selected text, to copy: lines that were too long for a row come out whole, and blanks at the
+/// end of what is selected of a line are left out.
+pub fn View.selected_text(v: View) -> str { v.term.selected_text() }
+
+/// The same with its colors and styles, as HTML.
+pub fn View.selected_html(v: View) -> str { v.term.selected_html() }
+
+/// Cells of one row, columns `start` up to `end`.
+@derive(Copy, Eq, Show) pub struct Band { pub row: u64, pub start: u64, pub end: u64 }
+
+/// The selected cells among `rows` rows from `first` on, which counts in the shown screen.
+priv fn selection_bands(v: View, first: u64, rows: u64) -> Vec<Band> {
+    let out: Vec<Band> = []
+    let .Some(sel) = v.term.selection() else { return out }
+    let (a, b) = sel.ordered()
+    let cols = v.term.cols()
+    for i in 0..rows {
+        let row = first + i
+        if row < a.abs_row || row > b.abs_row { continue }
+        let start = if row == a.abs_row { a.col } else { 0 }
+        let end = if row == b.abs_row { b.col + 1 } else { cols }
+        if sel.kind == .Block {
+            start = std.num.min(a.col, b.col)
+            end = std.num.max(a.col, b.col) + 1
+        }
+        out.push(Band { row: i, start, end: std.num.min(end, cols) })
+    }
+    out
+}

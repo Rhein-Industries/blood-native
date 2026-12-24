@@ -1,0 +1,297 @@
+// Ported from nsh crates/nsh-base/src/diff/{review,view}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What presses and the pointer do: selecting lines on their numbers, code as text, opening gaps and files.
+namespace diffview
+
+/// Lines of a side.
+@derive(Copy, Eq, Show)
+pub struct LineRange { pub side: Side = .New, pub lines: Span = Span {} }
+
+@derive(Copy, Eq)
+priv struct LineAt { side: Side, line: u64 }
+
+@derive(Copy)
+priv struct LineDrag {
+    side: Side
+    /// The line the selection extends from, and the one the pointer is on.
+    anchor: u64
+    head: u64
+    /// It went to another line, or extended a selection: no press of a number.
+    moved: bool
+}
+
+@derive(Copy, Eq)
+priv struct HoverAt { row: u64, side: Side }
+
+/// What is at a place of the view.
+@derive(Copy, Eq, Show)
+pub struct Hit {
+    pub row: u64 = 0
+    pub column: Column = .Both
+    pub part: HitPart = .Code
+    /// The side whose line is meant. In one column the numbers of a line of both texts mean the text they
+    /// are of, its code the new one.
+    pub side: Side = .New
+    /// Its line in the text, `None` where there is none.
+    pub line: Option<u64> = .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum HitPart {
+    /// Its numbers and marks.
+    Gutter
+    Code
+    /// What is under its lines.
+    Below
+}
+
+/// What is at a place, `None` beside the rows.
+pub fn Viewer.hit(v: Viewer, at: layout.Point) -> Option<Hit> {
+    let y = at.y - v.options.inset.top
+    if !(y >= 0.0 && y < v.geometry.height()) { return .None }
+    let row = v.geometry.row_at(y)
+    for column in v.columns() {
+        let r = v.column_rect(column)
+        if !(at.x >= r.x && at.x < r.x + r.w) { continue }
+        let part: HitPart = if y >= v.geometry.top(row) + v.geometry.text_height(row) { .Below } else if at.x < r.x + v.gutter_width() { .Gutter } else { .Code }
+        let hit = Hit { row, column, part, side: column.side() ?? .New }
+        if column == .Both && part == .Gutter && v.options.line_numbers && at.x - r.x < PAD * 1.5 + v.number_width() { hit.side = .Old }
+        if v.rows[row] is .Line(line) {
+            hit.line = line.of(hit.side)
+            if hit.line.is_none() && column == .Both {
+                hit.side = hit.side.other()
+                hit.line = line.of(hit.side)
+            }
+        }
+        return .Some(hit)
+    }
+    .None
+}
+
+/// How something is pressed.
+@derive(Copy, Eq, Show)
+pub struct Press {
+    /// Extends what is selected.
+    pub shift: bool = false
+    /// 2 for a double click.
+    pub clicks: u64 = 1
+    /// By a finger, which scrolls as it moves.
+    pub touch: bool = false
+}
+
+/// What a press did.
+@derive(Copy, Eq, Show)
+pub enum Pressed {
+    Nothing
+    /// Pressed a line: its number, or its code with `select_on_press`. A place for a comment.
+    Line(LineInfo)
+    /// Selects lines until `release`, which has the number if it was one.
+    Numbers
+    /// Selects code until `release`.
+    Code
+    /// Showed the lines of a gap.
+    Gap(u64)
+    /// Collapsed or opened a file.
+    File { index: u64, collapsed: bool }
+}
+
+/// A press on the view. What is under lines takes its own.
+pub fn Viewer.press(mut v: Viewer, at: layout.Point, press: Press = Press {}) -> Pressed {
+    let .Some(hit) = v.hit(at) else { return .Nothing }
+    if hit.part == .Below { return .Nothing }
+    // The end of the last press may have gone to another window.
+    v.drag = .None
+    v.selecting_code = false
+    match v.rows[hit.row] {
+        .Gap(gap) => {
+            v.expand(gap.gap)
+            .Gap(gap.gap)
+        }
+        .File(index) => {
+            let closed = v.files.is_collapsed(index)
+            let path = v.files.sections[index].info.path.clone()
+            v.collapse_file(path, !closed)
+            .File { index, collapsed: !closed }
+        }
+        .Header(_) => .Nothing
+        .Line(_) => {
+            if hit.part == .Gutter {
+                let line = v.press_numbers(at, press)
+                return if line is .Some(l) { .Line(l) } else if v.drag.is_some() { .Numbers } else { .Nothing }
+            }
+            if v.options.select_on_press {
+                let .Some(line) = v.press_row(hit.row, hit.side) else { return .Nothing }
+                return .Line(line)
+            }
+            if !press.touch && v.press_code(hit.column, at, press.clicks, press.shift) { .Code } else { .Nothing }
+        }
+    }
+}
+
+/// The pointer moves while it is pressed. Returns whether that selected something else.
+pub fn Viewer.drag(mut v: Viewer, at: layout.Point) -> bool { if v.drag.is_some() { v.drag_numbers(at) } else { v.drag_code(at) } }
+
+/// The press ends. Returns the line whose number it was on, unless it selected several.
+pub fn Viewer.release(mut v: Viewer, cancelled: bool = false) -> Option<LineInfo> {
+    v.selecting_code = false
+    v.release_numbers(cancelled)
+}
+
+/// A press on the numbers. It selects the line, or with `shift` the lines from the last one pressed on
+/// that side. A mouse may go on over other lines, so its press ends with `release_numbers`, which returns
+/// the number that was pressed; that of a finger returns it at once.
+pub fn Viewer.press_numbers(mut v: Viewer, at: layout.Point, press: Press = Press {}) -> Option<LineInfo> {
+    let .Some(hit) = v.hit(at) else { return .None }
+    let .Some(line) = hit.line else { return .None }
+    if hit.part != .Gutter { return .None }
+    let anchor = line
+    if press.shift && v.anchor is .Some(a) && a.side == hit.side { anchor = a.line }
+    v.anchor = .Some(LineAt { side: hit.side, line: anchor })
+    v.selection = .Some(lines_between(hit.side, anchor, line))
+    if !press.touch {
+        v.drag = .Some(LineDrag { side: hit.side, anchor, head: line, moved: press.shift })
+        return .None
+    }
+    if press.shift { .None } else { v.line_info(hit.side, line) }
+}
+
+/// The pointer is at `at` while it is pressed on numbers. Rows without a line on that side change
+/// nothing. Returns whether the selection changed.
+pub fn Viewer.drag_numbers(mut v: Viewer, at: layout.Point) -> bool {
+    let .Some(drag) = v.drag else { return false }
+    if at.y.is_nan() { return false }
+    let row = v.geometry.row_at(at.y - v.options.inset.top)
+    if row >= v.rows.len() { return false }
+    let .Line(r) = v.rows[row] else { return false }
+    let .Some(line) = r.of(drag.side) else { return false }
+    if line == drag.head { return false }
+    drag.head = line
+    drag.moved = true
+    v.drag = .Some(drag)
+    v.selection = .Some(lines_between(drag.side, drag.anchor, line))
+    true
+}
+
+/// The press on numbers ends. Returns the number it pressed, unless it went over several, extended a
+/// selection or was cancelled.
+pub fn Viewer.release_numbers(mut v: Viewer, cancelled: bool = false) -> Option<LineInfo> {
+    let .Some(drag) = v.drag else { return .None }
+    v.drag = .None
+    if cancelled || drag.moved { .None } else { v.line_info(drag.side, drag.head) }
+}
+
+/// Selects the line that a row has on a side, as a tap on its number does without a place, or a press on
+/// code with `select_on_press`. Returns it.
+pub fn Viewer.press_row(mut v: Viewer, row: u64, side: Side) -> Option<LineInfo> {
+    if row >= v.rows.len() { return .None }
+    let .Line(r) = v.rows[row] else { return .None }
+    let .Some(line) = r.of(side) else { return .None }
+    v.anchor = .Some(LineAt { side, line })
+    v.selection = .Some(lines_between(side, line, line))
+    v.line_info(side, line)
+}
+
+priv fn lines_between(side: Side, a: u64, b: u64) -> LineRange { LineRange { side, lines: span(std.num.min(a, b), std.num.max(a, b) + 1) } }
+
+/// Selects lines, or none. Lines past the last are left out. A span that ends before it starts holds no line,
+/// where nsh, whose ranges are two lines, puts them in order.
+pub fn Viewer.select_lines(mut v: Viewer, range: Option<LineRange>) {
+    v.anchor = .None
+    v.selection = .None
+    let .Some(r) = range else { return }
+    let lines = r.lines.clamp(if r.side == .Old { v.old.count() } else { v.new.count() })
+    if lines.is_empty() { return }
+    v.anchor = .Some(LineAt { side: r.side, line: lines.start })
+    v.selection = .Some(LineRange { side: r.side, lines })
+}
+
+/// The selected lines' text, with line breaks between them.
+pub fn Viewer.selected_text(v: Viewer) -> str {
+    let .Some(r) = v.selection else { return "" }
+    let t: view SideText = if r.side == .Old { v.old } else { v.new }
+    let out = ""
+    for line in r.lines.start..r.lines.end {
+        if line > r.lines.start { out.push("\n") }
+        out.push(t.line(line))
+    }
+    move out
+}
+
+/// Lines as their file counts them, from 0.
+@derive(Eq, Show)
+pub struct FileRange { pub path: str = "", pub side: Side = .New, pub lines: Span = Span {} }
+
+/// Lines of a side in the file they are of: what a comment on a selection is about. In a patch only those
+/// of the hunk that the last one is in. `None` for no lines.
+pub fn Viewer.in_file(v: Viewer, range: LineRange) -> Option<FileRange> {
+    let t: view SideText = if range.side == .Old { v.old } else { v.new }
+    let lines = range.lines.clamp(t.count())
+    if lines.is_empty() { return .None }
+    let .Some(file) = v.files.file_of(range.side, lines.end - 1) else { return .Some(FileRange { side: range.side, lines }) }
+    let last = t.number(lines.end - 1)
+    let first = lines.end - 1
+    while first > lines.start && v.files.file_of(range.side, first - 1) == .Some(file) && t.number(first - 1) == t.number(first) - 1 { first -= 1 }
+    .Some(FileRange { path: v.files.sections[file].info.path.clone(), side: range.side, lines: span(t.number(first).saturating_sub(1), last) })
+}
+
+/// Whether a row's line in a column is selected.
+pub fn Viewer.is_selected(v: Viewer, row: u64, column: Column) -> bool {
+    let .Some(r) = v.selection else { return false }
+    if column.side() is .Some(side) && side != r.side { return false }
+    if row >= v.rows.len() { return false }
+    let .Line(line) = v.rows[row] else { return false }
+    let .Some(at) = line.of(r.side) else { return false }
+    r.lines.has(at)
+}
+
+/// The pointer is at `at`, or not over the view. Returns whether it came over another line.
+pub fn Viewer.set_hover(mut v: Viewer, at: Option<layout.Point>) -> bool {
+    let next: Option<HoverAt> = .None
+    if at is .Some(p) && v.hit(p) is .Some(hit) && hit.part != .Below && v.rows[hit.row] is .Line(line) {
+        let side = hit.column.side() ?? (if line.new.is_some() { .New } else { .Old })
+        next = .Some(HoverAt { row: hit.row, side })
+    }
+    if next == v.hover { return false }
+    v.hover = next
+    true
+}
+
+/// A place for the app's button that adds a comment: at the right of the gutter of a row.
+@derive(Copy, Eq, Show)
+pub struct AddButton {
+    pub row: u64
+    /// What it adds to: all selected lines, or the line the pointer is over.
+    pub range: LineRange
+    pub selected: bool = false
+}
+
+/// The buttons to show: at the last selected line, and at the line the pointer is over unless it is one
+/// of those selected.
+pub fn Viewer.add_buttons(v: Viewer) -> Vec<AddButton> {
+    let out: Vec<AddButton> = []
+    if v.selection is .Some(r) && row_of(v.rows, r.side, r.lines.end - 1) is .Some(row) { out.push(AddButton { row, range: r, selected: true }) }
+    if v.hover is .Some(h) && h.row < v.rows.len() && v.rows[h.row] is .Line(line) && line.of(h.side) is .Some(at) {
+        let selected = if v.selection is .Some(r) { r.side == h.side && r.lines.has(at) } else { false }
+        if !selected { out.push(AddButton { row: h.row, range: lines_between(h.side, at, at) }) }
+    }
+    move out
+}
+
+/// The box a button is in: the gutter of its side, one line tall. It goes to the right end.
+pub fn Viewer.add_button_rect(v: Viewer, b: AddButton) -> layout.Rect {
+    let r = v.column_rect(if v.options.layout != .Split { .Both } else if b.range.side == .Old { .Old } else { .New })
+    layout.Rect { x: r.x, y: r.y + v.geometry.top(b.row), w: v.gutter_width(), h: v.line_height }
+}
+
+/// Where the buttons for a hunk go: at the right of its first row, or in the line below its last with
+/// `action_rows`. `None` while it does not show.
+pub fn Viewer.hunk_buttons_rect(v: Viewer, hunk: u64) -> Option<layout.Rect> {
+    let .Some(row) = hunk_row(v.rows, hunk) else { return .None }
+    let r = v.row_rect(row)
+    r.w = std.num.max(r.w - PAD, 0.0)
+    r.h = v.line_height
+    if v.options.action_rows {
+        while row + 1 < v.rows.len() && v.rows[row + 1] is .Line(next) && next.hunk == .Some(hunk) { row += 1 }
+        r.y = v.options.inset.top + v.geometry.top(row + 1) - v.line_height
+    }
+    .Some(r)
+}

@@ -1,0 +1,111 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/extensions/suggestion.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tests of suggestions and mentions.
+namespace richtext
+
+test "triggers are found from the start of a text" {
+    let hash = SuggestionTrigger { char: "#" }
+    let ends: Vec<str> = []
+    for text in ["a #one", "a #one b #two", "a #one b #two#x", "a #one b #two#x\n#three"] {
+        let at = last_match(hash, text) ?? Range { from: 0, to: 0 }
+        ends.push("${at.from} ${at.to}")
+    }
+    assert ends == ["2 6", "9 13", "13 15", "16 22"]
+    let line = SuggestionTrigger { char: "/", start_of_line: true }
+    assert last_match(line, "/a x/b") == .Some(Range { from: 0, to: 2 })
+    assert last_match(line, "/a x/b\n/c") == .Some(Range { from: 7, to: 9 })
+}
+
+/// What a trigger finds at the end of a paragraph, as `query from to`.
+priv fn found_after(text: str, t: SuggestionTrigger) -> str fails { Error } {
+    let kit = Kit.new(starter_kit())?
+    let doc = tdoc(kit.schema(), [tp(kit.schema(), text)?])?
+    match t.find(doc, 1 + utf16_len(text)) { .Some(m) => "${m.query} ${m.range.from} ${m.range.to}", .None => "none" }
+}
+
+test "what comes before a trigger counts" {
+    for (text, prefixes, wanted) in [
+        ("hi-@bob", " -", "bob 4 8"), ("hi]@bob", " ]", "bob 4 8"), ("hi @bob", " ", "bob 4 8"), ("hi.@bob", " ", "none"), ("hi^@bob", "^", "bob 4 8"), ("hi @bob", "^", "none"), ("hi\\@bob", "\\", "bob 4 8"),
+    ] { assert "$text: ${found_after(text, SuggestionTrigger { allowed_prefixes: .Some([prefixes.clone()]) })?}" == "$text: $wanted" }
+    // At the start of the text, and after anything.
+    assert found_after("@a", SuggestionTrigger {})? == "a 1 3"
+    assert found_after("x@a", SuggestionTrigger { allowed_prefixes: .None })? == "a 2 4"
+}
+
+test "a space ends what is typed unless it may have one" {
+    assert found_after("@bob smith", SuggestionTrigger {})? == "none"
+    assert found_after("@bob smith", SuggestionTrigger { allow_spaces: true })? == "bob smith 1 11"
+    assert found_after("@a @b c", SuggestionTrigger { allow_spaces: true })? == "b c 4 8"
+    assert found_after("x @a", SuggestionTrigger { start_of_line: true })? == "none"
+    assert found_after("/cmd", SuggestionTrigger { char: "/", start_of_line: true })? == "cmd 1 5"
+}
+
+priv fn mention_editor(options: SuggestionOptions = SuggestionOptions {}) -> Editor fails { Error } { starter_editor("doc(p('<a>'))", ["trailingNode"], [mention_extension("mention", "@", options)])? }
+
+priv fn now_suggested(e: Editor) -> Suggestion { e.suggestion() ?? Suggestion {} }
+
+test "typing the trigger makes it active, and more is the query" {
+    let e = mention_editor(SuggestionOptions { class: .Some("query"), empty_class: .Some("empty") })?
+    assert e.type_text("hi ") && !now_suggested(e).is_active
+    assert e.type_text("@")
+    let started = now_suggested(e)
+    assert started.is_active && started.is_open && started.range == Range { from: 4, to: 5 } && started.query == .Some("")
+    assert started.decorations()[0] == Decoration.inline(4, 5, Attrs.new().with_str("class", "query empty").with_str("data-decoration-id", "suggestion-1"))
+    assert e.type_text("jo")
+    let typed = now_suggested(e)
+    assert typed.query == .Some("jo") && typed.text == .Some("@jo") && typed.range.to == 7
+    assert e.decorations().items().len() == 1
+    assert e.type_text(" ") && !now_suggested(e).is_active
+    assert e.decorations().items().len() == 0
+}
+
+test "Escape closes it until a space" {
+    let e = mention_editor()?
+    assert e.type_text("@jo")
+    assert press_key(mut e, "Escape") && !now_suggested(e).is_active
+    assert e.type_text("e") && !now_suggested(e).is_active
+    assert e.type_text(" @a") && now_suggested(e).is_active
+}
+
+test "the keys of an open menu are told to who shows it" {
+    let e = mention_editor(SuggestionOptions { capture_keys: ["ArrowDown", "Enter"] })?
+    assert e.type_text("@x")
+    assert press_key(mut e, "ArrowDown")
+    let g = now_suggested(e)
+    assert g.is_active && g.last_key == .Some("ArrowDown") && g.key_count == 1
+    assert !press_key(mut e, "a")
+    assert press_key(mut e, "Enter") && e.doc().len() == 1
+    // A closed one lets them through.
+    assert e.open_suggestion(false) && !now_suggested(e).is_open && now_suggested(e).is_active
+    assert e.open_suggestion(false)
+    assert press_key(mut e, "Enter") && e.doc().len() == 2
+}
+
+test "a closed menu opens with what is typed next" {
+    let e = mention_editor(SuggestionOptions { capture_keys: ["Enter"] })?
+    assert e.type_text("@zz") && e.open_suggestion(false)
+    assert e.type_text("z") && now_suggested(e).is_open
+    assert e.open_suggestion(false) && e.type_text(" ") && e.type_text("@a")
+    assert now_suggested(e).is_active && now_suggested(e).is_open
+    assert e.type_text(" ")
+    assert !now_suggested(e).is_open && !e.open_suggestion(false)
+}
+
+test "a mention or text takes the place of what is typed" {
+    let e = mention_editor()?
+    assert e.type_text("hi @jo")
+    assert e.mention(Attrs.new().with_str("id", "u1").with_str("label", "Joan"))
+    assert e.doc().text_content(e.schema()) == "hi @Joan "
+    assert e.state().selection().from() == 6 && !now_suggested(e).is_active
+    assert e.type_text("/x") && e.type_text(" @ab")
+    assert e.replace_suggestion([e.schema().text("done", [])])
+    assert e.doc().text_content(e.schema()).ends_with("/x done")
+    assert !e.exit_suggestion()
+}
+
+test "a mention without a label shows its name, and is one step to delete" {
+    let e = mention_editor()?
+    assert e.type_text("@j") && e.mention(Attrs.new().with_str("id", "joan"))
+    assert e.doc().text_content(e.schema()) == "@joan "
+    assert e.run(.DeleteRange { from: 1, to: 2 })
+    assert e.doc().text_content(e.schema()) == " "
+}

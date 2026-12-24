@@ -1,0 +1,309 @@
+// Ported from nsh crates/nsh-core/src/runtime/process.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Other programs. A job (see `start`) starts one and waits for its end; the app goes on meanwhile.
+///
+/// No shell reads the arguments: each arrives as it is, with blanks and quotes. A program ends with
+/// the work it was started for, and so do the programs it started itself.
+namespace work
+
+/// A program to start.
+pub struct Program {
+    /// A path, or a name to look for in `PATH`.
+    pub name: str
+    pub args: Vec<str> = []
+    /// The folder it runs in. Empty: that of the app.
+    pub folder: str = ""
+    /// Variables it gets besides those of the app, or in place of them.
+    pub env: Vec<(str, str)> = []
+    /// What it reads from its input.
+    pub input: Vec<u8> = []
+    /// Ends it after so many milliseconds. `0`: never.
+    pub limit: f64 = 0.0
+    /// How much `run` takes of each output. It is ended if it writes more.
+    pub most: ByteSize = MOST_OUTPUT
+}
+
+/// How a program ended.
+@derive(Eq) pub enum End {
+    /// By itself, with the code it gives. `0` says that all went well.
+    Code(u8)
+    /// By a signal, such as `SIGTERM`.
+    Signal(str)
+}
+
+/// Whether the program says that all went well.
+pub fn End.is_ok(e: End) -> bool { e is .Code(0) }
+
+impl std.Show for End {
+    fn show(x: Self, mut s: str) { match x { .Code(n) => s.push("exit code $n"), .Signal(name) => s.push(name) } }
+}
+
+/// What `run` brings back.
+pub struct Ran { pub end: End, pub out: Vec<u8>, pub err: Vec<u8> }
+
+/// What it wrote to its output, as text.
+pub fn Ran.text(r: Ran) -> str { std.text.from_utf8_lossy(r.out) }
+/// What it wrote to its error output, as text.
+pub fn Ran.errors(r: Ran) -> str { std.text.from_utf8_lossy(r.err) }
+
+/// What a program lets `talk` hear.
+pub enum Said {
+    /// It runs, under this number of the system.
+    Started(u32)
+    /// A line of its output, without its end.
+    Out(str)
+    /// A line of its error output.
+    Err(str)
+}
+
+/// How many programs run at once at most.
+pub const MOST_PROGRAMS: u32 = 32
+/// How much `run` takes of each output unless told otherwise.
+pub const MOST_OUTPUT: ByteSize = ByteSize { bytes: 8388608 }
+/// A longer line comes in pieces.
+priv const LONGEST_LINE: u64 = 8388608
+/// How much input is taken from the app before the program has read it.
+priv const MOST_INPUT: u64 = 1048576
+/// How long a program has to end after it was asked to, in milliseconds.
+priv const GRACE: f64 = 250.0
+/// How long what other programs still hold open is read after the end of the program itself.
+priv const LAST_WORDS: f64 = 100.0
+
+/// Runs a program to its end and brings back what it wrote.
+///
+///     let r = work.run(work.Program { name: "git", args: ["status"], folder: path, limit: 5000.0 }, t)?
+///
+/// Fails with `.TimedOut` or `.TooLarge` when the program went over one of its limits. An exit code is
+/// no failure: see `Ran.end`.
+pub fn run<Msg>(p: Program, t: Task<Msg>) -> Ran needs { std.sys.Process } fails { Failure } {
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let c = start_child(p, t)?
+    c.input_over = true
+    while c.step(t, mut out, mut err) {
+        if out.len() > p.most.bytes || err.len() > p.most.bytes { c.failure = .Some(.TooLarge(p.most)) }
+    }
+    let end = finish_child(move c, t)?
+    Ran { end, out: out.into_vec(), err: err.into_vec() }
+}
+
+/// Runs a program and gives `hear` each line as soon as it is written. If `hear` waits, as
+/// `Task.tell` does when the app is busy, the program waits too, so nothing piles up.
+///
+/// After its `input` the program reads what the app sends to the work with `send`. `end_input` ends that.
+/// Fails with `.TimedOut` when the program went over its `limit`.
+pub fn talk<Msg>(p: Program, mut t: Task<Msg>, hear: (mut Task<Msg>, move Said) -> ()) -> End needs { std.sys.Process } fails { Failure } {
+    let c = start_child(p, t)?
+    hear(mut t, .Started(c.pid))
+    let out = Lines { b: std.bytes.Bytes.new() }
+    let err = Lines { b: std.bytes.Bytes.new() }
+    while true {
+        while c.next_input(t) {}
+        let more = c.step(t, mut out.b, mut err.b)
+        while out.line(!more) is .Some(line) { hear(mut t, .Out(line)) }
+        while err.line(!more) is .Some(line) { hear(mut t, .Err(line)) }
+        if !more { break }
+    }
+    finish_child(move c, t)?
+}
+
+// ---- one running program ----
+
+priv struct Child {
+    io: std.sys.IoChild
+    pid: u32
+    name: str
+    /// What it still has to read, from `read` on.
+    input: std.bytes.Bytes
+    read: u64 = 0
+    /// Nothing is added to `input` any more.
+    input_over: bool = false
+    input_open: bool = true
+    out_open: bool = true
+    err_open: bool = true
+    until: Option<f64>
+    /// When it was asked to end.
+    asked: Option<f64> = .None
+    ended: Option<std.sys.Exit> = .None
+    ended_at: f64 = 0.0
+    failure: Option<Why> = .None
+    /// How long to wait for the next thing, in milliseconds. Grows while nothing happens.
+    nap: f64 = 1.0
+}
+
+priv fn clock_ms() -> f64 { std.perf.now_ns().to_f64() / 1.0e6 }
+
+priv fn start_child<Msg>(p: Program, t: Task<Msg>) -> Child needs { std.sys.Process } fails { Failure } {
+    if t.box.with({ b => b.programs.fetch_add(1, .AcqRel) }) >= MOST_PROGRAMS {
+        t.leave()
+        fail Failure { of: p.name.clone(), why: .TooMany(MOST_PROGRAMS.to_u64()) }
+    }
+    let cmd = std.sys.Command { args: p.args.clone(), cwd: p.folder.clone(), env: t.variables(p.env), ..std.sys.command(p.name) }
+    match (try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())) {
+        .Ok(io) => {
+            let pid = io.pid()
+            let input = std.bytes.Bytes.new()
+            input.push_bytes(p.input)
+            Child {
+                io: move io, pid, name: p.name.clone(), input: move input,
+                until: if p.limit > 0.0 { .Some(clock_ms() + p.limit) } else { .None },
+            }
+        }
+        .Err(e) => {
+            t.leave()
+            fail failed(p.name, e)
+        }
+    }
+}
+
+/// One program less runs.
+priv fn Task.leave<Msg>(t: Task<Msg>) { let _ = t.box.with { b => b.programs.fetch_sub(1, .AcqRel) } }
+
+/// The app's own variables with `more`. `.None` stands for just its own.
+priv fn Task.variables<Msg>(t: Task<Msg>, more: Vec<(str, str)>) -> Option<Vec<str>> {
+    if more.is_empty() { return .None }
+    let out: Vec<str> = more.map { x => "${x.0}=${x.1}" }
+    let own = t.box.with { b => b.variables.clone() }
+    for line in own { if !more.any({ x => line.starts_with("${x.0}=") }) { out.push(line.clone()) } }
+    .Some(out)
+}
+
+/// Takes the next that the app sent, unless enough waits already. Whether there may be more.
+priv fn Child.next_input<Msg>(mut c: Child, t: Task<Msg>) -> bool {
+    if c.input_over || c.input.len() - c.read >= MOST_INPUT { return false }
+    match t.heard(0.0) {
+        .Bytes(b) => {
+            c.input.push_bytes(b)
+            true
+        }
+        .Nothing => false
+        .End => {
+            c.input_over = true
+            false
+        }
+    }
+}
+
+/// Gives the program what it can read now, and closes its input after the last of it.
+priv fn Child.feed(mut c: Child) needs { std.sys.Process } {
+    if !c.input_open { return }
+    while c.read < c.input.len() {
+        let part = c.input.view_range(c.read, std.num.min<u64>(c.input.len(), c.read + 65536))
+        let n: Option<u64> = try { Option.Some(c.io.write_some(part)?) } catch { std.sys.IoError { kind: .WouldBlock, .. } => .None, std.sys.IoError { .. } => .Some(0) }
+        let .Some(n) = n else { return }
+        // It reads no more. That is its own affair.
+        if n == 0 { c.input_over = true }
+        c.read = if n == 0 { c.input.len() } else { c.read + n }
+        c.nap = 1.0
+    }
+    c.input.clear()
+    c.read = 0
+    if c.input_over {
+        c.io.close_stdin()
+        c.input_open = false
+    }
+}
+
+/// Goes on for a moment: hands over input, adds what the program wrote to `out` and `err`, and looks
+/// after its time. `false` once it has ended and said everything.
+priv fn Child.step<Msg>(mut c: Child, t: Task<Msg>, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) -> bool needs { std.sys.Process } {
+    let now = clock_ms()
+    if c.failure.is_none() && t.is_over() { c.failure = .Some(.Cancelled) }
+    if c.failure.is_none() && c.until is .Some(until) && until <= now { c.failure = .Some(.TimedOut) }
+    if c.asked is .Some(at) && now >= at + GRACE { return false }
+    if c.failure.is_some() && c.asked.is_none() && c.ended.is_none() {
+        c.asked = .Some(now)
+        std.sys.Process.kill(c.pid.to_u64(), SIGTERM) ?? ()
+        c.input_over = true
+        c.input.clear()
+        c.read = 0
+    }
+    c.feed()
+    let had = out.len() + err.len()
+    let nap = (c.nap * 1.0e6).to_u64()
+    if c.out_open {
+        c.out_open = goes_on(try c.io.read_stdout_within(mut out, nap))
+        if c.err_open { c.err_open = goes_on(try c.io.read_stderr_within(mut err, 0)) }
+    } else if c.err_open {
+        c.err_open = goes_on(try c.io.read_stderr_within(mut err, nap))
+    } else if c.ended.is_none() {
+        c.ended = c.io.wait_within(nap) ?? .None
+    }
+    if c.ended.is_none() { c.ended = c.io.try_wait() ?? .None }
+    c.nap = if out.len() + err.len() > had { 1.0 } else { std.f64.min(c.nap * 2.0, 25.0) }
+    if c.ended.is_none() { return true }
+    if c.ended_at == 0.0 { c.ended_at = now }
+    // A program that it started may still hold the outputs open.
+    (c.out_open || c.err_open) && now < c.ended_at + LAST_WORDS
+}
+
+priv const SIGTERM: i32 = 15
+
+/// Whether an output is still open after reading from it.
+priv fn goes_on(got: Result<u64, std.sys.IoError>) -> bool { match got { .Ok(n) => n > 0, .Err(e) => e.kind is .TimedOut | .WouldBlock } }
+
+/// Ends whatever is left of the program and of those it started.
+priv fn finish_child<Msg>(move c: Child, t: Task<Msg>) -> End needs { std.sys.Process } fails { Failure } {
+    let Child { io, name, ended, failure, .. } = move c
+    std.sys.IoChild.abort(move io)
+    t.leave()
+    if failure is .Some(why) { fail Failure { of: name, why: why.clone() } }
+    match ended {
+        .Some(.Code { code }) => .Code(code)
+        .Some(.Signal { number }) => .Signal(signal_name(number))
+        _ => .Signal("SIGKILL")
+    }
+}
+
+/// The names that are the same number everywhere, and what is left as `signal 7`.
+priv fn signal_name(n: u8) -> str {
+    match n {
+        1 => "SIGHUP"
+        2 => "SIGINT"
+        3 => "SIGQUIT"
+        4 => "SIGILL"
+        5 => "SIGTRAP"
+        6 => "SIGABRT"
+        8 => "SIGFPE"
+        9 => "SIGKILL"
+        11 => "SIGSEGV"
+        13 => "SIGPIPE"
+        14 => "SIGALRM"
+        15 => "SIGTERM"
+        _ => "signal $n"
+    }
+}
+
+// ---- lines ----
+
+/// Splits what comes in into lines.
+struct Lines {
+    b: std.bytes.Bytes
+    /// Where the next line starts, and how far there is no end of it.
+    from: u64 = 0
+    seen: u64 = 0
+}
+
+/// The next whole line, without its end, or the rest if `all` is set.
+fn Lines.line(mut l: Lines, all: bool) -> Option<str> {
+    let end = l.b.len()
+    let i = l.seen
+    let bytes = l.b.view_of()
+    while i < end && bytes[i] != '\n' && i - l.from < LONGEST_LINE { i += 1 }
+    if i < end || (all && l.from < end) {
+        let whole = i < end && bytes[i] == '\n'
+        let to = if whole && i > l.from && bytes[i - 1] == '\r' { i - 1 } else { i }
+        let line = std.text.from_utf8_lossy(bytes[l.from..to])
+        l.from = if whole { i + 1 } else { i }
+        l.seen = l.from
+        return .Some(line)
+    }
+    l.seen = i
+    if l.from > 0 {
+        let rest = std.slice.to_vec(bytes[l.from..end])
+        l.b.clear()
+        l.b.push_bytes(rest)
+        l.seen -= l.from
+        l.from = 0
+    }
+    .None
+}

@@ -56,9 +56,11 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 | `native` | The view, its widgets, events, `cx` |
 | `desktop` | Running an app in a window |
 | `console` | Running an app in a terminal |
+| `web` | Running an app in a web page |
 | `system` | What an app asks of the desktop: dialogs for files, notifications, a tray icon. Answers on Linux only so far. |
 | `base` | Components |
 | `work` | Jobs on other threads, files, programs, values that load |
+| `net` | Requests, streams, WebSockets and TCP |
 | `style`, `layout` | Looks, and the types behind sizes and places |
 | `icons` | Lucide's icons, for `base.icon` and the `icon:` of components |
 | `draw`, `charts` | Own drawings on a canvas, and charts |
@@ -76,7 +78,7 @@ State, messages, `draw` and `on` do not know where they run. Put them into a pac
 small package with a `main`. `examples/terminal_tasks` shows the task list of `examples/tasks` in a terminal this way:
 
 <!-- blood: needs Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true } -->
-<!-- blood: needs Dep { name: "console", caps: [.Env, .Fs, .Process], allow_ffi: true } -->
+<!-- blood: needs Dep { name: "console", caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true } -->
 <!-- blood: needs Dep { name: "tasks", allow_ffi: true } -->
 <!-- blood: in pub fn main() -> u8 -->
 ```blood

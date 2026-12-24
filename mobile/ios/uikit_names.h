@@ -23,14 +23,19 @@ typedef UIFontDescriptorSystemDesign NSFontDescriptorSystemDesign;
 #define NSMaxY CGRectGetMaxY
 #define NSMidY CGRectGetMidY
 #define NSOffsetRect CGRectOffset
+#define NSUnionRect bn_union
 #define NSIsEmptyRect CGRectIsEmpty
 #define NSPointInRect(p, r) CGRectContainsPoint(r, p)
+
+/* AppKit leaves out what is empty. */
+static inline CGRect bn_union(CGRect a, CGRect b) { return CGRectIsEmpty(a) ? b : CGRectIsEmpty(b) ? a : CGRectUnion(a, b); }
 
 #define NSFont UIFont
 #define NSFontDescriptor UIFontDescriptor
 #define NSFontFamilyAttribute UIFontDescriptorFamilyAttribute
 #define NSFontTraitsAttribute UIFontDescriptorTraitsAttribute
 #define NSFontWeightTrait UIFontWeightTrait
+#define NSFontCascadeListAttribute UIFontDescriptorCascadeListAttribute
 #define NSFontDescriptorSystemDesignSerif UIFontDescriptorSystemDesignSerif
 #define NSFontDescriptorSystemDesignRounded UIFontDescriptorSystemDesignRounded
 #define NSFontWeightUltraLight UIFontWeightUltraLight
@@ -42,7 +47,7 @@ typedef UIFontDescriptorSystemDesign NSFontDescriptorSystemDesign;
 #define NSFontWeightBold UIFontWeightBold
 #define NSFontWeightHeavy UIFontWeightHeavy
 #define NSFontWeightBlack UIFontWeightBlack
-/* A text without a size of its own has the one the user chose for reading. */
+/* A text without a size of its own has the one that the core counts with when the user wants them larger. */
 #define systemFontSize bn_readingSize
 
 #define NSColor UIColor

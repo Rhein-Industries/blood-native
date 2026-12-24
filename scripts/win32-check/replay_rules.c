@@ -657,6 +657,7 @@ void page_rules(void) {
     else puts("      without a picture to load");
     places();
     said_more();
+    said_acts();
     said_links();
     readers();
     fallbacks();

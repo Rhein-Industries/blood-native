@@ -1,0 +1,138 @@
+/// A network for tests: it reaches nobody and answers what the test tells it to.
+namespace net
+
+/// What the scripted network does with a call that fits. `answers`, `streams`, `breaks` and `chats` make
+/// one.
+pub struct Given {
+    /// `GET`, or empty for any.
+    pub method: str = ""
+    /// The address in its normal form. With a `*` at its end, all that begin like it.
+    pub url: str
+    /// What happens to the call, one after the other. An end that is missing comes by itself.
+    pub events: Vec<Event>
+    /// For so many calls. After that the next that fits is taken. `0`: for all.
+    pub times: u64 = 0
+}
+
+/// Answers a request to `url`. More headers and another status: `net.Given { … }`, or
+/// `net.answers_with(url, net.Answer { … })`.
+pub fn answers(url: str, body: str) -> Given { answers_with(url, Answer { status: 200, body: std.bytes.of_str(body) }) }
+
+/// Answers a request to `url` with the status, the headers and the body of `a`.
+pub fn answers_with(url: str, a: Answer) -> Given {
+    Given { url: url.clone(), events: [.Reached, .Head { status: a.status, headers: a.headers.clone() }, .Data(a.body.clone())] }
+}
+
+/// Answers piece by piece.
+pub fn streams(url: str, pieces: [str]) -> Given {
+    let events: Vec<Event> = [.Reached, .Head { status: 200, headers: [] }]
+    for p in pieces { events.push(.Data(std.bytes.of_str(p))) }
+    Given { url: url.clone(), events: move events }
+}
+
+/// Does not get through to `url`.
+pub fn breaks(url: str, why: Why) -> Given { Given { url: url.clone(), events: [.Failed(why.clone())] } }
+
+/// Opens a WebSocket at `url`, says these texts and closes it.
+pub fn chats(url: str, says: [str]) -> Given {
+    let events: Vec<Event> = [.Head { status: 101, headers: [] }]
+    for s in says { events.push(.Text(s.clone())) }
+    Given { url: url.clone(), events: move events }
+}
+
+/// What a test can ask the scripted network.
+pub shareable service Script {
+    /// All calls so far, the oldest first. Whatever the app wrote stands in `Call.body`, each message of a
+    /// WebSocket as a part of its own.
+    fn asked() -> Vec<Call>;
+    /// Adds answers for later. They are looked at before those that were there.
+    fn give(more: Vec<Given>);
+}
+
+/// The network for a test. A call that fits none of `given` fails and says so.
+///
+///     provide { net.Scripted([net.answers("https://example.com/posts", "[]")]) } {
+///         assert net.get("https://example.com/posts").fetch_text()? == "[]"
+///         assert net.Script.asked()[0].method == "GET"
+///     }
+///
+/// With `work.answers` it also stands behind the jobs of an app that `rig` drives.
+pub layer Scripted(move given: Vec<Given>): Net, Script {
+    let state: std.sync.Shared<std.sync.Mutex<Stage>> = new_stage(move given)
+    fn begin(call: Call) -> u64 { stage_begin(state, call) }
+    fn next(id: u64, _ms: f64) -> Event { stage_next(state, id) }
+    fn write(id: u64, bytes: [u8], _what: Piece) -> u64 { stage_write(state, id, bytes) }
+    fn finish(_id: u64, _code: u16, _reason: str) {}
+    fn end(_id: u64) {}
+    fn forget_cookies() {}
+    fn random(n: u64) -> Vec<u8> { [7 for _ in 0..n] }
+    fn asked() -> Vec<Call> { stage_asked(state) }
+    fn give(more: Vec<Given>) { stage_give(state, more) }
+}
+
+priv struct Stage {
+    given: Vec<Given>
+    calls: Vec<Call> = []
+    /// What is still to happen to each, the last first.
+    ahead: Vec<Vec<Event>> = []
+}
+
+priv fn new_stage(move given: Vec<Given>) -> std.sync.Shared<std.sync.Mutex<Stage>> { std.sync.Shared.new_mutex<Stage>(Stage { given }) }
+
+priv fn stage_begin(s: std.sync.Shared<std.sync.Mutex<Stage>>, call: Call) -> u64 {
+    let id: u64 = 0
+    s.with_mutex { mut s =>
+        let events: Vec<Event> = []
+        let found = for g in mut s.given {
+            if g.times == std.u64.MAX || !g.fits(call) { continue }
+            // Used up.
+            if g.times == 1 { g.times = std.u64.MAX } else if g.times > 1 { g.times -= 1 }
+            events = g.events.clone()
+            break true
+        } else {
+            false
+        }
+        if !found { events = [.Failed(.Other("The script has no answer for ${call.method} ${call.url}"))] }
+        if call.kind == .Request && !call.body.is_empty() {
+            let n: u64 = 0
+            for p in call.body { if p is .Bytes(b) { n += b.len() } }
+            events.insert(0, .Sent { bytes: n, of: .Some(n) }) ?? ()
+        }
+        let last = events.len() > 0 && events[events.len() - 1] is .End | .Failed(_) | .Closed { .. }
+        if !last { events.push(if call.kind == .WebSocket { .Closed { code: 1000, reason: "" } } else { .End }) }
+        events.reverse()
+        s.ahead.push(move events)
+        s.calls.push(call.clone())
+        id = s.calls.len()
+    }
+    id
+}
+
+priv fn Given.fits(g: Given, call: Call) -> bool {
+    if g.method != "" && g.method != call.method { return false }
+    if g.url.ends_with("*") { call.url.starts_with(g.url[0..g.url.len() - 1]) } else { call.url == g.url }
+}
+
+priv fn stage_next(s: std.sync.Shared<std.sync.Mutex<Stage>>, id: u64) -> Event {
+    let e: Event = .Nothing
+    s.with_mutex { mut s => if id > 0 && id <= s.ahead.len() { e = s.ahead[id - 1].pop() ?? .End } }
+    e
+}
+
+priv fn stage_write(s: std.sync.Shared<std.sync.Mutex<Stage>>, id: u64, bytes: [u8]) -> u64 {
+    if !bytes.is_empty() { s.with_mutex { mut s => if id > 0 && id <= s.calls.len() { s.calls[id - 1].body.push(.Bytes(std.slice.to_vec(bytes))) } } }
+    0
+}
+
+priv fn stage_asked(s: std.sync.Shared<std.sync.Mutex<Stage>>) -> Vec<Call> {
+    let all: Vec<Call> = []
+    s.with_mutex { mut s => all = s.calls.clone() }
+    all
+}
+
+priv fn stage_give(s: std.sync.Shared<std.sync.Mutex<Stage>>, more: Vec<Given>) {
+    s.with_mutex { mut s =>
+        let old = std.mem.replace(mut s.given, more.clone())
+        s.given.append_move(move old)
+    }
+}

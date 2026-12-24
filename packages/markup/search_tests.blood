@@ -1,0 +1,203 @@
+// Ported from nsh crates/nsh-base/src/text_view/search.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Tests of searching a document and marking the matches. Ranges are in bytes here, where nsh counts
+/// UTF-16.
+namespace markup
+
+/// The matches marked in `d` as `index:text`, the current one with a `*`, in order.
+priv fn shown_matches(d: Document) -> str {
+    let out = ""
+    for block in d.blocks { push_block_matches(mut out, block) }
+    move out
+}
+
+priv fn push_block_matches(mut out: str, block: Block) {
+    match block {
+        .Paragraph { content, .. } | .Heading { content, .. } => push_matches(mut out, content)
+        .List { items, .. } => for item in items { for child in item.children { push_block_matches(mut out, child) } }
+        .Quote { children, .. } => for child in children { push_block_matches(mut out, child) }
+        .Table { table } => {
+            for cell in table.head { push_matches(mut out, cell.content) }
+            for row in table.rows { for cell in row { push_matches(mut out, cell.content) } }
+        }
+        .Details { summary, children, .. } => {
+            push_matches(mut out, summary)
+            for child in children { push_block_matches(mut out, child) }
+        }
+        _ => {}
+    }
+}
+
+priv fn push_matches(mut out: str, content: Vec<Inline>) {
+    for inline in content {
+        match inline {
+            .SearchMatch { index, current, content: inner } => {
+                if !out.is_empty() { out.push(" ") }
+                let mark = if current { "*" } else { "" }
+                out.push("$index$mark:${inline_text(inner)}")
+            }
+            .Strong { content: inner } | .Emphasis { content: inner } | .Link { content: inner, .. } => push_matches(mut out, inner)
+            _ => {}
+        }
+    }
+}
+
+priv fn marked(d: Document, ranges: Vec<TextRange>, current: Option<u32>) -> Document { SearchMarks.new(ranges, current).document(d) }
+
+fn text_range(start: u64, end: u64) -> TextRange { TextRange { start, end } }
+
+priv fn paragraph_of(text: str) -> Block { Block.paragraph([Inline.text(text)]) }
+
+test "matches cover their ranges across blocks and styles" {
+    let doc = parse_markdown("Caf\u{e9} \u{2615} and **bold caf\u{e9}** here\n\n- one caf\u{e9}\n- \u{1f980} caf\u{e9} two\n\n| a | b |\n|---|---|\n| caf\u{e9} | x |\n\n> quoted [caf\u{e9}](https://x)")
+    let ranges = doc.find("caf\u{e9}", FindOptions { match_case: true })
+    assert ranges.len() == 5
+    let shown = marked(doc, ranges, .Some(2))
+    assert shown_matches(shown) == "0:caf\u{e9} 1:caf\u{e9} 2*:caf\u{e9} 3:caf\u{e9} 4:caf\u{e9}"
+    // The text that is shown and copied is the same.
+    assert shown.plain_text() == doc.plain_text()
+}
+
+test "a character is never split, a range takes the whole of it" {
+    let doc = parse_markdown("ab\u{1f980}cd")
+    // From inside the crab (bytes 2 to 6) to `c`.
+    assert shown_matches(marked(doc, [text_range(4, 7)], .None)) == "0:\u{1f980}c"
+    assert shown_matches(marked(doc, [text_range(2, 6)], .None)) == "0:\u{1f980}"
+    assert shown_matches(marked(doc, [text_range(2, 4)], .None)) == "0:\u{1f980}"
+}
+
+test "overlapping, empty and distant ranges are tamed" {
+    let doc = parse_markdown("hello world")
+    let ranges: Vec<TextRange> = [text_range(0, 5), text_range(3, 8), text_range(4, 4), text_range(50, 60)]
+    assert shown_matches(marked(doc, ranges, .Some(1))) == "0:hello 1*: wo"
+}
+
+test "ranges in any order keep their places" {
+    let doc = parse_markdown("abcdefghij")
+    // The first of two equal ranges wins; one that is turned around is none.
+    let ranges: Vec<TextRange> = [text_range(6, 9), text_range(4, 2), text_range(1, 5), text_range(1, 5), text_range(3, 7), text_range(2, 2)]
+    assert shown_matches(marked(doc, ranges, .Some(4))) == "2:bcde 4*:fg 0:hi"
+}
+
+test "one match runs over differently formatted text" {
+    let doc = Document.new([Block.paragraph([
+        Inline.text("pre ")
+        .Strong { content: [Inline.text("mid")] }
+        .Link { url: "https://example.com", title: .None, content: [Inline.text(" post")] }
+    ])])
+    let shown = marked(doc, doc.find("e mid po"), .Some(0))
+    assert shown_matches(shown) == "0*:e  0*:mid 0*: po"
+    assert shown.plain_text() == doc.plain_text()
+}
+
+test "ranges that meet inside a character do not share it" {
+    let crab = parse_markdown("ab\u{1f980}cd")
+    assert shown_matches(marked(crab, [text_range(2, 4), text_range(4, 6)], .Some(1))) == "0:\u{1f980}"
+    let extended = marked(crab, [text_range(0, 4), text_range(4, 7)], .Some(1))
+    assert shown_matches(extended) == "0:ab\u{1f980} 1*:c"
+    assert extended.plain_text() == "ab\u{1f980}cd"
+}
+
+test "the block an offset is in" {
+    // The blocks are at 0..5, 7..13 and 15..20.
+    let doc = parse_markdown("first\n\nsecond\n\nthird")
+    for (at, block) in [(0u64, 0u64), (4, 0), (6, 1), (7, 1), (15, 2), (99, 2)] { assert doc.block_at(at) == .Some(block) }
+    assert parse_markdown("").block_at(0) is .None
+    assert doc.block_ranges() == [text_range(0, 5), text_range(7, 13), text_range(15, 20)]
+}
+
+test "no ranges keep the document, and only touched blocks change" {
+    let doc = parse_markdown("first\n\nsecond")
+    assert marked(doc, [], .Some(0)) == doc
+    assert SearchMarks.new([], .None).is_empty()
+    let marks = SearchMarks.new(doc.find("second"), .None)
+    assert !marks.is_empty()
+    assert marks.block(doc.blocks[0], 0) is .None
+    assert marks.block(doc.blocks[1], 7) == .Some(Block.paragraph([.SearchMatch { index: 0, current: false, content: [Inline.text("second")] }]))
+}
+
+test "a range over a rule touches it, one that ends at it does not" {
+    let doc = Document.new([
+        Block.paragraph([Inline.text(""), Inline.text("abc"), Inline.text("")])
+        .Rule
+        paragraph_of("def")
+        .Rule
+        Block.paragraph([Inline.text(""), Inline.text("untouched")])
+    ])
+    assert doc.block_ranges() == [text_range(0, 3), text_range(5, 5), text_range(7, 10), text_range(12, 12), text_range(14, 23)]
+    let marks = SearchMarks.new([text_range(2, 8)], .None)
+    assert marks.block(doc.blocks[1], 5) is .Some(.Rule)
+    assert marks.block(doc.blocks[3], 12) is .None
+    // Empty text is dropped from a touched block and kept in the others.
+    let shown = marks.document(doc)
+    assert shown.blocks[0] == Block.paragraph([Inline.text("ab"), .SearchMatch { index: 0, current: false, content: [Inline.text("c")] }])
+    assert shown.blocks[4] == doc.blocks[4]
+    assert SearchMarks.new([text_range(2, 5), text_range(5, 8)], .None).block(doc.blocks[1], 5) is .None
+}
+
+test "the length of a text is counted as it is written" {
+    let inlines: Vec<Inline> = [
+        Inline.text("ascii caf\u{e9} \u{1f980} \u{4e2d}\u{6587}")
+        .Keyboard { text: "\u{2318}K" }
+        .Code { code: "fn f()" }
+        .Math { tex: "\\alpha + \\beta" }
+        .Strong { content: [Inline.text("bold")] }
+        .Emphasis { content: [Inline.text("em")] }
+        .Strikethrough { content: [Inline.text("del")] }
+        .Underline { content: [Inline.text("u")] }
+        .Highlight { content: [Inline.text("hi")], color: .Some("#ff0") }
+        .SearchMatch { index: 1, current: true, content: [Inline.text("hit")] }
+        .TextStyle { content: [Inline.text("styled")], color: .None }
+        .Superscript { content: [Inline.text("2")] }
+        .Subscript { content: [Inline.text("i")] }
+        .Small { content: [Inline.text("sm")] }
+        .Link { url: "https://example.com", title: .None, content: [Inline.text("lnk")] }
+        .Image { image: Image { src: "a.png", alt: "\u{1f980}alt" } }
+        .Break
+        .FootnoteReference { label: "z", index: 0 }
+        .FootnoteReference { label: "a", index: 9 }
+        .FootnoteReference { label: "b", index: 10 }
+        .FootnoteReference { label: "max", index: 4294967295 }
+        .Custom { node: CustomNode { name: "c1", content: [Inline.text("\u{1f980}c")] } }
+        .Custom { node: CustomNode { name: "c2", children: [paragraph_of("x"), paragraph_of("y")], text: "ignored" } }
+        .Custom { node: CustomNode { name: "c3", text: "raw" } }
+    ]
+    let blocks: Vec<Block> = [
+        Block.paragraph(inlines.clone())
+        .Heading { level: 2, content: [Inline.text("\u{6807}\u{9898}")], anchor: .None, align: .None }
+        .Quote { children: [paragraph_of("q1"), paragraph_of("q2")], alert: .None }
+        .List { ordered: true, start: 1, loose: false, items: [ListItem.new([paragraph_of("a"), paragraph_of("b")]), ListItem.new([paragraph_of("c")])] }
+        .Code { code: CodeBlock.new(.Some("rs"), "let x = \"y\";\n\n") }
+        .Math { tex: "E = mc^2" }
+        .Table { table: Table { head: [TableCell.new([Inline.text("h1")]), TableCell.new([Inline.text("h2")])], rows: [[TableCell.new([Inline.text("r1")]), TableCell.new([Inline.text("r2")])], []] } }
+        .Table { table: Table { rows: [[TableCell.new([Inline.text("no head")])], [TableCell.new([Inline.text("c1")]), TableCell.new([Inline.text("c2")])]] } }
+        .Rule
+        .Details { open: false, summary: [Inline.text("sum")], children: [] }
+        .Details { open: true, summary: [Inline.text("sum")], children: [paragraph_of("d1"), paragraph_of("d2")] }
+        .Custom { node: CustomNode { name: "b1", content: [Inline.text("wins")], children: [paragraph_of("ignored")], text: "ignored" } }
+        .Custom { node: CustomNode { name: "b2", children: [paragraph_of("ch1"), paragraph_of("ch2")], text: "ignored" } }
+        .Custom { node: CustomNode { name: "b3", text: "leaf" } }
+    ]
+    for inline in inlines { assert text_length(Block.paragraph([inline.clone()])) == inline.plain_text().len() }
+    for block in blocks { assert text_length(block) == block.plain_text().len() }
+}
+
+test "a match is found over blocks and formatting, in any case" {
+    let doc = parse_markdown("The **Que**en of\n\nqueens")
+    assert doc.plain_text() == "The Queen of\n\nqueens"
+    assert doc.find("queen") == [text_range(4, 9), text_range(14, 19)]
+    assert doc.find("queen", FindOptions { match_case: true }) == [text_range(14, 19)]
+    assert doc.find("queen", FindOptions { whole_word: true }) == [text_range(4, 9)]
+    assert doc.find("of\n\nq") == [text_range(10, 15)]
+    assert doc.find("").is_empty()
+    assert doc.find("nothing").is_empty()
+}
+
+test "found matches do not overlap, and none is missed after a false start" {
+    assert find_text("aaaa", "aa") == [text_range(0, 2), text_range(2, 4)]
+    assert find_text("aabaabaaab", "aabaaa") == [text_range(3, 9)]
+    assert find_text("abababac", "ababac") == [text_range(2, 8)]
+    // Letters of other scripts match in either case, whatever their length.
+    assert find_text("\u{c4}\u{e4} \u{41f}\u{43f}", "\u{e4}") == [text_range(0, 2), text_range(2, 4)]
+    assert find_text("cat concat cat_ cat", "cat", FindOptions { whole_word: true }) == [text_range(0, 3), text_range(16, 19)]
+}

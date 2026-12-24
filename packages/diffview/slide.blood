@@ -1,0 +1,185 @@
+// Ported from imara-diff 0.2.0 (Apache-2.0, Copyright Pascal Kuthe), changed; nsh places hunks with it.
+/// Moves changes to where a reader expects them. A run of added lines can often start a line earlier
+/// or later and mean the same: runs that touch are joined, additions line up with deletions, and the
+/// rest go where git's indent heuristic puts them.
+namespace diffview
+
+/// The changed run being moved, and the range of the other side at the same place.
+priv struct Slider { added: Vec<bool>, removed: Vec<bool>, before: Span, after: Span }
+
+/// Moves the changes of both sides. With `by_indent`, a free run goes to the best split by
+/// indentation, otherwise as far down as it can.
+priv fn settle(t: Tokens, mut c: Changes, by_indent: bool) {
+    let s = Slider { added: std.mem.take(mut c.new), removed: std.mem.take(mut c.old), before: Span {}, after: Span {} }
+    s.run(t.new, t.indents, by_indent)
+    let back = Slider { added: std.mem.take(mut s.removed), removed: std.mem.take(mut s.added), before: Span {}, after: Span {} }
+    back.run(t.old, t.indents, by_indent)
+    c.old = std.mem.take(mut back.added)
+    c.new = std.mem.take(mut back.removed)
+}
+
+priv fn Slider.run(mut s: Slider, ids: Vec<u32>, indents: Vec<u8>, by_indent: bool) {
+    while s.next_run() {
+        let top: u64 = 0
+        let replaces = false
+        loop {
+            while s.up(ids) {}
+            top = s.after.end
+            replaces = !s.before.is_empty()
+            let len = s.after.len()
+            while s.down(ids) { if !s.before.is_empty() { replaces = true } }
+            // Joined with a run below it: it may now go further up.
+            if s.after.len() == len { break }
+        }
+        if s.after.end == top { continue }
+        if replaces {
+            while s.before.is_empty() && s.up(ids) {}
+        } else if by_indent {
+            let end = best_end(ids, indents, s.after, top)
+            while s.after.end > end && s.up(ids) {}
+        }
+    }
+}
+
+/// Moves on to the next changed run, keeping `before` at the same place of the other side.
+priv fn Slider.next_run(mut s: Slider) -> bool {
+    let start = s.after.end
+    while start < s.added.len() && !s.added[start] { start += 1 }
+    if start == s.added.len() { return false }
+    let skip = start - s.after.end
+    let passed: u64 = 0
+    loop {
+        let from = s.before.end
+        while from < s.removed.len() && !s.removed[from] { from += 1 }
+        let same = from - s.before.end
+        if passed + same > skip || (from == s.removed.len() && passed + same == skip) {
+            let at = s.before.end + (skip - passed)
+            s.before = span(at, at)
+            break
+        }
+        passed += same
+        s.before = span(from, run_end(s.removed, from))
+        if passed == skip { break }
+    }
+    s.after = span(start, run_end(s.added, start))
+    true
+}
+
+priv fn run_end(changed: Vec<bool>, at: u64) -> u64 {
+    let i = at
+    while i < changed.len() && changed[i] { i += 1 }
+    i
+}
+
+priv fn run_start(changed: Vec<bool>, at: u64) -> u64 {
+    let i = at
+    while i > 0 && changed[i - 1] { i -= 1 }
+    i
+}
+
+priv fn Slider.down(mut s: Slider, ids: Vec<u32>) -> bool {
+    let at = s.after
+    if at.end >= ids.len() || ids[at.start] != ids[at.end] { return false }
+    s.added[at.start] = false
+    s.added[at.end] = true
+    s.after = span(at.start + 1, run_end(s.added, at.end))
+    let from = s.before.end + 1
+    s.before = span(from, run_end(s.removed, from))
+    true
+}
+
+priv fn Slider.up(mut s: Slider, ids: Vec<u32>) -> bool {
+    let at = s.after
+    if at.start == 0 || ids[at.start - 1] != ids[at.end - 1] { return false }
+    s.added[at.start - 1] = true
+    s.added[at.end - 1] = false
+    s.after = span(run_start(s.added, at.start - 1), at.end - 1)
+    let to = s.before.start - 1
+    s.before = span(run_start(s.removed, to), to)
+    true
+}
+
+/// A run is tried at this many places at most.
+priv const MAX_SLIDE: u64 = 100
+priv const MAX_BLANKS: u64 = 20
+
+/// How bad it is to split the text at a line: less is better.
+@derive(Copy)
+priv struct Split { indent: i64, penalty: i64 }
+
+/// Where the run `at` should end, from `top` to its end.
+priv fn best_end(ids: Vec<u32>, indents: Vec<u8>, at: Span, top: u64) -> u64 {
+    let size = at.len()
+    let from = std.num.max(top, at.start - 1)
+    if at.end > from + MAX_SLIDE { from = at.end - MAX_SLIDE }
+    let best = from
+    let least = splits(ids, indents, from - size, from)
+    for end in from + 1..at.end + 1 {
+        let s = splits(ids, indents, end - size, end)
+        let indent: i64 = if s.indent > least.indent { 60 } else if s.indent < least.indent { -60 } else { 0 }
+        if indent + s.penalty - least.penalty <= 0 {
+            least = s
+            best = end
+        }
+    }
+    best
+}
+
+priv fn splits(ids: Vec<u32>, indents: Vec<u8>, start: u64, end: u64) -> Split {
+    let a = split_at(ids, indents, start)
+    let b = split_at(ids, indents, end)
+    Split { indent: a.indent + b.indent, penalty: a.penalty + b.penalty }
+}
+
+/// The first line with text in `ids`, `step` lines away at a time from `at`: how many blank lines come
+/// before it and its indentation, `BLANK` when there is none.
+priv fn text_from(ids: Vec<u32>, indents: Vec<u8>, at: u64, down: bool) -> (u64, u8) {
+    let blanks: u64 = 0
+    loop {
+        if if down { at + blanks >= ids.len() } else { blanks >= at } { return (blanks, BLANK) }
+        if blanks == MAX_BLANKS { return (blanks, 0) }
+        let indent = indents[ids[if down { at + blanks } else { at - blanks - 1 }].to_u64()]
+        if indent != BLANK { return (blanks, indent) }
+        blanks += 1
+    }
+}
+
+/// Git's score of a split before line `at`, with its weights. Blank lines before the end of the text
+/// count as git counts them; imara-diff, and so nsh, miscounts them there.
+priv fn split_at(ids: Vec<u32>, indents: Vec<u8>, at: u64) -> Split {
+    let at_end = at >= ids.len()
+    let own = if at_end { BLANK } else { indents[ids[at].to_u64()] }
+    let (blank_above, above) = text_from(ids, indents, at, false)
+    let (blank_below, below) = if at_end { (0u64, BLANK) } else { text_from(ids, indents, at + 1, true) }
+    let penalty: i64 = 0
+    if above == BLANK && blank_above == 0 { penalty += 1 }
+    if at_end { penalty += 21 }
+    let after: i64 = if own == BLANK { blank_below.to_i64() + 1 } else { 0 }
+    let blanks = after + blank_above.to_i64()
+    penalty += -30 * blanks + 6 * after
+    let indent = if own == BLANK { below } else { own }
+    if indent != BLANK && above != BLANK && indent != above {
+        let near = blanks != 0
+        penalty += if indent > above {
+            if near { 10 } else { -4 }
+        } else if below == BLANK || below <= indent {
+            if near { 17 } else { 23 }
+        } else if near { 17 } else { 24 }
+    }
+    Split { indent: if indent == BLANK { -1 } else { indent.to_i64() }, penalty }
+}
+
+/// The changes as hunks. Equal lines are between any two.
+priv fn hunks_of(c: Changes) -> Vec<Hunk> {
+    let out: Vec<Hunk> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < c.old.len() || j < c.new.len() {
+        let old = span(i, run_end(c.old, i))
+        let new = span(j, run_end(c.new, j))
+        if !old.is_empty() || !new.is_empty() { out.push(Hunk { old, new }) }
+        i = old.end + 1
+        j = new.end + 1
+    }
+    move out
+}

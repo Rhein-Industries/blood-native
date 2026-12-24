@@ -38,6 +38,13 @@ static GskRoundedRect rounded(const BnLook *l, float w, float h, float grow) {
     return r;
 }
 
+/* What the border and `pad` leave of a shape, with the corners that go with it. */
+static GskRoundedRect inner_shape(const BnLook *l, GskRoundedRect shape, BnSides pad) {
+    const BnSides *b = &l->border;
+    gsk_rounded_rect_shrink(&shape, line(b->top + pad.top), line(b->right + pad.right), line(b->bottom + pad.bottom), line(b->left + pad.left));
+    return shape;
+}
+
 static void add_gradient(GtkSnapshot *snap, const BnGradient *g, const graphene_rect_t *box) {
     if (!g->n) return;
     float w = box->size.width, h = box->size.height;
@@ -251,18 +258,24 @@ static void snapshot(GtkWidget *w, GtkSnapshot *snap) {
 
     graphene_rect_t inside = bn_inside(v, &l, width, height);
     gboolean clip = l.clip || v->kind == BN_KIND_SCROLL;
-    if (clip) gtk_snapshot_push_rounded_clip(snap, &shape);
+    GskRoundedRect hole = inner_shape(&l, shape, (BnSides){0});
+    if (clip) gtk_snapshot_push_rounded_clip(snap, &hole);
     GdkRGBA ink;
     gtk_widget_get_color(w, &ink);
     if (v->layout && !v->inner) {
-        /* The size was rounded to pixels after measuring; the lines must still break alike. */
-        if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(inside.size.width + 0.6));
+        if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(inside.size.width + BN_HAIR));
         gtk_snapshot_save(snap);
-        gtk_snapshot_translate(snap, &inside.origin);
+        gtk_snapshot_translate(snap, &GRAPHENE_POINT_INIT(inside.origin.x + bn_text_shift(v, inside.size.width), inside.origin.y));
         gtk_snapshot_append_layout(snap, v->layout, &ink);
         gtk_snapshot_restore(snap);
     }
-    if (v->image) add_image(snap, v, inside);
+    if (v->image) {
+        gboolean round = l.radius[0] > 0 || l.radius[1] > 0 || l.radius[2] > 0 || l.radius[3] > 0;
+        GskRoundedRect frame = inner_shape(&l, shape, v->pad);
+        if (round) gtk_snapshot_push_rounded_clip(snap, &frame);
+        add_image(snap, v, inside);
+        if (round) gtk_snapshot_pop(snap);
+    }
     if (v->kind == BN_KIND_CANVAS && v->content && inside.size.width > 0 && inside.size.height > 0) {
         /* This becomes a picture of the whole drawing, which has to fit into memory. */
         inside.size.width = MIN(inside.size.width, 1e5f);
@@ -346,6 +359,8 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
             int cw = width - (int)(left + v->look.border.right + (whole ? 0 : v->pad.right));
             int ch = height - (int)(top + v->look.border.bottom + (whole ? 0 : v->pad.bottom));
             int need_w, need_h;
+            /* GTK's labels put letters on whole points, which would break lines elsewhere than was measured. */
+            if (GTK_IS_LABEL(c)) pango_context_set_round_glyph_positions(gtk_widget_get_pango_context(c), FALSE);
             gtk_widget_measure(c, GTK_ORIENTATION_HORIZONTAL, -1, &need_w, NULL, NULL, NULL);
             cw = MAX(cw, need_w);
             gtk_widget_measure(c, GTK_ORIENTATION_VERTICAL, cw, &need_h, NULL, NULL, NULL);
@@ -545,6 +560,7 @@ BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role) {
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(s), GTK_WIDGET(v->holder));
         /* A press on something half in view must not move it away; for the keyboard the core asks. */
         gtk_viewport_set_scroll_to_focus(GTK_VIEWPORT(gtk_scrolled_window_get_child(GTK_SCROLLED_WINDOW(s))), FALSE);
+        bn_watch_scroller(v, s);
         bn_view_set_inner(v, s);
     }
     return v;

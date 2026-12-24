@@ -1,8 +1,12 @@
 /* Drives the GTK host without the core: buffers that are cut short or make no sense, views that go
- * away while something happens to them, calls after the end, and memory over many updates.
+ * away while something happens to them, what a real mouse and keyboard bring about, what is on the
+ * screen, calls after the end, and memory over many updates.
  * checks/host.sh builds this with the sanitizers and runs it. */
 #include "../desktop/host/gtk_host.h"
+#include <dlfcn.h>
+#include <gdk/x11/gdkx.h>
 #include <malloc.h>
+#include <math.h>
 #include <stdio.h>
 
 static int failed, passed;
@@ -194,12 +198,14 @@ static void change(void) {
     case 16: u8(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: u8(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(5)) {
+        switch (roll(7)) {
         case 0: u8(BN_OP_FOCUS); u64(id); break;
         case 1: u8(BN_OP_BLUR); break;
         case 2: u8(BN_OP_REVEAL); u64(id); break;
         case 3: u8(BN_OP_SCROLL_TO); u64(id); f32(number()); f32(number()); u8((uint8_t)roll(2)); break;
         case 4: u8(BN_OP_SELECT); u64(id); u64(roll(9)); u64(one_in(4) ? G_MAXUINT64 : roll(9)); break;
+        case 5: u8(BN_OP_PASTE); u64(id); break;
+        case 6: u8(BN_OP_TYPE_AT); u64(id); for (int i = 0; i < 4; i++) f32(number()); break;
         }
         break;
     default:
@@ -320,7 +326,7 @@ static void field(uint64_t id, gboolean many, const char *text) {
     g_byte_array_unref(part);
 }
 
-typedef struct { uint8_t kind; uint64_t id; double a; char text[64]; } Got;
+typedef struct { uint8_t kind; uint64_t id; double a, b, c; uint32_t mods, code; char text[64]; } Got;
 /* The next event, or one of kind 0. */
 static Got next(double ms) {
     Got g = {0};
@@ -331,6 +337,10 @@ static Got next(double ms) {
     memcpy(&g.kind, p, 1);
     memcpy(&g.id, p + 1, 8);
     memcpy(&g.a, p + 17, 8);
+    memcpy(&g.b, p + 25, 8);
+    memcpy(&g.c, p + 33, 8);
+    memcpy(&g.mods, p + 49, 4);
+    memcpy(&g.code, p + 53, 4);
     memcpy(g.text, p + BN_EVENT_HEAD, MIN(n - BN_EVENT_HEAD, sizeof g.text - 1));
     free(p);
     return g;
@@ -477,6 +487,479 @@ static void ends(void) {
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
     check(strncmp(views(), "0 1 ", 4) == 0, "a window can be closed and opened again");
     begin(); remove_it(1); end();
+}
+
+/* ---- a real mouse and keyboard ---- */
+
+/* The X server makes these up, so GTK takes them for real. The library has no header here. */
+static int (*x_move)(Display *, int, int, int, unsigned long);
+static int (*x_button)(Display *, unsigned, int, unsigned long);
+static int (*x_key)(Display *, unsigned, int, unsigned long);
+static Display *screen;
+static Window x_window;
+
+static gboolean has_input(void) {
+    void *lib = dlopen("libXtst.so.6", RTLD_NOW);
+    if (!lib || !GDK_IS_X11_DISPLAY(gdk_display_get_default())) return FALSE;
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    screen = gdk_x11_display_get_xdisplay(gdk_display_get_default());
+    x_window = gdk_x11_surface_get_xid(gtk_native_get_surface(GTK_NATIVE(bn_window)));
+G_GNUC_END_IGNORE_DEPRECATIONS
+    *(void **)&x_move = dlsym(lib, "XTestFakeMotionEvent");
+    *(void **)&x_button = dlsym(lib, "XTestFakeButtonEvent");
+    *(void **)&x_key = dlsym(lib, "XTestFakeKeyEvent");
+    /* There may be no window manager to do it. */
+    XSetInputFocus(screen, x_window, RevertToPointerRoot, CurrentTime);
+    drain(100);
+    return x_move && x_button && x_key;
+}
+
+/* ---- a desktop that is dark or light ---- */
+
+static guint32 scheme;
+#define PORTAL "org.freedesktop.portal.Settings"
+#define PORTAL_AT "/org/freedesktop/portal/desktop"
+
+static void on_scheme_read(GDBusConnection *c, const char *from, const char *path, const char *iface, const char *method, GVariant *args, GDBusMethodInvocation *call, gpointer data) {
+    (void)c, (void)from, (void)path, (void)iface, (void)method, (void)args, (void)data;
+    g_dbus_method_invocation_return_value(call, g_variant_new("(v)", g_variant_new_variant(g_variant_new_uint32(scheme))));
+}
+/* What the app was told last, or -1 if nothing. */
+static int told_dark(void) {
+    int dark = -1;
+    for (Got g = next(1000); g.kind; g = next(200)) if (g.kind == BN_EV_ENV) dark = (g.mods & BN_ENV_DARK) != 0;
+    return dark;
+}
+static int turned(GDBusConnection *c, guint32 to) {
+    g_dbus_connection_emit_signal(c, NULL, PORTAL_AT, PORTAL, "SettingChanged", g_variant_new("(ssv)", "org.freedesktop.appearance", "color-scheme", g_variant_new_uint32(to)), NULL);
+    return told_dark();
+}
+
+/* Stands in for the desktop's settings portal, on a bus of its own. */
+static int dark_and_light(void) {
+    static const GDBusInterfaceVTable calls = {.method_call = on_scheme_read};
+    GTestDBus *own = g_test_dbus_new(G_TEST_DBUS_NONE);
+    char *x11 = g_strdup(g_getenv("DISPLAY"));
+    g_test_dbus_up(own); /* which takes the display away */
+    if (x11) g_setenv("DISPLAY", x11, TRUE);
+    g_free(x11);
+    GDBusConnection *c = g_bus_get_sync(G_BUS_TYPE_SESSION, NULL, NULL);
+    GDBusNodeInfo *what = g_dbus_node_info_new_for_xml("<node><interface name='" PORTAL "'><method name='Read'><arg type='s' direction='in'/><arg type='s' direction='in'/>"
+        "<arg type='v' direction='out'/></method><signal name='SettingChanged'><arg type='s'/><arg type='s'/><arg type='v'/></signal></interface></node>", NULL);
+    if (!c || !what) { fprintf(stderr, "no bus\n"); return 2; }
+    g_dbus_connection_set_exit_on_close(c, FALSE);
+    g_dbus_connection_register_object(c, PORTAL_AT, what->interfaces[0], &calls, NULL, NULL, NULL);
+    g_bus_own_name_on_connection(c, "org.freedesktop.portal.Desktop", G_BUS_NAME_OWNER_FLAGS_NONE, NULL, NULL, NULL, NULL);
+    scheme = 1;
+    if (!bn_open((const uint8_t *)"Host", 4, 500, 400)) { fprintf(stderr, "no display\n"); return 2; }
+    check(told_dark() == 1, "a window on a dark desktop is told so");
+    check(turned(c, 0) == 0, "and when that has no preference any more");
+    check(turned(c, 1) == 1 && turned(c, 2) == 0, "and of each change");
+    check(turned(c, 0) == -1, "but only if it is one");
+    bn_close();
+    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, NULL);
+    scheme = 2;
+    bn_open((const uint8_t *)"Host", 4, 500, 400);
+    check(told_dark() == 0 && turned(c, 0) == 1, "without a preference GTK's own settings count");
+    bn_close();
+    g_dbus_node_info_unref(what);
+    g_test_dbus_stop(own);
+    return -1;
+}
+
+/* What the views heard since, in words. Waits for `last` or, without one, until all is quiet. The
+ * pointer passing over views and the scrolling itself are left out unless `last` names them. */
+static const char *heard(const char *last) {
+    static GString *all;
+    if (!all) all = g_string_new(NULL);
+    g_string_truncate(all, 0);
+    double from = bn_now();
+    char *before = NULL;
+    gboolean seen = FALSE;
+    while (bn_now() - from < (last ? 5000 : 10000)) {
+        Got g = next(seen || !last ? 120 : 200);
+        if (!g.kind) { if (seen || !last) break; continue; }
+        char *w = NULL, *cut = strchr(g.text, 0x1f);
+        uint32_t phase = g.code & 0xff;
+        if (cut) *cut = 0;
+        if (g.kind == BN_EV_PRESS) w = g_strdup_printf("press %g", g.a);
+        else if (g.kind == BN_EV_POINTER && phase == 0) w = g_strdup_printf("down %u %g", g.code >> 8, g.c);
+        else if (g.kind == BN_EV_POINTER && phase < 4) w = g_strdup(phase == 1 ? "move" : phase == 2 ? "up" : "cancel");
+        else if (g.kind == BN_EV_ACTIVE) w = g_strdup(g.a ? "active" : "idle");
+        else if (g.kind == BN_EV_FOCUS) w = g_strdup(!g.a ? "blur" : g.b ? "ring" : "focus");
+        else if (g.kind == BN_EV_KEY && g.a) w = g_strdup_printf("key %s%s", g.mods & BN_CTRL ? "ctrl-" : g.mods & BN_SHIFT ? "shift-" : "", g.text);
+        else if (g.kind == BN_EV_TEXT) w = g_strdup_printf("text %s", g.text);
+        else if (g.kind == BN_EV_KEY_TEXT) w = g_strdup_printf("typed %s", g.text);
+        else if (g.kind == BN_EV_WHEEL) w = g_strdup_printf("wheel %g", g.b);
+        else if (g.kind == BN_EV_CONTEXT) w = g_strdup_printf("context %g %g", g.a, g.b);
+        else if (g.kind == BN_EV_SCROLL && last && strstr(last, "scroll")) w = g_strdup("scroll");
+        if (!w) continue;
+        char *one = g_strdup_printf("%" G_GUINT64_FORMAT " %s", g.id, w);
+        if (g_strcmp0(one, before) != 0) g_string_append_printf(all, "%s%s", all->len ? ", " : "", one);
+        if (last && !strcmp(one, last)) seen = TRUE;
+        g_free(before);
+        g_free(w);
+        before = one;
+    }
+    g_free(before);
+    return all->str;
+}
+
+static void expect(const char *what, const char *name) {
+    const char *last = strrchr(what, ',');
+    const char *got = heard(*what ? last ? last + 2 : what : NULL);
+    if (strcmp(got, what) != 0) fprintf(stderr, "      heard \"%s\"\n      not   \"%s\"\n", got, what);
+    check(strcmp(got, what) == 0, name);
+}
+
+/* Moves the pointer to a point of a view. */
+static void point_at(uint64_t id, float x, float y) {
+    BnView *v = bn_find(id);
+    graphene_point_t p;
+    double left, top;
+    int wx, wy;
+    Window child;
+    if (!v || !gtk_widget_compute_point(GTK_WIDGET(v), bn_window, &GRAPHENE_POINT_INIT(x, y), &p)) return;
+    gtk_native_get_surface_transform(GTK_NATIVE(bn_window), &left, &top);
+    XTranslateCoordinates(screen, x_window, DefaultRootWindow(screen), 0, 0, &wx, &wy, &child);
+    x_move(screen, -1, wx + (int)lround(left + (double)p.x), wy + (int)lround(top + (double)p.y), 0);
+    XSync(screen, False);
+}
+static void button(unsigned n, gboolean on) { x_button(screen, n, on, 0); XSync(screen, False); }
+static void click(unsigned n) { button(n, TRUE); button(n, FALSE); }
+static void turn(int by) { for (int i = 0; i < abs(by); i++) click(by > 0 ? 5 : 4); }
+static void type(guint key, guint with) {
+    unsigned code = XKeysymToKeycode(screen, key), held = with ? XKeysymToKeycode(screen, with) : 0;
+    if (held) x_key(screen, held, 1, 0);
+    x_key(screen, code, 1, 0);
+    x_key(screen, code, 0, 0);
+    if (held) x_key(screen, held, 0, 0);
+    XSync(screen, False);
+}
+static void place(uint64_t id, float x, float y, float w, float h) {
+    u8(BN_OP_FRAME); u64(id); f32(x); f32(y); f32(w); f32(h); for (int i = 0; i < 4; i++) f32(0);
+}
+static void scroller(uint64_t id, uint8_t x, uint8_t y, uint8_t bars, float w, float h) {
+    u8(BN_OP_CONTENT); u64(id); u32(3); u8(x); u8(y); u8(bars);
+    u8(BN_OP_EXTENT); u64(id); f32(w); f32(h);
+}
+static double scrolled(uint64_t id, gboolean down) {
+    GtkScrolledWindow *s = GTK_SCROLLED_WINDOW(bn_find(id)->inner);
+    return gtk_adjustment_get_value(down ? gtk_scrolled_window_get_vadjustment(s) : gtk_scrolled_window_get_hadjustment(s));
+}
+/* Two double clicks in a row must not be taken for four. */
+static void rest(void) { drain(0); double from = bn_now(); while (bn_now() - from < 450) drain(50); }
+
+static void pointer(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_POINTER | BN_WANTS_PRESS | BN_WANTS_ACTIVE | BN_WANTS_CONTEXT);
+    create(2, 0, 1, BN_KIND_VIEW, 0); place(2, 10, 150, 200, 120); wants(2, BN_WANTS_POINTER);
+    create(3, 1, 0, BN_KIND_VIEW, 0); place(3, 100, 0, 100, 60); wants(3, BN_DISABLED);
+    end();
+    drain(100);
+    point_at(1, 20, 20); button(1, TRUE); point_at(1, 60, 60); point_at(1, 70, 70); button(1, FALSE);
+    expect("1 down 0 1, 1 active, 1 move, 1 up, 1 idle, 1 press 1", "a view that wants the pointer and presses hears of both, a drag in it included");
+    rest();
+    point_at(1, 20, 20); button(1, TRUE); point_at(1, 60, 300); button(1, FALSE);
+    expect("1 down 0 1, 1 active, 1 move, 1 up, 1 idle", "let go elsewhere it is not pressed");
+    rest();
+    point_at(1, 20, 20); click(1); click(1); point_at(2, 20, 20); click(1);
+    expect("1 down 0 1, 1 active, 1 up, 1 idle, 1 press 1, 1 down 0 2, 1 active, 1 up, 1 idle, 1 press 2, 2 down 0 1, 2 up", "a second click counts only where the first was");
+    rest();
+    point_at(1, 20, 20); click(2);
+    expect("1 down 1 1, 1 up", "the middle button is a button of the pointer");
+    click(3);
+    expect("1 context 20 20", "the secondary button asks for the menu and does nothing else");
+    point_at(1, 150, 20); click(1);
+    expect("", "a press on something disabled is not meant for what is around it");
+    point_at(1, 20, 20); button(1, TRUE);
+    expect("1 down 0 1, 1 active", "a press begins");
+    begin(); wants(1, BN_WANTS_POINTER); end();
+    point_at(1, 40, 40); button(1, FALSE);
+    expect("1 move, 1 up", "a view that wants no presses any more still ends the drag");
+    begin(); wants(1, BN_WANTS_POINTER | BN_WANTS_PRESS); end();
+    rest();
+    point_at(1, 20, 20); click(1);
+    expect("1 down 0 1, 1 up, 1 press 1", "and hears presses once it wants them again");
+    point_at(1, 20, 20); button(1, TRUE);
+    begin(); remove_it(1); end();
+    button(1, FALSE);
+    expect("", "one that goes away while it is held says nothing more");
+    begin(); remove_it(2); end();
+}
+
+/* The press of a finger cannot be made up, but its gesture can. */
+static void finger(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_CONTEXT);
+    create(2, 1, 0, BN_KIND_VIEW, 0); place(2, 30, 40, 50, 50);
+    create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 100, 40, 50, 50); field(3, FALSE, "text");
+    end();
+    drain(50);
+    GListModel *all = gtk_widget_observe_controllers(GTK_WIDGET(bn_stage));
+    for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
+        GObject *c = g_list_model_get_item(all, i);
+        if (GTK_IS_GESTURE_LONG_PRESS(c)) { g_signal_emit_by_name(c, "pressed", 45.0, 55.0); g_signal_emit_by_name(c, "pressed", 115.0, 55.0); }
+        g_object_unref(c);
+    }
+    g_object_unref(all);
+    expect("1 context 35 45", "a finger held on a view asks for the menu of the one around it, but not on a field");
+    begin(); remove_it(1); end();
+}
+
+static void keyboard(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE);
+    create(2, 0, 1, BN_KIND_SCROLL, 0); place(2, 10, 150, 200, 120); scroller(2, 0, 1, 1, 200, 900);
+    create(3, 2, 0, BN_KIND_INPUT, 0); place(3, 0, 0, 200, 30); field(3, FALSE, "ab");
+    create(4, 2, 3, BN_KIND_CONTROL, 0); place(4, 0, 40, 200, 40);
+    u8(BN_OP_CONTENT); u64(4); u32(1 + 24 + 4 + 2); u8(BN_BUTTON); f64(0); f64(0); f64(1); str("ok");
+    end();
+    drain(100);
+    point_at(1, 20, 20); click(1);
+    expect("1 focus", "a click gives the focus without a ring");
+    type(GDK_KEY_c, GDK_KEY_Control_L);
+    expect("1 key ctrl-Control, 1 key ctrl-c", "a shortcut does not bring the ring");
+    type(GDK_KEY_Down, 0);
+    expect("1 ring, 1 key ArrowDown", "a key does, before it is heard");
+    click(1);
+    expect("1 focus", "and the next click takes it away");
+    type(GDK_KEY_Tab, 0);
+    expect("1 key Tab, 1 ring", "Tab brings it where it has nowhere to go");
+    begin(); u8(BN_OP_FOCUS); u64(3); end();
+    drain(20);
+    type(GDK_KEY_Page_Down, 0); type(GDK_KEY_Down, 0);
+    expect("3 key PageDown, 3 key ArrowDown", "keys that a field in a scrolling view has no use for reach the app");
+    type(GDK_KEY_End, 0); type(GDK_KEY_BackSpace, 0);
+    expect("3 text a", "Backspace takes away what is there");
+    type(GDK_KEY_BackSpace, 0);
+    expect("3 text ", "to the last letter");
+    type(GDK_KEY_BackSpace, 0);
+    expect("3 key Backspace", "after which it reaches the app as well");
+    begin(); u8(BN_OP_FOCUS); u64(4); end();
+    drain(20);
+    type(GDK_KEY_End, 0); type(GDK_KEY_Page_Down, 0); type(GDK_KEY_Home, 0);
+    expect("4 key End, 4 key PageDown, 4 key Home", "so do those that a button has no use for");
+    check(scrolled(2, TRUE) == 0, "and GTK does not scroll by itself");
+    begin(); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE | BN_WANTS_TEXT); u8(BN_OP_FOCUS); u64(1); end();
+    drain(20);
+    type(GDK_KEY_h, 0); type(GDK_KEY_Left, 0); type(GDK_KEY_H, GDK_KEY_Shift_L);
+    expect("1 typed h, 1 key ArrowLeft, 1 key shift-Shift, 1 typed H", "a view that text is typed into gets text, and as keys only what is none");
+    begin(); wants(1, BN_WANTS_FOCUS | BN_FOCUSABLE); end();
+    drain(20);
+    type(GDK_KEY_h, 0);
+    expect("1 key h", "until it wants none any more");
+    begin(); remove_it(1); remove_it(2); end();
+}
+
+static void wheel(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0); place(1, 10, 10, 300, 300); scroller(1, 0, 1, 1, 300, 2000);
+    create(2, 1, 0, BN_KIND_SCROLL, 0); place(2, 0, 0, 200, 80); scroller(2, 1, 0, 1, 900, 80);
+    create(3, 1, 2, BN_KIND_SCROLL, 0); place(3, 0, 100, 200, 90); scroller(3, 0, 1, 1, 200, 120);
+    create(4, 1, 3, BN_KIND_INPUT, 0); place(4, 0, 200, 200, 40); field(4, TRUE, "short");
+    end();
+    drain(100);
+    point_at(2, 50, 40); turn(1);
+    heard(NULL);
+    double at = scrolled(1, TRUE);
+    check(at > 0 && scrolled(2, FALSE) == 0, "over a row that goes sideways the wheel scrolls the page");
+    rest();
+    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); end();
+    x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 1, 0); turn(1); x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 0, 0); XSync(screen, False);
+    heard(NULL);
+    check(scrolled(1, TRUE) == 0 && scrolled(2, FALSE) > 0, "and with Shift the row");
+    rest();
+    point_at(3, 50, 40); turn(8);
+    heard(NULL);
+    check(scrolled(1, TRUE) == 0 && fabs(scrolled(3, TRUE) - 30) < 1, "a turn that began in a view ends in it");
+    rest();
+    turn(1);
+    heard(NULL);
+    check(scrolled(1, TRUE) > 0 && fabs(scrolled(3, TRUE) - 30) < 1, "the next one goes on with the page");
+    rest();
+    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); end();
+    drain(50);
+    point_at(4, 50, 20); turn(1);
+    heard(NULL);
+    check(scrolled(1, TRUE) > 0, "a small text area does not hold it up");
+    rest();
+    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(0); u8(0); wants(2, BN_WANTS_WHEEL); wants(3, BN_WANTS_WHEEL); end();
+    drain(50);
+    point_at(2, 50, 40); turn(1);
+    expect("2 wheel 1", "a view that scrolls and wants the wheel gets it");
+    point_at(3, 50, 40); turn(-1);
+    expect("3 wheel -1", "whichever way it turns");
+    check(scrolled(1, TRUE) == 0, "and nothing scrolls then");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
+/* A user who presses, turns and types while the views under the pointer come and go. */
+static void rough_hands(uint32_t seeds) {
+    static const guint keys[] = {GDK_KEY_Tab, GDK_KEY_Return, GDK_KEY_space, GDK_KEY_a, GDK_KEY_Escape, GDK_KEY_Down, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_BackSpace, GDK_KEY_F10, GDK_KEY_Menu, GDK_KEY_v};
+    static const guint with[] = {0, 0, 0, GDK_KEY_Shift_L, GDK_KEY_Control_L};
+    static struct { guint64 born; gboolean down; } hands[NODES];
+    int stray = 0, events = 0, drags = 0;
+    for (uint32_t s = 0; s < seeds; s++) {
+        g_rand_set_seed(dice, 20000 + s);
+        begin(); u8(BN_OP_RESIZE); f32(500); f32(400); end();
+        for (int i = 0; i < 40; i++) {
+            begin();
+            for (uint32_t n = roll(i ? 12 : 60); n; n--) change();
+            end();
+            for (uint32_t n = roll(5); n; n--) {
+                uint32_t what = roll(10);
+                if (what < 4) { x_move(screen, -1, (int)roll(500), (int)roll(400), 0); XSync(screen, False); }
+                else if (what < 8) button(1 + roll(what < 6 ? 1 : 7), what % 2 == 0);
+                else type(keys[roll(G_N_ELEMENTS(keys))], with[roll(G_N_ELEMENTS(with))]);
+            }
+            for (Got g = next(one_in(3) ? 10 : 0); g.kind; g = next(0)) {
+                events++;
+                BnView *v = g.kind == BN_EV_POINTER && g.id < NODES ? bn_find(g.id) : NULL;
+                if (!v) continue;
+                uint32_t phase = g.code & 0xff;
+                if (hands[g.id].born != v->born) hands[g.id].down = FALSE;
+                hands[g.id].born = v->born;
+                if (phase > 0 && phase < 4 && !hands[g.id].down) stray++;
+                hands[g.id].down = phase < 2;
+                drags += phase == 0;
+            }
+        }
+        for (unsigned n = 1; n < 8; n++) button(n, FALSE);
+        begin(); for (uint64_t id = 0; id < NODES; id++) { u8(BN_OP_REMOVE); u64(id); } end();
+        drain(5);
+    }
+    if (stray || drags < (int)seeds) fprintf(stderr, "      %d events, %d drags, %d without a start\n", events, drags, stray);
+    check(!stray && drags >= (int)seeds && bn_probe_dump(NULL, 0) == 0, "a user at work while views come and go hears of no drag without its start");
+}
+
+static void input(void) {
+    if (!has_input()) { check(FALSE, "libXtst.so.6 and an X server are needed for a real mouse and keyboard"); return; }
+    pointer();
+    finger();
+    keyboard();
+    wheel();
+    rough_hands(30);
+}
+
+/* ---- what is on the screen ---- */
+
+static uint32_t *shot; /* 0xffRRGGBB, line by line */
+static int shot_w, shot_h;
+
+static void shoot(void) {
+    drain(120);
+    shot_w = gtk_widget_get_width(GTK_WIDGET(bn_stage));
+    shot_h = gtk_widget_get_height(GTK_WIDGET(bn_stage));
+    GdkPaintable *all = gtk_widget_paintable_new(GTK_WIDGET(bn_stage));
+    GtkSnapshot *snap = gtk_snapshot_new();
+    gdk_paintable_snapshot(all, snap, shot_w, shot_h);
+    GskRenderNode *node = gtk_snapshot_free_to_node(snap);
+    GdkTexture *t = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(bn_window)), node, &GRAPHENE_RECT_INIT(0, 0, (float)shot_w, (float)shot_h));
+    shot = g_renew(uint32_t, shot, (gsize)shot_w * (gsize)shot_h);
+    gdk_texture_download(t, (guchar *)shot, (gsize)shot_w * 4);
+    g_object_unref(t);
+    gsk_render_node_unref(node);
+    g_object_unref(all);
+}
+static uint32_t dot_at(int x, int y) { return x < shot_w && y < shot_h ? shot[y * shot_w + x] & 0xffffff : 0; }
+/* The columns between `from` and `to` that hold anything but white, in the lines `y` to `y + h`. */
+static void ink(int from, int to, int y, int h, int *left, int *right) {
+    *left = to; *right = from;
+    for (int x = from; x < to; x++) for (int k = y; k < y + h; k++) if (dot_at(x, k) != 0xffffff) { *left = MIN(*left, x); *right = MAX(*right, x + 1); }
+}
+static void box(uint64_t id, uint32_t color, float radius, float border, gboolean clip) {
+    u8(BN_OP_LOOK); u64(id);
+    u32(1u | 4u | 8u | (clip ? 128u : 0u));
+    u32(color);
+    for (int i = 0; i < 4; i++) f32(radius);
+    u8(0); for (int i = 0; i < 4; i++) f32(border); for (int i = 0; i < 4; i++) u32(0xff0000ff);
+}
+static void letters(uint64_t id, uint8_t align, gboolean selectable, const char *t) {
+    u8(BN_OP_CONTENT); u64(id);
+    u32(11 + 8 + (uint32_t)strlen(t) + 29);
+    u8(align); u32(0); u8((uint8_t)selectable); u8(0); u32(1);
+    str(t); str(""); u32(0xff); f32(14); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+}
+
+/* A text is measured, then drawn in a box of that size, by Pango or by GTK's label if it can be
+ * selected. Both have to break it into as many lines as were measured. */
+static void breaks_alike(void) {
+    static const char *const some[] = {"a", "word", "considerable", "AVAWA", "if,", "Gr\xc3\xbc\xc3\x9f\x65", "\xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d", "\xe6\xbc\xa2\xe5\xad\x97\xe4\xbb\xae\xe5\x90\x8d", "\xf0\x9f\x98\x80", "1.0", "iiii"};
+    int wrong = 0, lines = 0;
+    for (int round = 0; round < 40; round++) {
+        begin();
+        double high[5];
+        for (uint64_t i = 0; i < 5; i++) {
+            GString *t = g_string_new(NULL);
+            for (uint32_t n = 1 + roll(24); n; n--) g_string_append_printf(t, "%s%s", t->len ? " " : "", some[roll(G_N_ELEMENTS(some))]);
+            double own[3];
+            float size = 9 + (float)roll(120) / 10;
+            for (uint8_t k = 0; k < 2; k++) {
+                uint64_t id = 1 + i * 2 + k;
+                create(id, 0, id - 1, BN_KIND_TEXT, 0);
+                u8(BN_OP_CONTENT); u64(id); u32(11 + 8 + (uint32_t)t->len + 29);
+                guint at = out->len;
+                u8(0); u32(0); u8(k); u8(1); u32(1); str(t->str); str(""); u32(0xff); f32(size); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+                if (!k) bn_measure(BN_KIND_TEXT, out->data + at, out->len - at, -1, -1, 40 + roll(300), own, 3);
+                place(id, 0, (float)i * 20, (float)ceil(own[0]), (float)ceil(own[1]));
+            }
+            high[i] = own[1];
+            g_string_free(t, TRUE);
+        }
+        end();
+        drain(30);
+        for (uint64_t i = 0; i < 5; i++) {
+            GtkLabel *l = GTK_LABEL(bn_find(2 + i * 2)->inner);
+            PangoLayout *ours = bn_find(1 + i * 2)->layout, *theirs = gtk_label_get_layout(l);
+            pango_layout_set_width(ours, bn_units((double)bn_find(1 + i * 2)->frame.w + BN_HAIR));
+            int n = pango_layout_get_line_count(ours), m = pango_layout_get_line_count(theirs), h;
+            pango_layout_get_size(ours, NULL, &h);
+            lines += n;
+            if (n != m || abs(h - bn_units(high[i])) > PANGO_SCALE) { if (wrong++ < 5) fprintf(stderr, "      %d and %d lines, %g high, measured %g: %s\n", n, m, (double)h / PANGO_SCALE, high[i], pango_layout_get_text(ours)); }
+        }
+        begin(); for (uint64_t id = 1; id <= 10; id++) remove_it(id); end();
+    }
+    check(wrong == 0 && lines > 400, "200 texts break as they were measured, also those that can be selected");
+}
+
+static void pictures(void) {
+    breaks_alike();
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 0, 0, 400, 400); box(1, 0xffffffff, 0, 0, FALSE);
+    create(2, 1, 0, BN_KIND_VIEW, 0); place(2, 0, 0, 100, 100); box(2, 0xffffffff, 30, 10, TRUE);
+    create(3, 2, 0, BN_KIND_VIEW, 0); place(3, 0, 0, 100, 100); box(3, 0x0000ffff, 0, 0, FALSE);
+    create(4, 1, 2, BN_KIND_SCROLL, 0); place(4, 110, 0, 100, 100); box(4, 0xffffffff, 0, 10, FALSE); scroller(4, 0, 1, 0, 100, 400);
+    create(5, 4, 0, BN_KIND_VIEW, 0); place(5, 0, 0, 100, 400); box(5, 0x0000ffff, 0, 0, FALSE);
+    create(6, 1, 4, BN_KIND_IMAGE, 0); place(6, 220, 0, 100, 100); box(6, 0xffffffff, 50, 0, FALSE);
+    u8(BN_OP_CONTENT); u64(6); u32(1 + 4 + 4 + 4 + (uint32_t)strlen(DOT)); u8(BN_FIT_FILL); u32(0); f32(1); str(DOT);
+    for (uint8_t i = 0; i < 6; i++) { create(10 + i, 1, i ? 9 + i : 6, BN_KIND_TEXT, 0); place(10 + i, i < 3 ? 0 : 200, 110 + (float)(i % 3) * 30, 200, 20); letters(10 + i, i % 3, i > 2, "Hello"); }
+    create(20, 1, 15, BN_KIND_INPUT, 0); place(20, 0, 220, 200, 30); field(20, FALSE, "Hello");
+    create(21, 1, 20, BN_KIND_INPUT, 0); place(21, 200, 220, 200, 30); field(21, TRUE, "Hello");
+    end();
+    shoot();
+    check(dot_at(5, 50) == 0xff0000 && dot_at(50, 5) == 0xff0000 && dot_at(50, 50) == 0x0000ff, "what is cut off is cut off inside the border");
+    check(dot_at(14, 14) == 0xff0000 && dot_at(18, 18) == 0x0000ff, "along its inner corner, too");
+    check(dot_at(115, 50) == 0xff0000 && dot_at(160, 5) == 0xff0000 && dot_at(160, 95) == 0xff0000 && dot_at(160, 50) == 0x0000ff, "and so is what scrolls");
+    check(dot_at(223, 3) == 0xffffff && dot_at(316, 96) == 0xffffff && dot_at(270, 50) == 0xff0000, "a picture has the corners of its box");
+    for (int k = 0; k < 2; k++) {
+        int l[3], r[3];
+        for (int i = 0; i < 3; i++) ink(k * 200, k * 200 + 200, 110 + i * 30, 20, &l[i], &r[i]);
+        gboolean ok = l[0] < k * 200 + 4 && abs(l[1] + r[1] - (k * 400 + 200)) < 4 && r[2] > k * 200 + 196 && r[0] - l[0] > 15;
+        if (!ok) fprintf(stderr, "      ink %d-%d %d-%d %d-%d\n", l[0], r[0], l[1], r[1], l[2], r[2]);
+        check(ok, k ? "and so does one that can be selected" : "a text of one line stands at the start, in the middle or at the end of a wider box");
+    }
+    for (uint64_t id = 20; id < 22; id++) {
+        int before = 0, after = 0, x = id == 20 ? 0 : 200;
+        for (int i = x; i < x + 40; i++) for (int k = 220; k < 250; k++) before += dot_at(i, k) == 0xffffff;
+        begin(); u8(BN_OP_FOCUS); u64(id); u8(BN_OP_SELECT); u64(id); u64(0); u64(5); end();
+        shoot();
+        for (int i = x; i < x + 40; i++) for (int k = 220; k < 250; k++) after += dot_at(i, k) == 0xffffff;
+        check(before - after > 200, id == 20 ? "what is selected in a field is seen" : "and in a text area");
+    }
+    begin(); remove_it(1); end();
+    drain(0);
 }
 
 /* Each part of a look with numbers that an app gets wrong, such as after a division by nothing:
@@ -896,6 +1379,12 @@ int main(int argc, char **argv) {
     out = g_byte_array_new();
     dice = g_rand_new_with_seed(1);
     g_log_set_writer_func(on_log, NULL, NULL);
+    if (!strcmp(mode, "desktop")) {
+        int r = dark_and_light();
+        if (r >= 0) return r;
+        fprintf(stderr, "%d passed, %d failed\n", passed, failed);
+        return failed ? 1 : 0;
+    }
     if (!bn_open((const uint8_t *)"Host", 4, 500, 400)) { fprintf(stderr, "no display\n"); return 2; }
     begin();
     end();
@@ -908,6 +1397,8 @@ int main(int argc, char **argv) {
         typing_ahead(FALSE);
         typing_ahead(TRUE);
         modal();
+        input();
+        pictures();
         ends();
         drawings(50 * seeds);
         sides();
@@ -916,6 +1407,10 @@ int main(int argc, char **argv) {
         cut_short();
         broken_bytes(100 * seeds);
         random_updates(seeds, 60);
+    } else if (!strcmp(mode, "input")) {
+        input();
+    } else if (!strcmp(mode, "pictures")) {
+        pictures();
     } else if (!strcmp(mode, "drawings")) {
         drawings(50 * seeds);
     } else if (!strcmp(mode, "sides")) {

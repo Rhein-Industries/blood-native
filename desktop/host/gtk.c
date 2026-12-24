@@ -201,6 +201,7 @@ static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gt
 /* GTK does not say whether the desktop is dark; the settings portal does. */
 static GDBusConnection *bus;
 static guint portal;
+static int own_dark = -1; /* what GTK's settings said before the portal did */
 
 static void portal_says(GVariant *value) {
     GVariant *v = g_variant_ref(value);
@@ -212,7 +213,12 @@ static void portal_says(GVariant *value) {
     /* 1 is dark, 2 light, and anything else no preference. */
     if (bn_window && g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32)) {
         guint32 n = g_variant_get_uint32(v);
-        if (n == 1 || n == 2) g_object_set(gtk_widget_get_settings(bn_window), "gtk-application-prefer-dark-theme", n == 1, NULL);
+        GtkSettings *s = gtk_widget_get_settings(bn_window);
+        gboolean is, says = n == 1 || n == 2, dark = n == 1;
+        g_object_get(s, "gtk-application-prefer-dark-theme", &is, NULL);
+        if (own_dark < 0) own_dark = is;
+        if (!says) { dark = own_dark; own_dark = -1; }
+        if (dark != is) g_object_set(s, "gtk-application-prefer-dark-theme", dark, NULL);
     }
     g_variant_unref(v);
 }

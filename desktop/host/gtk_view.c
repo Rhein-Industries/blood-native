@@ -258,12 +258,30 @@ static void add_child(BnView *v, GtkWidget *c, Parts *p) {
     if (p->nodes) g_ptr_array_add(p->nodes, node); else gsk_render_node_unref(node);
 }
 
+/* How long the shortest of the lines that were one long comes out. */
+static float shortest(const graphene_matrix_t *m) {
+    float a = graphene_matrix_get_value(m, 0, 0), b = graphene_matrix_get_value(m, 0, 1), c = graphene_matrix_get_value(m, 1, 0), d = graphene_matrix_get_value(m, 1, 1);
+    return fabsf(hypotf(a + d, b - c) - hypotf(a - d, b + c)) / 2;
+}
+
+/* Whether a view is so flat that there is nothing to see of it. For the shadows in one Cairo needs a picture that is
+ * larger the flatter it is, and GTK falls over the ones it cannot have. */
+static gboolean is_flat(BnView *c) {
+    if (gsk_transform_get_category(c->placed) >= GSK_TRANSFORM_CATEGORY_2D_TRANSLATE) return FALSE;
+    graphene_matrix_t m;
+    gsk_transform_to_matrix(c->placed, &m);
+    float own = shortest(&m);
+    if (own < 0.01f || own > 0.5f) return own < 0.01f;
+    return bn_window && gtk_widget_compute_transform(GTK_WIDGET(c), bn_window, &m) && shortest(&m) < 0.01f;
+}
+
 static void add_children(BnView *v, Parts *p) {
     for (GtkWidget *c = gtk_widget_get_first_child(GTK_WIDGET(v)); c; c = gtk_widget_get_next_sibling(c)) {
         if (!v->is_holder && BN_IS_VIEW(c) && is_far(v, current_frame(BN_VIEW(c)))) {
             for (GtkWidget *w = GTK_WIDGET(v); w; w = gtk_widget_get_parent(w)) if (BN_IS_VIEW(w)) BN_VIEW(w)->leaves_out = TRUE;
             continue;
         }
+        if (BN_IS_VIEW(c) && is_flat(BN_VIEW(c))) continue;
         add_child(v, c, p);
     }
 }
@@ -331,9 +349,11 @@ static void add_backdrop(const BnLook *l, GtkSnapshot *snap, const GskRoundedRec
     for (int i = 0; i < l->rare->n_backdrop; i++) if (l->rare->backdrop[i].kind == BN_FILTER_BLUR) more += CLAMP(l->rare->backdrop[i].v[0], 0, 200) * 3;
     bn_push_outline(snap, l, shape);
     int n = bn_push_filters(snap, l->rare->backdrop, l->rare->n_backdrop, width + 2 * more, height + 2 * more);
+    /* The whole window would be blurred otherwise. */
     gtk_snapshot_push_clip(snap, &GRAPHENE_RECT_INIT(-more, -more, width + 2 * more, height + 2 * more));
     append_behind(snap);
-    while (n-- >= 0) gtk_snapshot_pop(snap);
+    gtk_snapshot_pop(snap);
+    while (n-- > 0) gtk_snapshot_pop(snap);
     gtk_snapshot_pop(snap);
 }
 

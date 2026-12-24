@@ -62,7 +62,9 @@ static void add_corner(GskPathBuilder *b, gboolean first, graphene_point_t at, g
 /* How far a corner may reach along an edge that it shares with another, in radii. */
 static float share_of(float edge, float r, float other) { return r > 0 ? edge / (r + other) : 100; }
 
-static void add_smooth(GskPathBuilder *b, const GskRoundedRect *r) {
+/* A rounded box made of lines and cubic curves alone. GSK takes the round corners that it makes itself apart for
+ * Cairo, which has no end if they are far away. */
+static void add_box(GskPathBuilder *b, const GskRoundedRect *r, gboolean smooth) {
     float x0 = r->bounds.origin.x, y0 = r->bounds.origin.y, w = r->bounds.size.width, h = r->bounds.size.height;
     const graphene_size_t *c = r->corner; /* top left, top right, bottom right, bottom left */
     const struct { float x, y, ux, uy, vx, vy, room; } all[4] = {
@@ -70,13 +72,13 @@ static void add_smooth(GskPathBuilder *b, const GskRoundedRect *r) {
         {x0 + w, y0 + h, 0, c[2].height, -c[2].width, 0, MIN(share_of(h, c[2].height, c[1].height), share_of(w, c[2].width, c[3].width))},
         {x0, y0 + h, -c[3].width, 0, 0, -c[3].height, MIN(share_of(w, c[3].width, c[2].width), share_of(h, c[3].height, c[0].height))},
         {x0, y0, 0, -c[0].height, c[0].width, 0, MIN(share_of(h, c[0].height, c[3].height), share_of(w, c[0].width, c[1].width))}};
-    for (int i = 0; i < 4; i++) add_corner(b, i == 0, GRAPHENE_POINT_INIT(all[i].x, all[i].y), GRAPHENE_POINT_INIT(all[i].ux, all[i].uy), GRAPHENE_POINT_INIT(all[i].vx, all[i].vy), all[i].room);
+    for (int i = 0; i < 4; i++) add_corner(b, i == 0, GRAPHENE_POINT_INIT(all[i].x, all[i].y), GRAPHENE_POINT_INIT(all[i].ux, all[i].uy), GRAPHENE_POINT_INIT(all[i].vx, all[i].vy), smooth ? all[i].room : 1);
     gsk_path_builder_close(b);
 }
 
 static GskPath *path_of(const BnLook *l, const GskRoundedRect *r) {
     GskPathBuilder *b = gsk_path_builder_new();
-    if (is_smooth(l)) add_smooth(b, r); else gsk_path_builder_add_rounded_rect(b, r);
+    add_box(b, r, is_smooth(l));
     return gsk_path_builder_free_to_path(b);
 }
 
@@ -103,7 +105,7 @@ static GskPath *cut_path(const BnShape *s, float w, float h) {
         BnLook l = {.radius = {s->radius[0], s->radius[1], s->radius[2], s->radius[3]}};
         GskRoundedRect r = bn_outline(&l, MAX(w - m[1] - m[3], 0), MAX(h - m[0] - m[2], 0), 0);
         gsk_rounded_rect_offset(&r, m[3], m[0]);
-        gsk_path_builder_add_rounded_rect(b, &r);
+        add_box(b, &r, FALSE);
     } else {
         for (int i = 0; i < s->n; i++) {
             float x = at(s->points[2 * i], w), y = at(s->points[2 * i + 1], h);
@@ -270,8 +272,8 @@ void bn_add_fill(GtkSnapshot *snap, const BnLook *l, const graphene_rect_t *box)
 static void add_smooth_border(GtkSnapshot *snap, const BnLook *l, float w, float h) {
     GskRoundedRect outer = bn_outline(l, w, h, 0), inner = bn_inner_outline(l, outer, (BnSides){0});
     GskPathBuilder *b = gsk_path_builder_new();
-    add_smooth(b, &outer);
-    add_smooth(b, &inner);
+    add_box(b, &outer, TRUE);
+    add_box(b, &inner, TRUE);
     GskPath *ring = gsk_path_builder_free_to_path(b);
     const uint32_t *all = l->border_color;
     gboolean same = all[0] == all[1] && all[1] == all[2] && all[2] == all[3];
@@ -362,8 +364,12 @@ void bn_add_ring(GtkSnapshot *snap, const BnLook *l, float w, float h) {
 static gboolean can_filter(float w, float h) { return w < 16000 && h < 16000 && w * h < 4e7f; }
 
 int bn_push_filters(GtkSnapshot *snap, const BnFilter *f, int n, float w, float h) {
-    if (!can_filter(w, h)) return 0;
-    int pushed = 0;
+    if (!n || !can_filter(w, h)) return 0;
+    /* Cairo gets a picture as large as all that is inside, and for a shadow one as large as what may be seen. So both
+     * are told where to end. */
+    graphene_rect_t around = GRAPHENE_RECT_INIT(-1000, -1000, w + 2000, h + 2000);
+    gtk_snapshot_push_clip(snap, &around);
+    int pushed = 2;
     /* The first applies first, so it goes innermost. */
     for (int i = n - 1; i >= 0; i--) {
         const float *v = f[i].v;
@@ -379,11 +385,12 @@ int bn_push_filters(GtkSnapshot *snap, const BnFilter *f, int n, float w, float 
             graphene_vec4_init(&offset, v[4], v[9], v[14], v[19]);
             gtk_snapshot_push_color_matrix(snap, &matrix, &offset);
         } else if (f[i].kind == BN_FILTER_SHADOW && f[i].color & 0xff) {
-            GskShadow s = {bn_rgba(f[i].color), line(v[0]), line(v[1]), CLAMP(v[2], 0, MOST_BLUR)};
+            GskShadow s = {bn_rgba(f[i].color), CLAMP(v[0], -1000, 1000), CLAMP(v[1], -1000, 1000), CLAMP(v[2], 0, MOST_BLUR)};
             gtk_snapshot_push_shadow(snap, &s, 1);
         } else continue;
         pushed++;
     }
+    gtk_snapshot_push_clip(snap, &around);
     return pushed;
 }
 
@@ -408,7 +415,6 @@ int bn_push_effects(GtkSnapshot *snap, const BnLook *l, float w, float h) {
     int filters = 0;
     if (r && r->n_filters) filters = bn_push_filters(snap, r->filters, r->n_filters, w, h);
     else if (l->blur > 0) filters = bn_push_filters(snap, &(BnFilter){.kind = BN_FILTER_BLUR, .v = {l->blur}}, 1, w, h);
-    if (filters) { gtk_snapshot_push_clip(snap, &GRAPHENE_RECT_INIT(-1000, -1000, w + 2000, h + 2000)); filters++; }
     return pushed + filters;
 }
 
@@ -419,8 +425,9 @@ int bn_push_effects(GtkSnapshot *snap, const BnLook *l, float w, float h) {
 static float turn(float a) { return remainderf(a, 360); }
 /* A quarter turn would make a slant endless. */
 static float slant(float a) { return CLAMP(remainderf(a, 180), -89, 89); }
-/* A scale of zero has no inverse, which GTK needs to find what is under the pointer. */
-static float factor(float k) { return k == 0 ? 0.0001f : CLAMP(k, -100, 100); }
+/* A scale of zero has no inverse, which GTK needs to find what is under the pointer, and close to it Cairo runs out
+ * of numbers. */
+static float factor(float k) { return fabsf(k) < 0.0001f ? 0.0001f : CLAMP(k, -100, 100); }
 
 static GskTransform *add_step(GskTransform *t, BnStep s) {
     graphene_vec3_t axis;

@@ -149,14 +149,18 @@ static void change(void) {
     }
     case 4: tell(BN_OP_REMOVE); u64(id); break;
     case 5: tell(BN_OP_MOVE); u64(id); u64(roll(NODES)); break;
-    case 6: case 7: case 8: tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9)); break;
+    case 6: case 7: case 8: tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32((float)roll(9));
+        if (one_in(5)) { u8((uint8_t)roll(20)); for (int i = 0; i < 4; i++) f32(one_in(9) ? number() : (float)roll(20)); }
+        break;
     case 9: case 10: tell(BN_OP_LOOK); u64(id); look(); break;
     case 11: case 12: case 13: tell(BN_OP_CONTENT); u64(id); content(one_in(30) ? roll(8) : kinds[id]); break;
     case 14: case 15: tell(BN_OP_WANTS); u64(id); u32(g_rand_int(dice) & (one_in(5) ? 0xffffff : 0xfff)); break;
     case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(7)) {
+        switch (roll(9)) {
+        case 7: tell(BN_OP_CARRY); u64(id); { uint32_t n = roll(3); u16((uint16_t)n); while (n--) str("/tmp/x"); str(words()); } break;
+        case 8: if (one_in(9)) { tell(BN_OP_WINDOW); u8((uint8_t)roll(9)); f32((float)roll(400)); f32((float)roll(400)); } break;
         case 0: tell(BN_OP_FOCUS); u64(id); break;
         case 1: tell(BN_OP_BLUR); break;
         case 2: tell(BN_OP_REVEAL); u64(id); break;
@@ -172,7 +176,7 @@ static void change(void) {
         else if (one_in(10)) { tell(BN_OP_COPY); str(words()); }
         /* One of a later version, and a known one with more in it. */
         else if (one_in(2)) { tell((uint8_t)(100 + roll(100))); str(words()); }
-        else { tell(BN_OP_FRAME); u64(id); for (int i = 0; i < 8; i++) f32((float)roll(90)); str(words()); }
+        else { tell(BN_OP_EXTENT); u64(id); f32((float)roll(90)); f32((float)roll(90)); str(words()); }
     }
 }
 
@@ -220,6 +224,7 @@ static void cut_short(void) {
         if (!send(len)) wrong++;
         drain(0);
     }
+    if (wrong || cuts <= 1000) fprintf(stderr, "      %d wrong of %d\n", wrong, cuts);
     check(cuts > 1000 && wrong == 0, "a buffer that is cut short is refused");
 }
 
@@ -1320,6 +1325,8 @@ int main(int argc, char **argv) {
         input();
     } else if (!strcmp(mode, "looks")) {
         rare_all();
+    } else if (!strcmp(mode, "cut")) {
+        cut_short();
     } else if (!strcmp(mode, "random")) {
         random_updates(seeds, 60);
     } else if (!strcmp(mode, "pictures")) {

@@ -234,7 +234,7 @@ static void make_shades(PangoLayout *l, Extras *e, GArray *casts, guint end) {
         Shade s = {from == 0 && to == end ? g_object_ref(l) : only(l, from, to), g_new(GskShadow, c->n), (guint)c->n};
         BnIn in = c->list;
         /* The first is on top, and GSK draws the last on top. Its blur is twice the deviation, as here. */
-        for (int k = c->n - 1; k >= 0; k--) { BnShadow x = bn_letter_shadow(&in); s.shadows[k] = (GskShadow){bn_rgba(x.color), x.x, x.y, CLAMP(x.blur, 0, 200)}; }
+        for (int k = c->n - 1; k >= 0; k--) { BnShadow x = bn_letter_shadow(&in); s.shadows[k] = (GskShadow){bn_rgba(x.color), CLAMP(x.x, -1000, 1000), CLAMP(x.y, -1000, 1000), CLAMP(x.blur, 0, 200)}; }
         g_array_append_val(e->shades, s);
         add(attrs, pango_attr_foreground_alpha_new(1), from, to);
         add(attrs, pango_attr_background_alpha_new(1), from, to);
@@ -516,12 +516,17 @@ void bn_add_text(GtkSnapshot *snap, PangoLayout *l, graphene_point_t at, graphen
     gtk_snapshot_translate(snap, &at);
     if (e) add_rules(snap, l, e, 1, ink);
     if (e && e->shades) {
+        PangoRectangle r;
+        pango_layout_get_pixel_extents(l, NULL, &r);
+        /* A shadow has to know where it ends: see bn_push_filters. */
+        gtk_snapshot_push_clip(snap, &GRAPHENE_RECT_INIT((float)r.x - 1000, (float)r.y - 1000, (float)MIN(r.width, 14000) + 2000, (float)MIN(r.height, 14000) + 2000));
         for (guint i = 0; i < e->shades->len; i++) {
             Shade *s = &g_array_index(e->shades, Shade, i);
             if (s->n) gtk_snapshot_push_shadow(snap, s->shadows, s->n);
             gtk_snapshot_append_layout(snap, s->layout, ink);
             if (s->n) gtk_snapshot_pop(snap);
         }
+        gtk_snapshot_pop(snap);
     } else gtk_snapshot_append_layout(snap, l, ink);
     if (e) add_rules(snap, l, e, 2, ink);
     gtk_snapshot_restore(snap);

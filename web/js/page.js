@@ -162,9 +162,14 @@ export class Page {
     const field = inside && e.clipboardData && host.views.of(e.target)
     if (field?.typed?.pastes) {
       const { held, most } = field.typed
-      const all = [['t', e.clipboardData.getData('text/plain')], ['h', e.clipboardData.getData('text/html')]].filter(([, text]) => text)
-      for (const f of e.clipboardData.files) all.push(['f', [f.name, '', f.type, f.size, host.keepFile(f), f.size > most ? 'b' : ''].join('\x1f')])
-      host.post({ kind: Ev.PASTED, id: field.id, text: all.map((part) => part.join('')).join('\x1e') })
+      // Files first, as the core takes none behind a text: whoever wrote that could make one up in it.
+      const plain = (text) => text.replace(/[\x1e\x1f]/g, '')
+      const all = [...e.clipboardData.files].map((f) => `f${[plain(f.name), '', f.type, f.size, host.keepFile(f), f.size > most ? 'b' : ''].join('\x1f')}`)
+      for (const [mark, type] of [['t', 'text/plain'], ['h', 'text/html']]) {
+        const text = e.clipboardData.getData(type)
+        if (text) all.push(mark + plain(text))
+      }
+      host.post({ kind: Ev.PASTED, id: field.id, text: all.join('\x1e') })
       if (held) { e.preventDefault(); e.stopImmediatePropagation() }
     }
     if (!this.pastes || !e.clipboardData || (!inside && !(host.full && e.target === document.body))) return

@@ -595,9 +595,13 @@ void bn_bent_menu(BNView *v, NSEvent *e) {
     }
     return NO;
 }
-/* Tab moves the focus here as well. Option and Tab, which is another command, types one. */
+/* Tab moves the focus here as well. Option and Tab, which is another command, types one. Enter with
+ * Command, Control or Option is the app's, as in a browser: it sends a comment. */
 - (BOOL)textView:(NSTextView *)t doCommandBySelector:(SEL)s {
     (void)t;
+    NSEvent *e = NSApp.currentEvent;
+    BOOL breaks = sel_isEqual(s, @selector(insertNewline:)) || sel_isEqual(s, @selector(insertNewlineIgnoringFieldEditor:)) || sel_isEqual(s, @selector(insertLineBreak:));
+    if (breaks && e.type == NSEventTypeKeyDown && e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption)) return bn_command_key();
     SEL keys[] = {@selector(insertTab:), @selector(insertBacktab:), @selector(selectNextKeyView:), @selector(selectPreviousKeyView:), @selector(cancelOperation:), @selector(complete:), @selector(noop:)};
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
         if (sel_isEqual(s, keys[i])) return bn_command_key();

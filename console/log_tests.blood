@@ -1,0 +1,114 @@
+/// The panel with the log, the switches of a program, and the shell that prints what was kept.
+namespace console
+
+priv fn page(_s: i64, mut v: native.View<i64>) {
+    v.view("page", style.new().fill()) { mut v => for i in 0..3 { v.text("t$i", "app $i") }; let _ = v.text_input("f", native.Field { text: "ab" }, style.new()) }
+}
+
+/// Whether the terminal was asked for the log since the last time.
+priv fn wants_log(mut h: Headless<i64, i64>) -> bool {
+    let any = false
+    for e in std.mem.replace(mut h.stage.errands, []) { if e is .Log { any = true } }
+    any
+}
+
+priv fn long_log() -> str { std.text.join(["line $i" for i in 0..50], "\n") }
+
+test "Ctrl+H and then E asks for the log, unless a field has a use for Ctrl+H" {
+    provide { std.sys.SystemFs } {
+        let h = painted(30, 10, page)
+        h.key("h", native.CTRL)
+        h.run(page, idle)
+        h.key("e")
+        assert wants_log(mut h)
+        // Many terminals send Backspace for it.
+        h.key("Backspace")
+        h.run(page, idle)
+        h.key("E", native.SHIFT)
+        assert wants_log(mut h)
+        h.key("h", native.CTRL)
+        h.run(page, idle)
+        h.key("x")
+        h.key("e")
+        assert !wants_log(mut h)
+        h.key("Tab")
+        h.run(page, idle)
+        h.key("End")
+        h.key("h", native.CTRL)
+        h.run(page, idle)
+        h.key("e")
+        h.run(page, idle)
+        assert !wants_log(mut h)
+    }
+}
+
+test "the log lies over the app, follows its end, and can be scrolled and closed" {
+    provide { std.sys.SystemFs } {
+        let h = painted(30, 10, page)
+        h.stage.show_log("/tmp/a.log", long_log())
+        h.run(page, idle)
+        assert h.stage.shows_log() && h.stage.paper.line(0).contains(" /tmp/a.log ") && h.stage.paper.line(8).contains("line 49") && !h.text().contains("app 0")
+        h.key("PageUp")
+        h.run(page, idle)
+        assert h.stage.paper.line(8).contains("line 42")
+        // What comes meanwhile does not move it, until it is at the end again.
+        h.stage.show_log("/tmp/a.log", "${long_log()}\nline 50")
+        h.run(page, idle)
+        assert h.stage.paper.line(8).contains("line 42")
+        h.key("End")
+        h.stage.show_log("/tmp/a.log", "${long_log()}\nline 50\nline 51")
+        h.run(page, idle)
+        assert h.stage.paper.line(8).contains("line 51")
+        h.key("Home")
+        h.mouse(.WheelDown, 5, 5)
+        h.run(page, idle)
+        assert h.stage.paper.line(1).contains("line 3")
+        h.resize(12, 5)
+        h.run(page, idle)
+        assert h.stage.paper.line(1).contains("line 3") && h.stage.shows_log()
+        h.key("q")
+        h.run(page, idle)
+        assert !h.stage.shows_log() && h.text().contains("app 0")
+    }
+}
+
+test "lines that are too long are broken, and nothing in a log can move the cursor" {
+    provide { std.sys.SystemFs } {
+        let h = painted(14, 6, page)
+        h.stage.show_log("Log", "abcdef ghijkl mnopqr\n\u{1b}[2Jend")
+        h.run(page, idle)
+        assert h.stage.paper.line(1).contains("abcdef ghijk") || h.stage.paper.line(1).contains("abcdef")
+        assert !h.text().contains("\u{1b}") && h.text().contains("[2Jend")
+        h.stage.show_log("Log", "")
+        h.run(page, idle)
+        assert h.text().contains("Nothing yet")
+        h.key("c", native.CTRL)
+        h.run(page, idle)
+        assert h.over
+    }
+}
+
+priv fn args_of(line: str) -> Vec<str> { if line.is_empty() { [] } else { line.split(" ") } }
+priv fn why(line: str) -> str { if (try switches(args_of(line))).err() is .Some(e) { e.reason.clone() } else { "" } }
+
+test "switches are taken out of the arguments of a program" {
+    let none = switches(args_of(""))?
+    assert none.options.mouse && !none.options.trace && none.options.colors == .App && none.options.cell == layout.Size { w: 8.0, h: 16.0 } && none.data.is_none() && none.rest.is_empty()
+    let s = switches(args_of("open --points-per-cell 10x20 --no-mouse a.txt --log-file=/tmp/x=1 --data-dir /tmp/d --terminal-colors --trace -v -- --no-mouse"))?
+    assert s.options.cell == layout.Size { w: 10.0, h: 20.0 } && !s.options.mouse && s.options.log == "/tmp/x=1" && s.options.trace && s.options.colors == .Terminal
+    assert s.data == .Some("/tmp/d") && s.rest == ["open", "a.txt", "-v", "--no-mouse"]
+    assert why("--points-per-cell 8") == "--points-per-cell takes a width and a height such as 8x16, not 8" && !why("--points-per-cell 0x16").is_empty() && !why("--points-per-cell axb").is_empty()
+    assert why("--log-file") == "--log-file needs a value" && why("--no-mouse=1") == "--no-mouse takes no value"
+    for name in ["--points-per-cell", "--terminal-colors", "--no-mouse", "--log-file", "--data-dir", "--trace"] { assert HELP.contains(name) }
+}
+
+test "a size of a cell that makes no sense is the usual one" {
+    assert cell_of_points(10.0, 20.0) == layout.Size { w: 10.0, h: 20.0 }
+    for x in [0.0f64, -3.0, 1.0e9, std.f64.NAN, std.f64.INFINITY] { assert cell_of_points(x, x) == layout.Size { w: 8.0, h: 16.0 } }
+}
+
+test "the shell prints what is new, and the whole of it only if something went wrong" {
+    let kept = keeper_script("/tmp/it's.log", 12, false)
+    assert kept.contains("'/tmp/it'\\''s.log'") && kept.contains("tail -c +13 ") && !kept.contains("rm ")
+    assert keeper_script("/tmp/a.log", 0, true).contains("rm -f '/tmp/a.log'")
+}

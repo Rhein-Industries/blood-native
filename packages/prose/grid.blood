@@ -1,0 +1,282 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/view/table.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tables laid out: columns as wide as they were made or as their text needs, rows as high as their
+/// highest cell, and cells that cover several of them.
+namespace prose
+
+/// The widest that a column gets by its text alone.
+priv const COLUMN_MAX: f64 = 320.0
+
+/// What a cell was laid out to, before it is known how high the rows above it are.
+@derive(Copy) priv struct Laid { parts: (u64, u64), grids: (u64, u64), h: f64 }
+
+/// Puts a table at the place of `whole` and tells how high it is.
+priv fn place_table(mut p: Page, mut parts: Vec<Part>, n: richtext.Node, s: richtext.Schema, move whole: Part, around: Around) -> f64 {
+    let map = richtext.TableMap.of(n)
+    let (x, y, pos) = (whole.x, whole.y, whole.from)
+    let resize: Option<Resize> = match p.resize { .Some(r) if r.table == p.at + pos => p.resize, _ => .None }
+    let extra = n.kind().spec(s).extra.clone()
+    let min_width = match extra.get_view("cellMinWidth") { .Some(v) => std.num.max<f64>(v.as_f64() ?? 25.0, 2.0 * CELL_PAD), .None => 25.0 }
+    let sized: Vec<Option<f64>> = []
+    for i in 0..map.width { sized.push(match resize { .Some(r) if r.axis == .Horizontal && r.index == i => .Some(r.size), _ => map.column_widths[i] }) }
+    let widths = column_widths(mut p, n, s, map, sized, min_width, whole.w, extra.get_view("fullWidth") is .Some(.Bool(true)))
+    let grid = Grid {
+        from: pos, to: pos + n.size(), cell: around.cell, xs: [x], ys: [y], cells: [], min_width,
+        is_resizable: !(extra.get_view("resizable") is .Some(.Bool(false))), is_last_resizable: !(extra.get_view("lastColumnResizable") is .Some(.Bool(false))),
+    }
+    for w in widths { grid.xs.push(grid.xs[grid.xs.len() - 1] + w) }
+    whole.kind = .Table
+    whole.w = grid.xs[grid.xs.len() - 1] - x
+    let (table_at, grid_at) = (parts.len(), p.grids.len())
+    parts.push(whole)
+    p.grids.push(grid.clone())
+    // Every cell at the top first.
+    let laid: Vec<Laid> = []
+    for placed in map.cells {
+        let from = pos + 1 + placed.pos
+        let Some(cell) = n.node_at(placed.pos) else { continue }
+        let left = grid.xs[placed.rect.left]
+        let w = grid.xs[placed.rect.right] - left
+        grid.cells.push(GridCell { from, to: from + cell.size(), rect: placed.rect })
+        let (first, first_grid) = (parts.len(), p.grids.len())
+        parts.push(Part { kind: .Cell { is_header: is_a(cell, s, "tableHeader") }, from, to: from + cell.size(), x: left, y: 0.0, w, h: 0.0, cell: .Some(from) })
+        let inner = Around { cell: .Some(from), is_quoted: around.is_quoted, depth: 0 }
+        let h = place_blocks(mut p, mut parts, cell, s, from + 1, left + CELL_PAD, CELL_PAD, w - 2.0 * CELL_PAD, inner, p.theme.item_gap)
+        laid.push(Laid { parts: (first, parts.len()), grids: (first_grid, p.grids.len()), h: h + 2.0 * CELL_PAD })
+    }
+    let heights: Vec<f64> = []
+    for i in 0..map.height {
+        let own = if i < n.len() { length_attr(n.child(i), "height") } else { 0.0 }
+        heights.push(match resize { .Some(r) if r.axis == .Vertical && r.index == i => r.size, _ => own })
+    }
+    // Cells of one row first: those of several only make the last of them higher when there is no room yet.
+    for is_single in [true, false] {
+        for i in 0..laid.len() {
+            let r = grid.cells[i].rect
+            if (r.bottom - r.top == 1) != is_single { continue }
+            let room: f64 = 0.0
+            for row in r.top..r.bottom { room += heights[row] }
+            if laid[i].h > room { heights[r.bottom - 1] += laid[i].h - room }
+        }
+    }
+    for h in heights { grid.ys.push(grid.ys[grid.ys.len() - 1] + h) }
+    for i in 0..laid.len() {
+        let r = grid.cells[i].rect
+        let top = grid.ys[r.top]
+        for k in laid[i].parts.0..laid[i].parts.1 { parts[k].y += top }
+        parts[laid[i].parts.0].h = grid.ys[r.bottom] - top
+        for k in laid[i].grids.0..laid[i].grids.1 { for line in mut p.grids[k].ys { line += top } }
+    }
+    let h = grid.ys[grid.ys.len() - 1] - y
+    parts[table_at].h = h
+    p.grids[grid_at] = grid
+    h
+}
+
+/// How wide each column is. Those with a width have it; others are as wide as their text up to a length
+/// that reads well, or share what is left when the table is as wide as the page.
+priv fn column_widths(mut p: Page, n: richtext.Node, s: richtext.Schema, map: richtext.TableMap, sized: Vec<Option<f64>>, min_width: f64, room: f64, is_full: bool) -> Vec<f64> {
+    let (least, most) = columns_need(mut p, n, s, map)
+    let out: Vec<f64> = []
+    let open: Vec<u64> = []
+    let left = room
+    for i in 0..map.width {
+        if sized[i] is .Some(w) { out.push(std.num.max<f64>(w, min_width)) } else {
+            open.push(i)
+            out.push(std.num.max<f64>(least[i], min_width))
+            most[i] = if is_full { most[i] } else { std.num.min<f64>(most[i], COLUMN_MAX) }
+        }
+        left -= out[i]
+    }
+    // Room goes to all alike until each has what it wants.
+    let growing = open.clone()
+    while left > 0.5 && !growing.is_empty() {
+        let share = left / growing.len().to_f64()
+        let next: Vec<u64> = []
+        for i in growing {
+            let add = std.num.clamp<f64>(most[i] - out[i], 0.0, share)
+            out[i] += add
+            left -= add
+            if most[i] - out[i] > 0.5 { next.push(i) }
+        }
+        growing = next
+    }
+    if is_full && left > 0.0 && !out.is_empty() {
+        if open.is_empty() { out[out.len() - 1] += left }
+        for i in open { out[i] += left / open.len().to_f64() }
+    }
+    // A table that is too wide would be cut off, so all its columns become narrower.
+    if left < -0.5 {
+        let scale = room / (room - left)
+        for w in mut out { w *= scale }
+    }
+    out
+}
+
+/// The least that each column of a table needs, and what it takes without breaking lines.
+priv fn columns_need(mut p: Page, n: richtext.Node, s: richtext.Schema, map: richtext.TableMap) -> (Vec<f64>, Vec<f64>) {
+    let (least, most): (Vec<f64>, Vec<f64>) = ([], [])
+    for _ in 0..map.width {
+        least.push(0.0)
+        most.push(0.0)
+    }
+    for is_single in [true, false] {
+        for placed in map.cells {
+            let r = placed.rect
+            if (r.right - r.left == 1) != is_single { continue }
+            let Some(cell) = n.node_at(placed.pos) else { continue }
+            let (low, high) = blocks_need(mut p, cell, s)
+            // What a cell of several columns needs beyond theirs is shared by them.
+            spread(mut least, r, low + 2.0 * CELL_PAD)
+            spread(mut most, r, high + 2.0 * CELL_PAD)
+        }
+    }
+    (least, most)
+}
+
+priv fn spread(mut widths: Vec<f64>, r: richtext.CellRect, need: f64) {
+    let have: f64 = 0.0
+    for i in r.left..r.right { have += widths[i] }
+    if need <= have { return }
+    for i in r.left..r.right { widths[i] += (need - have) / (r.right - r.left).to_f64() }
+}
+
+/// The least width that the blocks in a node need, and what they take without breaking lines.
+priv fn blocks_need(mut p: Page, n: richtext.Node, s: richtext.Schema) -> (f64, f64) {
+    let (least, most): (f64, f64) = (0.0, 0.0)
+    for child in n.content().nodes() {
+        let (low, high) = if child.is_textblock() {
+            let theme = p.theme.clone()
+            let (low, high) = text_need(child, s, theme, mut p.widths)
+            let pad = if child.kind().is_code() { 2.0 * theme.pad } else { 0.0 }
+            (low + pad, high + pad)
+        } else if is_a(child, s, "image") {
+            let own = length_attr(child, "width")
+            (std.num.min<f64>(own, 40.0), if own > 0.0 { own } else { (image_size(p, str_attr(child.attrs(), "src")) ?? layout.Size { w: COLUMN_MAX, h: 0.0 }).w })
+        } else if child.kind().is_table() {
+            let map = richtext.TableMap.of(child)
+            let (low, high) = columns_need(mut p, child, s, map)
+            (low.fold(0.0f64, { a, b => a + b }), high.fold(0.0f64, { a, b => a + b }))
+        } else if child.is_leaf() { (0.0f64, 0.0f64) } else {
+            let (low, high) = blocks_need(mut p, child, s)
+            let indent = if list_kind(child, s) is .Some(_) { p.theme.indent } else if is_a(child, s, "blockquote") { QUOTE_INDENT } else { 0.0 }
+            (low + indent, high + indent)
+        }
+        least = std.num.max<f64>(least, low)
+        most = std.num.max<f64>(most, high)
+    }
+    (least, most)
+}
+
+/// The width of the longest part of a text that cannot be broken, and that of its longest line. A cell
+/// does not have to be as wide as a very long word.
+priv fn text_need(n: richtext.Node, s: richtext.Schema, theme: Theme, mut widths: Widths) -> (f64, f64) {
+    let runs = runs_of(n, s, theme, theme.block_text(n, s, false))
+    let (least, most, word, line, seen): (f64, f64, f64, f64, f64) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for g in cells_of(runs, mut widths) {
+        if runs[g.run].is_break {
+            word = 0.0
+            line = 0.0
+            seen = 0.0
+            continue
+        }
+        line += g.w
+        if g.is_space { word = 0.0 } else {
+            word += g.w
+            seen = line
+            least = std.num.max<f64>(least, word)
+            if g.breaks_after { word = 0.0 }
+        }
+        most = std.num.max<f64>(most, seen)
+    }
+    // Measured widths are not exact, and the last word of a line that just fits must not go to the next.
+    (std.num.min<f64>(least, 160.0) + 1.0, most + 1.0)
+}
+
+/// The table that starts at a place in the document, among those of the section.
+priv fn Section.grid_at(s: Section, table: u64) -> Option<u64> {
+    for i in 0..s.grids.len() { if s.pos + s.grids[i].from == table { return .Some(i) } }
+    .None
+}
+
+/// The border of a column or row at a place on the page, by the innermost table there. `reach` is how far
+/// from it still counts. Tells which it is, and how wide or high it is now.
+pub fn Page.border_at(p: Page, x: f64, y: f64, reach: f64) -> Option<Resize> {
+    if p.sections.is_empty() { return .None }
+    let section: view Section = p.sections[section_at_y(p, y)]
+    let top = y - section.y
+    let out: Option<Resize> = .None
+    for grid in section.grids {
+        if !grid.is_resizable || grid.xs.len() < 2 || grid.ys.len() < 2 { continue }
+        let columns = grid.xs.len() - 1
+        let left = std.num.min<f64>(grid.xs[0], grid.xs[columns])
+        let right = std.num.max<f64>(grid.xs[0], grid.xs[columns])
+        if x < left - reach || x > right + reach || top < grid.ys[0] || top > grid.ys[grid.ys.len() - 1] + reach { continue }
+        let table = section.pos + grid.from
+        for i in 0..grid.ys.len() - 1 {
+            if std.f64.abs(top - grid.ys[i + 1]) <= reach { out = .Some(Resize { table, axis: .Vertical, index: i, size: grid.ys[i + 1] - grid.ys[i] }) }
+        }
+        for i in 0..columns {
+            if i + 1 == columns && !grid.is_last_resizable { continue }
+            if std.f64.abs(x - grid.xs[i + 1]) <= reach { out = .Some(Resize { table, axis: .Horizontal, index: i, size: grid.column(i).1 }) }
+        }
+    }
+    out
+}
+
+/// How large a border that is moved by `by` points makes its column or row. The narrowest column and
+/// the lowest row still have room for a letter.
+pub fn Page.resized(p: Page, r: Resize, by: f64) -> Resize {
+    let least: f64 = if r.axis == .Vertical { 16.0 } else {
+        let section: view Section = p.sections[p.section_of(r.table)]
+        match section.grid_at(r.table) { .Some(i) => section.grids[i].min_width, .None => 25.0 }
+    }
+    Resize { size: std.f64.round(std.num.clamp<f64>(r.size + (if p.is_rtl && r.axis == .Horizontal { -by } else { by }), least, 4000.0)), ..r }
+}
+
+/// The table that starts at a position, and how far down the page its section starts.
+pub fn Page.grid(p: Page, table: u64) -> Option<(Grid, f64)> {
+    if p.sections.is_empty() { return .None }
+    let section: view Section = p.sections[p.section_of(table)]
+    let i = section.grid_at(table) ?? return .None
+    .Some((section.grids[i].clone(), section.y))
+}
+
+/// The table and the cell that a cell's position belongs to.
+pub fn Page.cell_of(p: Page, pos: u64) -> Option<(u64, GridCell)> {
+    if p.sections.is_empty() { return .None }
+    let section: view Section = p.sections[p.section_of(pos)]
+    let (i, cell) = cell_at(section, pos.saturating_sub(section.pos)) ?? return .None
+    .Some((section.pos + section.grids[i].from, cell))
+}
+
+/// The column that is nearest to a place on the page from its left, or the row nearest to one from its top.
+pub fn Page.line_near(p: Page, table: u64, axis: richtext.Axis, place: f64) -> Option<u64> {
+    let (grid, y) = p.grid(table)?
+    let edges: view Vec<f64> = if axis == .Horizontal { grid.xs } else { grid.ys }
+    let at = if axis == .Horizontal { place } else { place - y }
+    let out: Option<u64> = .None
+    let best: f64 = 1.0e12
+    for i in 0..edges.len() - 1 {
+        let far = outside(at, std.num.min<f64>(edges[i], edges[i + 1]), std.f64.abs(edges[i + 1] - edges[i]))
+        if far < best {
+            best = far
+            out = .Some(i)
+        }
+    }
+    out
+}
+
+/// A whole column or row of a table as the selection.
+pub fn Page.line_selection(p: Page, doc: richtext.Node, table: u64, axis: richtext.Axis, index: u64) -> Option<richtext.Selection> {
+    let (grid, _y) = p.grid(table)?
+    let base = table - grid.from
+    let first: Option<u64> = .None
+    let last: Option<u64> = .None
+    for cell in grid.cells {
+        let (low, high) = if axis == .Horizontal { (cell.rect.left, cell.rect.right) } else { (cell.rect.top, cell.rect.bottom) }
+        if index < low || index >= high { continue }
+        if first is .None { first = .Some(base + cell.from) }
+        last = .Some(base + cell.from)
+    }
+    if axis == .Horizontal { richtext.Selection.columns(doc, first?, last?) } else { richtext.Selection.rows(doc, first?, last?) }
+}

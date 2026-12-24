@@ -448,6 +448,11 @@ void bn_view_set_look(BnView *v, BnLook look) {
     GtkWidget *w = GTK_WIDGET(v);
     if (look.cursor != at.cursor) bn_view_cursor(v, NULL);
     if (look.hidden) bn_drop_focus(w);
+    /* This tells GTK that what is cut off is not under the pointer. It cuts what is drawn around the
+     * view, too, so one with a shadow or a ring goes without. */
+    gboolean cuts = (look.clip || v->kind == BN_KIND_SCROLL) && !(look.outline_width > 0);
+    for (int i = 0; i < look.n_shadows; i++) if (!look.shadows[i].inset) cuts = FALSE;
+    gtk_widget_set_overflow(w, cuts ? GTK_OVERFLOW_HIDDEN : GTK_OVERFLOW_VISIBLE);
     gtk_widget_set_visible(w, !look.hidden);
     gtk_widget_set_can_target(w, !look.inert && !(v->wants & BN_NO_POINTER));
     refresh(v);

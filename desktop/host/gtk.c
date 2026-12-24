@@ -163,6 +163,8 @@ static void push_env(void) {
     if (lower && strstr(lower, "contrast")) flags |= BN_ENV_CONTRAST;
     if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
     if (gtk_window_is_active(GTK_WINDOW(bn_window))) flags |= BN_ENV_ACTIVE;
+    if (gtk_window_is_maximized(GTK_WINDOW(bn_window))) flags |= BN_ENV_MAXIMIZED;
+    if (gtk_window_is_fullscreen(GTK_WINDOW(bn_window))) flags |= BN_ENV_FULLSCREEN;
     g_free(theme);
     g_free(lower);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(bn_window));
@@ -193,6 +195,7 @@ static void on_fonts(GObject *o, GParamSpec *p, gpointer data) {
 }
 
 static const char *const look_settings[] = {"notify::gtk-application-prefer-dark-theme", "notify::gtk-theme-name", "notify::gtk-enable-animations"};
+static const char *const window_states[] = {"notify::is-active", "notify::maximized", "notify::fullscreened"};
 static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba"};
 
 /* GTK does not say whether the desktop is dark; the settings portal does. */
@@ -278,7 +281,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     bn_stage = bn_view_make(0, BN_KIND_VIEW, 0);
     gtk_window_set_child(GTK_WINDOW(bn_window), GTK_WIDGET(bn_stage));
     g_signal_connect(bn_window, "close-request", G_CALLBACK(on_close), NULL);
-    g_signal_connect(bn_window, "notify::is-active", G_CALLBACK(on_surroundings), NULL);
+    for (size_t i = 0; i < G_N_ELEMENTS(window_states); i++) g_signal_connect(bn_window, window_states[i], G_CALLBACK(on_surroundings), NULL);
     GtkSettings *s = gtk_widget_get_settings(bn_window);
     for (size_t i = 0; i < G_N_ELEMENTS(look_settings); i++) g_signal_connect(s, look_settings[i], G_CALLBACK(on_surroundings), NULL);
     for (size_t i = 0; i < G_N_ELEMENTS(font_settings); i++) g_signal_connect(s, font_settings[i], G_CALLBACK(on_fonts), NULL);
@@ -472,6 +475,14 @@ static void open_url(BnStr url) {
     g_free(u);
 }
 
+static void on_pasted(GObject *clipboard, GAsyncResult *result, gpointer data) {
+    char *text = gdk_clipboard_read_text_finish(GDK_CLIPBOARD(clipboard), result, NULL);
+    uint64_t id = *(uint64_t *)data;
+    g_free(data);
+    if (bn_find(id)) bn_push((BnEvent){.kind = BN_EV_PASTE, .id = id, .text = text ? text : ""});
+    g_free(text);
+}
+
 static void resize(float w, float h) {
     if (w >= 1 && h >= 1) gtk_window_set_default_size(GTK_WINDOW(bn_window), (int)MIN(w, 30000), (int)MIN(h, 30000));
 }
@@ -479,7 +490,7 @@ static void resize(float w, float h) {
 static void apply(BnIn *in, uint8_t op) {
     BnView *v = NULL;
     /* Every operation up to the choice of a text names its node first. */
-    if (op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) v = bn_find(bn_u64(in));
+    if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(in));
     switch (op) {
     case BN_OP_CREATE: create(in); break;
     case BN_OP_REMOVE: remove_view(v); break;
@@ -518,6 +529,13 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_MINIMIZE: gtk_window_minimize(GTK_WINDOW(bn_window)); break;
     case BN_OP_MAXIMIZE: if (gtk_window_is_maximized(GTK_WINDOW(bn_window))) gtk_window_unmaximize(GTK_WINDOW(bn_window)); else gtk_window_maximize(GTK_WINDOW(bn_window)); break;
     case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(in); if (in->bad) break; if (on) gtk_window_fullscreen(GTK_WINDOW(bn_window)); else gtk_window_unfullscreen(GTK_WINDOW(bn_window)); break; }
+    case BN_OP_PASTE: if (v) gdk_clipboard_read_text_async(gtk_widget_get_clipboard(bn_window), NULL, on_pasted, g_memdup2(&v->id, sizeof v->id)); break;
+    case BN_OP_TYPE_AT: {
+        BnRect r;
+        r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
+        if (v && !in->bad) bn_type_at(v, r);
+        break;
+    }
     default: in->bad = 1;
     }
 }
@@ -536,6 +554,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         apply(&in, op);
     }
     bn_update_reach();
+    bn_link_views();
     if (whole) bn_read_out(since);
     if (whole && !shown) {
         shown = TRUE;
@@ -571,6 +590,10 @@ uint32_t bn_probe(uint32_t what, uint64_t id, double a, double b, const uint8_t 
         gtk_editable_set_position(GTK_EDITABLE(v->edit), at);
     } else if (what == BN_EV_TEXT && v->edit) {
         gtk_text_buffer_insert_at_cursor(gtk_text_view_get_buffer(GTK_TEXT_VIEW(v->edit)), t, -1);
+    } else if ((what == BN_EV_KEY_TEXT || what == BN_EV_COMPOSE || what == BN_EV_PASTE) && v->wants & BN_WANTS_TEXT) {
+        bn_push((BnEvent){.kind = (uint8_t)what, .id = id, .a = a, .b = b, .text = t});
+    } else if (what == BN_EV_DROP_TEXT && v->wants & BN_WANTS_DROP) {
+        bn_push((BnEvent){.kind = (uint8_t)what, .id = id, .a = a, .b = b, .text = t});
     } else if (what == BN_PROBE_COMPOSE && v->edit) {
         g_signal_emit_by_name(v->edit, "preedit-changed", t);
     } else if (what == BN_EV_NUMBER && v->inner && GTK_IS_RANGE(v->inner)) {

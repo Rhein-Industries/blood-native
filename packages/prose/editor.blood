@@ -1,0 +1,207 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/{editor,view/controller,extensions/kit}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A document that is being written: a `richtext.Editor` with what its view and its buttons do.
+namespace prose
+
+/// What was done in the view of a document.
+@derive(Eq) pub enum Deed {
+    /// Text that was typed or composed.
+    Type { text: str }
+    /// Text from the clipboard.
+    Paste { text: str }
+    /// A key that is no text: Enter, Backspace, a shortcut.
+    Key { chord: Chord }
+    Run { command: Command }
+    Select { selection: richtext.Selection }
+}
+
+/// Something that was done in the view of a document, for [[prose.Editor.apply]].
+@derive(Eq) pub struct Action {
+    pub deed: Deed
+    /// When, in milliseconds: what is typed without a pause is undone together.
+    pub at: u64 = 0
+}
+
+/// What a new editor can do.
+pub struct EditorOptions {
+    /// Turns Markdown into what it stands for while it is typed: `# `, `- `, `**bold**`. Pasted text then
+    /// gets the styles of its Markdown, too.
+    pub shortcuts: bool = true
+    /// The most characters it may have.
+    pub limit: Option<u64> = .None
+    /// The starter kit's own options, such as the addresses that become links and what Tab does.
+    /// `without: ["typography"]` leaves plain quotation marks and dashes as they are typed, and
+    /// `without: ["trailingNode"]` adds no paragraph below a list, table or image at the end.
+    pub starter: richtext.StarterOptions = richtext.StarterOptions {}
+    /// New tables are as wide as the page. Without `is_full_width` they are as wide as what is in them.
+    pub tables: richtext.TableOptions = richtext.TableOptions { is_full_width: true }
+}
+
+/// The parts that an editor with these options is made of, to add an app's own and give all to
+/// [[prose.Editor.of]].
+pub fn EditorOptions.extensions(o: EditorOptions) -> Vec<richtext.Extension> {
+    let all = richtext.starter_kit(o.starter)
+    all.append_move(richtext.table_kit(o.tables))
+    if !o.shortcuts {
+        for e in mut all {
+            if e.name == "typography" { continue }
+            e.input_rules = []
+            e.paste_rules = []
+        }
+    }
+    all.push(richtext.Extension {
+        name: "clearFormatting"
+        keys: [richtext.KeyBinding { keys: "Mod-\\", command: clear_formatting() }]
+        behaviors: if o.limit is .Some(limit) { [.Limit { limit: richtext.CharacterLimit { limit: .Some(limit) } }] } else { [] }
+    })
+    all
+}
+
+/// A document that is being written. The app owns it and applies what the component sends:
+/// `s.doc.apply(action)`.
+pub struct Editor {
+    /// All there is to the document, for what has no function here: commands by their nsh names, find
+    /// and replace, suggestions, the count of characters.
+    pub core: richtext.Editor
+}
+
+/// An empty document.
+pub fn Editor.new() -> Editor { Editor.with(EditorOptions {}) }
+
+/// An empty document that is edited in the way `options` say.
+pub fn Editor.with(options: EditorOptions) -> Editor {
+    // The kits are richtext's own and its tests build them, so there is nothing for a caller to handle.
+    sure((try Editor.of(options.extensions())).ok())
+}
+
+/// A document made from extensions, such as [[prose.EditorOptions.extensions]] and the app's own. Its Mod
+/// key is Command on Apple's keyboards and Ctrl on others. Fails when they do not fit together or `doc` is
+/// not made of them.
+pub fn Editor.of(extensions: Vec<richtext.Extension>, doc: Option<richtext.Node> = .None) -> Editor fails { richtext.Error } {
+    let kit = richtext.Kit.new(extensions)?
+    Editor { core: richtext.Editor.new(kit, richtext.EditorOptions { doc: doc.clone() })? }
+}
+
+/// Reads JSON that Tiptap or [[prose.Editor.to_json]] wrote.
+pub fn Editor.from_json(json: std.json.Value, options: EditorOptions = EditorOptions {}) -> Editor fails { richtext.Error } {
+    let kit = richtext.Kit.new(options.extensions())?
+    let doc = richtext.Node.from_json(kit.schema(), json)?
+    Editor { core: richtext.Editor.new(kit, richtext.EditorOptions { doc: .Some(doc) })? }
+}
+
+pub fn Editor.to_json(e: Editor) -> std.json.Value { e.core.doc().to_json(e.core.schema()) }
+pub fn Editor.doc(e: Editor) -> view richtext.Node { e.core.doc() }
+pub fn Editor.schema(e: Editor) -> view richtext.Schema { e.core.schema() }
+pub fn Editor.selection(e: Editor) -> richtext.Selection { e.core.state().selection() }
+pub fn Editor.state(e: Editor) -> view richtext.EditorState { e.core.state() }
+
+/// Changes with every change of the document or the selection.
+pub fn Editor.revision(e: Editor) -> u64 { e.core.state().revision() }
+
+/// The text alone, a line for each block and for each row of a table.
+pub fn Editor.text(e: Editor) -> str { e.doc().content().to_text(e.schema()) }
+
+/// Whether nothing was written: one empty block of text.
+pub fn Editor.is_empty(e: Editor) -> bool {
+    let doc = e.doc()
+    doc.len() == 1 && doc.child(0).is_textblock() && doc.child(0).content().is_empty()
+}
+
+/// Puts `doc` in the place of the whole document, as one change that can be undone.
+pub fn Editor.replace(mut e: Editor, doc: richtext.Node) -> bool {
+    let tr = e.core.tr()
+    if (try tr.transform.replace_with(e.schema(), 0, e.doc().content().size(), doc.content().nodes().to_vec())) is .Err(_) { return false }
+    if (try tr.set_selection(richtext.Selection.at_start(tr.doc()))) is .Err(_) { return false }
+    tr.closes_history = true
+    e.put(tr)
+}
+
+/// Pastes the content of a document: its first and last paragraphs join the text around them.
+pub fn Editor.insert(mut e: Editor, doc: richtext.Node) -> bool { e.core.paste(richtext.Slice.max_open(doc.content().to_owned())) }
+
+/// Does what was done in the view. Tells whether anything changed.
+pub fn Editor.apply(mut e: Editor, action: Action) -> bool {
+    e.core.now = .Some(action.at)
+    let done = match action.deed {
+        .Type { text } => e.core.type_text(text)
+        .Paste { text } => e.core.paste_text(std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n"))
+        .Key { chord } => press_key(mut e, chord)
+        .Run { command } => run_command(mut e, command)
+        .Select { selection } => e.select(selection)
+    }
+    e.core.now = .None
+    done
+}
+
+/// Runs a command, for buttons and menus of the app's own. Tells whether it applied.
+pub fn Editor.run(mut e: Editor, command: Command) -> bool { run_command(mut e, command) }
+
+/// Applies a transaction of the app's own, made with `e.core.tr()`.
+pub fn Editor.put(mut e: Editor, move tr: richtext.Transaction) -> bool {
+    match (try e.core.apply(move tr)) { .Ok(done) => done.len() > 0, .Err(_) => false }
+}
+
+priv fn Editor.select(mut e: Editor, selection: richtext.Selection) -> bool {
+    let now = e.selection()
+    let next = selection.fitted_to_tables(e.doc()) ?? selection
+    if next == now { return false }
+    let tr = e.core.tr()
+    if (try tr.set_selection(next)) is .Err(_) { return false }
+    // A click where the cursor is already leaves the styles that were chosen for what comes next.
+    if next.cursor() is .Some(at) && now.cursor() == Option.Some(at) { tr.set_stored_marks(e.state().stored_marks()) }
+    e.put(tr)
+}
+
+// ---- keys ----
+
+/// Whether a key does something to the document now. Others are for the view: they move the cursor, copy,
+/// or leave the editor.
+pub fn Editor.takes(e: Editor, chord: Chord) -> bool {
+    let press = chord.press()
+    if press.key == "Enter" || press.key == "Backspace" || press.key == "Delete" { return true }
+    if e.captures(chord) { return true }
+    if press.key == "Escape" { return !e.selection().is_empty() }
+    if chord.is_plain() && press.key == "ArrowRight" && e.core.can(.LeaveMark) { return true }
+    e.core.kit().plan(e.state(), press) is .Some(_)
+}
+
+/// Whether a key is for the menu of a suggestion that is open.
+pub fn Editor.captures(e: Editor, chord: Chord) -> bool {
+    let press = chord.press()
+    e.core.suggestions.any { g => g.plan(e.state(), press) is .Some(_) }
+}
+
+/// What a key does: first what the kit binds to it, else what keys do in every text.
+priv fn press_key(mut e: Editor, chord: Chord) -> bool {
+    let press = chord.press()
+    if e.core.press(press) { return true }
+    let is_word = if chord.apple { chord.alt } else { chord.main }
+    match press.key {
+        "Backspace" => e.delete_to(if chord.apple && chord.main { .Block } else if is_word { .Word } else { .Char }, false),
+        "Delete" => e.delete_to(if chord.apple && chord.main { .Block } else if is_word { .Word } else { .Char }, true),
+        "Escape" => !e.selection().is_empty() && e.select(richtext.Selection.near(e.doc(), e.selection().head())),
+        _ => false,
+    }
+}
+
+/// Deletes from the cursor to where it would go, as far as that is in the same block.
+priv fn Editor.delete_to(mut e: Editor, unit: Unit, forward: bool) -> bool {
+    if !e.selection().is_empty() { return e.core.run(.DeleteSelection) }
+    let .Some(at) = e.selection().cursor() else { return false }
+    let .Some(to) = step_in_block(e.doc(), e.schema(), at, unit, forward) else { return false }
+    if unit == .Char && !forward { to = typed_last(e.doc(), e.schema(), at) ?? to }
+    let tr = e.core.tr()
+    if (try tr.transform.delete(e.schema(), std.num.min<u64>(at, to), std.num.max<u64>(at, to))) is .Err(_) { return false }
+    tr.origin = .Some(.User)
+    tr.is_scrolling = true
+    e.put(tr)
+}
+
+// ---- parts of it ----
+
+/// What is selected as plain text: a line for each block, and tabs between the cells of a table.
+pub fn Editor.selected_text(e: Editor) -> str { e.selection().content(e.doc()).content.to_text(e.schema()) }
+
+@derive(Copy, Eq, Show) pub struct Counts { pub characters: u64, pub words: u64 }
+
+/// How much is written, as a limit counts it.
+pub fn Editor.counts(e: Editor) -> Counts { Counts { characters: e.core.character_count(), words: e.core.word_count() } }

@@ -24,7 +24,8 @@ GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
         [BN_ROLE_SEPARATOR] = GTK_ACCESSIBLE_ROLE_SEPARATOR, [BN_ROLE_GROUP] = GTK_ACCESSIBLE_ROLE_GROUP,
         [BN_ROLE_REGION] = GTK_ACCESSIBLE_ROLE_REGION, [BN_ROLE_NAVIGATION] = GTK_ACCESSIBLE_ROLE_NAVIGATION,
         [BN_ROLE_SEARCH] = GTK_ACCESSIBLE_ROLE_SEARCH, [BN_ROLE_FORM] = GTK_ACCESSIBLE_ROLE_FORM,
-        [BN_ROLE_DOCUMENT] = GTK_ACCESSIBLE_ROLE_DOCUMENT,
+        [BN_ROLE_DOCUMENT] = GTK_ACCESSIBLE_ROLE_DOCUMENT, [BN_ROLE_METER] = GTK_ACCESSIBLE_ROLE_METER,
+        [BN_ROLE_SPIN_BUTTON] = GTK_ACCESSIBLE_ROLE_SPIN_BUTTON,
     };
     /* GTK's own widget inside a field or a control has the role. */
     if (kind == BN_KIND_INPUT || kind == BN_KIND_CONTROL) return GTK_ACCESSIBLE_ROLE_GENERIC;
@@ -50,7 +51,40 @@ static void tri_state(GtkAccessible *a, GtkAccessibleState s, uint8_t v) {
     else gtk_accessible_update_state(a, s, v == 2, -1);
 }
 
-static gboolean is_range(uint8_t role) { return role == BN_ROLE_SLIDER || role == BN_ROLE_PROGRESS; }
+static gboolean is_range(uint8_t role) { return role == BN_ROLE_SLIDER || role == BN_ROLE_PROGRESS || role == BN_ROLE_METER || role == BN_ROLE_SPIN_BUTTON; }
+
+static void number(GtkAccessible *a, GtkAccessibleProperty p, gboolean set, double x) {
+    if (set) gtk_accessible_update_property(a, p, x, -1);
+    else gtk_accessible_reset_property(a, p);
+}
+
+static void flag(GtkAccessible *a, GtkAccessibleProperty p, gboolean on) {
+    if (on) gtk_accessible_update_property(a, p, TRUE, -1);
+    else gtk_accessible_reset_property(a, p);
+}
+
+/* The nodes that name others, whose views may only come later in the same update. */
+static GArray *joined; /* of uint64_t */
+
+static void join(GtkAccessible *a, GtkAccessibleRelation r, uint64_t id) {
+    BnView *to = id ? bn_find(id) : NULL;
+    if (!to) { gtk_accessible_reset_relation(a, r); return; }
+    GtkAccessible *w = GTK_ACCESSIBLE(to->edit ? to->edit : GTK_WIDGET(to));
+    if (r == GTK_ACCESSIBLE_RELATION_ACTIVE_DESCENDANT) gtk_accessible_update_relation(a, r, w, -1);
+    else gtk_accessible_update_relation(a, r, w, NULL, -1);
+}
+
+void bn_link_views(void) {
+    for (guint i = 0; joined && i < joined->len; i++) {
+        BnView *v = bn_find(g_array_index(joined, uint64_t, i));
+        if (!v) continue;
+        GtkAccessible *a = GTK_ACCESSIBLE(v->edit ? v->edit : GTK_WIDGET(v));
+        join(a, GTK_ACCESSIBLE_RELATION_DESCRIBED_BY, v->said.described_by);
+        join(a, GTK_ACCESSIBLE_RELATION_CONTROLS, v->said.controls);
+        join(a, GTK_ACCESSIBLE_RELATION_ACTIVE_DESCENDANT, v->said.active);
+    }
+    if (joined) g_array_set_size(joined, 0);
+}
 
 void bn_view_speak(BnView *v) {
     gboolean own = v->kind == BN_KIND_CONTROL;
@@ -76,10 +110,26 @@ void bn_view_speak(BnView *v) {
     } else if (w == GTK_WIDGET(v)) {
         /* A button that is on is pressed; other things are checked. */
         gboolean button = v->role == BN_ROLE_BUTTON;
-        tri_state(a, button ? GTK_ACCESSIBLE_STATE_PRESSED : GTK_ACCESSIBLE_STATE_CHECKED, v->said.checked);
+        tri_state(a, GTK_ACCESSIBLE_STATE_PRESSED, v->said.pressed ? v->said.pressed : button ? v->said.checked : 0);
+        if (!button) tri_state(a, GTK_ACCESSIBLE_STATE_CHECKED, v->said.checked);
         tri_state(a, GTK_ACCESSIBLE_STATE_SELECTED, v->said.selected);
         tri_state(a, GTK_ACCESSIBLE_STATE_EXPANDED, v->said.expanded);
+        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, v->said.ranged, v->said.min);
+        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, v->said.ranged, v->said.max);
+        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, v->said.ranged, v->said.now);
+        /* GTK reads one that was reset as if it was there, so it stays. */
+        if (v->said.orientation) gtk_accessible_update_property(a, GTK_ACCESSIBLE_PROPERTY_ORIENTATION, v->said.orientation == 2 ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL, -1);
     }
+    flag(a, GTK_ACCESSIBLE_PROPERTY_REQUIRED, v->said.required);
+    if (!v->edit) flag(a, GTK_ACCESSIBLE_PROPERTY_READ_ONLY, v->said.read_only);
+    if (v->said.invalid) gtk_accessible_update_state(a, GTK_ACCESSIBLE_STATE_INVALID, GTK_ACCESSIBLE_INVALID_TRUE, -1);
+    else gtk_accessible_reset_state(a, GTK_ACCESSIBLE_STATE_INVALID);
+    if (v->said.busy) gtk_accessible_update_state(a, GTK_ACCESSIBLE_STATE_BUSY, TRUE, -1);
+    else gtk_accessible_reset_state(a, GTK_ACCESSIBLE_STATE_BUSY);
+    if (v->said.position) gtk_accessible_update_relation(a, GTK_ACCESSIBLE_RELATION_POS_IN_SET, (int)MIN(v->said.position, G_MAXINT), -1);
+    else gtk_accessible_reset_relation(a, GTK_ACCESSIBLE_RELATION_POS_IN_SET);
+    if (v->said.count) gtk_accessible_update_relation(a, GTK_ACCESSIBLE_RELATION_SET_SIZE, (int)MIN(v->said.count, G_MAXINT), -1);
+    else gtk_accessible_reset_relation(a, GTK_ACCESSIBLE_RELATION_SET_SIZE);
     if (v->role == BN_ROLE_DIALOG || v->role == BN_ROLE_ALERT_DIALOG) {
         gboolean modal = FALSE;
         for (BnView *o = v; o && !modal; o = around(o)) modal = (o->wants & BN_MODAL) != 0;
@@ -89,6 +139,10 @@ void bn_view_speak(BnView *v) {
 }
 
 void bn_view_set_access(BnView *v, BnAccess x) {
+    if (x.described_by || x.controls || x.active || v->said.described_by || v->said.controls || v->said.active) {
+        if (!joined) joined = g_array_new(FALSE, FALSE, sizeof(uint64_t));
+        g_array_append_val(joined, v->id);
+    }
     g_free(v->label);
     g_free(v->help);
     g_free(v->value);

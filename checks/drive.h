@@ -188,6 +188,7 @@ static const char *heard(const char *last) {
         else if (g.kind == BN_EV_DRAG_OVER) w = g_strdup(g.a ? "over" : "out");
         else if (g.kind == BN_EV_DROP_FILES) w = g_strdup_printf("files %s", g.text);
         else if (g.kind == BN_EV_DROP_TEXT) w = g_strdup_printf("dropped %s", g.text);
+        else if (g.kind == BN_EV_CARRIED) w = g_strdup(g.a ? "carried" : "kept");
         else if (g.kind == BN_EV_PASTE) w = g_strdup_printf("pasted %s", g.text);
         if (!w) continue;
         char *one = g_strdup_printf("%" G_GUINT64_FORMAT " %s", g.id, w);

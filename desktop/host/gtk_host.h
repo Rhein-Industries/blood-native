@@ -22,26 +22,37 @@ struct _BnView {
     uint8_t role;
     BnRect frame;
     BnSides pad;
+    BnStick stick;      /* what holds it in sight, for a view with `sides` in it */
     BnLook look;
 
-    /* While something changes over time: where it started and when, 0 if at rest. */
+    /* While something changes over time: where it started and when, 0 if at rest, and for how many
+     * milliseconds it does by now. */
     BnLook from;
     BnRect from_frame;
     BnShadow *mixed;    /* the shadows on the way */
+    BnRare *mixed_rare; /* and the rest of what is not in the look itself */
     gint64 since;
-    float progress;
+    double ms;
     guint tick;
+    gint64 played;      /* when what goes on by itself began, 0 if nothing does */
+    double played_ms;
+    guint play;
+    GskTransform *placed; /* where it was put in the view around it */
+
+    /* How many views, from this one on inwards, need what is drawn behind them, and are held in sight. */
+    guint behind, stuck;
 
     uint8_t *content;
     size_t content_len;
     PangoLayout *layout, *hint;
+    gboolean drawn_over; /* the view draws the letters itself over a widget that lets them be selected */
     GArray *links;      /* of BnLink; NULL if there are none */
     char *uri;
     GdkPaintable *image;
 
     GtkWidget *inner;
     GtkWidget *edit;    /* the text widget inside `inner` */
-    BnRule *rule;       /* the style sheet's rule for `edit` */
+    BnRule *rule;       /* the style sheet's rule for `edit`, or for `inner` if there is none */
     uint32_t max_len;
     gboolean composing; /* an input method is at work in `edit` */
     char *held;         /* the text the app wants in `edit` once it is done */
@@ -56,7 +67,8 @@ struct _BnView {
     guint glide;        /* the scrolling under way */
 
     gboolean hovered, active, dragging, over; /* `over`: something is dragged over it */
-    GtkEventController *click, *drag, *motion, *wheel, *drop;
+    GtkEventController *click, *drag, *motion, *wheel, *drop, *carrier;
+    GdkContentProvider *carried; /* what goes along when it is dragged */
     GSimpleAction *press; /* for screen readers */
 
     /* What screen readers are told. */
@@ -90,6 +102,8 @@ void bn_scroll_to(BnView *v, double x, double y, gboolean smooth);
 void bn_view_wants(BnView *v, uint32_t wants);
 void bn_input_open(void);
 void bn_input_close(void);
+/* Lets the view be dragged with this, or no more if it is NULL. Takes `what`. */
+void bn_view_carry(BnView *v, GdkContentProvider *what);
 /* Works out who has the focus and tells the app if that changed. */
 void bn_focus_moved(void);
 /* Takes the focus away if it is on `w` or inside it. */
@@ -126,14 +140,62 @@ void bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double y);
 void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy);
 const char *bn_edge_cursor(uint32_t wants);
 uint32_t bn_window_state(void); /* of BN_ENV_* */
+void bn_window_options(uint8_t flags, float w, float h);
+/* The content has another size now, which a window that the user cannot size has to keep. */
+void bn_window_sized(int w, int h);
 void bn_maximize(void);
 void bn_restore(void);
+
+/* gtk_look.c */
+/* Where something that goes on by itself is: a turn in degrees, a scale, an opacity, and a move by a share of
+ * the height. */
+typedef struct { float turn, scale, opacity, lift; } BnPlay;
+/* The rounded box, `grow` points larger, and what the border and `pad` leave of one, with the corners that go
+ * with it. */
+GskRoundedRect bn_outline(const BnLook *l, float w, float h, float grow);
+GskRoundedRect bn_inner_outline(const BnLook *l, GskRoundedRect shape, BnSides pad);
+/* Cuts what follows to it, up to the next pop. */
+void bn_push_outline(GtkSnapshot *snap, const BnLook *l, const GskRoundedRect *r);
+gboolean bn_is_in_shape(const BnLook *l, float w, float h, double x, double y);
+void bn_add_gradient(GtkSnapshot *snap, const BnGradient *g, const graphene_rect_t *box);
+void bn_add_shadows(GtkSnapshot *snap, const BnLook *l, float w, float h, gboolean inset);
+/* The background and its gradients, without corners. */
+void bn_add_fill(GtkSnapshot *snap, const BnLook *l, const graphene_rect_t *box);
+void bn_add_border(GtkSnapshot *snap, const BnLook *l, float w, float h);
+/* The outline, which takes no room. */
+void bn_add_ring(GtkSnapshot *snap, const BnLook *l, float w, float h);
+/* Both return how many pops they need. The second has the mask and the cut besides the filters. */
+int bn_push_filters(GtkSnapshot *snap, const BnFilter *f, int n, float w, float h);
+int bn_push_effects(GtkSnapshot *snap, const BnLook *l, float w, float h);
+/* Cairo counts in 1/256 points with 32 bits. Over what does not fit it crashes, or takes a curve
+ * apart without end. So nothing goes further than this. */
+#define BN_FAR 2e6f
+/* `t`, and then the moves, turns and scales of a box of this size. */
+GskTransform *bn_transform(GskTransform *t, const BnLook *l, const BnPlay *play, float w, float h);
+/* `t`, and then what a box of this size with this look does to all that is in it. */
+GskTransform *bn_perspective(GskTransform *t, const BnLook *l, float w, float h);
+gboolean bn_is_turned_away(const BnLook *l);
+/* Whether a change of the properties in `group` (BN_ANIMATE_*) takes time, and how far it is after so many
+ * milliseconds: mostly from 0 to 1. Sets `moves` if it is not over. */
+gboolean bn_eases(const BnLook *l, uint32_t group);
+float bn_progress(const BnLook *l, uint32_t group, double ms, gboolean *moves);
+/* The effects on the way between two looks. End it with bn_rare_free. */
+BnRare *bn_mix_rare(const BnLook *from, const BnLook *to, double ms);
+BnRare *bn_copy_rare(const BnRare *from);
+/* What goes on by itself, after so many milliseconds. FALSE once it is over. */
+gboolean bn_play(const BnRare *r, double ms, BnPlay *out);
 
 /* gtk_view.c */
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
 void bn_view_set_look(BnView *v, BnLook look);
-void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad);
+void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick);
 void bn_view_look_again(BnView *v);
+/* Whether the pointer finds the view, by its look, by what it wants and by what is around it. */
+void bn_view_aim(BnView *v);
+/* Tells the views around one that is about to go what they need not count any more. */
+void bn_view_uncount(BnView *v);
+/* Moves the views in a scrolling one that are held in sight, after it was scrolled. */
+void bn_view_hold(BnView *v);
 /* Shows the cursor named `over`, or if that is NULL the one of the look. */
 void bn_view_cursor(BnView *v, const char *over);
 BnView *bn_holder(BnView *v);
@@ -149,11 +211,10 @@ void bn_view_drop_content(BnView *v);
 void bn_update_bars(BnView *v);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 const char *bn_link_at(BnView *v, double x, double y);
+void bn_view_accent(BnView *v);
 /* The core takes a size up to this much over whole pixels for whole pixels. Lines must still break as
  * they were measured. */
 #define BN_HAIR 0.02
-/* How far a text whose lines are as long as they are starts from the left edge of `room`. */
-float bn_text_shift(PangoLayout *l, float room);
 
 /* gtk_access.c */
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind);
@@ -175,11 +236,29 @@ int bn_units(double points);
 PangoAttrList *bn_text_attrs(BnTextStyle t, guint from, guint to, PangoAttrList *into);
 /* Reads the content of a text node. `width` below 0 leaves the lines as long as they are. The
  * links go to `links` if there are any. */
-PangoLayout *bn_text_layout(PangoContext *cx, BnIn *in, BnText *head, double width, GArray **links);
+PangoLayout *bn_text_layout(BnIn *in, BnText *head, double width, GArray **links);
+/* Breaks the lines for a box and says where they start in it. Drawing and looking for a letter begin with this. */
+graphene_point_t bn_text_fit(PangoLayout *l, graphene_rect_t inside);
+/* Draws a text with all that Pango has no idea of: shadows, lines of any form, lines that are cut off. */
+void bn_add_text(GtkSnapshot *snap, PangoLayout *l, graphene_point_t at, graphene_rect_t inside, const GdkRGBA *ink);
+/* The letters alone and all of them opaque, as a mask. */
+void bn_add_letters(GtkSnapshot *snap, PangoLayout *l, graphene_point_t at);
+/* Whether a label of GTK cannot show it, so that the view draws over a label whose letters are clear. */
+gboolean bn_is_drawn_over(PangoLayout *l);
+PangoAttrList *bn_clear_attrs(PangoLayout *l);
+/* The color behind what is selected, 0 for the system's, and where the lines are in a higher box, from 0 to 1. */
+uint32_t bn_selection_of(PangoLayout *l);
+float bn_text_at(PangoLayout *l);
 PangoContext *bn_pango(void);
 void bn_pango_reset(void);
-/* The style sheet's rule for a text widget with this style. */
-BnRule *bn_rule(BnTextStyle t, uint32_t hint);
+gboolean bn_add_font(const char *path);
+/* The style sheet has something for the window, too, and is made for the first text field otherwise. */
+void bn_need_sheet(void);
+/* The style sheet's rules for a text widget with this style, for a label with this color behind what is
+ * selected, and for a control in this color. */
+BnRule *bn_rule(BnTextStyle t, const BnLetters *l, uint32_t hint);
+BnRule *bn_selection_rule(uint32_t color);
+BnRule *bn_accent_rule(uint32_t color);
 void bn_rule_apply(BnRule *rule, GtkWidget *to);
 void bn_rule_drop(BnRule *rule, GtkWidget *from);
 /* The picture in a file or a `data:` address, or NULL. End it with g_object_unref. */

@@ -4,6 +4,7 @@
 #define _GNU_SOURCE
 #include "gtk_host.h"
 #include <dlfcn.h>
+#include <math.h>
 
 /* ---- before GTK starts ---- */
 
@@ -132,12 +133,38 @@ void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy) {
     gtk_event_controller_reset(GTK_EVENT_CONTROLLER(g));
 }
 
+/* ---- what is around the content ---- */
+
+static gboolean bare, fixed;
+static int least_w, least_h;
+
+/* GTK gives a window that cannot be sized the size that its content asks for. */
+static void ask_size(int w, int h) { gtk_widget_set_size_request(GTK_WIDGET(bn_stage), fixed ? MAX(w, least_w) : least_w ? least_w : -1, fixed ? MAX(h, least_h) : least_h ? least_h : -1); }
+
+void bn_window_sized(int w, int h) { if (fixed) ask_size(w, h); }
+
+void bn_window_options(uint8_t flags, float w, float h) {
+    GtkWindow *win = GTK_WINDOW(bn_window);
+    int now_w = gtk_widget_get_width(GTK_WIDGET(bn_stage)), now_h = gtk_widget_get_height(GTK_WIDGET(bn_stage));
+    /* Before it is shown it has the size that it is going to have. */
+    if (now_w <= 0) gtk_window_get_default_size(win, &now_w, &now_h);
+    bare = !(flags & BN_WINDOW_FRAMED);
+    fixed = !(flags & BN_WINDOW_RESIZABLE);
+    least_w = (int)CLAMP(ceilf(w), 0, 30000);
+    least_h = (int)CLAMP(ceilf(h), 0, 30000);
+    gtk_window_set_decorated(win, !bare);
+    gtk_window_set_resizable(win, !fixed);
+    if (flags & BN_WINDOW_TRANSPARENT) bn_need_sheet();
+    if (flags & BN_WINDOW_TRANSPARENT) gtk_widget_add_css_class(bn_window, "bn-clear"); else gtk_widget_remove_css_class(bn_window, "bn-clear");
+    ask_size(now_w, now_h);
+}
+
 /* ---- how it lies on the screen ---- */
 
 uint32_t bn_window_state(void) {
     GtkWindow *w = GTK_WINDOW(bn_window);
     GdkToplevel *t = toplevel();
-    return (gtk_window_is_maximized(w) ? BN_ENV_MAXIMIZED : 0u) | (gtk_window_is_fullscreen(w) ? BN_ENV_FULLSCREEN : 0u) | (t && gdk_toplevel_get_state(t) & GDK_TOPLEVEL_STATE_MINIMIZED ? BN_ENV_MINIMIZED : 0u);
+    return (bare ? BN_ENV_BARE : 0u) | (gtk_window_is_maximized(w) ? BN_ENV_MAXIMIZED : 0u) | (gtk_window_is_fullscreen(w) ? BN_ENV_FULLSCREEN : 0u) | (t && gdk_toplevel_get_state(t) & GDK_TOPLEVEL_STATE_MINIMIZED ? BN_ENV_MINIMIZED : 0u);
 }
 
 void bn_maximize(void) { toggle_maximized(); }

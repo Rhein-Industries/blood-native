@@ -495,6 +495,54 @@ static GtkEventController *make_drop(BnView *v) {
     return GTK_EVENT_CONTROLLER(t);
 }
 
+/* ---- a view that is dragged out ---- */
+
+static GdkContentProvider *on_carry(GtkDragSource *s, double x, double y, gpointer data) {
+    BnView *v = data;
+    if (!v->carried || v->wants & BN_DISABLED) return NULL;
+    /* Its picture as it looks now, held where the pointer took it. */
+    GdkPaintable *live = gtk_widget_paintable_new(GTK_WIDGET(v)), *still = gdk_paintable_get_current_image(live);
+    gtk_drag_source_set_icon(s, still, (int)x, (int)y);
+    g_object_unref(still);
+    g_object_unref(live);
+    return g_object_ref(v->carried);
+}
+/* Also when nothing took it, after on_carry_failed. */
+static void on_carried(GtkDragSource *s, GdkDrag *d, gboolean gone, gpointer data) {
+    (void)d, (void)gone;
+    gboolean failed = g_object_steal_data(G_OBJECT(s), "bn-failed") != NULL;
+    bn_push((BnEvent){.kind = BN_EV_CARRIED, .id = ((BnView *)data)->id, .a = !failed});
+}
+static gboolean on_carry_failed(GtkDragSource *s, GdkDrag *d, GdkDragCancelReason why, gpointer data) {
+    (void)d, (void)why, (void)data;
+    g_object_set_data(G_OBJECT(s), "bn-failed", s);
+    return FALSE;
+}
+
+static GtkEventController *make_carrier(BnView *v) {
+    GtkDragSource *s = gtk_drag_source_new();
+    gtk_drag_source_set_actions(s, GDK_ACTION_COPY);
+    g_signal_connect(s, "prepare", G_CALLBACK(on_carry), v);
+    g_signal_connect(s, "drag-end", G_CALLBACK(on_carried), v);
+    g_signal_connect(s, "drag-cancel", G_CALLBACK(on_carry_failed), v);
+    return GTK_EVENT_CONTROLLER(s);
+}
+
+/* A press that turns into a drag is no press. The gesture that came last hears of the pointer first, so this one is
+ * made anew when the other was. */
+static void attach_carrier(BnView *v) {
+    if (v->carried && v->carrier && v->click && gtk_gesture_is_grouped_with(GTK_GESTURE(v->click), GTK_GESTURE(v->carrier))) return;
+    if (v->click) attach(v, &v->carrier, FALSE, NULL);
+    attach(v, &v->carrier, v->carried != NULL, make_carrier);
+    if (v->click && v->carrier) gtk_gesture_group(GTK_GESTURE(v->click), GTK_GESTURE(v->carrier));
+}
+
+void bn_view_carry(BnView *v, GdkContentProvider *what) {
+    g_clear_object(&v->carried);
+    v->carried = what;
+    attach_carrier(v);
+}
+
 static void on_press_action(GSimpleAction *a, GVariant *p, gpointer data) {
     (void)a, (void)p;
     BnView *v = data;
@@ -548,8 +596,9 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     attach(v, &v->motion, linked || (wants & (BN_WANTS_HOVER | BN_WANTS_POINTER)) != 0, make_motion);
     attach(v, &v->wheel, (wants & BN_WANTS_WHEEL) != 0 && v->kind != BN_KIND_SCROLL, make_wheel);
     attach(v, &v->drop, (wants & BN_WANTS_DROP) != 0, make_drop);
+    attach_carrier(v);
     bn_offer_press(v);
-    gtk_widget_set_can_target(GTK_WIDGET(v), !v->look.inert && !(wants & BN_NO_POINTER));
+    bn_view_aim(v);
 }
 
 gboolean bn_press(BnView *v) {
@@ -588,7 +637,7 @@ static BnView *top_overlay(void) {
 void bn_update_reach(void) {
     gboolean below = FALSE;
     for (BnView *v = bn_stage ? last_child() : NULL; v; v = before(v)) {
-        gtk_widget_set_can_target(GTK_WIDGET(v), !below && !v->look.inert && !(v->wants & BN_NO_POINTER));
+        if (below) gtk_widget_set_can_target(GTK_WIDGET(v), FALSE); else bn_view_aim(v);
         if (v->layer > 0 && v->wants & BN_MODAL) below = TRUE;
     }
 }

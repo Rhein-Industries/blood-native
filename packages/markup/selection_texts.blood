@@ -1,0 +1,418 @@
+// Ported from nsh crates/nsh-core/src/selection.rs and crates/nsh-core/src/text.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// The texts of a selectable view as a [[SelectionModel]] knows them, and what a copy gives of them.
+/// A view lists its texts in document order with where they are; the engine that lays them out
+/// answers which character is where ([[TextPlaces]]). Offsets are in bytes of a text and never inside
+/// of a character.
+namespace markup
+
+/// A place in the texts of a view: a text, by its place in document order, and an offset in it.
+@derive(Copy, Eq, Ord, Show, Default)
+pub struct TextPosition { pub text: u64 = 0, pub offset: u64 = 0 }
+
+/// The selected part of a text: `start` included, `end` not.
+@derive(Copy, Eq, Show)
+pub struct SelectedRange { pub text: u64, pub start: u64, pub end: u64 }
+
+/// A text of a selectable view.
+@derive(Default)
+pub struct SelectionText {
+    /// What the text is while others come and go before it: a selection follows its texts by it.
+    pub key: u64 = 0
+    /// Its characters; U+FFFC stands for a view or an image in it.
+    pub content: str = ""
+    /// The parts that a copy gives in another way than as their characters, in order and apart.
+    pub runs: Vec<CopyRun> = []
+    /// Its content box in the coordinates of the selectable view, scrolling applied.
+    pub frame: layout.Rect = layout.Rect {}
+    /// It goes on where the text before it ends: a long line drawn as a text for each wrapped part.
+    /// A copy has nothing between the two, and a word or a paragraph goes on across them.
+    pub continues: bool = false
+    /// The marker drawn beside it that is not selected itself, such as a list item's `1.`. A copy
+    /// that has the text from its start has it too.
+    pub marker: Option<str> = .None
+    /// The line of [[SelectionTexts]]`.document` that it shows.
+    pub line: Option<u32> = .None
+}
+
+/// A part of a text in bytes that a copy gives in another way than as its characters.
+@derive(Default)
+pub struct CopyRun {
+    pub start: u64 = 0
+    pub end: u64 = 0
+    pub bold: bool = false
+    pub italic: bool = false
+    /// The address of a link.
+    pub link: Option<str> = .None
+    /// What a copy gives in its place, all of it however little is selected: the source of a formula.
+    pub copy: Option<str> = .None
+    /// Not in a copy.
+    pub hidden: bool = false
+}
+
+/// The texts of a selectable view, in document order.
+@derive(Default)
+pub struct SelectionTexts {
+    pub texts: Vec<SelectionText> = []
+    /// Every line of the view when only those in sight are among `texts`: a copy, Select All and an
+    /// end that scrolled away then cover the lines that no text shows. Without lines when `texts` are
+    /// all there is.
+    pub document: SelectionDocument = SelectionDocument {}
+}
+
+/// What the engine that lays out the texts knows. Points and boxes are in the coordinates of the
+/// texts' frames.
+pub trait TextPlaces {
+    /// The offset in `text` that a click at `point`, a point in its frame, puts the caret at.
+    fn offset_at(places: Self, text: u64, point: layout.Point) -> u64
+    /// The box around the characters of `text` in `range`; `None` when the engine cannot tell.
+    fn range_bounds(places: Self, text: u64, range: TextRange) -> Option<layout.Rect>
+    /// The word at the byte `at` of `run`, which is Chinese or Japanese: a script without spaces
+    /// between words, which the platform has a dictionary for. `None` without one.
+    fn word_at(places: Self, run: str, at: u64) -> Option<TextRange>
+}
+
+/// Which texts a position is in: those of the view, or the lines of its document.
+@derive(Copy, Eq)
+enum TextLevel { Mounted, Document }
+
+fn SelectionTexts.has_document(t: SelectionTexts) -> bool { !t.document.lines.is_empty() }
+
+fn SelectionTexts.count(t: SelectionTexts, level: TextLevel) -> u64 {
+    if level == .Mounted { t.texts.len() } else { t.document.lines.len() }
+}
+
+fn SelectionTexts.content(t: SelectionTexts, level: TextLevel, text: u64) -> view str {
+    if level == .Mounted { return t.texts[text].content }
+    t.document.line(text)
+}
+
+/// Whether `text` goes on where the one before it ends. The first never does.
+fn SelectionTexts.continues(t: SelectionTexts, level: TextLevel, text: u64) -> bool {
+    level == .Mounted && text > 0 && text < t.texts.len() && t.texts[text].continues
+}
+
+/// The first and the last text of the line that `text` is a part of.
+fn SelectionTexts.line_of(t: SelectionTexts, level: TextLevel, text: u64) -> (u64, u64) {
+    let (first, last) = (text, text)
+    while t.continues(level, first) { first -= 1 }
+    while t.continues(level, last + 1) { last += 1 }
+    (first, last)
+}
+
+fn SelectionTexts.end_of(t: SelectionTexts, level: TextLevel, text: u64) -> TextPosition {
+    TextPosition { text, offset: t.content(level, text).len() }
+}
+
+/// `at` with its offset in its text and not in a character.
+fn SelectionTexts.clamped(t: SelectionTexts, level: TextLevel, at: TextPosition) -> TextPosition {
+    TextPosition { text: at.text, offset: snapped(t.content(level, at.text), at.offset) }
+}
+
+/// `offset` in `text` and not in a character.
+fn snapped(text: str, offset: u64) -> u64 { if offset >= text.len() { text.len() } else { text.floor_char_boundary(offset) } }
+
+/// A piece of a copy: characters of a text, with the run that they are in.
+priv struct CopyPiece { text: str, run: Option<u64> }
+
+/// The part of `t` in `start..end` as a copy gives it, piece by piece, without the empty ones.
+priv fn copy_pieces(t: SelectionText, start: u64, end: u64) -> Vec<CopyPiece> {
+    let out: Vec<CopyPiece> = []
+    let to = snapped(t.content, end)
+    let at = std.num.min<u64>(snapped(t.content, start), to)
+    for i in 0..t.runs.len() {
+        let (first, last) = (t.runs[i].start, std.num.min<u64>(t.runs[i].end, to))
+        if last <= at { continue }
+        if first >= to { break }
+        push_piece(mut out, t.content, at, std.num.max<u64>(first, at), .None)
+        if !t.runs[i].hidden {
+            match t.runs[i].copy {
+                .Some(copy) => if !copy.is_empty() { out.push(CopyPiece { text: copy.clone(), run: .Some(i) }) }
+                .None => push_piece(mut out, t.content, std.num.max<u64>(first, at), last, .Some(i))
+            }
+        }
+        at = last
+    }
+    push_piece(mut out, t.content, at, to, .None)
+    move out
+}
+
+/// Adds the characters of `content` in `start..end` without those that stand for a view.
+priv fn push_piece(mut out: Vec<CopyPiece>, content: str, start: u64, end: u64, run: Option<u64>) {
+    if start >= end { return }
+    let text = owned(cut(content, start, end)).replace("\u{fffc}", "")
+    if !text.is_empty() { out.push(CopyPiece { text: move text, run }) }
+}
+
+/// The part of the text in `start..end` as a copy gives it.
+pub fn SelectionText.copied(t: SelectionText, start: u64, end: u64) -> str {
+    let out = ""
+    for piece in copy_pieces(t, start, end) { out.push(piece.text) }
+    move out
+}
+
+/// The length of [[SelectionText.copied]].
+fn SelectionText.copied_len(t: SelectionText, start: u64, end: u64) -> u64 {
+    let length: u64 = 0
+    for piece in copy_pieces(t, start, end) { length += piece.text.len() }
+    length
+}
+
+/// The part of the text in `start..end` as HTML, with its bold, italic and linked runs, and whether
+/// it has any.
+pub fn SelectionText.copied_html(t: SelectionText, start: u64, end: u64) -> (str, bool) {
+    let out = ""
+    let styled = false
+    let open: Option<u64> = .None
+    for piece in copy_pieces(t, start, end) {
+        if !same_style(t.runs, open, piece.run) {
+            close_run(mut out, t.runs, open)
+            open_run(mut out, t.runs, piece.run)
+            open = piece.run
+            if !same_style(t.runs, open, .None) { styled = true }
+        }
+        let text = ""
+        push_html_text(mut text, piece.text)
+        out.push(text.replace("\n", "<br>"))
+    }
+    close_run(mut out, t.runs, open)
+    (move out, styled)
+}
+
+priv fn same_style(runs: Vec<CopyRun>, a: Option<u64>, b: Option<u64>) -> bool {
+    let plain = CopyRun {}
+    let (first, second) = (if a is .Some(i) { runs[i].clone() } else { plain.clone() }, if b is .Some(i) { runs[i].clone() } else { plain.clone() })
+    first.bold == second.bold && first.italic == second.italic && first.link == second.link
+}
+
+priv fn open_run(mut out: str, runs: Vec<CopyRun>, run: Option<u64>) {
+    let .Some(i) = run else { return }
+    if runs[i].link is .Some(link) {
+        out.push("<a href=\"")
+        push_html_text(mut out, link)
+        out.push("\">")
+    }
+    if runs[i].bold { out.push("<b>") }
+    if runs[i].italic { out.push("<i>") }
+}
+
+priv fn close_run(mut out: str, runs: Vec<CopyRun>, run: Option<u64>) {
+    let .Some(i) = run else { return }
+    if runs[i].italic { out.push("</i>") }
+    if runs[i].bold { out.push("</b>") }
+    if runs[i].link is .Some(_) { out.push("</a>") }
+}
+
+/// The gap between two texts from which on a copy has a blank line between them, as between two
+/// paragraphs: more than the spacing of the items of a list, less than that of paragraphs.
+pub const BLOCK_BREAK: f64 = 8.0
+
+/// A row of a copy: the texts beside each other, and whether there is a block's gap above it.
+priv struct CopyRow { gap: bool, cells: Vec<str> }
+
+/// The parts of the texts in `ranges` in rows, as text or as HTML; `styled` when any has a style.
+priv fn copy_rows(texts: Vec<SelectionText>, ranges: Vec<SelectedRange>, html: bool, mut styled: bool) -> Vec<CopyRow> {
+    let rows: Vec<CopyRow> = []
+    if ranges.is_empty() { return move rows }
+    let next: u64 = 0
+    let before: Option<u64> = .None
+    for i in ranges[0].text..ranges[ranges.len() - 1].text + 1 {
+        let (start, end): (u64, u64) = (0, 0)
+        if ranges[next].text == i {
+            start = ranges[next].start
+            end = ranges[next].end
+            next += 1
+        } else if !texts[i].content.is_empty() {
+            continue
+        }
+        // A text without characters between the ends, a blank line of code, has its line in a copy.
+        let part = ""
+        if start == 0 && end > 0 && texts[i].marker is .Some(marker) {
+            if html { push_html_text(mut part, marker) } else { part.push(marker) }
+            part.push(" ")
+        }
+        if html {
+            let (text, has_style) = texts[i].copied_html(start, end)
+            part.push(text)
+            styled = styled || has_style
+        } else {
+            part.push(texts[i].copied(start, end))
+        }
+        match place_after(texts, before, i) {
+            .Joined => {
+                let row = rows.len() - 1
+                let cell = rows[row].cells.len() - 1
+                rows[row].cells[cell].push(part)
+            }
+            .Beside => {
+                let row = rows.len() - 1
+                rows[row].cells.push(move part)
+            }
+            .Below { gap } => rows.push(CopyRow { gap, cells: [move part] })
+        }
+        before = .Some(i)
+    }
+    move rows
+}
+
+/// Where a text is to the one before it in a copy.
+@derive(Copy)
+priv enum CopyPlace { Joined, Beside, Below { gap: bool } }
+
+priv fn place_after(texts: Vec<SelectionText>, before: Option<u64>, text: u64) -> CopyPlace {
+    let .Some(last) = before else { return .Below { gap: false } }
+    if last + 1 == text && texts[text].continues { return .Joined }
+    let (above, here) = (texts[last].frame, texts[text].frame)
+    if above.y < here.y + here.h && here.y < above.y + above.h { return .Beside }
+    .Below { gap: here.y - (above.y + above.h) >= BLOCK_BREAK }
+}
+
+/// Whether a blank line comes before `row`: there is a gap above it, and neither it nor the row
+/// before it is a row of a table, whose rows stay a line apart.
+priv fn is_block_start(rows: Vec<CopyRow>, row: u64) -> bool { row > 0 && rows[row].gap && rows[row].cells.len() == 1 && rows[row - 1].cells.len() == 1 }
+
+/// The parts of the texts in `ranges` as a copy gives them: texts on a row are a tab apart, others a
+/// line, paragraphs a blank line.
+fn copied_ranges(texts: Vec<SelectionText>, ranges: Vec<SelectedRange>) -> str {
+    let styled = false
+    let rows = copy_rows(texts, ranges, false, mut styled)
+    let out = ""
+    for i in 0..rows.len() {
+        if i > 0 { out.push(if is_block_start(rows, i) { "\n\n" } else { "\n" }) }
+        out.push(std.text.join(rows[i].cells, "\t"))
+    }
+    move out
+}
+
+/// [[copied_ranges]] as HTML, `None` when nothing in it is bold, italic or a link.
+fn copied_ranges_html(texts: Vec<SelectionText>, ranges: Vec<SelectedRange>) -> Option<str> {
+    let styled = false
+    let rows = copy_rows(texts, ranges, true, mut styled)
+    if !styled { return .None }
+    let out = "<meta charset=\"utf-8\"><p>"
+    for i in 0..rows.len() {
+        if i > 0 { out.push(if is_block_start(rows, i) { "</p><p>" } else { "<br>" }) }
+        out.push(std.text.join(rows[i].cells, "\t"))
+    }
+    out.push("</p>")
+    .Some(move out)
+}
+
+/// Where `at` is in a copy of all the texts, in bytes: what finds a selection in the document that
+/// the texts show ([[Document.copied]]).
+pub fn copy_offset(t: SelectionTexts, at: TextPosition) -> u64 {
+    if t.texts.is_empty() || (at.text == 0 && at.offset == 0) { return 0 }
+    if at.offset > 0 || at.text >= t.texts.len() { return copied_len_to(t.texts, at, true) }
+    // The start of a text: after the break before it and before its marker.
+    if !t.texts[at.text].content.is_empty() { return copied_len_to(t.texts, t.end_of(.Mounted, at.text), false) }
+    // One without characters is a line after what comes before it.
+    let length = copied_len_to(t.texts, at, true)
+    if length > 0 { length + 1 } else { 0 }
+}
+
+/// The length of the copy of the texts up to `to`, as [[copied_ranges]] writes it. Without
+/// `with_last`, the last text's own part is left out, but not the break before it.
+priv fn copied_len_to(texts: Vec<SelectionText>, to: TextPosition, with_last: bool) -> u64 {
+    let last = std.num.min<u64>(to.text, texts.len() - 1)
+    while texts[last].content.is_empty() || (last == to.text && to.offset == 0) {
+        if last == 0 { return 0 }
+        last -= 1
+    }
+    let length: u64 = 0
+    let before: Option<u64> = .None
+    // The texts in the row before and in this one, and whether there is a gap above this one.
+    let (row_before, row): (u64, u64) = (0, 0)
+    let gap = false
+    for i in 0..last + 1 {
+        if texts[i].content.is_empty() && before is .None { continue }
+        match place_after(texts, before, i) {
+            .Joined => {}
+            .Beside => {
+                row += 1
+                length += 1
+            }
+            .Below { gap: has_gap } => {
+                if gap && row == 1 && row_before == 1 { length += 1 }
+                if before is .Some(_) { length += 1 }
+                row_before = row
+                row = 1
+                gap = has_gap
+            }
+        }
+        before = .Some(i)
+        if texts[i].content.is_empty() || (i == last && !with_last) { continue }
+        if texts[i].marker is .Some(marker) { length += marker.len() + 1 }
+        length += texts[i].copied_len(0, if i == to.text { to.offset } else { texts[i].content.len() })
+    }
+    if gap && row == 1 && row_before == 1 { length += 1 }
+    length
+}
+
+/// The marker of a text at `frame`, when the text before it, which is not selected, is one: a short
+/// `text` at `at` on the text's first row, to its left.
+pub fn marker_of(text: str, at: layout.Rect, frame: layout.Rect) -> Option<str> {
+    let mark = trim_text(text)
+    if mark.is_empty() || mark.char_count() > 4 || mark.contains("\n") { return .None }
+    let beside = at.x + at.w <= frame.x + 1.0 && at.y < frame.y + 24.0 && frame.y < at.y + at.h
+    if beside { .Some(owned(mark)) } else { .None }
+}
+
+/// The text of `content` for a view that draws it, with the runs that a copy keeps: bold, italic,
+/// links, and formulas as their source between two `$$`. U+FFFC stands for a formula and for an image,
+/// which a copy leaves out.
+pub fn inline_selection(content: Vec<Inline>) -> SelectionText {
+    let out = SelectionText {}
+    push_selectable(mut out, content, CopyRun {})
+    move out
+}
+
+/// Adds `content` to the text, in the style of the run `around`.
+priv fn push_selectable(mut out: SelectionText, content: Vec<Inline>, around: CopyRun) {
+    for inline in content {
+        match inline {
+            .Strong { content: inner } => {
+                let run = around.clone()
+                run.bold = true
+                push_selectable(mut out, inner, run)
+            }
+            .Emphasis { content: inner } => {
+                let run = around.clone()
+                run.italic = true
+                push_selectable(mut out, inner, run)
+            }
+            .Link { url, content: inner, .. } => {
+                let run = around.clone()
+                run.link = .Some(url.clone())
+                push_selectable(mut out, inner, run)
+            }
+            .Strikethrough { content: inner }
+            | .Underline { content: inner }
+            | .Highlight { content: inner, .. }
+            | .SearchMatch { content: inner, .. }
+            | .TextStyle { content: inner, .. }
+            | .Superscript { content: inner }
+            | .Subscript { content: inner }
+            | .Small { content: inner } => push_selectable(mut out, inner, around)
+            .Math { tex } => {
+                let run = around.clone()
+                run.copy = .Some("$$$tex$$")
+                push_copy_run(mut out, "\u{fffc}", run)
+            }
+            .Image { .. } => push_copy_run(mut out, "\u{fffc}", around)
+            .Custom { node } => if node.content.is_empty() { push_copy_run(mut out, inline.plain_text(), around) } else { push_selectable(mut out, node.content, around) }
+            .Text { .. } | .Keyboard { .. } | .Code { .. } | .Break | .FootnoteReference { .. } => push_copy_run(mut out, inline.plain_text(), around)
+        }
+    }
+}
+
+/// Adds `text` as a run with the style of `around`, or as plain characters when it has none.
+priv fn push_copy_run(mut out: SelectionText, text: str, around: CopyRun) {
+    if text.is_empty() { return }
+    let start = out.content.len()
+    out.content.push(text)
+    if !around.bold && !around.italic && around.link is .None && around.copy is .None { return }
+    let run = around.clone()
+    run.start = start
+    run.end = out.content.len()
+    out.runs.push(move run)
+}

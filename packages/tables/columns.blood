@@ -1,0 +1,457 @@
+// Ported from nsh crates/nsh-base/src/data_table/columns.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace tables
+
+/// Where a column stays while the others scroll.
+@derive(Copy, Eq, Show)
+pub enum Pin {
+    /// It scrolls.
+    None,
+    /// It leads the table and never scrolls.
+    Left,
+    /// It closes the table: right after the scrolling columns while they fit, at the view's edge
+    /// once they don't.
+    Right,
+}
+
+/// What the layout needs of a column.
+@derive(Copy, Eq, Show)
+pub struct ColumnSpec {
+    /// The width it starts at.
+    pub width: f64 = 120.0,
+    pub min: f64 = 20.0,
+    pub max: f64 = 1200.0,
+    pub pin: Pin = .None,
+    /// Its share of the room the columns leave free, as CSS's `flex-grow`; 0 takes none.
+    pub grow: f64 = 0.0,
+    pub hidden: bool = false,
+}
+
+/// The items from `from` up to but not including `to`.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+}
+
+pub fn Span.new(from: u64, to: u64) -> Span {
+    Span { from, to }
+}
+
+pub fn Span.len(span: Span) -> u64 {
+    if span.to > span.from { span.to - span.from } else { 0 }
+}
+
+pub fn Span.is_empty(span: Span) -> bool {
+    span.to <= span.from
+}
+
+pub fn Span.contains(span: Span, i: u64) -> bool {
+    i >= span.from && i < span.to
+}
+
+/// The places and widths of a table's columns.
+///
+/// A column has two numbers. Its index is its place in the list the app gave, and it never
+/// changes. Its place is where it shows now: the columns pinned left, the scrolling ones, then
+/// those pinned right. A hidden column has an index and no place.
+///
+/// The width a column shows is its base width, plus its share of the free room until the user or
+/// the app sets its width. Starts are prefix sums, so finding the column at a point takes the
+/// same time for ten columns as for a million.
+pub struct Columns {
+    priv specs: Vec<ColumnSpec> = [],
+    /// The widths shown, by index.
+    priv widths: Vec<f64> = [],
+    /// The widths before growing, by index.
+    priv bases: Vec<f64> = [],
+    /// Whether the user or the app set a column's width, by index: such a column doesn't grow.
+    priv settled: Vec<bool> = [],
+    /// Whether a column was fitted to its content once, by index.
+    priv fitted: Vec<bool> = [],
+    priv room: f64 = 0.0,
+    /// Every index in the user's order, hidden columns included, so one that shows again comes
+    /// back to its place.
+    priv all: Vec<u64> = [],
+    /// The visible indexes, by place.
+    priv order: Vec<u64> = [],
+    /// The place of each index; `.None` for a hidden column.
+    priv places: Vec<Option<u64>> = [],
+    /// Where each place starts, and the total at the end.
+    priv starts: Vec<f64> = [0.0],
+    priv left: u64 = 0,
+    priv right: u64 = 0,
+}
+
+/// The layout of `specs` in their order, with the pinned ones moved to their sides.
+pub fn Columns.new(specs: Vec<ColumnSpec>) -> Columns {
+    let n = specs.len()
+    let columns = Columns {
+        specs: [s for s in specs],
+        bases: [limited(s, s.width) for s in specs],
+        widths: [limited(s, s.width) for s in specs],
+        settled: Vec.filled(n, false),
+        fitted: Vec.filled(n, false),
+        all: [i for i in 0..n],
+    }
+    columns.group()
+    columns.place()
+    columns.sum(0)
+    columns
+}
+
+/// The layout after the app gave new columns. `old_of` holds, for each new index, the index the
+/// same column had before.
+///
+/// A column keeps the width the user gave it unless the app changed its own width for it. The
+/// user's order is kept only while the columns are the same ones in the same sequence.
+pub fn Columns.updated(columns: Columns, specs: Vec<ColumnSpec>, old_of: Vec<Option<u64>>) -> Columns {
+    let next = Columns.new(specs)
+    next.room = columns.room
+    let same = next.specs.len() == columns.specs.len()
+    for i in 0..next.specs.len() {
+        let from = if i < old_of.len() { old_of[i] } else { Option<u64>.None }
+        same = same && from == .Some(i)
+        if from is .Some(old) && old < columns.bases.len() {
+            next.fitted[i] = columns.fitted[old]
+            if columns.specs[old].width == next.specs[i].width {
+                next.bases[i] = limited(next.specs[i], columns.bases[old])
+                next.settled[i] = columns.settled[old]
+            }
+        }
+    }
+    if same && next.all != columns.all {
+        next.all = columns.all.clone()
+        next.group()
+        next.place()
+    }
+    next.share()
+    next.sum(0)
+    next
+}
+
+/// Moves the pinned columns to their sides, each side in its own order.
+priv fn Columns.group(mut columns: Columns) {
+    let sides: Vec<u64> = [side_of(s.pin) for s in columns.specs]
+    columns.all.sort_by { a, b => sides[a].cmp(sides[b]) }
+}
+
+priv fn Columns.place(mut columns: Columns) {
+    let order: Vec<u64> = [i for i in columns.all if !columns.specs[i].hidden]
+    columns.places = Vec.filled(columns.specs.len(), Option<u64>.None)
+    columns.left = 0
+    columns.right = 0
+    for at in 0..order.len() {
+        let i = order[at]
+        columns.places[i] = .Some(at)
+        match columns.specs[i].pin {
+            .Left => { columns.left += 1 },
+            .Right => { columns.right += 1 },
+            .None => {},
+        }
+    }
+    columns.order = move order
+}
+
+priv fn Columns.sum(mut columns: Columns, from: u64) {
+    let n = columns.order.len()
+    let x = if from == 0 { 0.0 } else { columns.starts[from] }
+    columns.starts.truncate(from)
+    for at in from..n {
+        columns.starts.push(x)
+        x += columns.widths[columns.order[at]]
+    }
+    columns.starts.push(x)
+}
+
+/// How many columns show.
+pub fn Columns.len(columns: Columns) -> u64 {
+    columns.order.len()
+}
+
+/// How many columns are pinned left.
+pub fn Columns.left_len(columns: Columns) -> u64 {
+    columns.left
+}
+
+/// How many columns are pinned right.
+pub fn Columns.right_len(columns: Columns) -> u64 {
+    columns.right
+}
+
+/// The place of the first column pinned right, or the number of columns when none is.
+pub fn Columns.right_start(columns: Columns) -> u64 {
+    columns.order.len() - columns.right
+}
+
+/// The index of the column at a place.
+pub fn Columns.index_at(columns: Columns, place: u64) -> Option<u64> {
+    columns.order.get_cloned(place)
+}
+
+/// Where the column at `index` shows; `.None` for a hidden one.
+pub fn Columns.place_of(columns: Columns, index: u64) -> Option<u64> {
+    if index < columns.places.len() { columns.places[index] } else { .None }
+}
+
+/// The indexes of the visible columns, by place.
+pub fn Columns.order(columns: Columns) -> Vec<u64> {
+    columns.order.clone()
+}
+
+/// Every index in the user's order, hidden columns included.
+pub fn Columns.all(columns: Columns) -> Vec<u64> {
+    columns.all.clone()
+}
+
+/// The width of the column at `index`, 0 past the columns.
+pub fn Columns.width(columns: Columns, index: u64) -> f64 {
+    columns.widths.get_cloned(index) ?? 0.0
+}
+
+/// The widths, by index.
+pub fn Columns.widths(columns: Columns) -> Vec<f64> {
+    columns.widths.clone()
+}
+
+/// Where the column at a place starts when nothing is scrolled; the total past the last.
+pub fn Columns.start(columns: Columns, place: u64) -> f64 {
+    columns.starts[std.num.min(place, columns.order.len())]
+}
+
+/// The width of the column at a place, 0 past the columns.
+pub fn Columns.width_at(columns: Columns, place: u64) -> f64 {
+    if place < columns.order.len() { columns.widths[columns.order[place]] } else { 0.0 }
+}
+
+pub fn Columns.total(columns: Columns) -> f64 {
+    columns.starts[columns.order.len()]
+}
+
+pub fn Columns.left_width(columns: Columns) -> f64 {
+    columns.starts[columns.left]
+}
+
+pub fn Columns.right_width(columns: Columns) -> f64 {
+    columns.total() - columns.starts[columns.right_start()]
+}
+
+/// The width the scrolling columns take.
+pub fn Columns.scroll_width(columns: Columns) -> f64 {
+    columns.total() - columns.left_width() - columns.right_width()
+}
+
+/// Where the columns pinned right start in a view `view` wide that is scrolled by `scroll`.
+pub fn Columns.right_left(columns: Columns, view: f64, scroll: f64) -> f64 {
+    let left = columns.left_width()
+    left + std.num.min(columns.scroll_width() - scroll, view - left - columns.right_width())
+}
+
+/// The place of the column under `x` in a view `view` wide that is scrolled by `scroll`.
+pub fn Columns.at(columns: Columns, x: f64, scroll: f64, view: f64) -> Option<u64> {
+    if !(x >= 0.0) {
+        return .None
+    }
+    let right = columns.right_left(view, scroll)
+    if x < columns.left_width() {
+        return columns.at_unscrolled(x)
+    }
+    let right_start = columns.starts[columns.right_start()]
+    if columns.right > 0 && x >= right {
+        return columns.at_unscrolled(right_start + (x - right))
+    }
+    if x + scroll >= right_start { .None } else { columns.at_unscrolled(x + scroll) }
+}
+
+/// The place of the column at `x` when nothing is scrolled.
+pub fn Columns.at_unscrolled(columns: Columns, x: f64) -> Option<u64> {
+    if !(x >= 0.0) || x >= columns.total() {
+        return .None
+    }
+    let after = columns.starting_until(columns.order.len(), x)
+    if after == 0 { .None } else { .Some(after - 1) }
+}
+
+/// The scrolling columns that show in `from..to`, given where nothing is scrolled: the view's
+/// left edge is the scroll offset plus the width of the columns pinned left.
+pub fn Columns.visible(columns: Columns, from: f64, to: f64) -> Span {
+    let n = columns.right_start()
+    if columns.left >= n || !(to > from) || from >= columns.starts[n] {
+        return Span { from: n, to: n }
+    }
+    let after = columns.starting_until(n, from)
+    let first = std.num.max(if after == 0 { 0 } else { after - 1 }, columns.left)
+    let end = std.slice.partition_point(columns.starts[0..n], { s => s < to })
+    Span { from: first, to: std.num.min(std.num.max(end, first), n) }
+}
+
+/// How many of the first `n` places start at or before `x`.
+priv fn Columns.starting_until(columns: Columns, n: u64, x: f64) -> u64 {
+    std.slice.partition_point(columns.starts[0..n], { s => s <= x })
+}
+
+/// Sets a column's width, within its limits; it keeps it from then on instead of growing. Whether
+/// a width that shows changed. A width that isn't a number, or is endless in a column without a
+/// limit, changes nothing.
+pub fn Columns.set_width(mut columns: Columns, index: u64, width: f64) -> bool {
+    if width.is_nan() || index >= columns.specs.len() {
+        return false
+    }
+    let to = limited(columns.specs[index], width)
+    if !to.is_finite() {
+        return false
+    }
+    columns.settled[index] = true
+    columns.bases[index] = to
+    columns.relayout()
+}
+
+/// A width measured from a column's content.
+@derive(Copy, Eq, Show)
+pub struct Fit {
+    pub index: u64,
+    pub width: f64,
+}
+
+/// Gives columns the widths measured from their content, together. They still grow.
+pub fn Columns.apply_fits(mut columns: Columns, fits: Vec<Fit>) -> bool {
+    let any = false
+    for fit in fits {
+        if fit.index < columns.specs.len() && !fit.width.is_nan() {
+            let to = limited(columns.specs[fit.index], fit.width)
+            if to.is_finite() {
+                columns.fitted[fit.index] = true
+                columns.bases[fit.index] = to
+                any = true
+            }
+        }
+    }
+    any && columns.relayout()
+}
+
+/// Sets the width the columns show in. Whether a column's width changed.
+pub fn Columns.set_room(mut columns: Columns, room: f64) -> bool {
+    if columns.room == room {
+        return false
+    }
+    columns.room = room
+    columns.relayout()
+}
+
+/// Whether the column at `index` was fitted to its content once.
+pub fn Columns.fitted(columns: Columns, index: u64) -> bool {
+    columns.fitted.get_cloned(index) ?? false
+}
+
+priv fn Columns.relayout(mut columns: Columns) -> bool {
+    let before = std.mem.take(mut columns.widths)
+    columns.share()
+    if before == columns.widths {
+        return false
+    }
+    columns.sum(0)
+    true
+}
+
+/// The widths shown: the bases, and the free room shared by `grow`, each column up to its `max`.
+/// Shares are whole points and the last column takes what rounding leaves, so the room is filled
+/// exactly.
+priv fn Columns.share(mut columns: Columns) {
+    columns.widths = columns.bases.clone()
+    let total = 0.0
+    let growing: Vec<u64> = []
+    for i in 0..columns.specs.len() {
+        let spec = columns.specs[i]
+        if !spec.hidden {
+            total += columns.bases[i]
+            if spec.grow > 0.0 && !columns.settled[i] {
+                growing.push(i)
+            }
+        }
+    }
+    let free = (columns.room - total).floor()
+    while free >= 1.0 && !growing.is_empty() {
+        let weight = 0.0
+        for i in growing {
+            weight += columns.specs[i].grow
+        }
+        // The columns whose share would pass their `max` take up to it, and the others share the
+        // rest. Their shares only get larger by that, so all that are full now can go at once.
+        let shared = free
+        let rest: Vec<u64> = []
+        for i in growing {
+            if columns.widths[i] + shared * columns.specs[i].grow / weight > columns.specs[i].max {
+                let widest = std.num.max(columns.specs[i].max, columns.specs[i].min)
+                free -= widest - columns.widths[i]
+                columns.widths[i] = widest
+            } else {
+                rest.push(i)
+            }
+        }
+        if rest.len() < growing.len() {
+            growing = move rest
+            continue
+        }
+        let given = 0.0
+        for k in 0..growing.len() {
+            let i = growing[k]
+            let part = if k + 1 == growing.len() { free - given } else { (free * columns.specs[i].grow / weight).floor() }
+            columns.widths[i] += part
+            given += part
+        }
+        return
+    }
+}
+
+/// Whether the column at a place is pinned to either side.
+pub fn Columns.is_pinned(columns: Columns, place: u64) -> bool {
+    place < columns.left || place >= columns.right_start()
+}
+
+/// The places a column can move among: those pinned to the same side, or the scrolling ones.
+pub fn Columns.zone_of(columns: Columns, place: u64) -> Span {
+    let right = columns.right_start()
+    if place < columns.left {
+        Span { from: 0, to: columns.left }
+    } else if place >= right {
+        Span { from: right, to: columns.order.len() }
+    } else {
+        Span { from: columns.left, to: right }
+    }
+}
+
+/// Moves the column at place `from` to place `to`, within its zone. Whether it moved.
+pub fn Columns.move_to(mut columns: Columns, from: u64, to: u64) -> bool {
+    let n = columns.order.len()
+    if from >= n || to >= n || from == to || !columns.zone_of(from).contains(to) {
+        return false
+    }
+    let moving = columns.order[from]
+    let target = columns.order[to]
+    let rest: Vec<u64> = [i for i in columns.all if i != moving]
+    let all: Vec<u64> = []
+    for i in rest {
+        if i == target && to < from {
+            all.push(moving)
+        }
+        all.push(i)
+        if i == target && to > from {
+            all.push(moving)
+        }
+    }
+    columns.all = move all
+    columns.place()
+    columns.sum(std.num.min(from, to))
+    true
+}
+
+priv fn side_of(pin: Pin) -> u64 {
+    match pin {
+        .Left => 0,
+        .None => 1,
+        .Right => 2,
+    }
+}
+
+priv fn limited(spec: ColumnSpec, width: f64) -> f64 {
+    within(width, spec.min, spec.max)
+}

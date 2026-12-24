@@ -1,0 +1,127 @@
+/// What the view of a document remembers from one update to the next. It is no part of the document:
+/// two views of one document each have their own.
+namespace prose
+
+/// Text an input method is still working on, and the part of it that it works on, in bytes.
+@derive(Eq) pub struct Composing { pub text: str, pub from: u64, pub to: u64 }
+
+/// Text that is being selected with the pointer: from what it started on, by letters, words or blocks.
+@derive(Copy, Eq) pub struct Drag {
+    pub from: u64
+    pub to: u64
+    pub unit: Unit
+    /// Where the pointer is held above or below what can be seen, in points.
+    pub beyond: f64 = 0.0
+    pub x: f64 = 0.0
+}
+
+/// A column or row whose border is being dragged: as it was, and where the pointer went down.
+@derive(Copy, Eq) pub struct Resizing { pub was: Resize, pub at: f64 }
+
+/// A column or row that is being dragged by its grip.
+@derive(Copy, Eq) pub struct Moving {
+    pub table: u64
+    pub axis: richtext.Axis
+    pub from: u64
+    pub to: u64
+    /// Where the pointer went down, along the way that it can go.
+    pub at: f64
+    pub has_moved: bool = false
+}
+
+pub struct Reader {
+    pub page: Page
+    pub composing: Option<Composing> = .None
+    pub drag: Option<Drag> = .None
+    pub resizing: Option<Resizing> = .None
+    pub moving: Option<Moving> = .None
+    /// The place that Up and Down keep going to, from the left.
+    pub goal: Option<f64> = .None
+    /// The revision that was shown last.
+    pub revision: Option<u64> = .None
+    /// How often the document had asked to show the cursor, when it was drawn last.
+    pub shows: Option<u64> = .None
+    /// The cursor is to be brought into view although it did not move.
+    pub reveals: bool = false
+    /// When the cursor last moved: it blinks from then on.
+    pub moved_at: f64 = 0.0
+    /// Where the menu for cutting and pasting is open, in the window.
+    pub menu: Option<layout.Point> = .None
+    /// When the page scrolls on under a pointer held beyond its edge.
+    pub scrolls_at: f64 = 0.0
+}
+
+pub fn Reader.new(theme: Theme) -> Reader { Reader { page: Page.new(theme) } }
+
+/// The document as it looks while an input method is working: with the text it has so far in the place
+/// of the selection. None when nothing is composed.
+pub fn Editor.composed(e: Editor, c: Composing) -> Option<Editor> {
+    let s = e.schema()
+    let tr = e.core.tr()
+    let from = e.selection().from()
+    if (try tr.insert_text(s, c.text)) is .Err(_) { return .None }
+    let units = richtext.utf16_len(c.text)
+    if s.mark_type("underline") is .Some(line) && (try line.create(s, no_attrs())) is .Ok(mark) {
+        // Where underlines are not allowed the text goes without.
+        let _ = (try tr.transform.add_mark(s, from, from + units, mark)).ok()
+    }
+    let at = from + richtext.utf16_len(c.text[0..std.num.min<u64>(c.to, c.text.len())])
+    if (try tr.set_selection(richtext.Selection.cursor_at(at))) is .Err(_) { return .None }
+    let out = e.clone()
+    if !out.put(tr) { return .None }
+    .Some(out)
+}
+
+/// The selection of a pointer that was pressed on `drag` and is now at `pos`.
+pub fn Editor.dragged(e: Editor, drag: Drag, pos: u64) -> richtext.Selection {
+    let doc = e.state().doc()
+    let now = match drag.unit { .Char => richtext.Selection.cursor_at(pos), .Word => e.word_at(pos), _ => e.block_at(pos) }
+    // What it started on stays selected, whichever way it goes.
+    if now.from() < drag.from { selected(doc, drag.to, now.from()) } else { selected(doc, drag.from, std.num.max<u64>(now.to(), drag.to)) }
+}
+
+/// Where Up, Down, Page Up and Page Down go: `by` is how far in points, or a line without it. `x` is
+/// the place to keep to, from the left of the page.
+pub fn Editor.moved_down(e: Editor, page: Page, to: richtext.Direction, by: f64, x: f64, extend: bool, measure: |str, style.TextStyle| -> f64) -> richtext.Selection {
+    let down = to == .Forward
+    let selection = e.state().selection()
+    let doc = e.state().doc()
+    let is_node = !(selection is .Text { .. } | .All { .. })
+    // Without Shift it starts at the side of what is selected that it goes to.
+    let (head, side): (u64, richtext.Affinity) = if extend || is_node || selection.is_empty() { (selection.head(), selection.affinity()) } else if down { (selection.to(), .Upstream) } else { (selection.from(), .Downstream) }
+    let target: Option<Target> = .None
+    if by > 0.0 {
+        let from = (if is_node { page.bounds(selection.from(), std.num.max<u64>(selection.to(), selection.from())) } else { page.caret(head, side, measure) }) ?? layout.Rect {}
+        let y = from.y + (if down { by } else { -by })
+        // Beyond the ends it is the start or the end of the document.
+        if y < 0.0 || y > page.height { return if extend { stretched(doc, selection, (if down { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) }).head()) } else if down { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) } }
+        target = page.hit(x, y, measure)
+    } else {
+        let from: Option<Spot> = if is_node { page.node_spot(if down { std.num.max<u64>(selection.to(), 1) - 1 } else { selection.from() }) } else { .None }
+        let spot = from ?? page.spot_of(head, side) ?? page.spot_near(head) ?? return selection
+        target = match page.beside(spot, down, x) {
+            .Some(next) => page.at_x(next, x, measure),
+            // Above the first line and below the last one is the start or the end of the text.
+            .None => {
+                let edge = if down { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) }
+                if is_node && !extend { return e.moved(.Char, to) }
+                return if extend { stretched(doc, selection, edge.head()) } else { edge }
+            }
+        }
+    }
+    match target {
+        .Some(.Text { pos, side }) => if extend { stretched(doc, selection, pos).with_affinity(side) } else { richtext.Selection.cursor_at(pos).with_affinity(side) },
+        .Some(.Node { pos }) => if extend { stretched(doc, selection, if down { pos + 1 } else { pos }) } else { richtext.Selection.node_at(doc, pos) ?? selection },
+        _ => selection,
+    }
+}
+
+/// The start or end of the line that the cursor is on.
+pub fn Editor.moved_in_line(e: Editor, page: Page, to: richtext.Direction, extend: bool) -> richtext.Selection {
+    let to_end = to == .Forward
+    let selection = e.state().selection()
+    let spot = page.spot_of(selection.head(), selection.affinity()) ?? return selection
+    let (first, last, side) = page.line_range(spot)
+    let (at, on) = if to_end { (last, side) } else { (first, richtext.Affinity.Downstream) }
+    if extend { stretched(e.state().doc(), selection, at).with_affinity(on) } else { richtext.Selection.cursor_at(at).with_affinity(on) }
+}

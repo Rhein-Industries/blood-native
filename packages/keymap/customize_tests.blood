@@ -1,0 +1,180 @@
+namespace keymap
+
+/// The keys of an action as Linux shows them, with commas between them.
+priv fn keys_of(map: Keymap, action: str, chain: str) -> str fails { Error } {
+    let contexts = chain_of(chain)?
+    let out = ""
+    for chord in map.chords_for(action, contexts.view_of()) {
+        if !out.is_empty() { out.push(", ") }
+        out.push(chord.label(map.os, map.apple))
+    }
+    out
+}
+
+priv fn pc_chord(text: str) -> Option<Chord> fails { Error } { .Some(Chord.parse(text, .Linux)?) }
+
+test "the user changes the keys of an action" {
+    let map = Keymap.defaults(.Linux)
+    let redo = Action.new("editor::Redo")?
+    let editor: Option<str> = .Some("Editor")
+    assert keys_of(map, "editor::Redo", "Editor")? == "Ctrl+Shift+Z"
+    map.rebind(redo, pc_chord("ctrl+y")?, editor)?
+    assert keys_of(map, "editor::Redo", "Editor")? == "Ctrl+Y"
+    assert runs(map, "ctrl+shift+z", "Editor")? == "none"
+    // Only there.
+    assert keys_of(map, "text::Redo", "TextField")? == "Ctrl+Shift+Z"
+    // A second change leaves nothing of the first.
+    map.rebind(redo, pc_chord("ctrl+k ctrl+r")?, editor)?
+    assert keys_of(map, "editor::Redo", "Editor")? == "Ctrl+K Ctrl+R"
+    assert runs(map, "ctrl+y", "Editor")? == "none"
+    // Back at the platform's own keys, the user has no binding left.
+    map.rebind(redo, pc_chord("ctrl+shift+z")?, editor)?
+    assert map.bindings == Keymap.defaults(.Linux).bindings
+    // Without keys.
+    map.rebind(redo, .None, editor)?
+    assert keys_of(map, "editor::Redo", "Editor")? == ""
+}
+
+test "one of several keys stays when the user picks it" {
+    let map = Keymap.defaults(.Windows)
+    let redo = Action.new("editor::Redo")?
+    assert keys_of(map, "editor::Redo", "Editor")? == "Ctrl+Shift+Z, Ctrl+Y"
+    map.rebind(redo, pc_chord("ctrl+y")?, .Some("Editor"))?
+    assert keys_of(map, "editor::Redo", "Editor")? == "Ctrl+Y"
+    map.reset(redo, .Some("Editor"))?
+    assert keys_of(map, "editor::Redo", "Editor")? == "Ctrl+Shift+Z, Ctrl+Y"
+}
+
+test "taking another action's keys, and giving them back" {
+    let map = Keymap.defaults(.Linux)
+    let find = Action.new("editor::Find")?
+    let copy = Action.new("editor::Copy")?
+    let editor: Option<str> = .Some("Editor")
+    map.rebind(find, pc_chord("ctrl+c")?, editor)?
+    assert runs(map, "ctrl+c", "Editor")? == "editor::Find"
+    assert keys_of(map, "editor::Copy", "Editor")? == ""
+    // Copy cannot have back what the user gave away.
+    map.reset(copy, editor)?
+    assert runs(map, "ctrl+c", "Editor")? == "editor::Find"
+    map.rebind(copy, pc_chord("ctrl+c")?, editor)?
+    assert runs(map, "ctrl+c", "Editor")? == "editor::Copy"
+    assert keys_of(map, "editor::Find", "Editor")? == ""
+    map.reset(find, editor)?
+    assert keys_of(map, "editor::Find", "Editor")? == "Ctrl+F"
+    assert map.bindings == Keymap.defaults(.Linux).bindings
+}
+
+test "resetting all leaves the platform's and the app's" {
+    let map = Keymap.defaults(.Linux)
+    map.bind("ctrl+s", .Some(Action.new("file::Save")?))?
+    let before = map.clone()
+    map.rebind(Action.new("file::Save")?, pc_chord("f9")?)?
+    map.rebind(Action.new("command::Toggle")?, pc_chord("f1")?)?
+    assert keys_of(map, "file::Save", "")? == "F9"
+    map.reset_all()
+    assert map.bindings == before.bindings
+}
+
+test "the system's own keys cannot be bound" {
+    let map = Keymap.defaults(.Linux)
+    let message = try {
+        map.rebind(Action.new("a::B")?, pc_chord("ctrl+k ctrl+q")?)?
+        "none"
+    } catch { Error { message } => message }
+    assert message == "\"ctrl+k ctrl+q\" cannot be bound: it quits the app"
+    assert map.bindings == Keymap.defaults(.Linux).bindings
+}
+
+test "conflicts, before a key is bound" {
+    let map = Keymap.empty(.Linux)
+    map.load_json(r#"[
+        { "bindings": { "ctrl+k": "a::Search", "ctrl+j": "a::Gone" } },
+        { "bindings": { "ctrl+j": null } },
+        { "context": "Editor", "bindings": { "ctrl+k ctrl+s": "editor::Snippets", "ctrl+k": "editor::Cut" } }
+    ]"#)?
+    let new = Action.new("a::New")?
+    let found = map.conflicts(Chord.parse("ctrl+k", .Linux)?, new, .Some("Editor"))?
+    assert found.len() == 3
+    assert found[0].clash == .Shorter && found[0].same_context
+    assert found[0].binding.action == Option.Some(Action.new("editor::Snippets")?)
+    assert found[1].clash == .Same && found[1].same_context
+    assert found[2].clash == .Same && !found[2].same_context
+    assert found[2].binding.action == Option.Some(Action.new("a::Search")?)
+    let longer = map.conflicts(Chord.parse("ctrl+k ctrl+s", .Linux)?, new)?
+    assert longer.len() == 3
+    assert longer[0].clash == .Longer && longer[0].same_context
+    // Unbound keys are free, and an action is in no conflict with itself.
+    assert map.conflicts(Chord.parse("ctrl+j", .Linux)?, new)?.is_empty()
+    assert map.conflicts(Chord.parse("ctrl+k", .Linux)?, Action.new("a::Search")?)?.len() == 2
+    assert map.conflicts(Chord.parse("ctrl+l", .Linux)?, new)?.is_empty()
+}
+
+test "active bindings leave out what is replaced or unbound" {
+    let map = Keymap.empty(.Linux)
+    map.load_json(r#"[{ "bindings": { "f1": "a::One", "f2": "a::Two", "f3": "a::Three" } }]"#)?
+    map.load_json(r#"[{ "bindings": { "f1": "a::Four", "f2": null } }, { "context": "Editor", "bindings": { "f3": null } }]"#)?
+    let active = map.active_bindings()
+    assert active.len() == 2
+    assert active[0].action == Option.Some(Action.new("a::Three")?)
+    assert active[1].action == Option.Some(Action.new("a::Four")?)
+}
+
+test "the user's table is saved and loaded" {
+    let map = Keymap.defaults(.MacOs)
+    let editor: Option<str> = .Some("Editor && !read_only")
+    map.rebind(Action.new("command::Toggle")?, .Some(Chord.parse("mod+k mod+p", .MacOs)?))?
+    map.rebind(Action.new("editor::Indent", std.json.Value.parse(r#"{"levels":2}"#)?)?, .Some(Chord.parse("mod+shift+]", .MacOs)?), editor)?
+    let text = map.user_json()
+    let saved = std.json.Value.parse(text)?
+    assert saved == std.json.Value.parse(r#"[
+        { "bindings": { "shift+cmd+p": null, "cmd+k cmd+p": "command::Toggle" } },
+        { "context": "Editor && !read_only", "bindings": { "shift+cmd+]": ["editor::Indent", { "levels": 2 }] } }
+    ]"#)?
+    let again = Keymap.defaults(.MacOs)
+    again.load_json(text, .User)?
+    assert again.bindings == map.bindings
+    assert Keymap.defaults(.MacOs).user_json() == "[]"
+}
+
+test "a user's table that is saved can be loaded" {
+    let map = Keymap.empty(.Linux)
+    // Bound twice in one place: the last one is what counts.
+    map.bind("f1", .Some(Action.new("a::One")?), .None, .User)?
+    map.bind("f1", .Some(Action.new("a::Inner")?), .Some("Editor"), .User)?
+    map.bind("f1", .Some(Action.new("a::Two")?), .None, .User)?
+    let text = map.user_json()
+    assert std.json.Value.parse(text)? == std.json.Value.parse(r#"[
+        { "context": "Editor", "bindings": { "f1": "a::Inner" } },
+        { "bindings": { "f1": "a::Two" } }
+    ]"#)?
+    let again = Keymap.empty(.Linux)
+    again.load_json(text, .User)?
+    assert runs(again, "f1", "")? == "a::Two"
+    assert runs(again, "f1", "Editor")? == "a::Inner"
+    assert again.user_json() == text
+    // Keys with characters that JSON escapes, and arguments of any text.
+    map.rebind(Action.new("a::Quote", std.json.Value.parse(r#"{"text":"\"日本\\\n"}"#)?)?, pc_chord("ctrl+' ctrl+\\")?)?
+    again.reset_all()
+    again.load_json(map.user_json(), .User)?
+    assert again.active_bindings() == map.active_bindings()
+}
+
+test "keys and actions that no table can hold are refused" {
+    let map = Keymap.empty(.Linux)
+    let action = Action.new("a::B")?
+    let wrong: Vec<Chord> = [
+        Chord { strokes: [] },
+        Chord.of(Keystroke { modifiers: Modifiers {}, key: .Char { c: '+' } }),
+        Chord.of(Keystroke { modifiers: Modifiers {}, key: .Char { c: 'A' } }),
+        Chord.of(Keystroke { modifiers: Modifiers { ctrl: true, alt: true, alt_graph: true }, key: .Char { c: 'e' } }),
+        Chord.of(Keystroke { modifiers: Modifiers {}, key: .F { n: 99 } }),
+    ]
+    for chord in wrong {
+        let failed = try { map.rebind(action, .Some(chord.clone()))?; false } catch { Error { .. } => true }
+        assert failed
+    }
+    let unnamed = try { map.rebind(Action { name: "nothing" }, pc_chord("f1")?)?; false } catch { Error { .. } => true }
+    assert unnamed
+    assert map.bindings.is_empty()
+    assert map.user_json() == "[]"
+}

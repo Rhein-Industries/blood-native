@@ -1,0 +1,465 @@
+// Ported from nsh crates/nsh-core/src/image.rs, ops.rs and image/loader.rs (Apache-2.0, Copyright
+// 2026 Longbridge), changed.
+/// Naming images: pixel densities in file names, `data:` URIs, images held in memory, and where
+/// the bytes of a URI are.
+namespace images
+
+// Densities -----------------------------------------------------------------------------------
+
+/// Whether a file name can declare this density: positive, finite, and not so small that the
+/// largest bitmap divided by it overflows a 32-bit float, which some platforms lay out with.
+pub fn valid_density(density: f64) -> bool {
+    let d = density.to_f32()
+    d.is_finite() && d > 0.0 && (std.u32.MAX.to_f32() / d).is_finite()
+}
+
+/// The pixel density in an image's file name: 2 for `logo@2x.png`. The number is digits with at
+/// most one decimal point between them. Anything else, and no suffix, means 1.
+pub fn density(uri: str) -> f64 {
+    let end = if is_http(uri) { path_end(uri) } else { uri.len() }
+    let start = end
+    while start > 0 && uri.byte(start - 1) != '/' && uri.byte(start - 1) != '\\' { start -= 1 }
+    // The name up to its extension, then the `@<n>x` that ends it.
+    let stem = (last_byte(uri, '.', start, end)) ?? end
+    let .Some(at) = last_byte(uri, '@', start, stem) else { return 1.0 }
+    if stem < at + 3 || uri.byte(stem - 1) != 'x' { return 1.0 }
+    let text: view str = uri[at + 1..stem - 1]
+    let points: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '.' {
+            points += 1
+        } else if c < '0' || c > '9' {
+            return 1.0
+        }
+    }
+    if points > 1 || text.byte(0) == '.' || text.byte(text.len() - 1) == '.' { return 1.0 }
+    let .Ok(d) = try std.num.parse_f64(text) else { return 1.0 }
+    if valid_density(d) { d } else { 1.0 }
+}
+
+priv fn is_http(uri: str) -> bool { uri.starts_with("http://") || uri.starts_with("https://") }
+
+/// Where the query or the fragment of `uri` starts, else its end.
+priv fn path_end(uri: str) -> u64 {
+    for i in 0..uri.len() {
+        if uri.byte(i) == '?' || uri.byte(i) == '#' { return i }
+    }
+    uri.len()
+}
+
+/// The last `c` in `s[start..end]`.
+priv fn last_byte(s: str, c: u8, start: u64, end: u64) -> Option<u64> {
+    let i = end
+    while i > start {
+        i -= 1
+        if s.byte(i) == c { return .Some(i) }
+    }
+    .None
+}
+
+/// The densities a bundled image may ship in: `a.png` is 1, `a@1.5x.png` is 1.5, and so on.
+pub const SCALES: [f64; 5] = [1.0, 1.5, 2.0, 3.0, 4.0]
+
+/// Which of `SCALES` an image ships in.
+@derive(Copy, Eq, Show, Hash) pub struct Scales { priv bits: u32 = 0 }
+
+/// The set of `scales`. A number that is none of `SCALES` is left out.
+pub fn scales(of: [f64]) -> Scales {
+    let bits: u32 = 0
+    for s in of {
+        for i in 0..SCALES.len() {
+            if s == SCALES[i] { bits = bits | (1 << i.to_u32()) }
+        }
+    }
+    Scales { bits }
+}
+
+pub fn Scales.is_empty(s: Scales) -> bool { s.bits == 0 }
+
+/// Its scales, smallest first.
+pub fn Scales.list(s: Scales) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for i in 0..SCALES.len() {
+        if s.bits & (1 << i.to_u32()) != 0 { out.push(SCALES[i]) }
+    }
+    out
+}
+
+/// The scale to load for a screen of `ratio` pixels a point: the smallest that is enough, else the
+/// largest there is. `.None` for an empty set.
+pub fn Scales.pick(s: Scales, ratio: f64) -> Option<f64> {
+    let best: Option<f64> = .None
+    for x in s.list() {
+        best = .Some(x)
+        if x >= ratio { break }
+    }
+    best
+}
+
+// Sources -------------------------------------------------------------------------------------
+
+/// What an image view shows.
+pub struct Source {
+    /// `https://...`, `asset:/path` (a bundled file), a file path, a `data:` URI, or the key that
+    /// `Memory` gave an image it holds.
+    pub uri: str = ""
+    /// Its size in points when it is known before it loads, as for a bundled file.
+    pub size: Option<layout.Size> = .None
+    /// The densities a bundled file ships in, when it has more than one.
+    pub scales: Scales = Scales {}
+}
+
+pub fn source(uri: str) -> Source { Source { uri: uri.clone() } }
+
+/// Whether two sources show the same image, laid out the same.
+pub fn Source.same(a: Source, b: Source) -> bool {
+    if a.uri != b.uri || a.scales != b.scales { return false }
+    let .Some(x) = a.size else { return b.size.is_none() }
+    let .Some(y) = b.size else { return false }
+    x.w == y.w && x.h == y.h
+}
+
+/// The URI to load on a screen of `ratio` pixels a point: the variant whose scale fits. Only a
+/// plain `asset:/` path has variants; every other URI is loaded as it is.
+pub fn Source.uri_for(s: Source, ratio: f64) -> str {
+    if !s.uri.starts_with("asset:/") || path_end(s.uri) != s.uri.len() { return s.uri.clone() }
+    let scale = s.scales.pick(ratio) ?? 1.0
+    if scale == 1.0 { return s.uri.clone() }
+    let name = (last_byte(s.uri, '/', 0, s.uri.len()) ?? 0) + 1
+    let dot = last_byte(s.uri, '.', name + 1, s.uri.len()) ?? s.uri.len()
+    let (stem, ext): (view str, view str) = (s.uri[0..dot], s.uri[dot..s.uri.len()])
+    "$stem@${number(scale)}x$ext"
+}
+
+/// A number without trailing zeros: `2`, `1.5`.
+priv fn number(x: f64) -> str { if x == x.floor() { "${x.to_i64()}" } else { "$x" } }
+
+/// Its natural size in points as far as it is known without loading: the declared size, else what
+/// the header of an image in `memory` says, at one pixel a point.
+pub fn Source.natural_size(s: Source, memory: Memory) -> Option<layout.Size> {
+    if s.size is .Some(size) { return .Some(size) }
+    let .Some(held) = memory.get_view(s.uri) else { return .None }
+    let .Some(n) = held.natural() else { return .None }
+    .Some(n.points(1.0))
+}
+
+// data: URIs ----------------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show) pub enum DataError { NotData, Malformed, BadBase64 }
+
+pub fn DataError.message(e: DataError) -> str {
+    match e {
+        .NotData => "not a data: URI",
+        .Malformed => "malformed data: URI",
+        .BadBase64 => "invalid base64 in a data: URI",
+    }
+}
+
+/// The media type and the bytes of a `data:` URI. Base64 may be the standard or the URL-safe kind,
+/// with or without padding and white space. Without base64, `%xx` is a byte, and a `%` that starts
+/// no such escape stays as it is.
+pub fn decode_data_uri(uri: str) -> (str, Vec<u8>) fails { DataError } {
+    if !uri.starts_with("data:") { fail .NotData }
+    let .Ok(comma) = try uri.find(",") else { fail .Malformed }
+    let mime: str = uri[5..comma].clone()
+    let data: view str = uri[comma + 1..uri.len()]
+    if mime.ends_with(";base64") {
+        let kind: str = mime[0..mime.len() - 7].clone()
+        return (move kind, base64(data)?)
+    }
+    (move mime, percent_decode(data))
+}
+
+priv fn base64(s: str) -> Vec<u8> fails { DataError } {
+    let out: Vec<u8> = Vec.with_capacity(s.len() / 4 * 3 + 2)
+    let (acc, bits): (u32, u32) = (0, 0)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '=' || c == ' ' || (c >= 9 && c <= 13) { continue }
+        let v: u8 = if c >= 'A' && c <= 'Z' {
+            c - 'A'
+        } else if c >= 'a' && c <= 'z' {
+            c - 'a' + 26
+        } else if c >= '0' && c <= '9' {
+            c - '0' + 52
+        } else if c == '+' || c == '-' {
+            62
+        } else if c == '/' || c == '_' {
+            63
+        } else {
+            fail .BadBase64
+        }
+        acc = ((acc & 0xffff) << 6) | v.to_u32()
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((acc >> bits) & 0xff).to_u8())
+        }
+    }
+    out
+}
+
+/// `s` with each `%xx` as its byte. Also what a `file:` URL's path needs.
+priv fn percent_decode(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '%' && i + 2 < s.len() {
+            if std.enc.hex_nibble(s.byte(i + 1)) is .Some(high) {
+                if std.enc.hex_nibble(s.byte(i + 2)) is .Some(low) {
+                    out.push((high << 4) | low)
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push(s.byte(i))
+        i += 1
+    }
+    out
+}
+
+// Images in memory ----------------------------------------------------------------------------
+
+/// An image whose bytes the app holds.
+pub enum Held {
+    /// A file's bytes, still encoded.
+    Encoded(Vec<u8>)
+    /// Straight (not premultiplied) RGBA pixels, rows from the top without padding.
+    Rgba { size: Pixels, pixels: Vec<u8> }
+}
+
+pub fn Held.natural(h: Held) -> Option<Natural> {
+    match h {
+        .Encoded(bytes) => images.natural(bytes),
+        .Rgba { size, .. } => .Some(.Pixels(size)),
+    }
+}
+
+/// The images the app holds itself, by a short key that a `Source` names instead of the bytes: a
+/// view tree that is rebuilt and compared all the time then carries a few dozen bytes. Equal files
+/// have one key, so they share their decodes too.
+///
+/// nsh counts references to know when an image can go. Here the app says so, with `keep`.
+pub struct Memory {
+    priv entries: std.OrderedMap<str, Held> = std.OrderedMap.new()
+    priv buffers: u64 = 0
+}
+
+/// Holds an encoded file of media type `mime` and gives the URI that names it.
+pub fn Memory.add(mut m: Memory, mime: str, move bytes: Vec<u8>) -> str {
+    let key = data_key(mime, bytes)
+    m.entries.insert(key.clone(), .Encoded(move bytes))
+    key
+}
+
+/// Holds a buffer of straight RGBA pixels. Each buffer is a new image, with a URI of its own.
+/// Fails when `rgba` is not four bytes for each pixel, or there are none.
+pub fn Memory.add_rgba(mut m: Memory, size: Pixels, move rgba: Vec<u8>) -> str fails { WrongLength } {
+    let want = size.w.to_u64() * size.h.to_u64() * 4
+    if want == 0 || want != rgba.len() { fail WrongLength { want, got: rgba.len() } }
+    m.buffers += 1
+    let key = "data:image/png;key=rgba-${m.buffers}"
+    m.entries.insert(key.clone(), .Rgba { size, pixels: move rgba })
+    key
+}
+
+/// A pixel buffer of `got` bytes that should have had `want`.
+@derive(Copy, Eq, Show) pub struct WrongLength { pub want: u64, pub got: u64 }
+
+/// Decodes a `data:` URI once and gives the key to use for it. Other URIs come back as they are. A
+/// URI that does not decode becomes `data:,`, which shows as a failed image: kept as it is, text
+/// from elsewhere could spell the key of an image it has no business to show.
+pub fn Memory.add_uri(mut m: Memory, uri: str) -> str {
+    if !uri.starts_with("data:") { return uri.clone() }
+    let .Ok((mime, bytes)) = try decode_data_uri(uri) else { return "data:," }
+    m.add(mime, move bytes)
+}
+
+pub fn Memory.get_view(m: Memory, uri: str) -> Option<view Held> { m.entries.get_view(uri) }
+
+pub fn Memory.len(m: Memory) -> u64 { m.entries.len() }
+
+/// Drops every image that `used` does not name, and gives the keys it dropped, for the caches
+/// that hold their decodes.
+pub fn Memory.keep(mut m: Memory, used: Set<str>) -> Vec<str> {
+    let gone: Vec<str> = []
+    for key in m.entries.keys() {
+        if !used.contains(key) { gone.push(key.clone()) }
+    }
+    for key in gone { let _ = m.entries.remove(key) }
+    gone
+}
+
+/// The URI an image's bytes go by: their type and 128 bits of their SHA-256, the same in every run.
+pub fn data_key(mime: str, bytes: [u8]) -> str {
+    let end = (try mime.find(";")).ok() ?? mime.len()
+    let hash = std.crypto.sha256(bytes)
+    let hex = std.bytes.Bytes.new()
+    for i in 0..16 {
+        hex.push_byte(std.enc.hex_digit_lower((hash[i] >> 4).to_u64()))
+        hex.push_byte(std.enc.hex_digit_lower((hash[i] & 15).to_u64()))
+    }
+    "data:${mime[0..end]};key=${hex.to_str() ?? ""}"
+}
+
+// Locations -----------------------------------------------------------------------------------
+
+/// Where an app's bundled files are.
+@derive(Eq, Show) pub enum AssetBase {
+    /// The URL a development server serves them under.
+    Http(str)
+    Directory(str)
+    /// Directories, the most important first. See `asset_files`.
+    Directories(Vec<str>)
+}
+
+/// Where an image's bytes are.
+@derive(Eq, Show) pub enum Location {
+    Url(str)
+    File(str)
+    /// In the app's `Memory`, or a `data:` URI still to be decoded.
+    Memory(str)
+}
+
+/// Where `uri` points. A bundled file needs its `base`, and its query and fragment name no other
+/// file on disk. Of several directories it is the first; `asset_files` gives them all. `.None` for
+/// a relative path, for a URI of another kind, and for a bundled file whose `..` lead out of its
+/// base. Links are for the caller to resolve: it opens the file.
+pub fn resolve(uri: str, base: Option<AssetBase>) -> Option<Location> {
+    if uri.starts_with("asset:/") {
+        let .Some(root) = base else { return .None }
+        let .Some((path, tail)) = asset_path(uri) else { return .None }
+        match root {
+            .Http(url) => { return .Some(.Url("${under(url, path)}$tail")) }
+            .Directory(dir) => { return .Some(.File(under(dir, path))) }
+            .Directories(dirs) => {
+                if dirs.is_empty() { return .None }
+                return .Some(.File(under(dirs[0], path)))
+            }
+        }
+    }
+    if is_http(uri) { return .Some(.Url(uri.clone())) }
+    if uri.starts_with("data:") { return .Some(.Memory(uri.clone())) }
+    if uri.starts_with("file:") { return file_url(uri) }
+    if is_absolute(uri) { return .Some(.File(uri.clone())) }
+    .None
+}
+
+/// The files a bundled `uri` may be, in the order to look for them: load the first that is there,
+/// or `resolve`'s when none is, whose failure then names it. Empty for other URIs and over HTTP.
+pub fn asset_files(uri: str, base: AssetBase) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some((path, _)) = asset_path(uri) else { return out }
+    match base {
+        .Http(_) => {}
+        .Directory(dir) => out.push(under(dir, path)),
+        .Directories(dirs) => { for dir in dirs { out.push(under(dir, path)) } }
+    }
+    out
+}
+
+/// The path of an `asset:/` URI below its base, without `.` and `..`, and its query and fragment.
+/// `.None` when it leads out of the base.
+priv fn asset_path(uri: str) -> Option<(str, str)> {
+    if !uri.starts_with("asset:/") { return .None }
+    let start: u64 = 7
+    while start < uri.len() && uri.byte(start) == '/' { start += 1 }
+    let end = std.num.max(start, path_end(uri))
+    let tail: str = uri[end..uri.len()].clone()
+    let segments: Vec<str> = []
+    let dotted = false
+    for i in start..end + 1 {
+        if i < end && !is_slash(uri.byte(i)) { continue }
+        let segment: view str = uri[start..i]
+        start = i + 1
+        let n = dots(segment)
+        dotted = dotted || n > 0
+        if n == 0 { segments.push(segment.to_owned()) }
+        if n == 2 && (try segments.pop()).is_err() { return .None }
+    }
+    if dotted { return .Some((std.text.join(segments, "/"), tail)) }
+    let first: u64 = 7
+    while first < end && uri.byte(first) == '/' { first += 1 }
+    .Some((uri[first..end].clone(), tail))
+}
+
+priv fn under(root: str, path: str) -> str {
+    if root.ends_with("/") { "$root$path" } else { "$root/$path" }
+}
+
+priv fn is_absolute(path: str) -> bool {
+    if path.starts_with("/") || path.starts_with("\\\\") { return true }
+    // A Windows drive: `C:\` or `C:/`.
+    if path.len() < 3 || path.byte(1) != ':' { return false }
+    let drive = path.byte(0) | 0x20
+    drive >= 'a' && drive <= 'z' && (path.byte(2) == '\\' || path.byte(2) == '/')
+}
+
+/// The path of a `file:` URL of this machine.
+priv fn file_url(uri: str) -> Option<Location> {
+    let rest: view str = uri[5..path_end(uri)]
+    if rest.starts_with("//") {
+        let .Ok(slash) = try rest.find_from("/", 2) else { return .None }
+        let host: view str = rest[2..slash]
+        if !(host.is_empty() || host == "localhost") { return .None }
+        rest = rest[slash..rest.len()]
+    }
+    if !rest.starts_with("/") { return .None }
+    let .Ok(path) = try std.text.from_utf8(percent_decode(rest)) else { return .None }
+    // `/C:/a.png` is the drive's path.
+    let drive: str = path[1..path.len()].clone()
+    if is_absolute(drive) && !path.starts_with("//") { return .Some(.File(move drive)) }
+    .Some(.File(path))
+}
+
+/// The key every cache and the loader know this location by. The same place has the same key,
+/// whatever URI named it.
+pub fn Location.key(l: Location) -> str {
+    match l {
+        .Url(url) => url.clone(),
+        .File(path) => "file://$path",
+        .Memory(uri) => uri.clone(),
+    }
+}
+
+/// The density in its file name. Bytes in memory have no name, so theirs is 1.
+pub fn Location.density(l: Location) -> f64 {
+    match l {
+        .Url(url) => images.density(url),
+        .File(path) => images.density(path),
+        .Memory(_) => 1.0,
+    }
+}
+
+/// The host a download goes to, in lower case and without its port. Empty for other places.
+pub fn Location.host(l: Location) -> str {
+    let .Url(url) = l else { return "" }
+    let .Ok(start) = try url.find("//") else { return "" }
+    let rest: view str = url[start + 2..std.num.max(start + 2, path_end(url))]
+    let end = (try rest.find("/")).ok() ?? rest.len()
+    let user = last_byte(rest, '@', 0, end)
+    let from = if user is .Some(at) { at + 1 } else { 0 }
+    let colon = last_byte(rest, ':', from, end)
+    // The colons of `[::1]` are the address.
+    if colon is .Some(at) && last_byte(rest, ']', at, end).is_none() { end = at }
+    let out = std.bytes.Bytes.new()
+    for i in from..end {
+        let c = rest.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    out.to_str() ?? ""
+}
+
+/// Where a redirect from `url` to `location` goes, relative or absolute (see `resolve_url`). A
+/// redirect may not go from `https` down to `http`, nor to another scheme.
+pub fn redirect(url: str, location: str) -> str fails { RedirectRefused } {
+    let .Some(to) = resolve_url(url, location) else {
+        fail RedirectRefused { from: url.clone(), to: location.clone() }
+    }
+    if same_scheme(url, "https") && !to.starts_with("https://") { fail RedirectRefused { from: url.clone(), to } }
+    to
+}
+
+@derive(Eq, Show) pub struct RedirectRefused { pub from: str, pub to: str }

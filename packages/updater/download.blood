@@ -1,0 +1,102 @@
+// Ported from nsh crates/nsh-core/src/runtime/updater.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+/// What [[Available.download]] made.
+@derive(Eq, Show)
+pub struct Downloaded {
+    /// The path of the new version's archive, for [[Installation.stage]] or [[Installation.install]].
+    /// It is complete and has the manifest's hash.
+    pub archive: str
+    /// Why a patch that was there could not be used and the whole archive was downloaded instead. For
+    /// the app's log, because the update is as good.
+    pub patch_failure: Option<str> = .None
+}
+
+/// Downloads `update` into the directory `dir`.
+///
+/// With `app`, the installed app, and a patch from its version, only the patch is downloaded and the
+/// new archive is made from the app's own files, in memory. When that doesn't work, for example
+/// because a file of the app was changed, it downloads the whole archive.
+///
+/// `dir` should be the app's own and only for the user, such as `updates` in its data directory.
+/// Downloads of other versions in it are removed. A download that breaks off or is canceled goes on
+/// where it was the next time. `report` works as in [[fetch]].
+pub fn Available.download(
+    update: Available,
+    dir: str,
+    app: Option<Installation>,
+    options: Options,
+    report: |Progress| -> bool,
+) -> Downloaded needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let .Some(sha256) = update.sha256 else { fail Error.Download { why: "the update is a page to open, not a file to install" } }
+    // Both are parts of file names from here on.
+    check_hash(sha256)?
+    let whole = "download-${std.text.ascii_lower_str(sha256)}"
+    let keep: Vec<str> = [whole.clone()]
+    let patched: Option<str> = .None
+    if app is .Some(_) && update.delta is .Some(delta) {
+        check_hash(delta.result)?
+        let name = "delta-${std.text.ascii_lower_str(delta.result)}"
+        keep.push(name.clone())
+        patched = .Some("$dir/$name")
+    }
+    std.sys.Fs.make_dir_all(dir)?
+    remove_downloads_but(dir, keep)
+    let patch_failure: Option<str> = .None
+    if app is .Some(installed) && update.delta is .Some(delta) && patched is .Some(path) {
+        patch_failure = make_from_patch(delta, installed, path, options, report)?
+        if patch_failure is .None { return Downloaded { archive: "$path.tar" } }
+    }
+    fetch(Wanted { url: update.url.clone(), sha256: sha256.clone(), size: update.size }, "$dir/$whole", options, report)?
+    Downloaded { archive: "$dir/$whole", patch_failure }
+}
+
+/// Removes everything downloads left in `dir`. Call it when there is nothing to update to.
+pub fn remove_downloads(dir: str) needs { std.sys.Fs } { remove_downloads_but(dir, []) }
+
+/// Keeps the files whose names start with one of `keep`: the download, its part and its lock.
+priv fn remove_downloads_but(dir: str, keep: Vec<str>) needs { std.sys.Fs } {
+    for entry in std.sys.Fs.list(dir) ?? [] {
+        if !entry.name.starts_with("download-") && !entry.name.starts_with("delta-") { continue }
+        if !keep.any({ name => entry.name.starts_with(name) }) { let _ = try_remove("$dir/${entry.name}") }
+    }
+}
+
+/// Makes the new app's archive at `path.tar`, or says why there is nothing to be made of the patch. It
+/// fails only if it was canceled.
+priv fn make_from_patch(
+    delta: Delta,
+    app: Installation,
+    path: str,
+    options: Options,
+    report: |Progress| -> bool,
+) -> Option<str> needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error } {
+    apply_downloaded(delta, app, path, options, report) catch {
+        Error.Canceled => fail Error.Canceled,
+        Error.Config { why } | Error.Manifest { why } | Error.Download { why } | Error.Install { why } => return .Some(why.clone()),
+        std.sys.IoError { path: file, kind } => return .Some("$file: $kind"),
+    }
+    .None
+}
+
+priv fn apply_downloaded(
+    delta: Delta,
+    app: Installation,
+    path: str,
+    options: Options,
+    report: |Progress| -> bool,
+) needs { Transport, std.sys.Fs, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let result = Wanted { url: "", sha256: delta.result.clone(), size: .None }
+    let made: Option<u64> = try check_file(result, "$path.tar", options)
+    if made is .Some(_) { return }
+    // Before the download, which would be for nothing.
+    let base = base_archive(app.root)?
+    if sha256(base) != std.text.ascii_lower_str(delta.base) {
+        fail Error.Download { why: "the installed app is not version ${delta.from} as released" }
+    }
+    let patch = "$path.patch"
+    fetch(Wanted { url: delta.url.clone(), sha256: delta.sha256.clone(), size: .Some(delta.size) }, patch, options, report)?
+    // Right or not, it has done its work.
+    defer { let _ = try_remove(patch) }
+    std.sys.Fs.write("$path.tar", apply_patch(base, std.sys.Fs.read(patch)?, delta.result, options.max_size)?)?
+}

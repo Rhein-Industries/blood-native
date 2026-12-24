@@ -1,0 +1,235 @@
+// Ported from nsh crates/nsh-core/src/image/memory.rs and image/loader/tests.rs (Apache-2.0,
+// Copyright 2026 Longbridge), changed.
+namespace images
+
+priv const MB: u64 = 1 << 20
+
+/// Inserts without holding on to it.
+priv fn drop_in(mut c: Cache<u64>, key: str, value: u64, cost: u64) {
+    let lease = c.insert(key, value, cost)
+    c.release(move lease)
+}
+
+test "what nobody uses goes, oldest first" {
+    let c: Cache<u64> = Cache.new(3 * MB)
+    drop_in(mut c, "a", 1, MB)
+    drop_in(mut c, "b", 2, MB)
+    drop_in(mut c, "c", 3, MB)
+    // A use makes `a` the most recent.
+    let .Some(a) = c.lease("a") else { assert false }
+    assert c.get_view(a) is .Some(v) && v == 1
+    c.release(move a)
+    drop_in(mut c, "d", 4, MB)
+    assert !c.contains("b")
+    assert c.contains("a") && c.contains("c") && c.contains("d")
+    assert c.used() == 3 * MB
+}
+
+test "what is on screen never goes" {
+    let c: Cache<u64> = Cache.new(2 * MB)
+    let a = c.insert("a", 1, MB)
+    let b = c.insert("b", 2, MB)
+    let d = c.insert("c", 3, MB)
+    assert c.len() == 3
+    assert c.used() == 3 * MB
+    // `b` scrolled away.
+    c.release(move b)
+    assert !c.contains("b")
+    assert c.used() == 2 * MB
+    let .Some(again) = c.share(a) else { assert false }
+    c.release(move a)
+    drop_in(mut c, "d", 4, MB)
+    assert c.contains("a") && c.contains("c")
+    assert !c.contains("d")
+    c.release(move again)
+    c.release(move d)
+    assert c.used() == 2 * MB
+}
+
+test "a value larger than the budget goes with its last lease" {
+    let c: Cache<u64> = Cache.new(MB)
+    let one = c.insert("huge", 1, 4 * MB)
+    assert c.contains("huge")
+    let .Some(two) = c.lease("huge") else { assert false }
+    c.release(move one)
+    assert c.contains("huge")
+    c.release(move two)
+    assert !c.contains("huge")
+    assert c.used() == 0
+}
+
+test "one budget counts every kind of picture and its texture" {
+    let c: Cache<u64> = Cache.new(10 * MB)
+    c.keeps_dropped = true
+    drop_in(mut c, "image/a 4000", 0, 4 * MB)
+    drop_in(mut c, "image/a 1024", 0, MB)
+    drop_in(mut c, "image/a-blur 1024", 0, MB)
+    drop_in(mut c, "drawing/icon", 0, MB)
+    assert c.used() == 7 * MB
+    c.add_cost("image/a 1024", MB.to_i64())
+    assert c.used() == 8 * MB
+    drop_in(mut c, "drawing/logo", 7, 3 * MB)
+    let gone = c.take_dropped()
+    assert gone.len() == 1
+    assert gone[0].key == "image/a 4000"
+    assert c.take_dropped().len() == 0
+    assert c.used() == 7 * MB
+    c.set_limit(3 * MB)
+    assert c.used() == 3 * MB
+    assert c.contains("drawing/logo")
+    c.clear()
+    assert c.used() == 0 && c.len() == 0
+}
+
+test "a cost never falls below zero" {
+    let c: Cache<u64> = Cache.new(MB)
+    drop_in(mut c, "a", 0, 10)
+    c.add_cost("a", -4)
+    assert c.used() == 6
+    c.add_cost("a", -40)
+    assert c.used() == 0
+    c.add_cost("nothing", 5)
+    assert c.used() == 0
+}
+
+test "a value put in place of another keeps the leases" {
+    let c: Cache<u64> = Cache.new(10 * MB)
+    let first = c.insert("a", 1, MB)
+    let second = c.insert("a", 2, 2 * MB)
+    assert c.used() == 2 * MB
+    assert c.get_view(first) is .Some(v) && v == 2
+    c.release(move first)
+    c.release(move second)
+    assert c.peek("a") is .Some(v) && v == 2
+    c.remove("a")
+    assert c.used() == 0
+}
+
+test "a lease on a value that was removed does nothing" {
+    let c: Cache<u64> = Cache.new(MB)
+    let old = c.insert("a", 1, 10)
+    c.remove("a")
+    let new = c.insert("a", 2, 10)
+    assert c.get_view(old).is_none()
+    c.release(move old)
+    // The new value is still leased.
+    c.clear()
+    assert c.contains("a")
+    c.release(move new)
+    c.clear()
+    assert c.len() == 0
+}
+
+test "a stream of frames leaves the other pictures alone" {
+    let c: Cache<u64> = Cache.new(32 * MB)
+    for i in 0..8 { drop_in(mut c, "static-$i", i, MB) }
+    assert c.used() == 8 * MB
+    // 240 MiB pass through, one frame at a time.
+    let shown = c.insert_transient("frame-0", 0, 4 * MB)
+    for i in 1..60 {
+        let next = c.insert_transient("frame-$i", i, 4 * MB)
+        c.release(move shown)
+        shown = move next
+    }
+    assert c.used() == 12 * MB
+    c.release(move shown)
+    assert c.used() == 8 * MB
+    for i in 0..8 { assert c.contains("static-$i") }
+}
+
+test "the budget follows the machine's memory" {
+    assert default_budget(16 << 30, false) == 256 << 20
+    assert default_budget(1 << 30, false) == 64 << 20
+    assert default_budget(8 << 30, true) == 128 << 20
+    assert default_budget(512 << 20, true) == 64 << 20
+}
+
+priv fn zeros(n: u64) -> Vec<u8> { Vec.filled(n, 0) }
+
+test "files' bytes leave oldest first, and a large file is not kept" {
+    let e = Encoded.new(100)
+    assert !e.insert("big", zeros(26))
+    assert !e.contains("big")
+    for key in ["a", "b", "c", "d"] { assert e.insert(key, zeros(25)) }
+    assert e.used() == 100
+    assert e.touch("a")
+    assert e.insert("e", zeros(25))
+    assert !e.contains("b")
+    assert e.contains("a")
+    assert e.used() == 100
+    assert !e.touch("b")
+    // Too large to replace the old bytes, it still ends them.
+    assert !e.insert("a", zeros(50))
+    assert !e.contains("a")
+    assert e.used() == 75
+    e.clear()
+    assert e.used() == 0
+}
+
+test "a smaller limit drops the files that no longer fit" {
+    let e = Encoded.new(100)
+    for key in ["a", "b", "c", "d"] { let _ = e.insert(key, zeros(20)) }
+    // Each is now more than a quarter.
+    e.set_limit(40)
+    assert e.used() == 0
+    for key in ["e", "f", "g", "h"] { let _ = e.insert(key, zeros(10)) }
+    assert e.touch("e")
+    let _ = e.insert("i", zeros(10))
+    assert !e.contains("f")
+    assert e.used() == 40
+    e.set_limit(0)
+    assert e.used() == 0
+    assert !e.insert("j", zeros(1))
+}
+
+test "costs that no picture has do not break the count" {
+    let c: Cache<u64> = Cache.new(std.u64.MAX)
+    let held: Vec<Lease> = []
+    for i in 0..40 { held.push(c.insert("k$i", i, std.u64.MAX)) }
+    c.add_cost("k0", std.i64.MAX)
+    c.add_cost("k1", std.i64.MIN)
+    for l in move held { c.release(move l) }
+    for i in 0..40 { c.remove("k$i") }
+    assert c.used() == 0
+    let none: Cache<u64> = Cache.new(0)
+    let l = none.insert("a", 1, 0)
+    none.release(move l)
+    // It takes nothing, so it may stay.
+    assert none.contains("a")
+    drop_in(mut none, "b", 1, 1)
+    assert !none.contains("b")
+}
+
+test "a lease given back twice counts once" {
+    let c: Cache<u64> = Cache.new(10)
+    let a = c.insert("a", 1, 10)
+    let .Some(b) = c.lease("a") else { assert false }
+    c.release(a.clone())
+    c.release(move b)
+    c.release(move a)
+    assert c.contains("a") && c.used() == 10
+    let .Some(again) = c.lease("a") else { assert false }
+    drop_in(mut c, "b", 2, 10)
+    assert c.contains("a") && !c.contains("b")
+    c.release(move again)
+}
+
+test "ten thousand pictures pass through quickly" {
+    let c: Cache<u64> = Cache.new(5000)
+    for i in 0..50000 { drop_in(mut c, "k$i", i, 1) }
+    assert c.len() == 5000 && c.used() == 5000
+    assert !c.contains("k44999") && c.contains("k45000")
+    // Each use moves one to the end.
+    for i in 45000..49000 {
+        let .Some(l) = c.lease("k$i") else { assert false }
+        c.release(move l)
+    }
+    c.set_limit(4000)
+    assert c.contains("k45000") && !c.contains("k49000")
+    let e = Encoded.new(100000)
+    for i in 0..50000 { let _ = e.insert("f$i", zeros(10)) }
+    assert e.used() == 100000 && e.contains("f40000") && !e.contains("f39999")
+    for i in 40000..50000 { assert e.touch("f$i") }
+    assert e.take("f40000") is .Some(b) && b.len() == 10
+    assert e.used() == 99990
+}

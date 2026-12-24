@@ -101,8 +101,12 @@ PangoLayout *bn_text_layout(PangoContext *cx, BnIn *in, BnText *head, double wid
         /* A negative height counts lines. */
         pango_layout_set_height(l, t.wrap ? -(int)MIN(t.lines, 1000000) : -1);
     }
-    /* Pango turns the sides around itself where the text runs the other way than the window. */
+    /* The sides are those of the window. Pango turns them around itself where the text runs the other way,
+     * so they are given the wrong way round then. The first paragraph decides. */
     gboolean rtl = gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL;
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS /* the only one that needs no layout for it */
+    if (pango_find_base_dir(pango_layout_get_text(l), -1) == (rtl ? PANGO_DIRECTION_LTR : PANGO_DIRECTION_RTL)) rtl = !rtl;
+G_GNUC_END_IGNORE_DEPRECATIONS
     PangoAlignment start = rtl ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT, end = rtl ? PANGO_ALIGN_LEFT : PANGO_ALIGN_RIGHT;
     pango_layout_set_alignment(l, t.align == BN_ALIGN_CENTER ? PANGO_ALIGN_CENTER : t.align == BN_ALIGN_END ? end : start);
     pango_layout_set_justify(l, t.align == BN_ALIGN_JUSTIFY);

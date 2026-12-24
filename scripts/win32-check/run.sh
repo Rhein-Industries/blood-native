@@ -1,0 +1,105 @@
+#!/bin/bash
+# Checks the host for Windows on Linux: builds it with MinGW-w64 and runs it under Wine.
+#
+#   scripts/win32-check/run.sh [FOLDER]
+#
+# FOLDER (/tmp/win32-check unless given) gets everything that is made, the pictures too. It has to
+# lie outside of the repository. BLOOD names the toolchain if it is not `blood`; TREES how many
+# random trees to try (400).
+#
+# Needs, on Ubuntu: gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 wine64 wine xvfb xauth x11-xkb-utils
+# xdotool imagemagick, and clang for a second opinion on the sources.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+repo=$(cd "$here/../.." && pwd)
+out=${1:-${TMPDIR:-/tmp}/win32-check}
+mkdir -p "$out"
+out=$(cd "$out" && pwd)
+case "$out/" in "$repo"/*) echo "$out lies inside of the repository" >&2; exit 2;; esac
+mkdir -p "$out"/{objects,record,pictures,bin}
+bad=0
+
+say() { printf '\n== %s\n' "$*"; }
+# Prints what went wrong, and how much went well.
+result() {
+    local ok; ok=$(grep -c '^ok' "$1" || true)
+    grep '^skip' "$1" || true
+    if [ "$2" = 0 ] && ! grep -q '^FAIL' "$1"; then echo "$ok ok"; else bad=1; grep -v '^ok\|^skip' "$1" || true; echo "$ok ok, but it ended with $2"; fi
+}
+
+defines=(-DWIN32_LEAN_AND_MEAN -DUNICODE -D_UNICODE -DCOBJMACROS -D_CRT_SECURE_NO_WARNINGS)
+strict=(-std=c17 -O1 -g -Wall -Wextra -Wpedantic -Werror "${defines[@]}" -I"$repo/desktop/host")
+libs=(-ld3d11 -ld2d1 -ldwrite -ldwmapi -limm32 -lole32 -loleaut32 -luuid -ldxguid -luser32 -lgdi32 -lshell32 -lshlwapi -luxtheme -lwindowscodecs -ladvapi32)
+gcc=x86_64-w64-mingw32-gcc
+
+say "The sources, without a warning"
+objects=()
+for c in "$repo"/desktop/host/win32*.c; do
+    o=$out/objects/$(basename "$c" .c).o
+    $gcc "${strict[@]}" -c "$c" -o "$o"
+    objects+=("$o")
+done
+echo "gcc: ${#objects[@]} files"
+if command -v clang >/dev/null; then
+    for c in "$repo"/desktop/host/win32*.c; do clang --target=x86_64-w64-mingw32 "${strict[@]}" -Wno-unknown-warning-option -fsyntax-only "$c"; done
+    echo "clang: ${#objects[@]} files"
+fi
+$gcc "${strict[@]}" -o "$out/host.exe" "$here/host.c" "${objects[@]}" -static "${libs[@]}"
+$gcc "${strict[@]}" -o "$out/replay.exe" "$here"/replay*.c "${objects[@]}" -static "${libs[@]}"
+x86_64-w64-mingw32-g++ -std=c++17 -w "${defines[@]}" -I"$repo/desktop/host" -o "$out/slots.exe" "$here/slots.cpp" -static
+
+# The same programs as ever, on Linux, but what they call is host.exe under Wine.
+say "The programs that drive it"
+rm -rf "$out/copy"
+mkdir "$out/copy"
+cp -r "$repo"/{native,packages,desktop,examples,checks,workspace.blood} "$here/gallery" "$out/copy"
+cp "$here"/{bridge.c,link.h} "$out/copy/desktop/host/"
+sed -i 's/"checks"\]/"checks", "gallery"]/' "$out/copy/workspace.blood"
+sed -i '/^ *linux: Link {/,/^        }/c\        linux: Link { c_sources: ["host/bridge.c"], c_flags: ["-std=gnu17"] }' "$out/copy/desktop/package.blood"
+for n in checks gallery; do (cd "$out/copy" && ${BLOOD:-blood} build $n.main -o "$out/bin/$n"); done
+
+export WINEPREFIX=$out/wine WINEDEBUG=-all WINEDLLOVERRIDES="mscoree=;mshtml="
+export BN_HOST_EXE="exec wine $out/host.exe 2>/dev/null"
+# A picture with transparent corners, for the page with pictures.
+convert -size 40x30 gradient:red-blue \( -size 40x30 xc:black -fill white -draw 'roundrectangle 0,0,39,29,8,8' \) -alpha off -compose CopyOpacity -composite "$out/picture.png"
+export GALLERY_PICTURE="Z:${out//\//\\}\\picture.png"
+# A German keyboard, for dead keys and AltGr.
+screen() { timeout "$1" xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" bash -c 'setxkbmap de; "$@" 2>/dev/null' _ "${@:2}"; }
+# Wine takes one program after another here; two X servers at once confuse it.
+scale() { screen 120 wine reg add 'HKCU\Control Panel\Desktop' /v LogPixels /t REG_DWORD /d "$1" /f >/dev/null; }
+
+say "A new Windows"
+rm -rf "$WINEPREFIX"
+screen 300 wineboot -i
+scale 96
+
+say "The interfaces that are written down in win32_com.h"
+code=0; screen 60 wine "$out/slots.exe" >"$out/slots.log" || code=$?
+tail -1 "$out/slots.log"
+[ $code = 0 ] || bad=1
+
+say "The checks of all hosts"
+code=0; timeout 3600 xvfb-run -a -s "-screen 0 1400x1200x24 -noreset" "$out/bin/checks" 1 $((${TREES:-400} + 1)) >"$out/checks.log" 2>&1 || code=$?
+result "$out/checks.log" $code
+
+pages="looks text controls controls-open canvas images roles input"
+say "Pages of the core, recorded"
+for p in $pages; do
+    rm -f "$out/record/$p.wire"
+    BN_RECORD=$out/record/$p.wire screen 120 "$out/bin/gallery" $p record >"$out/record/$p.frames"
+done
+wc -l "$out"/record/*.frames | tail -1
+for dpi in 96 144; do
+    scale $dpi
+    for p in $pages; do
+        say "$p at $dpi dots an inch"
+        code=0; screen 180 wine "$out/replay.exe" "$out/record" $p >"$out/$p-$dpi.log" || code=$?
+        result "$out/$p-$dpi.log" $code
+        PICTURE=$out/pictures/$p-$dpi.png screen 60 bash -c '"$@" & sleep 6; import -window root -trim "$PICTURE"; kill $!; wait' _ "$out/bin/gallery" $p || true
+    done
+done
+scale 96
+
+say "$([ $bad = 0 ] && echo "Everything is right" || echo "Something is wrong"); look at the pictures in $out/pictures"
+exit $bad

@@ -1,0 +1,948 @@
+/* Ported from nsh crates/nsh-platform-windows/src/access.rs, access/uia.rs and access/table.rs
+ * (Apache-2.0, Copyright 2026 Longbridge), changed.
+ *
+ * Tells screen readers and other programs what is in the window, through UI Automation. Each view
+ * that means something is an element: it has a role, a name, states and actions. Plain containers
+ * are looked through. A control with a window of its own stays the element Windows makes of that
+ * window; the view's provider adds its name and its place among the others. */
+#include "win32_access.h"
+#include <stddef.h>
+
+BnUia bn_uia;
+
+/* ---- numbers of UI Automation ---- */
+
+enum {
+    TYPE_BUTTON = 50000, TYPE_CHECKBOX = 50002, TYPE_COMBOBOX = 50003, TYPE_EDIT = 50004, TYPE_LINK = 50005,
+    TYPE_IMAGE = 50006, TYPE_LIST_ITEM = 50007, TYPE_LIST = 50008, TYPE_MENU = 50009, TYPE_MENU_BAR = 50010,
+    TYPE_MENU_ITEM = 50011, TYPE_PROGRESS = 50012, TYPE_RADIO = 50013, TYPE_SLIDER = 50015, TYPE_STATUS = 50017,
+    TYPE_TABS = 50018, TYPE_TAB = 50019, TYPE_TEXT = 50020, TYPE_TOOLBAR = 50021, TYPE_TOOLTIP = 50022,
+    TYPE_TREE = 50023, TYPE_TREE_ITEM = 50024, TYPE_GROUP = 50026, TYPE_GRID = 50028, TYPE_DATA = 50029,
+    TYPE_DOCUMENT = 50030, TYPE_PANE = 50033, TYPE_HEADER = 50035, TYPE_TABLE = 50036, TYPE_SEPARATOR = 50038
+};
+enum {
+    PATTERN_INVOKE = 10000, PATTERN_SELECTION = 10001, PATTERN_VALUE = 10002, PATTERN_RANGE = 10003,
+    PATTERN_SCROLL = 10004, PATTERN_EXPAND = 10005, PATTERN_GRID = 10006, PATTERN_GRID_ITEM = 10007,
+    PATTERN_ITEM = 10010, PATTERN_TABLE = 10012, PATTERN_TABLE_ITEM = 10013, PATTERN_TEXT = 10014,
+    PATTERN_TOGGLE = 10015, PATTERN_SCROLL_ITEM = 10017
+};
+enum {
+    IS_TYPE = 30003, IS_TYPE_NAME = 30004, IS_NAME = 30005, IS_FOCUSED = 30008, IS_FOCUSABLE = 30009,
+    IS_ENABLED = 30010, IS_ID = 30011, IS_HELP = 30013, IS_CONTROL = 30016, IS_CONTENT = 30017, IS_PASSWORD = 30019,
+    IS_OFFSCREEN = 30022, IS_FRAMEWORK = 30024, IS_VALUE = 30045, IS_RANGE = 30047, IS_EXPANDED = 30070,
+    IS_SELECTED = 30079, IS_TOGGLED = 30086, IS_LIVE = 30135, IS_LEVEL = 30154, IS_LANDMARK = 30157,
+    IS_LANDMARK_NAME = 30158, IS_HEADING = 30173, IS_DIALOG = 30174
+};
+enum {
+    DID_FOCUS = 20005, DID_INVOKE = 20009, DID_SELECT = 20012, DID_SELECT_TEXT = 20014, DID_CHANGE_TEXT = 20015,
+    DID_ALERT = 20023, DID_CHANGE_LIVE = 20024
+};
+enum { LANDMARK_CUSTOM = 80000, LANDMARK_FORM = 80001, LANDMARK_NAVIGATION = 80003, LANDMARK_SEARCH = 80004, HEADING_1 = 80051 };
+enum { ROOT_OBJECT = -25, APPEND_ID = 3 };
+
+/* ---- the object ---- */
+
+#define INTERFACES(X) \
+    X(IRawElementProviderSimple, simple, 0xd6dd68d1, 0x86fd, 0x4332, 0x86, 0x66, 0x9a, 0xbe, 0xde, 0xa2, 0xd2, 0x4c) \
+    X(IRawElementProviderFragment, fragment, 0xf7063da8, 0x8359, 0x439c, 0x92, 0x97, 0xbb, 0xc5, 0x29, 0x9a, 0x7d, 0x87) \
+    X(IRawElementProviderFragmentRoot, root, 0x620ce2a5, 0xab8f, 0x40a9, 0x86, 0xcb, 0xde, 0x3c, 0x75, 0x59, 0x9b, 0x58) \
+    X(IRawElementProviderHwndOverride, over, 0x1d5df27c, 0x8947, 0x4425, 0xb8, 0xd9, 0x79, 0x78, 0x7b, 0xb4, 0x60, 0xb8) \
+    X(IInvokeProvider, invoke, 0x54fcb24b, 0xe18e, 0x47a2, 0xb4, 0xd3, 0xec, 0xcb, 0xe7, 0x75, 0x99, 0xa2) \
+    X(IToggleProvider, toggle, 0x56d00bd0, 0xc4f4, 0x433c, 0xa8, 0x36, 0x1a, 0x52, 0xa5, 0x7e, 0x08, 0x92) \
+    X(IExpandCollapseProvider, expand, 0xd847d3a5, 0xcab0, 0x4a98, 0x8c, 0x32, 0xec, 0xb4, 0x5c, 0x59, 0xad, 0x24) \
+    X(ISelectionItemProvider, item, 0x2acad808, 0xb2d4, 0x452d, 0xa4, 0x07, 0x91, 0xff, 0x1a, 0xd1, 0x67, 0xb2) \
+    X(ISelectionProvider, selection, 0xfb8b03af, 0x3bdf, 0x48d4, 0xbd, 0x36, 0x1a, 0x65, 0x79, 0x3b, 0xe1, 0x68) \
+    X(IRangeValueProvider, range, 0x36dc7aef, 0x33e6, 0x4691, 0xaf, 0xe1, 0x2b, 0xe7, 0x27, 0x4b, 0x3d, 0x33) \
+    X(IValueProvider, value, 0xc7935180, 0x6fb3, 0x4201, 0xb1, 0x74, 0x7d, 0xf7, 0x3a, 0xdb, 0xf6, 0x4a) \
+    X(IScrollProvider, scroll, 0xb38b8077, 0x1fc3, 0x42a5, 0x8c, 0xae, 0xd4, 0x0c, 0x22, 0x15, 0x05, 0x5a) \
+    X(IScrollItemProvider, reveal, 0x2360c714, 0x4bf1, 0x4b26, 0xba, 0x65, 0x9b, 0x21, 0x31, 0x61, 0x27, 0xeb) \
+    X(IGridProvider, grid, 0xb17d6187, 0x0907, 0x464b, 0xa1, 0x68, 0x0e, 0xf1, 0x7a, 0x15, 0x72, 0xb1) \
+    X(IGridItemProvider, cell, 0xd02541f1, 0xfb81, 0x4d64, 0xae, 0x32, 0xf5, 0x20, 0xf8, 0xa6, 0xdb, 0xd1) \
+    X(ITableProvider, table, 0x9c860395, 0x97b3, 0x490a, 0xb5, 0x2a, 0x85, 0x8c, 0xc2, 0x2a, 0xf1, 0x66) \
+    X(ITableItemProvider, header, 0xb9734fa6, 0x771f, 0x4d78, 0x9c, 0x90, 0x25, 0x17, 0x99, 0x93, 0x49, 0xcd)
+
+typedef struct { int type, landmark; uint8_t flags; const WCHAR *name; } Part;
+enum { CONTENT = 1 /* belongs to the name of a button around it */, FOLDS = 2 /* its name is what is in it */ };
+
+/* What was last told of an element, to find out what has changed. */
+typedef struct {
+    const Part *part;
+    WCHAR *name, *help, *value;
+    double range;
+    int toggled, expanded, selected, enabled, from, to;
+} Told;
+
+struct BnProvider {
+#define X(Type, name, ...) Type name;
+    INTERFACES(X)
+#undef X
+    LONG count;
+    BnView *view; /* NULL for the window, and once the view has gone */
+    BOOL window;
+    Told told;
+};
+
+#define SELF(name, i) ((BnProvider *)(void *)((char *)(i) - offsetof(BnProvider, name)))
+
+static HRESULT query(BnProvider *p, REFIID id, void **out) {
+    static const GUID unknown = {0, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
+#define X(Type, name, a, b, c, ...) static const GUID id_##name = {a, b, c, {__VA_ARGS__}};
+    INTERFACES(X)
+#undef X
+    if (!out) return E_POINTER;
+    *out = NULL;
+    if (IsEqualIID(id, &unknown)) *out = &p->simple;
+#define X(Type, name, ...) else if (IsEqualIID(id, &id_##name)) *out = &p->name;
+    INTERFACES(X)
+#undef X
+    /* Only the window has the elements in it, and only the others have something to do. */
+    if (*out == &p->root || *out == &p->over) { if (!p->window) *out = NULL; }
+    else if (*out && p->window && *out != &p->simple && *out != &p->fragment) *out = NULL;
+    if (!*out) return E_NOINTERFACE;
+    InterlockedIncrement(&p->count);
+    return S_OK;
+}
+
+static void forget_told(Told *t) {
+    free(t->name);
+    free(t->help);
+    free(t->value);
+    memset(t, 0, sizeof *t);
+}
+
+static ULONG release(BnProvider *p) {
+    LONG n = InterlockedDecrement(&p->count);
+    if (!n) { forget_told(&p->told); free(p); }
+    return (ULONG)n;
+}
+
+#define X(Type, name, ...) \
+    static HRESULT STDMETHODCALLTYPE name##_query(Type *i, REFIID id, void **out) { return query(SELF(name, i), id, out); } \
+    static ULONG STDMETHODCALLTYPE name##_hold(Type *i) { return (ULONG)InterlockedIncrement(&SELF(name, i)->count); } \
+    static ULONG STDMETHODCALLTYPE name##_release(Type *i) { return release(SELF(name, i)); }
+INTERFACES(X)
+#undef X
+
+static BnProvider *make(BnView *v);
+
+/* The provider of a view, or of the window for NULL. It is not counted. */
+static BnProvider *provider_of(BnView *v) {
+    static BnProvider *window;
+    if (!v) return window ? window : (window = make(NULL));
+    if (!v->provider) v->provider = make(v);
+    return v->provider;
+}
+
+BnView *bn_element_view(BnProvider *p) { return p->view; }
+void bn_element_hold(BnProvider *p) { InterlockedIncrement(&p->count); }
+void bn_element_drop(BnProvider *p) { release(p); }
+IRawElementProviderSimple *bn_element_simple(BnProvider *p) { bn_element_hold(p); return &p->simple; }
+
+static BOOL load(void) {
+    static BOOL tried;
+    if (tried) return bn_uia.answer != NULL;
+    tried = TRUE;
+    HMODULE m = LoadLibraryExW(L"uiautomationcore.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!m) return FALSE;
+    /* Every function there is has its own type; the name says which one it is. */
+#define FIND(field, name) *(FARPROC *)(void *)&bn_uia.field = GetProcAddress(m, name)
+    FIND(host, "UiaHostProviderFromHwnd");
+    FIND(raise, "UiaRaiseAutomationEvent");
+    FIND(changed, "UiaRaiseAutomationPropertyChangedEvent");
+    FIND(structure, "UiaRaiseStructureChangedEvent");
+    FIND(listening, "UiaClientsAreListening");
+    FIND(disconnect, "UiaDisconnectProvider");
+    FIND(unsupported, "UiaGetReservedNotSupportedValue");
+    if (bn_uia.host && bn_uia.raise && bn_uia.changed && bn_uia.structure && bn_uia.listening && bn_uia.unsupported) FIND(answer, "UiaReturnRawElementProvider");
+#undef FIND
+    return bn_uia.answer != NULL;
+}
+
+/* ---- what a view is ---- */
+
+static const Part hidden_part = {0, 0, 0, NULL};
+static const Part search_part = {TYPE_EDIT, 0, 0, L"search box"};
+static const Part parts[] = {
+    [BN_ROLE_BUTTON] = {TYPE_BUTTON, 0, FOLDS, NULL}, [BN_ROLE_LINK] = {TYPE_LINK, 0, FOLDS, NULL},
+    [BN_ROLE_CHECKBOX] = {TYPE_CHECKBOX, 0, FOLDS, NULL}, [BN_ROLE_SWITCH] = {TYPE_BUTTON, 0, FOLDS, L"toggle switch"},
+    [BN_ROLE_RADIO] = {TYPE_RADIO, 0, FOLDS, NULL}, [BN_ROLE_RADIO_GROUP] = {TYPE_GROUP, 0, 0, L"radio group"},
+    [BN_ROLE_SLIDER] = {TYPE_SLIDER, 0, 0, NULL}, [BN_ROLE_PROGRESS] = {TYPE_PROGRESS, 0, 0, NULL},
+    [BN_ROLE_TEXT_FIELD] = {TYPE_EDIT, 0, 0, NULL}, [BN_ROLE_IMAGE] = {TYPE_IMAGE, 0, CONTENT, NULL},
+    [BN_ROLE_HEADING] = {TYPE_TEXT, 0, FOLDS | CONTENT, L"heading"}, [BN_ROLE_LIST] = {TYPE_LIST, 0, 0, NULL},
+    [BN_ROLE_LIST_ITEM] = {TYPE_LIST_ITEM, 0, FOLDS, NULL}, [BN_ROLE_LISTBOX] = {TYPE_LIST, 0, 0, NULL},
+    [BN_ROLE_OPTION] = {TYPE_LIST_ITEM, 0, FOLDS, NULL}, [BN_ROLE_COMBOBOX] = {TYPE_COMBOBOX, 0, 0, NULL},
+    [BN_ROLE_MENU] = {TYPE_MENU, 0, 0, NULL}, [BN_ROLE_MENU_BAR] = {TYPE_MENU_BAR, 0, 0, NULL},
+    [BN_ROLE_MENU_ITEM] = {TYPE_MENU_ITEM, 0, FOLDS, NULL}, [BN_ROLE_MENU_ITEM_CHECKBOX] = {TYPE_MENU_ITEM, 0, FOLDS, NULL},
+    [BN_ROLE_MENU_ITEM_RADIO] = {TYPE_MENU_ITEM, 0, FOLDS, NULL}, [BN_ROLE_TAB] = {TYPE_TAB, 0, FOLDS, NULL},
+    [BN_ROLE_TAB_LIST] = {TYPE_TABS, 0, 0, NULL}, [BN_ROLE_TAB_PANEL] = {TYPE_PANE, 0, 0, L"tab panel"},
+    [BN_ROLE_DIALOG] = {TYPE_PANE, 0, 0, L"dialog"}, [BN_ROLE_ALERT_DIALOG] = {TYPE_PANE, 0, 0, L"alert dialog"},
+    [BN_ROLE_TOOLTIP] = {TYPE_TOOLTIP, 0, FOLDS, NULL}, [BN_ROLE_STATUS] = {TYPE_STATUS, 0, FOLDS | CONTENT, L"status"},
+    [BN_ROLE_ALERT] = {TYPE_GROUP, 0, FOLDS, L"alert"}, [BN_ROLE_TABLE] = {TYPE_TABLE, 0, 0, NULL},
+    [BN_ROLE_ROW] = {TYPE_DATA, 0, 0, L"row"}, [BN_ROLE_CELL] = {TYPE_DATA, 0, FOLDS, L"cell"},
+    [BN_ROLE_COLUMN_HEADER] = {TYPE_HEADER, 0, FOLDS, NULL}, [BN_ROLE_ROW_HEADER] = {TYPE_HEADER, 0, FOLDS, NULL},
+    [BN_ROLE_GRID] = {TYPE_GRID, 0, 0, NULL}, [BN_ROLE_TREE] = {TYPE_TREE, 0, 0, NULL},
+    [BN_ROLE_TREE_ITEM] = {TYPE_TREE_ITEM, 0, FOLDS, NULL}, [BN_ROLE_TOOLBAR] = {TYPE_TOOLBAR, 0, 0, NULL},
+    [BN_ROLE_SEPARATOR] = {TYPE_SEPARATOR, 0, 0, NULL}, [BN_ROLE_GROUP] = {TYPE_GROUP, 0, CONTENT, NULL},
+    [BN_ROLE_REGION] = {TYPE_GROUP, LANDMARK_CUSTOM, 0, L"region"}, [BN_ROLE_NAVIGATION] = {TYPE_GROUP, LANDMARK_NAVIGATION, 0, NULL},
+    [BN_ROLE_SEARCH] = {TYPE_GROUP, LANDMARK_SEARCH, 0, NULL}, [BN_ROLE_FORM] = {TYPE_GROUP, LANDMARK_FORM, 0, L"form"},
+    [BN_ROLE_DOCUMENT] = {TYPE_DOCUMENT, 0, 0, NULL}, [BN_ROLE_CODE] = {TYPE_TEXT, 0, CONTENT, L"code"},
+    [BN_ROLE_FIGURE] = {TYPE_GROUP, 0, 0, L"figure"}};
+static const Part text_part = {TYPE_TEXT, 0, CONTENT, NULL}, pane_part = {TYPE_PANE, 0, 0, NULL}, spinner_part = {TYPE_PROGRESS, 0, 0, L"busy indicator"};
+
+static BOOL some(const WCHAR *s) { return s && *s; }
+static BOOL can_press(const BnView *v) { return (v->wants & BN_WANTS_PRESS) != 0; }
+
+/* NULL for a plain container. */
+static const Part *part_of(const BnView *v) {
+    static const uint8_t controls[] = {[BN_BUTTON] = BN_ROLE_BUTTON, [BN_CHECKBOX] = BN_ROLE_CHECKBOX, [BN_SWITCH] = BN_ROLE_SWITCH, [BN_SLIDER] = BN_ROLE_SLIDER, [BN_PROGRESS] = BN_ROLE_PROGRESS};
+    if (v->hidden || v->look.hidden) return &hidden_part;
+    if (v->control) return v->control->kind < ARRAYSIZE(controls) ? &parts[controls[v->control->kind]] : &spinner_part;
+    if (v->edit) return v->role == BN_ROLE_COMBOBOX ? &parts[BN_ROLE_COMBOBOX] : v->role == BN_ROLE_SEARCH || bn_edit_search(v) ? &search_part : &parts[BN_ROLE_TEXT_FIELD];
+    if (v->role && v->role < ARRAYSIZE(parts)) return &parts[v->role];
+    if (v->kind == BN_KIND_TEXT) return &text_part;
+    if (can_press(v)) return &parts[BN_ROLE_BUTTON];
+    if (some(v->label)) return &parts[v->kind == BN_KIND_IMAGE || v->kind == BN_KIND_CANVAS ? BN_ROLE_IMAGE : BN_ROLE_GROUP];
+    if (v->kind == BN_KIND_SCROLL) return &pane_part;
+    return v->wants & BN_FOCUSABLE ? &parts[BN_ROLE_GROUP] : NULL;
+}
+
+static BOOL folds(const BnView *v) { const Part *p = v ? part_of(v) : NULL; return p && p->flags & FOLDS; }
+
+/* The element a view belongs to: itself or the one it is folded into; NULL for the window. */
+static BnView *exposed(BnView *v, BOOL *hidden) {
+    if (!v || v == bn_host.stage) return NULL;
+    BnView *up = exposed(v->parent, hidden);
+    const Part *p = part_of(v);
+    if (*hidden || p == &hidden_part) { *hidden = TRUE; return NULL; }
+    return !p || (p->flags & CONTENT && folds(up)) ? up : v;
+}
+static BnView *element_of(BnView *v) {
+    BOOL hidden = FALSE;
+    return exposed(v, &hidden);
+}
+
+/* The first element from `v` on among its siblings, or the last one going back. */
+static BnView *first_from(BnView *v, BOOL folding, BOOL back) {
+    for (; v; v = back ? v->prev : v->next) {
+        const Part *p = part_of(v);
+        if (p && p != &hidden_part && !(folding && p->flags & CONTENT)) return v;
+        BnView *in = p ? NULL : first_from(back ? v->last : v->first, folding, back);
+        if (in) return in;
+    }
+    return NULL;
+}
+static BnView *beside(BnView *v, BOOL back) {
+    BnView *up = element_of(v->parent), *end = up ? up : bn_host.stage;
+    BOOL folding = folds(up);
+    for (; v && v != end; v = v->parent) {
+        BnView *found = first_from(back ? v->prev : v->next, folding, back);
+        if (found) return found;
+    }
+    return NULL;
+}
+
+/* Number `n` of the views in `under` that fit, not looking inside of those, or NULL. */
+static BnView *nth(BnView *under, BOOL (*fits)(const BnView *v), int n, int *count) {
+    int seen = 0;
+    BnView *found = NULL;
+    for (BnView *v = under->first; v;) {
+        BOOL is = part_of(v) != &hidden_part && fits(v);
+        if (is && seen++ == n) found = v;
+        if (is || part_of(v) == &hidden_part) {
+            while (v != under && !v->next) v = v->parent;
+            v = v == under ? NULL : v->next;
+        } else {
+            v = bn_next_in_tree(v, under);
+        }
+    }
+    if (count) *count = seen;
+    return found;
+}
+
+/* ---- names and states ---- */
+
+typedef struct { WCHAR *p; size_t len; } Words;
+enum { LONGEST = 1000 };
+
+static void say(Words *w, const WCHAR *s) {
+    while (iswspace(*s)) s++;
+    size_t n = wcslen(s);
+    while (n && iswspace(s[n - 1])) n--;
+    if (!n) return;
+    w->p = realloc(w->p, (w->len + n + 2) * sizeof *w->p);
+    if (!w->p) abort();
+    if (w->len) w->p[w->len++] = L' ';
+    memcpy(w->p + w->len, s, n * sizeof *s);
+    w->len += n;
+    w->p[w->len] = 0;
+}
+
+static void say_content(BnView *v, Words *w) {
+    for (v = v->first; v && w->len < LONGEST; v = v->next) {
+        const Part *p = part_of(v);
+        if (p == &hidden_part || (p && !(p->flags & CONTENT))) continue;
+        if (some(v->label)) say(w, v->label);
+        else if (v->para) say(w, bn_para_text(v->para));
+        else say_content(v, w);
+    }
+}
+
+/* What the element is called, or NULL. The caller frees it. */
+static WCHAR *name_of(BnView *v) {
+    const WCHAR *s = some(v->label) ? v->label : v->para ? bn_para_text(v->para) : v->edit ? bn_edit_hint(v) : v->control ? v->control->label : NULL;
+    if (some(s)) return _wcsdup(s);
+    Words w = {NULL, 0};
+    if (folds(v)) say_content(v, &w);
+    return w.p;
+}
+
+/* 0 off, 1 on, 2 in between, -1 for what cannot be checked. A radio button is selected instead. */
+static int toggled(const BnView *v) {
+    if (v->control) return v->control->kind == BN_CHECKBOX || v->control->kind == BN_SWITCH ? v->control->value != 0 : -1;
+    return v->role == BN_ROLE_RADIO ? -1 : (int)v->checked - 1;
+}
+static int expanded(const BnView *v) { return (int)v->expanded - 1; }
+/* 0 no, 1 yes, -1 for what cannot be selected. */
+static int selected(const BnView *v) {
+    if (v->selected) return v->selected == 2;
+    if (v->role == BN_ROLE_RADIO) return v->checked == 2;
+    return v->role == BN_ROLE_TAB || v->role == BN_ROLE_OPTION ? 0 : -1;
+}
+static BOOL is_selected(const BnView *v) { return selected(v) == 1; }
+static BOOL enabled(const BnView *v) { return !v->disabled && bn_enabled(v); }
+static BOOL has_range(const BnView *v) { return v->control && (v->control->kind == BN_SLIDER || (v->control->kind == BN_PROGRESS && v->control->value >= 0)); }
+static BOOL is_live(const BnView *v) { return v->role == BN_ROLE_STATUS || v->role == BN_ROLE_ALERT; }
+static BOOL has_items(const BnView *v) { return v->role == BN_ROLE_LISTBOX || v->role == BN_ROLE_LIST || v->role == BN_ROLE_TAB_LIST || v->role == BN_ROLE_TREE || v->role == BN_ROLE_RADIO_GROUP; }
+static BOOL is_table(const BnView *v) { return v->role == BN_ROLE_TABLE || v->role == BN_ROLE_GRID; }
+static BOOL is_row(const BnView *v) { return v->role == BN_ROLE_ROW; }
+static BOOL is_column(const BnView *v) { return v->role == BN_ROLE_COLUMN_HEADER; }
+static BOOL is_row_header(const BnView *v) { return v->role == BN_ROLE_ROW_HEADER; }
+static BOOL is_cell(const BnView *v) { return v->role == BN_ROLE_CELL || is_column(v) || is_row_header(v); }
+
+static BnView *above(const BnView *v, BOOL (*fits)(const BnView *v)) {
+    BnView *p = v->parent;
+    while (p && !fits(p)) p = p->parent;
+    return p;
+}
+static BOOL scrolls(const BnView *v) { return v->kind == BN_KIND_SCROLL; }
+
+/* The number of the view among those of its kind in `in`. */
+static int index_in(BnView *in, BOOL (*fits)(const BnView *v), const BnView *v) {
+    int n;
+    nth(in, fits, -1, &n);
+    for (int i = 0; i < n; i++) if (nth(in, fits, i, NULL) == v) return i;
+    return -1;
+}
+
+/* What a field says: its text, or a dot for each character of a password. */
+static WCHAR *value_of(BnView *v) {
+    int len;
+    if (v->edit) return bn_edit_plain(v, &len);
+    return some(v->value) ? _wcsdup(v->value) : NULL;
+}
+
+/* ---- places ---- */
+
+/* The part of the view that shows, in the window. */
+static BnBox showing(const BnView *v) {
+    BnRect f = bn_view_frame(v);
+    BnBox own = {0, 0, f.w, f.h}, b = bn_box_of(bn_view_world(v), own);
+    BnBox window = {0, 0, (float)bn_host.width / bn_host.scale, (float)bn_host.height / bn_host.scale};
+    b = bn_overlap(b, window);
+    for (const BnView *p = v->parent; p && p != bn_host.stage && !bn_empty(b); p = p->parent) {
+        if (p->kind != BN_KIND_SCROLL && !p->look.clip) continue;
+        f = bn_view_frame(p);
+        BnBox room = {0, 0, f.w, f.h};
+        b = bn_overlap(b, bn_box_of(bn_view_world(p), room));
+    }
+    return b;
+}
+
+static BOOL window_shown(const BnView *v) { return v->control && v->control->window && v->control->shown && !v->control->own; }
+/* The window an element stands for, if any. */
+static HWND window_of(const BnProvider *p) {
+    if (p->window) return bn_host.window;
+    return p->view && window_shown(p->view) ? p->view->control->window : NULL;
+}
+
+static BOOL gone(const BnProvider *p) { return p->window ? !bn_host.window : !p->view; }
+
+/* ---- answers ---- */
+
+static VARIANT nothing(void) { VARIANT v; VariantInit(&v); return v; }
+static VARIANT number(int n) { VARIANT v = nothing(); V_VT(&v) = VT_I4; V_I4(&v) = n; return v; }
+static VARIANT real(double n) { VARIANT v = nothing(); V_VT(&v) = VT_R8; V_R8(&v) = n; return v; }
+static VARIANT truth(BOOL b) { VARIANT v = nothing(); V_VT(&v) = VT_BOOL; V_BOOL(&v) = b ? VARIANT_TRUE : VARIANT_FALSE; return v; }
+static VARIANT words(const WCHAR *s) {
+    VARIANT v = nothing();
+    if (some(s)) { V_VT(&v) = VT_BSTR; V_BSTR(&v) = SysAllocString(s); }
+    return v;
+}
+static VARIANT words_of(WCHAR *own) { VARIANT v = words(own); free(own); return v; }
+
+static HRESULT give(BnProvider *p, IRawElementProviderFragment **out) {
+    InterlockedIncrement(&p->count);
+    *out = &p->fragment;
+    return S_OK;
+}
+static HRESULT give_simple(BnView *v, IRawElementProviderSimple **out) {
+    *out = v ? bn_element_simple(provider_of(v)) : NULL;
+    return S_OK;
+}
+
+/* All views in `under` that fit, as an array of elements. */
+static HRESULT give_all(BnView *under, BOOL (*fits)(const BnView *v), SAFEARRAY **out) {
+    int n = 0;
+    if (under) nth(under, fits, -1, &n);
+    *out = SafeArrayCreateVector(VT_UNKNOWN, 0, (ULONG)n);
+    if (!*out) return E_OUTOFMEMORY;
+    for (LONG i = 0; i < n; i++) SafeArrayPutElement(*out, &i, (IUnknown *)&provider_of(nth(under, fits, i, NULL))->simple);
+    return S_OK;
+}
+
+/* Presses, as a click would. */
+static HRESULT press(BnView *v) {
+    if (!enabled(v)) return BN_E_NOT_ENABLED;
+    if (v->control) return bn_control_press(v) ? S_OK : BN_E_NOT_SUPPORTED;
+    if (!can_press(v)) return BN_E_NOT_SUPPORTED;
+    BnEvent e = {.kind = BN_EV_PRESS, .id = v->id, .a = 1};
+    bn_push(e);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_options(IRawElementProviderSimple *i, enum ProviderOptions *out) {
+    BnProvider *p = SELF(simple, i);
+    int o = ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading;
+    if (!p->window && window_of(p)) o |= ProviderOptions_OverrideProvider;
+    *out = (enum ProviderOptions)o;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_pattern(IRawElementProviderSimple *i, PATTERNID id, IUnknown **out) {
+    BnProvider *p = SELF(simple, i);
+    *out = NULL;
+    if (gone(p)) return BN_E_NOT_AVAILABLE;
+    BnView *v = p->view;
+    if (!v) return S_OK;
+    void *found = NULL;
+    switch (id) {
+    /* An item of a menu can be invoked as well as checked. */
+    case PATTERN_INVOKE: if (v->control ? v->control->kind == BN_BUTTON : can_press(v) && (toggled(v) < 0 || part_of(v)->type == TYPE_MENU_ITEM)) found = &p->invoke; break;
+    case PATTERN_TOGGLE: if (toggled(v) >= 0) found = &p->toggle; break;
+    case PATTERN_EXPAND: if (expanded(v) >= 0) found = &p->expand; break;
+    case PATTERN_ITEM: if (selected(v) >= 0) found = &p->item; break;
+    case PATTERN_SELECTION: if (has_items(v)) found = &p->selection; break;
+    case PATTERN_RANGE: if (has_range(v)) found = &p->range; break;
+    case PATTERN_VALUE: if (v->edit || some(v->value)) found = &p->value; break;
+    case PATTERN_SCROLL: if (scrolls(v)) found = &p->scroll; break;
+    case PATTERN_SCROLL_ITEM: if (above(v, scrolls)) found = &p->reveal; break;
+    case PATTERN_GRID: if (is_table(v)) found = &p->grid; break;
+    case PATTERN_TABLE: if (is_table(v)) found = &p->table; break;
+    case PATTERN_GRID_ITEM: if (is_cell(v) && above(v, is_row) && above(v, is_table)) found = &p->cell; break;
+    case PATTERN_TABLE_ITEM: if (is_cell(v) && above(v, is_row) && above(v, is_table)) found = &p->header; break;
+    case PATTERN_TEXT: if (v->edit) *out = (IUnknown *)bn_text_provider(p); return S_OK;
+    default: break;
+    }
+    if (found) { InterlockedIncrement(&p->count); *out = found; }
+    return S_OK;
+}
+
+static VARIANT property(BnView *v, PROPERTYID id) {
+    const Part *p = part_of(v);
+    WCHAR text[24];
+    if (!p) p = &parts[BN_ROLE_GROUP];
+    switch (id) {
+    case IS_TYPE: return number(p->type);
+    case IS_TYPE_NAME: return words(p->name);
+    case IS_NAME: return words_of(name_of(v));
+    case IS_HELP: return words(v->hint);
+    case IS_ID: _ui64tow(v->id, text, 10); return words(text);
+    case IS_ENABLED: return truth(enabled(v));
+    case IS_FOCUSABLE: return truth(bn_can_focus(v));
+    case IS_FOCUSED: return truth(bn_host.has_keys && bn_host.focus && element_of(bn_host.focus) == v);
+    case IS_OFFSCREEN: return truth(bn_empty(showing(v)));
+    case IS_CONTROL: case IS_CONTENT: return truth(TRUE);
+    case IS_PASSWORD: return truth(v->edit && bn_edit_password(v));
+    case IS_FRAMEWORK: return words(L"BloodNative");
+    case IS_LIVE: return is_live(v) ? number(v->role == BN_ROLE_ALERT ? 2 : 1) : nothing();
+    case IS_HEADING: return v->role == BN_ROLE_HEADING ? number(HEADING_1 + (int)min(max(v->level, 1), 9) - 1) : nothing();
+    case IS_LEVEL: return v->role == BN_ROLE_TREE_ITEM && v->level ? number((int)v->level) : nothing();
+    case IS_LANDMARK: return p->landmark ? number(p->landmark) : nothing();
+    case IS_LANDMARK_NAME: return p->landmark ? words(p->name) : nothing();
+    case IS_DIALOG: return truth(v->role == BN_ROLE_DIALOG || v->role == BN_ROLE_ALERT_DIALOG);
+    default: return nothing();
+    }
+}
+
+static HRESULT STDMETHODCALLTYPE get_property(IRawElementProviderSimple *i, PROPERTYID id, VARIANT *out) {
+    BnProvider *p = SELF(simple, i);
+    *out = nothing();
+    if (gone(p)) return BN_E_NOT_AVAILABLE;
+    if (p->view) *out = property(p->view, id);
+    else if (id == IS_FRAMEWORK) *out = words(L"BloodNative");
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_host(IRawElementProviderSimple *i, IRawElementProviderSimple **out) {
+    HWND w = window_of(SELF(simple, i));
+    *out = NULL;
+    return w ? bn_uia.host(w, out) : S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE navigate(IRawElementProviderFragment *i, enum NavigateDirection to, IRawElementProviderFragment **out) {
+    BnProvider *p = SELF(fragment, i);
+    *out = NULL;
+    if (gone(p)) return BN_E_NOT_AVAILABLE;
+    BnView *v = p->view, *found = NULL;
+    if (to == NavigateDirection_FirstChild) found = first_from(v ? v->first : bn_host.stage->first, folds(v), FALSE);
+    if (to == NavigateDirection_LastChild) found = first_from(v ? v->last : bn_host.stage->last, folds(v), TRUE);
+    if (v && to == NavigateDirection_NextSibling) found = beside(v, FALSE);
+    if (v && to == NavigateDirection_PreviousSibling) found = beside(v, TRUE);
+    if (v && to == NavigateDirection_Parent) return give(provider_of(element_of(v->parent)), out);
+    return found ? give(provider_of(found), out) : S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_runtime_id(IRawElementProviderFragment *i, SAFEARRAY **out) {
+    BnProvider *p = SELF(fragment, i);
+    *out = NULL;
+    if (gone(p)) return BN_E_NOT_AVAILABLE;
+    /* What has a window has the number of that. */
+    if (window_of(p)) return S_OK;
+    int id[3] = {APPEND_ID, (int)(uint32_t)p->view->id, (int)(uint32_t)(p->view->id >> 32)};
+    *out = SafeArrayCreateVector(VT_I4, 0, 3);
+    if (!*out) return E_OUTOFMEMORY;
+    for (LONG n = 0; n < 3; n++) SafeArrayPutElement(*out, &n, &id[n]);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_bounds(IRawElementProviderFragment *i, struct UiaRect *out) {
+    BnProvider *p = SELF(fragment, i);
+    memset(out, 0, sizeof *out);
+    if (gone(p)) return BN_E_NOT_AVAILABLE;
+    if (window_of(p)) return S_OK; /* the window's own */
+    BnBox b = showing(p->view);
+    if (bn_empty(b)) return S_OK;
+    POINT o = {0, 0};
+    ClientToScreen(bn_host.window, &o);
+    out->left = o.x + (double)b.left * bn_host.scale;
+    out->top = o.y + (double)b.top * bn_host.scale;
+    out->width = (double)(b.right - b.left) * bn_host.scale;
+    out->height = (double)(b.bottom - b.top) * bn_host.scale;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_embedded(IRawElementProviderFragment *i, SAFEARRAY **out) { (void)i; *out = NULL; return S_OK; }
+
+static HRESULT STDMETHODCALLTYPE set_focus(IRawElementProviderFragment *i) {
+    BnProvider *p = SELF(fragment, i);
+    if (gone(p)) return BN_E_NOT_AVAILABLE;
+    if (p->window) { SetFocus(bn_host.window); return S_OK; }
+    if (!bn_can_focus(p->view)) return enabled(p->view) ? BN_E_NOT_SUPPORTED : BN_E_NOT_ENABLED;
+    bn_reveal(p->view);
+    bn_focus(p->view, BN_BY_KEY);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE get_root(IRawElementProviderFragment *i, IRawElementProviderFragmentRoot **out) {
+    *out = NULL;
+    if (gone(SELF(fragment, i))) return BN_E_NOT_AVAILABLE;
+    BnProvider *w = provider_of(NULL);
+    InterlockedIncrement(&w->count);
+    *out = &w->root;
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE at_point(IRawElementProviderFragmentRoot *i, double x, double y, IRawElementProviderFragment **out) {
+    *out = NULL;
+    if (gone(SELF(root, i))) return BN_E_NOT_AVAILABLE;
+    POINT o = {0, 0};
+    ClientToScreen(bn_host.window, &o);
+    return give(provider_of(element_of(bn_pick((float)(x - o.x) / bn_host.scale, (float)(y - o.y) / bn_host.scale))), out);
+}
+
+static HRESULT STDMETHODCALLTYPE get_focus(IRawElementProviderFragmentRoot *i, IRawElementProviderFragment **out) {
+    *out = NULL;
+    if (gone(SELF(root, i))) return BN_E_NOT_AVAILABLE;
+    BnView *v = element_of(bn_host.focus);
+    return v ? give(provider_of(v), out) : S_OK;
+}
+
+/* The view of a control, for one that Windows found by its window. */
+static HRESULT STDMETHODCALLTYPE for_window(IRawElementProviderHwndOverride *i, HWND window, IRawElementProviderSimple **out) {
+    *out = NULL;
+    if (gone(SELF(over, i))) return BN_E_NOT_AVAILABLE;
+    BnView *v = bn_host.stage;
+    while (v && !(v->control && v->control->window == window)) v = bn_next_in_tree(v, bn_host.stage);
+    return v && window ? give_simple(v, out) : S_OK;
+}
+
+/* ---- actions and their states ---- */
+
+/* The view of a pattern's object. */
+#define VIEW(name) BnView *v = SELF(name, i)->view; if (!v) return BN_E_NOT_AVAILABLE
+
+static HRESULT STDMETHODCALLTYPE invoke(IInvokeProvider *i) {
+    VIEW(invoke);
+    BnProvider *p = SELF(invoke, i);
+    HRESULT hr = press(v);
+    if (hr == S_OK) bn_uia.raise(&p->simple, DID_INVOKE);
+    return hr;
+}
+
+static HRESULT STDMETHODCALLTYPE toggle(IToggleProvider *i) { VIEW(toggle); return press(v); }
+static HRESULT STDMETHODCALLTYPE get_toggled(IToggleProvider *i, enum ToggleState *out) {
+    VIEW(toggle);
+    *out = (enum ToggleState)max(toggled(v), 0);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE expand(IExpandCollapseProvider *i) { VIEW(expand); return expanded(v) == 1 ? S_OK : press(v); }
+static HRESULT STDMETHODCALLTYPE collapse(IExpandCollapseProvider *i) { VIEW(expand); return expanded(v) == 0 ? S_OK : press(v); }
+static HRESULT STDMETHODCALLTYPE get_expanded(IExpandCollapseProvider *i, enum ExpandCollapseState *out) {
+    VIEW(expand);
+    *out = (enum ExpandCollapseState)max(expanded(v), 0);
+    return S_OK;
+}
+
+static HRESULT STDMETHODCALLTYPE item_select(ISelectionItemProvider *i) { VIEW(item); return is_selected(v) ? S_OK : press(v); }
+static HRESULT STDMETHODCALLTYPE item_unselect(ISelectionItemProvider *i) {
+    VIEW(item);
+    if (!is_selected(v)) return S_OK;
+    return v->role == BN_ROLE_RADIO || v->role == BN_ROLE_TAB ? BN_E_NOT_SUPPORTED : press(v);
+}
+static HRESULT STDMETHODCALLTYPE item_is(ISelectionItemProvider *i, BOOL *out) { VIEW(item); *out = is_selected(v); return S_OK; }
+static HRESULT STDMETHODCALLTYPE item_of(ISelectionItemProvider *i, IRawElementProviderSimple **out) { *out = NULL; VIEW(item); return give_simple(above(v, has_items), out); }
+
+static HRESULT STDMETHODCALLTYPE get_selection(ISelectionProvider *i, SAFEARRAY **out) { *out = NULL; VIEW(selection); return give_all(v, is_selected, out); }
+static HRESULT STDMETHODCALLTYPE can_select_many(ISelectionProvider *i, BOOL *out) {
+    VIEW(selection);
+    int n;
+    nth(v, is_selected, -1, &n);
+    *out = n > 1;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE must_select(ISelectionProvider *i, BOOL *out) { VIEW(selection); *out = v->role == BN_ROLE_TAB_LIST; return S_OK; }
+
+static HRESULT STDMETHODCALLTYPE range_set(IRangeValueProvider *i, double x) {
+    VIEW(range);
+    if (!enabled(v)) return BN_E_NOT_ENABLED;
+    if (!has_range(v) || v->control->kind != BN_SLIDER) return BN_E_NOT_SUPPORTED;
+    if (x < v->control->lo || x > v->control->hi) return E_INVALIDARG;
+    bn_control_slide(v, x);
+    return S_OK;
+}
+static HRESULT range_get(BnView *v, double *out, double slider, double bar) {
+    if (!v) return BN_E_NOT_AVAILABLE;
+    if (!has_range(v)) return BN_E_NOT_SUPPORTED;
+    *out = v->control->kind == BN_SLIDER ? slider : bar;
+    return S_OK;
+}
+#define RANGE BnView *v = SELF(range, i)->view; const BnControlBox *c = v ? v->control : NULL; if (!c) return BN_E_NOT_AVAILABLE
+static HRESULT STDMETHODCALLTYPE range_now(IRangeValueProvider *i, double *out) { RANGE; return range_get(v, out, c->value, c->value); }
+static HRESULT STDMETHODCALLTYPE range_hi(IRangeValueProvider *i, double *out) { RANGE; return range_get(v, out, c->hi, 1); }
+static HRESULT STDMETHODCALLTYPE range_lo(IRangeValueProvider *i, double *out) { RANGE; return range_get(v, out, c->lo, 0); }
+static HRESULT STDMETHODCALLTYPE range_page(IRangeValueProvider *i, double *out) { RANGE; return range_get(v, out, (c->hi - c->lo) / 10, 0); }
+static HRESULT STDMETHODCALLTYPE range_step(IRangeValueProvider *i, double *out) { RANGE; return range_get(v, out, (c->hi - c->lo) / 100, 0); }
+static HRESULT STDMETHODCALLTYPE range_fixed(IRangeValueProvider *i, BOOL *out) { RANGE; *out = c->kind != BN_SLIDER || !enabled(v); return S_OK; }
+
+static HRESULT STDMETHODCALLTYPE value_set(IValueProvider *i, LPCWSTR text) {
+    VIEW(value);
+    if (!enabled(v)) return BN_E_NOT_ENABLED;
+    if (!v->edit || bn_edit_readonly(v)) return BN_E_NOT_SUPPORTED;
+    bn_edit_select_all(v);
+    bn_edit_type(v, text ? text : L"");
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE value_get(IValueProvider *i, BSTR *out) {
+    *out = NULL;
+    VIEW(value);
+    WCHAR *s = value_of(v);
+    *out = SysAllocString(s ? s : L"");
+    free(s);
+    return *out ? S_OK : E_OUTOFMEMORY;
+}
+static HRESULT STDMETHODCALLTYPE value_fixed(IValueProvider *i, BOOL *out) { VIEW(value); *out = !v->edit || bn_edit_readonly(v) || !enabled(v); return S_OK; }
+
+typedef struct { double at[2], room[2], page[2]; } Scrolled;
+static Scrolled scrolled(const BnView *v) {
+    Scrolled s;
+    BnBox in = bn_view_inside(v);
+    bn_scroll_room(v, &s.room[0], &s.room[1]);
+    s.at[0] = v->at_x; s.at[1] = v->at_y;
+    s.page[0] = (double)in.right - in.left; s.page[1] = (double)in.bottom - in.top;
+    return s;
+}
+static HRESULT STDMETHODCALLTYPE scroll_by(IScrollProvider *i, enum ScrollAmount across, enum ScrollAmount down) {
+    VIEW(scroll);
+    Scrolled s = scrolled(v);
+    const enum ScrollAmount by[2] = {across, down};
+    double to[2];
+    for (int k = 0; k < 2; k++) {
+        double page = max(s.page[k] - 40, s.page[k] / 2), step = 0;
+        if (by[k] == ScrollAmount_LargeDecrement) step = -page;
+        if (by[k] == ScrollAmount_SmallDecrement) step = -40;
+        if (by[k] == ScrollAmount_LargeIncrement) step = page;
+        if (by[k] == ScrollAmount_SmallIncrement) step = 40;
+        if (step != 0 && s.room[k] <= 0) return BN_E_NOT_SUPPORTED;
+        to[k] = min(max(s.at[k] + step, 0), max(s.room[k], 0));
+    }
+    bn_scroll_to(v, to[0], to[1], 0);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE scroll_part(IScrollProvider *i, double across, double down) {
+    VIEW(scroll);
+    Scrolled s = scrolled(v);
+    const double by[2] = {across, down};
+    double to[2];
+    for (int k = 0; k < 2; k++) {
+        if (by[k] != -1 && (by[k] < 0 || by[k] > 100)) return E_INVALIDARG;
+        if (by[k] != -1 && s.room[k] <= 0) return BN_E_NOT_SUPPORTED;
+        to[k] = by[k] == -1 ? s.at[k] : by[k] / 100 * s.room[k];
+    }
+    bn_scroll_to(v, to[0], to[1], 0);
+    return S_OK;
+}
+static HRESULT scroll_at(BnView *v, int k, double *out) {
+    if (!v) return BN_E_NOT_AVAILABLE;
+    Scrolled s = scrolled(v);
+    *out = s.room[k] > 0 ? min(max(s.at[k] / s.room[k], 0), 1) * 100 : -1;
+    return S_OK;
+}
+static HRESULT scroll_size(BnView *v, int k, double *out) {
+    if (!v) return BN_E_NOT_AVAILABLE;
+    Scrolled s = scrolled(v);
+    *out = s.room[k] > 0 ? s.page[k] / (s.page[k] + s.room[k]) * 100 : 100;
+    return S_OK;
+}
+static HRESULT scroll_can(BnView *v, int k, BOOL *out) {
+    if (!v) return BN_E_NOT_AVAILABLE;
+    *out = scrolled(v).room[k] > 0;
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE scroll_at_x(IScrollProvider *i, double *out) { return scroll_at(SELF(scroll, i)->view, 0, out); }
+static HRESULT STDMETHODCALLTYPE scroll_at_y(IScrollProvider *i, double *out) { return scroll_at(SELF(scroll, i)->view, 1, out); }
+static HRESULT STDMETHODCALLTYPE scroll_size_x(IScrollProvider *i, double *out) { return scroll_size(SELF(scroll, i)->view, 0, out); }
+static HRESULT STDMETHODCALLTYPE scroll_size_y(IScrollProvider *i, double *out) { return scroll_size(SELF(scroll, i)->view, 1, out); }
+static HRESULT STDMETHODCALLTYPE scroll_can_x(IScrollProvider *i, BOOL *out) { return scroll_can(SELF(scroll, i)->view, 0, out); }
+static HRESULT STDMETHODCALLTYPE scroll_can_y(IScrollProvider *i, BOOL *out) { return scroll_can(SELF(scroll, i)->view, 1, out); }
+
+static HRESULT STDMETHODCALLTYPE reveal(IScrollItemProvider *i) { VIEW(reveal); bn_reveal(v); return S_OK; }
+
+/* ---- tables ---- */
+
+static HRESULT STDMETHODCALLTYPE grid_at(IGridProvider *i, int row, int column, IRawElementProviderSimple **out) {
+    *out = NULL;
+    VIEW(grid);
+    BnView *r = row >= 0 ? nth(v, is_row, row, NULL) : NULL;
+    if (!r || column < 0) return E_INVALIDARG;
+    return give_simple(nth(r, is_cell, column, NULL), out);
+}
+static HRESULT STDMETHODCALLTYPE grid_rows(IGridProvider *i, int *out) { VIEW(grid); nth(v, is_row, -1, out); return S_OK; }
+static HRESULT STDMETHODCALLTYPE grid_columns(IGridProvider *i, int *out) {
+    VIEW(grid);
+    int rows, n;
+    nth(v, is_row, -1, &rows);
+    *out = 0;
+    for (int r = 0; r < rows; r++) { nth(nth(v, is_row, r, NULL), is_cell, -1, &n); *out = max(*out, n); }
+    return S_OK;
+}
+
+/* The row and the table around a cell. */
+#define CELL(name) VIEW(name); BnView *row = above(v, is_row), *table = above(v, is_table); if (!row || !table) return BN_E_NOT_AVAILABLE
+static HRESULT STDMETHODCALLTYPE cell_row(IGridItemProvider *i, int *out) { CELL(cell); *out = index_in(table, is_row, row); return S_OK; }
+static HRESULT STDMETHODCALLTYPE cell_column(IGridItemProvider *i, int *out) { CELL(cell); *out = index_in(row, is_cell, v); return S_OK; }
+static HRESULT STDMETHODCALLTYPE cell_one(IGridItemProvider *i, int *out) { VIEW(cell); *out = 1; return S_OK; }
+static HRESULT STDMETHODCALLTYPE cell_table(IGridItemProvider *i, IRawElementProviderSimple **out) { *out = NULL; CELL(cell); return give_simple(table, out); }
+
+static HRESULT STDMETHODCALLTYPE table_side(ITableProvider *i, SAFEARRAY **out) { *out = NULL; VIEW(table); return give_all(v, is_row_header, out); }
+static HRESULT STDMETHODCALLTYPE table_top(ITableProvider *i, SAFEARRAY **out) { *out = NULL; VIEW(table); return give_all(v, is_column, out); }
+static HRESULT STDMETHODCALLTYPE table_major(ITableProvider *i, enum RowOrColumnMajor *out) { VIEW(table); *out = RowOrColumnMajor_RowMajor; return S_OK; }
+
+static HRESULT STDMETHODCALLTYPE header_side(ITableItemProvider *i, SAFEARRAY **out) { *out = NULL; CELL(header); (void)table; return give_all(row, is_row_header, out); }
+static HRESULT STDMETHODCALLTYPE header_top(ITableItemProvider *i, SAFEARRAY **out) {
+    *out = NULL;
+    CELL(header);
+    BnView *h = is_column(v) ? NULL : nth(table, is_column, index_in(row, is_cell, v), NULL);
+    *out = SafeArrayCreateVector(VT_UNKNOWN, 0, h ? 1 : 0);
+    if (!*out) return E_OUTOFMEMORY;
+    LONG at = 0;
+    if (h) SafeArrayPutElement(*out, &at, (IUnknown *)&provider_of(h)->simple);
+    return S_OK;
+}
+
+static BnProvider *make(BnView *v) {
+#define START(name) name##_query, name##_hold, name##_release
+    static IRawElementProviderSimpleVtbl simple = {START(simple), get_options, get_pattern, get_property, get_host};
+    static IRawElementProviderFragmentVtbl fragment = {START(fragment), navigate, get_runtime_id, get_bounds, get_embedded, set_focus, get_root};
+    static IRawElementProviderFragmentRootVtbl root = {START(root), at_point, get_focus};
+    static IRawElementProviderHwndOverrideVtbl over = {START(over), for_window};
+    static IInvokeProviderVtbl to_invoke = {START(invoke), invoke};
+    static IToggleProviderVtbl to_toggle = {START(toggle), toggle, get_toggled};
+    static IExpandCollapseProviderVtbl to_expand = {START(expand), expand, collapse, get_expanded};
+    static ISelectionItemProviderVtbl item = {START(item), item_select, item_select, item_unselect, item_is, item_of};
+    static ISelectionProviderVtbl selection = {START(selection), get_selection, can_select_many, must_select};
+    static IRangeValueProviderVtbl range = {START(range), range_set, range_now, range_fixed, range_hi, range_lo, range_page, range_step};
+    static IValueProviderVtbl value = {START(value), value_set, value_get, value_fixed};
+    static IScrollProviderVtbl scroll = {START(scroll), scroll_by, scroll_part, scroll_at_x, scroll_at_y, scroll_size_x, scroll_size_y, scroll_can_x, scroll_can_y};
+    static IScrollItemProviderVtbl to_reveal = {START(reveal), reveal};
+    static IGridProviderVtbl grid = {START(grid), grid_at, grid_rows, grid_columns};
+    static IGridItemProviderVtbl cell = {START(cell), cell_row, cell_column, cell_one, cell_one, cell_table};
+    static ITableProviderVtbl table = {START(table), table_side, table_top, table_major};
+    static ITableItemProviderVtbl header = {START(header), header_side, header_top};
+    BnProvider *p = bn_alloc(sizeof *p);
+    p->simple.lpVtbl = &simple;
+    p->fragment.lpVtbl = &fragment;
+    p->root.lpVtbl = &root;
+    p->over.lpVtbl = &over;
+    p->invoke.lpVtbl = &to_invoke;
+    p->toggle.lpVtbl = &to_toggle;
+    p->expand.lpVtbl = &to_expand;
+    p->item.lpVtbl = &item;
+    p->selection.lpVtbl = &selection;
+    p->range.lpVtbl = &range;
+    p->value.lpVtbl = &value;
+    p->scroll.lpVtbl = &scroll;
+    p->reveal.lpVtbl = &to_reveal;
+    p->grid.lpVtbl = &grid;
+    p->cell.lpVtbl = &cell;
+    p->table.lpVtbl = &table;
+    p->header.lpVtbl = &header;
+    p->count = 1;
+    p->view = v;
+    p->window = !v;
+    return p;
+}
+
+/* ---- telling of changes ---- */
+
+static BOOL pending, primed;
+
+void bn_access_changed(void) { pending = TRUE; }
+
+static BOOL differs(const WCHAR *a, const WCHAR *b) { return wcscmp(a ? a : L"", b ? b : L"") != 0; }
+
+static void changed(BnProvider *p, PROPERTYID id, VARIANT was, VARIANT is) {
+    bn_uia.changed(&p->simple, id, was, is);
+    VariantClear(&was);
+    VariantClear(&is);
+}
+
+static Told describe(BnView *v, const Part *part) {
+    Told t;
+    memset(&t, 0, sizeof t);
+    t.part = part;
+    t.name = name_of(v);
+    t.help = some(v->hint) ? _wcsdup(v->hint) : NULL;
+    t.value = value_of(v);
+    t.range = has_range(v) ? v->control->value : 0;
+    t.toggled = toggled(v);
+    t.expanded = expanded(v);
+    t.selected = selected(v);
+    t.enabled = enabled(v);
+    if (v->edit) bn_edit_selection(v, &t.from, &t.to);
+    return t;
+}
+
+/* Compares an element with what was last told of it. Returns whether something in it reads anew. */
+static BOOL compare(BnView *v, const Part *part) {
+    BnProvider *p = provider_of(v);
+    Told now = describe(v, part), was = p->told;
+    BOOL fresh = !was.part, reads = fresh || differs(was.name, now.name) || differs(was.value, now.value);
+    p->told = now;
+    if (primed && !fresh) {
+        if (differs(was.name, now.name)) changed(p, IS_NAME, words(was.name), words(now.name));
+        if (differs(was.help, now.help)) changed(p, IS_HELP, words(was.help), words(now.help));
+        if (differs(was.value, now.value)) {
+            changed(p, IS_VALUE, words(was.value), words(now.value));
+            if (v->edit) bn_uia.raise(&p->simple, DID_CHANGE_TEXT);
+        }
+        if (v->edit && (was.from != now.from || was.to != now.to)) bn_uia.raise(&p->simple, DID_SELECT_TEXT);
+        if (was.range != now.range) changed(p, IS_RANGE, real(was.range), real(now.range));
+        if (was.toggled != now.toggled && now.toggled >= 0) changed(p, IS_TOGGLED, number(max(was.toggled, 0)), number(now.toggled));
+        if (was.expanded != now.expanded && now.expanded >= 0) changed(p, IS_EXPANDED, number(max(was.expanded, 0)), number(now.expanded));
+        if (was.selected != now.selected && now.selected >= 0) {
+            changed(p, IS_SELECTED, truth(was.selected == 1), truth(now.selected == 1));
+            if (now.selected == 1) bn_uia.raise(&p->simple, DID_SELECT);
+        }
+        if (was.enabled != now.enabled) changed(p, IS_ENABLED, truth(was.enabled), truth(now.enabled));
+    }
+    if (primed && fresh && v->role == BN_ROLE_ALERT) bn_uia.raise(&p->simple, DID_ALERT);
+    forget_told(&was);
+    return reads;
+}
+
+/* Looks at every view from `v` on. Returns whether anything in them reads anew. */
+static BOOL look_at(BnView *v, BOOL hidden, BOOL folding, BOOL *structure) {
+    BOOL any = FALSE;
+    for (; v; v = v->next) {
+        const Part *p = part_of(v);
+        BOOL gone_now = hidden || p == &hidden_part, is = !gone_now && p && !(folding && p->flags & CONTENT);
+        BOOL was = v->provider && v->provider->told.part, reads = FALSE;
+        if (was != is || (is && v->provider->told.part != p)) *structure = TRUE;
+        if (is) reads = compare(v, p);
+        else if (was) forget_told(&v->provider->told);
+        reads |= look_at(v->first, gone_now, is ? (p->flags & FOLDS) != 0 : folding, structure);
+        if (primed && reads && !gone_now && is_live(v)) bn_uia.raise(&provider_of(v)->simple, DID_CHANGE_LIVE);
+        any |= reads;
+    }
+    return any;
+}
+
+void bn_access_tell(void) {
+    BOOL structure = FALSE;
+    if (!pending) return;
+    pending = FALSE;
+    if (!bn_host.stage || !bn_uia.answer || !bn_uia.listening()) { primed = FALSE; return; }
+    look_at(bn_host.stage->first, FALSE, FALSE, &structure);
+    int id[1] = {0};
+    if (primed && structure) bn_uia.structure(&provider_of(NULL)->simple, StructureChangeType_ChildrenInvalidated, id, 0);
+    primed = TRUE;
+}
+
+/* ---- what the other files call ---- */
+
+static void set_words(WCHAR **at, BnStr s) {
+    free(*at);
+    *at = s.len ? bn_wide(s.p, s.len) : NULL;
+}
+
+void bn_access_set(BnView *v, BnAccess a) {
+    if (a.role) v->role = a.role;
+    v->checked = a.checked;
+    v->selected = a.selected;
+    v->expanded = a.expanded;
+    v->disabled = a.disabled;
+    v->hidden = a.hidden;
+    v->level = a.level;
+    set_words(&v->label, a.label);
+    set_words(&v->hint, a.hint);
+    set_words(&v->value, a.value);
+}
+
+LRESULT bn_access_object(HWND window, WPARAM w, LPARAM l) {
+    if ((LONG)l != ROOT_OBJECT || !load()) return 0;
+    /* From now on somebody may listen. */
+    pending = TRUE;
+    return bn_uia.answer(window, w, l, &provider_of(NULL)->simple);
+}
+
+void bn_access_focus(BnView *v) {
+    v = element_of(v);
+    /* Windows itself tells of a window that gets the focus. */
+    if (!v || !bn_uia.answer || !bn_uia.listening() || window_shown(v)) return;
+    bn_uia.raise(&provider_of(v)->simple, DID_FOCUS);
+}
+
+void bn_access_gone(BnView *v) {
+    BnProvider *p = v->provider;
+    v->provider = NULL;
+    if (!p) return;
+    p->view = NULL;
+    if (p->count > 1 && bn_uia.disconnect) bn_uia.disconnect(&p->simple);
+    release(p);
+}
+
+void bn_access_stop(void) {
+    if (bn_uia.answer) bn_uia.answer(bn_host.window, 0, 0, NULL);
+    pending = primed = FALSE;
+}

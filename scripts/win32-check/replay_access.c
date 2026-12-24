@@ -1,0 +1,395 @@
+/* The page as a screen reader has it, through UI Automation. */
+#include "replay.h"
+#include "win32_access.h"
+#include <uiautomationclient.h>
+
+/* ---- what a screen reader finds, through a client of UI Automation in a thread of its own ---- */
+
+static const struct { int id; const char *name; } kinds[] = {{50000, "button"}, {50002, "checkbox"}, {50004, "edit"}, {50005, "link"}, {50006, "image"}, {50007, "item"}, {50008, "list"}, {50011, "menuitem"}, {50012, "progress"},
+    {50013, "radio"}, {50015, "slider"}, {50017, "status"}, {50018, "tabs"}, {50019, "tab"}, {50020, "text"}, {50026, "group"}, {50029, "data"}, {50032, "window"}, {50033, "pane"}, {50035, "header"}, {50036, "table"}};
+static const char *kind_name(int type) {
+    for (size_t i = 0; i < ARRAYSIZE(kinds); i++) if (kinds[i].id == type) return kinds[i].name;
+    return "?";
+}
+
+static char lines[8000];
+static size_t lines_len;
+static void note(const char *format, ...) {
+    va_list args;
+    va_start(args, format);
+    int n = vsnprintf(lines + lines_len, sizeof lines - lines_len, format, args);
+    va_end(args);
+    if (n > 0) lines_len = min(lines_len + (size_t)n, sizeof lines - 1);
+}
+static void note_words(const char *before, const WCHAR *w) {
+    char *t = w && *w ? bn_narrow(w, -1) : NULL;
+    if (t) note("%s%s", before, t);
+    free(t);
+}
+
+static IUIAutomation *reader;
+static IUIAutomationCondition *shown;
+static volatile LONG reader_done;
+
+/* One line for each element: its kind, name and help, further in the deeper it is. */
+static void read_element(IUIAutomationElement *e, int deep) {
+    BSTR name = NULL;
+    VARIANT help;
+    CONTROLTYPEID type = 0;
+    IUIAutomationElement_get_CurrentControlType(e, &type);
+    IUIAutomationElement_get_CurrentName(e, &name);
+    VariantInit(&help);
+    IUIAutomationElement_GetCurrentPropertyValueEx(e, UIA_HelpTextPropertyId, TRUE, &help);
+    note("%*s%s", deep, "", kind_name(type));
+    note_words(" ", name);
+    if (V_VT(&help) == VT_BSTR) note_words(" - ", V_BSTR(&help));
+    note("\n");
+    SysFreeString(name);
+    VariantClear(&help);
+    IUIAutomationElementArray *in = NULL;
+    int n = 0;
+    if (FAILED(IUIAutomationElement_FindAll(e, TreeScope_Children, shown, &in)) || !in) return;
+    IUIAutomationElementArray_get_Length(in, &n);
+    for (int i = 0; i < n; i++) {
+        IUIAutomationElement *c = NULL;
+        if (FAILED(IUIAutomationElementArray_GetElement(in, i, &c)) || !c) continue;
+        read_element(c, deep + 1);
+        IUIAutomationElement_Release(c);
+    }
+    IUIAutomationElementArray_Release(in);
+}
+static DWORD WINAPI read_window(void *arg) {
+    (void)arg;
+    IUIAutomationElement *window = NULL;
+    CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    if (!reader) CoCreateInstance(&CLSID_CUIAutomation, NULL, CLSCTX_INPROC_SERVER, &IID_IUIAutomation, (void **)&reader);
+    if (reader && !shown) IUIAutomation_get_ControlViewCondition(reader, &shown);
+    if (reader && shown) IUIAutomation_ElementFromHandle(reader, bn_host.window, &window);
+    if (window) {
+        read_element(window, 0);
+        IUIAutomationElement_Release(window);
+    }
+    InterlockedExchange(&reader_done, 1);
+    bn_wake();
+    return 0;
+}
+static const char *read_aloud(void) {
+    lines[0] = 0;
+    lines_len = 0;
+    InterlockedExchange(&reader_done, 0);
+    HANDLE t = CreateThread(NULL, 0, read_window, NULL, 0, NULL);
+    for (double end = bn_now() + 20000; !InterlockedCompareExchange(&reader_done, 0, 0) && bn_now() < end;) said(0);
+    if (t) CloseHandle(t);
+    return lines;
+}
+
+/* ---- and what the elements say themselves, whoever asks ---- */
+
+enum { ROOT_OBJECT = -25 };
+static IRawElementProviderFragment *window_element;
+
+static LRESULT WINAPI keep_element(HWND w, WPARAM wp, LPARAM lp, IRawElementProviderSimple *p) {
+    (void)w; (void)wp; (void)lp;
+    if (p) IUnknown_QueryInterface((IUnknown *)p, &IID_IRawElementProviderFragment, (void **)&window_element);
+    return 0;
+}
+static VARIANT asked(IRawElementProviderFragment *f, int id) {
+    VARIANT v;
+    IRawElementProviderSimple *s = NULL;
+    VariantInit(&v);
+    IUnknown_QueryInterface((IUnknown *)f, &IID_IRawElementProviderSimple, (void **)&s);
+    if (s) { s->lpVtbl->GetPropertyValue(s, id, &v); s->lpVtbl->Release(s); }
+    return v;
+}
+static void *pattern(IRawElementProviderFragment *f, int id) {
+    IUnknown *p = NULL;
+    IRawElementProviderSimple *s = NULL;
+    IUnknown_QueryInterface((IUnknown *)f, &IID_IRawElementProviderSimple, (void **)&s);
+    if (s) { s->lpVtbl->GetPatternProvider(s, id, &p); s->lpVtbl->Release(s); }
+    return p;
+}
+static IRawElementProviderFragment *step_to(IRawElementProviderFragment *f, enum NavigateDirection to) {
+    IRawElementProviderFragment *out = NULL;
+    f->lpVtbl->Navigate(f, to, &out);
+    return out;
+}
+#define DROP(p) ((IUnknown *)(p))->lpVtbl->Release((IUnknown *)(p))
+
+/* The state of an element, by the patterns it has. */
+static void note_states(IRawElementProviderFragment *f) {
+    VARIANT v = asked(f, UIA_IsEnabledPropertyId);
+    if (V_VT(&v) == VT_BOOL && !V_BOOL(&v)) note(" off");
+    v = asked(f, UIA_LocalizedControlTypePropertyId);
+    if (V_VT(&v) == VT_BSTR) note_words(" is a ", V_BSTR(&v));
+    VariantClear(&v);
+    v = asked(f, UIA_HeadingLevelPropertyId);
+    if (V_VT(&v) == VT_I4) note(" level %ld", V_I4(&v) - 80050);
+    v = asked(f, UIA_LiveSettingPropertyId);
+    if (V_VT(&v) == VT_I4) note(" live %ld", V_I4(&v));
+    void *p = pattern(f, UIA_InvokePatternId);
+    if (p) { note(" can be pressed"); DROP(p); }
+    p = pattern(f, UIA_TogglePatternId);
+    if (p) { enum ToggleState t = 9; ((IToggleProvider *)p)->lpVtbl->get_ToggleState(p, &t); note(" checked %d", (int)t); DROP(p); }
+    p = pattern(f, UIA_ExpandCollapsePatternId);
+    if (p) { enum ExpandCollapseState t = 9; ((IExpandCollapseProvider *)p)->lpVtbl->get_ExpandCollapseState(p, &t); note(" open %d", (int)t); DROP(p); }
+    p = pattern(f, UIA_SelectionItemPatternId);
+    if (p) { BOOL t = 9; ((ISelectionItemProvider *)p)->lpVtbl->get_IsSelected(p, &t); note(" selected %d", t); DROP(p); }
+    p = pattern(f, UIA_RangeValuePatternId);
+    if (p) {
+        double at = -1, lo = -1, hi = -1;
+        IRangeValueProvider *r = p;
+        r->lpVtbl->get_Value(r, &at);
+        r->lpVtbl->get_Minimum(r, &lo);
+        r->lpVtbl->get_Maximum(r, &hi);
+        note(" at %g of %g to %g", at, lo, hi);
+        DROP(p);
+    }
+    p = pattern(f, UIA_ValuePatternId);
+    if (p) {
+        BSTR t = NULL;
+        BOOL fixed = FALSE;
+        ((IValueProvider *)p)->lpVtbl->get_Value(p, &t);
+        ((IValueProvider *)p)->lpVtbl->get_IsReadOnly(p, &fixed);
+        for (WCHAR *c = t; c && *c; c++) if (*c == L'\n' || *c == L'\r') *c = L'/';
+        note_words(" says ", t);
+        if (fixed) note(" fixed");
+        SysFreeString(t);
+        DROP(p);
+    }
+    p = pattern(f, UIA_GridPatternId);
+    if (p) { int r = 0, c = 0; ((IGridProvider *)p)->lpVtbl->get_RowCount(p, &r); ((IGridProvider *)p)->lpVtbl->get_ColumnCount(p, &c); note(" %d x %d", r, c); DROP(p); }
+    p = pattern(f, UIA_GridItemPatternId);
+    if (p) { int r = 0, c = 0; ((IGridItemProvider *)p)->lpVtbl->get_Row(p, &r); ((IGridItemProvider *)p)->lpVtbl->get_Column(p, &c); note(" in %d,%d", r, c); DROP(p); }
+    p = pattern(f, UIA_ScrollPatternId);
+    if (p) { double at = -1, page = -1; ((IScrollProvider *)p)->lpVtbl->get_VerticalScrollPercent(p, &at); ((IScrollProvider *)p)->lpVtbl->get_VerticalViewSize(p, &page); note(" scrolled %.0f%%, shows %.0f%%", at, page); DROP(p); }
+}
+static void ask_element(IRawElementProviderFragment *f, int deep) {
+    VARIANT type = asked(f, UIA_ControlTypePropertyId), name = asked(f, UIA_NamePropertyId);
+    if (deep) {
+        note("%*s%s", deep, "", kind_name(V_VT(&type) == VT_I4 ? V_I4(&type) : 0));
+        if (V_VT(&name) == VT_BSTR) note_words(" ", V_BSTR(&name));
+        note(":");
+        note_states(f);
+        note("\n");
+    }
+    VariantClear(&name);
+    IRawElementProviderFragment *c = step_to(f, NavigateDirection_FirstChild), *last = NULL;
+    while (c) {
+        IRawElementProviderFragment *up = step_to(c, NavigateDirection_Parent), *next = step_to(c, NavigateDirection_NextSibling), *back = next ? step_to(next, NavigateDirection_PreviousSibling) : NULL;
+        if (up != f || (next && back != c)) note("this one is not where it says\n");
+        ask_element(c, deep + 1);
+        if (up) DROP(up);
+        if (back) DROP(back);
+        if (last) DROP(last);
+        last = c;
+        c = next;
+    }
+    IRawElementProviderFragment *end = step_to(f, NavigateDirection_LastChild);
+    if (end != last) note("the last one is not the last one\n");
+    if (end) DROP(end);
+    if (last) DROP(last);
+}
+/* Has the window hand out its element, and hears what it tells of changes. */
+static char told[1000];
+static void tell(IRawElementProviderSimple *p, const char *what) {
+    VARIANT v;
+    VariantInit(&v);
+    p->lpVtbl->GetPropertyValue(p, UIA_NamePropertyId, &v);
+    char *t = V_VT(&v) == VT_BSTR ? bn_narrow(V_BSTR(&v), -1) : NULL;
+    size_t n = strlen(told);
+    snprintf(told + n, sizeof told - n, "%s%s %s", n ? "; " : "", t ? t : "window", what);
+    free(t);
+    VariantClear(&v);
+}
+static HRESULT WINAPI tell_event(IRawElementProviderSimple *p, EVENTID id) {
+    tell(p, id == UIA_AutomationFocusChangedEventId ? "focus" : id == UIA_Invoke_InvokedEventId ? "pressed" : id == UIA_LiveRegionChangedEventId ? "live" : id == UIA_Text_TextChangedEventId ? "typed" : id == UIA_Text_TextSelectionChangedEventId ? "selection" : "event");
+    return S_OK;
+}
+static HRESULT WINAPI tell_change(IRawElementProviderSimple *p, PROPERTYID id, VARIANT was, VARIANT is) {
+    char what[200];
+    const char *name = id == UIA_NamePropertyId ? "name" : id == UIA_ToggleToggleStatePropertyId ? "checked" : id == UIA_ValueValuePropertyId ? "says" : id == UIA_RangeValueValuePropertyId ? "at" : id == UIA_IsEnabledPropertyId ? "enabled" : "other";
+    char *t = V_VT(&is) == VT_BSTR ? bn_narrow(V_BSTR(&is), -1) : NULL;
+    (void)was;
+    if (t) snprintf(what, sizeof what, "%s=%s", name, t);
+    else snprintf(what, sizeof what, "%s=%g", name, V_VT(&is) == VT_R8 ? V_R8(&is) : V_VT(&is) == VT_I4 ? (double)V_I4(&is) : V_BOOL(&is) != 0);
+    free(t);
+    tell(p, what);
+    return S_OK;
+}
+static HRESULT WINAPI tell_structure(IRawElementProviderSimple *p, enum StructureChangeType what, int *id, int len) { (void)what; (void)id; (void)len; tell(p, "structure"); return S_OK; }
+static BOOL WINAPI always(void) { return TRUE; }
+static const char *ask_window(void) {
+    if (!window_element) {
+        SendMessageW(bn_host.window, WM_GETOBJECT, 0, ROOT_OBJECT); /* loads it */
+        bn_uia.answer = keep_element;
+        bn_uia.raise = tell_event;
+        bn_uia.changed = tell_change;
+        bn_uia.structure = tell_structure;
+        bn_uia.listening = always;
+        SendMessageW(bn_host.window, WM_GETOBJECT, 0, ROOT_OBJECT);
+        said(0);
+        told[0] = 0;
+    }
+    lines[0] = 0;
+    lines_len = 0;
+    if (window_element) ask_element(window_element, 0);
+    return lines;
+}
+static const char *was_told(void) {
+    static char out[1000];
+    bn_access_changed();
+    said(0);
+    memcpy(out, told, sizeof out);
+    told[0] = 0;
+    return out;
+}
+static IRawElementProviderFragment *element(const char *path) {
+    IRawElementProviderFragment *f = NULL;
+    BnView *v = view_at(path);
+    if (!v->provider) { printf("FAIL  %s has no element\n", path); exit(2); }
+    IRawElementProviderSimple *s = bn_element_simple(v->provider);
+    IUnknown_QueryInterface((IUnknown *)s, &IID_IRawElementProviderFragment, (void **)&f);
+    s->lpVtbl->Release(s);
+    return f;
+}
+
+static void show_lines(const char *name, const char *got, const char *want) {
+    int line = 1;
+    const char *a = got, *b = want;
+    while (*a && *a == *b) { line += *a == '\n'; a++; b++; }
+    while (a > got && a[-1] != '\n') { a--; b--; }
+    if (getenv("SHOW")) printf("%s", got);
+    check(name, strcmp(got, want) == 0, "line %d: got  %.*s\n                want %.*s", line, (int)strcspn(a, "\n"), a, (int)strcspn(b, "\n"), b);
+}
+
+/* ---- the pages ---- */
+
+/* Uses the controls of the page as a screen reader or a program for speech input does. */
+static void use_elements(void) {
+    void *p = pattern(element("buttons/press"), UIA_InvokePatternId);
+    ((IInvokeProvider *)p)->lpVtbl->Invoke(p);
+    same("pressing", said(MAIN), "press buttons/press=1");
+    same("tells", was_told(), "Press 0 pressed");
+    p = pattern(element("buttons/off"), UIA_InvokePatternId);
+    check("what is off cannot be pressed", ((IInvokeProvider *)p)->lpVtbl->Invoke(p) == BN_E_NOT_ENABLED && !*said(MAIN), "%s", said_text);
+    p = pattern(element("ticks/tick"), UIA_TogglePatternId);
+    ((IToggleProvider *)p)->lpVtbl->Toggle(p);
+    same("ticking", said(MAIN), "toggle ticks/tick=0");
+    same("tells", was_told(), "Tick checked=0");
+    ((IToggleProvider *)p)->lpVtbl->Toggle(p);
+    said(ANY);
+    p = pattern(element("lines/level"), UIA_RangeValuePatternId);
+    ((IRangeValueProvider *)p)->lpVtbl->SetValue(p, 55);
+    same("sliding", said(MAIN), "number lines/level=55");
+    ((IRangeValueProvider *)p)->lpVtbl->SetValue(p, 30);
+    said(MAIN);
+    check("not beyond the end", ((IRangeValueProvider *)p)->lpVtbl->SetValue(p, 101) == E_INVALIDARG && !*said(MAIN), "%s", said_text);
+    p = pattern(element("big-box/big"), UIA_ValuePatternId);
+    check("a fixed text cannot be set", ((IValueProvider *)p)->lpVtbl->SetValue(p, L"other") == BN_E_NOT_SUPPORTED, "it can");
+    was_told();
+    p = pattern(element("hint-box/hint"), UIA_ValuePatternId);
+    ((IValueProvider *)p)->lpVtbl->SetValue(p, L"Said");
+    same("writing", said(MAIN), "text hint-box/hint=Said");
+    check("tells", strstr(was_told(), "Say something says=Said") != NULL, "nothing of it");
+    ((IValueProvider *)p)->lpVtbl->SetValue(p, L"");
+    said(ANY);
+
+    BnView *list = view_at("last/list");
+    double rx, ry;
+    bn_scroll_room(list, &rx, &ry);
+    p = pattern(element("last/list"), UIA_ScrollPatternId);
+    ((IScrollProvider *)p)->lpVtbl->SetScrollPercent(p, -1, 100);
+    said(0);
+    check("scrolling", list->at_y == ry, "to %g of %g", list->at_y, ry);
+    p = pattern(element("last/list/row-0/t"), UIA_ScrollItemPatternId);
+    ((IScrollItemProvider *)p)->lpVtbl->ScrollIntoView(p);
+    said_for(600, 0);
+    check("bringing into view", list->at_y < 6, "at %g", list->at_y);
+
+    IRawElementProviderFragment *name = element("name-box/name"), *got = NULL;
+    IRawElementProviderFragmentRoot *root = NULL;
+    name->lpVtbl->SetFocus(name);
+    said(0);
+    IUnknown_QueryInterface((IUnknown *)window_element, &IID_IRawElementProviderFragmentRoot, (void **)&root);
+    root->lpVtbl->GetFocus(root, &got);
+    check("giving the focus", bn_host.focus == view_at("name-box/name") && got == name, "it is elsewhere");
+    double x, y;
+    middle_of("buttons/press", &x, &y);
+    POINT at = on_screen(x, y);
+    root->lpVtbl->ElementProviderFromPoint(root, at.x, at.y, &got);
+    check("what is at a point", got == element("buttons/press"), "something else");
+    struct UiaRect r;
+    name->lpVtbl->get_BoundingRectangle(name, &r);
+    const Frame *f = frame_at("name-box/name");
+    at = on_screen(f->x, f->y);
+    check("where it is", fabs(r.left - at.x) <= 1 && fabs(r.top - at.y) <= 1 && fabs(r.width - f->w * bn_host.scale) <= 1 && fabs(r.height - f->h * bn_host.scale) <= 1, "%g,%g %gx%g", r.left, r.top, r.width, r.height);
+
+    /* The text of a field, for reading by lines, words and letters. */
+    ITextProvider *text = pattern(element("note-box/note"), UIA_TextPatternId);
+    ITextRangeProvider *all = NULL, *part = NULL;
+    BSTR t = NULL;
+    int moved = 0;
+    text->lpVtbl->get_DocumentRange(text, &all);
+    all->lpVtbl->GetText(all, -1, &t);
+    check("the text of a field", t && wcsncmp(t, L"One line", 8) == 0 && wcslen(t) >= 73, "%ls", t ? t : L"none");
+    all->lpVtbl->Clone(all, &part);
+    part->lpVtbl->MoveEndpointByRange(part, TextPatternRangeEndpoint_End, part, TextPatternRangeEndpoint_Start);
+    part->lpVtbl->ExpandToEnclosingUnit(part, TextUnit_Word);
+    part->lpVtbl->GetText(part, -1, &t);
+    check("its first word", t && wcsncmp(t, L"One", 3) == 0 && wcslen(t) <= 4, "'%ls'", t ? t : L"none");
+    part->lpVtbl->Move(part, TextUnit_Word, 1, &moved);
+    part->lpVtbl->GetText(part, -1, &t);
+    check("the next one", moved == 1 && t && wcsncmp(t, L"line", 4) == 0 && wcslen(t) <= 5, "'%ls' after %d", t ? t : L"none", moved);
+    part->lpVtbl->Move(part, TextUnit_Line, 1, &moved);
+    part->lpVtbl->GetText(part, -1, &t);
+    check("the next line", moved == 1 && t && wcsncmp(t, L"Another line", 12) == 0 && wcslen(t) < 60, "'%ls' after %d", t ? t : L"none", moved);
+    part->lpVtbl->Select(part);
+    int from, to;
+    bn_edit_selection(view_at("note-box/note"), &from, &to);
+    check("selecting it", from == 9 && to > 40, "%d to %d", from, to);
+    ITextRangeProvider *hit = NULL;
+    BSTR end = SysAllocString(L"THE END");
+    all->lpVtbl->FindText(all, end, FALSE, TRUE, &hit);
+    t = NULL;
+    if (hit) hit->lpVtbl->GetText(hit, -1, &t);
+    check("finding a word", t && wcscmp(t, L"The end") == 0, "'%ls'", t ? t : L"nothing");
+}
+
+/* What the controls say to a screen reader, and what it can do with them. */
+void read_controls(void) {
+    char want[4000], states[4000];
+    size_t n = (size_t)snprintf(want, sizeof want, "%s", "window Replay\n button Press 0\n button Off\n button Faded\n button Turned\n checkbox Tick\n checkbox Off\n button Switch\n button Off\n progress\n slider Level\n progress\n progress\n"
+        " edit Name\n edit Say something\n edit Password\n edit\n edit Note\n pane\n");
+    size_t m = (size_t)snprintf(states, sizeof states, "%s", " button Press 0: can be pressed\n button Off: off can be pressed\n button Faded: can be pressed\n button Turned: can be pressed\n checkbox Tick: checked 1\n checkbox Off: off checked 0\n"
+        " button Switch: is a toggle switch checked 1\n button Off: off is a toggle switch checked 0\n progress: is a busy indicator\n slider Level: at 30 of 0 to 100\n progress: at 0.3 of 0 to 1\n progress:\n"
+        " edit Name: says Gr\xc3\xbc\xc3\x9f" "e\n edit Say something:\n edit Password: says \xe2\x97\x8f\xe2\x97\x8f\xe2\x97\x8f\xe2\x97\x8f\xe2\x97\x8f\xe2\x97\x8f\n edit: says Big and centered fixed\n"
+        " edit Note: says One line/Another line that is long enough to go on below the first/The end\n pane: scrolled 0%, shows 22%\n");
+    for (int i = 0; i < 20; i++) {
+        n += (size_t)snprintf(want + n, sizeof want - n, "  text Row %d\n", i);
+        m += (size_t)snprintf(states + m, sizeof states - m, "  text Row %d:\n", i);
+    }
+    snprintf(want + n, sizeof want - n, "  button Inside\n button Open\n");
+    snprintf(states + m, sizeof states - m, "  button Inside: can be pressed\n button Open: can be pressed\n");
+    show_lines("what a screen reader finds", read_aloud(), want);
+    show_lines("what the elements say", ask_window(), states);
+    use_elements();
+}
+
+void page_roles(void) {
+    show_lines("what a screen reader finds", read_aloud(),
+        "window Replay\n group Main\n  link Home\n  menuitem File - Opens a menu\n tabs\n  tab One\n  tab Two\n checkbox Some of them\n radio Radio\n table Numbers\n"
+        "  data\n   header Column 0\n   header Column 1\n  data\n   data 10\n   data 11\n  data\n   data 20\n   data 21\n text Section\n status All saved\n");
+    show_lines("what the elements say", ask_window(),
+        " group Main:\n  link Home: can be pressed\n  menuitem File: can be pressed open 0\n tabs:\n  tab One: can be pressed selected 1\n  tab Two: can be pressed selected 0\n"
+        " checkbox Some of them: checked 2\n radio Radio: can be pressed selected 1\n table Numbers: 3 x 2\n  data: is a row\n   header Column 0: in 0,0\n   header Column 1: in 0,1\n"
+        "  data: is a row\n   data 10: is a cell in 1,0\n   data 11: is a cell in 1,1\n  data: is a row\n   data 20: is a cell in 2,0\n   data 21: is a cell in 2,1\n"
+        " text Section: is a heading level 2\n status All saved: is a status live 1\n");
+    void *p = pattern(element("tabs/two"), UIA_SelectionItemPatternId);
+    ((ISelectionItemProvider *)p)->lpVtbl->Select(p);
+    same("selecting a tab", said(MAIN), "press tabs/two=1");
+    p = pattern(element("nav/menu"), UIA_ExpandCollapsePatternId);
+    ((IExpandCollapseProvider *)p)->lpVtbl->Expand(p);
+    same("opening a menu", said(MAIN), "press nav/menu=1");
+    ((IExpandCollapseProvider *)p)->lpVtbl->Collapse(p);
+    same("closing it when it is closed", said(MAIN), "");
+}

@@ -1,0 +1,164 @@
+// Ported from nsh crates/nsh-base/src/editor/state.rs and hooks.rs beside it
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Where things of the text are, in the points of the box around all rows, and
+// what of the text is at a point there.
+namespace codeedit
+
+/// The row and the x a press at `p` means: beside a block the row it stands
+/// at, past the text the nearest.
+fn DisplayMap.press_place(d: DisplayMap, p: layout.Point) -> editing.RowPlace {
+    editing.RowPlace { row: d.row_at_y(p.y), x: std.num.max(p.x, 0.0) }
+}
+
+/// The offset a press at `p` puts the caret at.
+fn DisplayMap.offset_at_point(d: DisplayMap, p: layout.Point) -> u64 {
+    let place = d.press_place(p)
+    d.offset_at(place.row, place.x)
+}
+
+/// What the pointer at `p` is beside, for `hit` and `Hover`: the row after the
+/// last below the text, and None above it and in a block.
+fn DisplayMap.pointer_place(d: DisplayMap, p: layout.Point) -> Option<editing.RowPlace> {
+    if p.y < 0.0 || d.is_in_block(p.y) {
+        return .None
+    }
+    let row = if p.y >= d.rows_height() { d.rows.len() } else { d.row_at_y(p.y) }
+    .Some(editing.RowPlace { row, x: p.x })
+}
+
+/// The box of a caret `width` wide at `offset`, over the border it is at.
+fn DisplayMap.caret_rect(d: DisplayMap, offset: u64, width: f64) -> layout.Rect {
+    let place = d.locate(offset)
+    layout.Rect { x: place.x - width / 2.0, y: d.row_top(place.row), w: width, h: d.row_height(place.row) }
+}
+
+/// The boxes of `range` on the rows of `rows`, one for each it covers. With
+/// `breaks` a row has a space more when what ends it is in the range: a
+/// selection shows its line breaks so.
+fn DisplayMap.range_rects(d: DisplayMap, range: editing.Span, rows: RowSpan, breaks: bool) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    if range.is_empty() && !breaks {
+        return out
+    }
+    let first = std.num.max(d.locate(range.start).row, rows.first)
+    let end = std.num.min(d.locate(range.end).row + 1, rows.end)
+    for row in first..std.num.max(first, end) {
+        let info = d.row(row)
+        // The room before a row that a line wraps to is of the range, too.
+        let from = if range.start <= info.range.start { 0.0 } else { d.x_in(row, range.start) }
+        let to = d.x_in(row, std.num.min(range.end, info.range.end))
+        if breaks && range.end > info.range.end {
+            to += d.space_width()
+        }
+        if to > from {
+            out.push(layout.Rect { x: from, y: d.row_top(row), w: to - from, h: d.row_height(row) })
+        }
+    }
+    out
+}
+
+/// The boxes of the selections on the rows of `rows`.
+fn DisplayMap.selection_rects(d: DisplayMap, selections: editing.Selections, rows: RowSpan) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    for one in selections.all().view_of() {
+        if !one.is_empty() {
+            out.append_move(d.range_rects(one.range(), rows, true))
+        }
+    }
+    out
+}
+
+/// The boxes of the carets on the rows of `rows`, each `width` wide.
+fn DisplayMap.caret_rects(
+    d: DisplayMap, selections: editing.Selections, rows: RowSpan, width: f64,
+) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    for one in selections.all().view_of() {
+        if rows.contains(d.locate(one.head).row) {
+            out.push(d.caret_rect(one.head, width))
+        }
+    }
+    out
+}
+
+/// The rows of `rows` that belong to lines with a caret and no selection: they
+/// show as the active ones.
+fn DisplayMap.active_rows(d: DisplayMap, selections: editing.Selections, rows: RowSpan) -> Vec<u64> {
+    let active: Vec<u64> = []
+    for one in selections.all().view_of() {
+        if one.is_empty() {
+            let of_line = d.line_rows(d.text.line_of(one.head))
+            for row in std.num.max(of_line.first, rows.first)..std.num.min(of_line.end, rows.end) {
+                active.push(row)
+            }
+        }
+    }
+    active.sort_u64()
+    active.dedup()
+    active
+}
+
+/// The bytes the rows of `rows` show.
+fn DisplayMap.bytes_in(d: DisplayMap, rows: RowSpan) -> editing.Span {
+    let last = if rows.end > rows.first { rows.end - 1 } else { rows.first }
+    editing.Span { start: d.row(rows.first).range.start, end: d.row(last).range.end }
+}
+
+/// A line down along the indentation of the rows from `rows.first` on.
+@derive(Copy, Eq, Show)
+struct GuideRows {
+    x: f64,
+    rows: RowSpan,
+}
+
+/// The indent guides on the rows of `rows`. Beside a block there is none: it
+/// is no text.
+fn DisplayMap.guides_in(d: DisplayMap, rows: RowSpan) -> Vec<GuideRows> {
+    let out: Vec<GuideRows> = []
+    let end = std.num.min(rows.end, d.rows.len())
+    if rows.first >= end {
+        return out
+    }
+    // The indentation of each row's line: of the first row in view, too, when
+    // a line goes on there. None for a blank line.
+    let columns: Vec<Option<u64>> = []
+    for row in rows.first..end {
+        let info = d.row(row)
+        let same = row > rows.first && !info.first
+        columns.push(if same { columns[columns.len() - 1] } else { indent_of(d.text, info.line, d.fonts.tab_size) })
+    }
+    // Upwards, what the text below each row has.
+    let below: Vec<u64> = Vec.filled<u64>(columns.len(), 0)
+    let next: u64 = 0
+    for k in 0..columns.len() {
+        let i = columns.len() - 1 - k
+        next = columns[i] ?? next
+        below[i] = next
+    }
+    let tab = std.num.max(d.fonts.tab_size, 1)
+    // The first row of the guide open at each level.
+    let open: Vec<u64> = []
+    let above: u64 = 0
+    for i in 0..=columns.len() {
+        let row = rows.first + i
+        let levels: u64 = 0
+        if i < columns.len() {
+            levels = (columns[i] ?? std.num.min(above, below[i])) / tab
+            above = columns[i] ?? above
+        }
+        let cut = d.has_room_before(row)
+        let kept = if cut { 0 } else { levels }
+        while open.len() > kept {
+            let level = open.len() - 1
+            if open[level] < row {
+                let x = (level * tab).to_f64() * d.space_width()
+                out.push(GuideRows { x, rows: RowSpan { first: open[level], end: row } })
+            }
+            open.truncate(level)
+        }
+        for _ in open.len()..levels {
+            open.push(row)
+        }
+    }
+    out
+}

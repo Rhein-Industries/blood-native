@@ -1,0 +1,248 @@
+// Ported from nsh crates/nsh-base/src/editor/display.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// How wide text is. nsh asks the platform to measure and keeps the answers;
+// here a font is numbers the host measured once: the advance of a
+// fixed-width font, and the clusters that it draws otherwise.
+namespace codeedit
+
+/// A cluster, and how wide a font draws it.
+@derive(Eq, Show)
+struct ClusterWidth {
+    cluster: str,
+    width: f64,
+}
+
+/// A font as numbers. `Face.fixed` makes one.
+@derive(Eq, Show)
+struct Face {
+    /// How far a cluster of one cell goes: a letter, a space.
+    advance: f64,
+    /// How far one of two cells goes: an ideograph, most emoji.
+    wide: f64,
+    /// How tall a row with text in this font is, at least.
+    line_height: f64,
+    /// The widths that are neither, by their cluster.
+    priv others: Vec<ClusterWidth> = [],
+}
+
+/// A fixed-width font whose wide chars take two cells.
+fn Face.fixed(advance: f64, line_height: f64) -> Face { Face { advance, wide: advance * 2.0, line_height } }
+
+/// The same font with the widths of `list`, as the host measured them, where
+/// they are not whole cells. With one for every char it uses, a text in a
+/// proportional font is laid out too: kerning aside, a row is as wide as its
+/// clusters together.
+fn Face.with_widths(move face: Face, move list: Vec<ClusterWidth>) -> Face {
+    face.others = move list
+    face.others.sort_by { a, b => a.cluster.cmp(b.cluster) }
+    face
+}
+
+/// How wide `cluster` is, a tab aside: that goes to the next stop.
+fn Face.width(face: Face, cluster: str) -> f64 {
+    if !face.others.is_empty() {
+        let at = face.others.view_of().partition_point { one => one.cluster.cmp(cluster) == .Less }
+        if at < face.others.len() && face.others[at].cluster == cluster {
+            return face.others[at].width
+        }
+    }
+    if cluster.len() == 1 {
+        return face.advance
+    }
+    match std.text.grapheme_width(cluster) {
+        0 => 0.0,
+        1 => face.advance,
+        _ => face.wide,
+    }
+}
+
+/// How far `cluster` goes when it starts at `x`: a tab to the next of the
+/// stops there are every `tab_size` spaces.
+fn Face.advance_at(face: Face, cluster: str, x: f64, tab_size: u64) -> f64 {
+    if cluster != "\t" {
+        return face.width(cluster)
+    }
+    let stop = face.width(" ") * std.num.max(tab_size, 1).to_f64()
+    if stop <= 0.0 {
+        return 0.0
+    }
+    // An x that is a rounding error short of a stop is at it.
+    let stops = (x / stop + 0.0001).to_u64() + 1
+    stops.to_f64() * stop - x
+}
+
+/// The width of `text` on one line from x 0.
+fn Face.text_width(face: Face, text: str, tab_size: u64) -> f64 {
+    let x = 0.0
+    let at: u64 = 0
+    let ascii = text.is_ascii()
+    while at < text.len() {
+        let next = if ascii { at + 1 } else { std.text.next_grapheme(text, at) }
+        let cluster: view str = text[at..next]
+        x += face.advance_at(cluster, x, tab_size)
+        at = next
+    }
+    x
+}
+
+/// A stretch of the text in another font than the editor's.
+@derive(Copy, Eq, Show)
+struct FontRun {
+    range: editing.Span,
+    /// Which of the fonts given with it.
+    face: u64,
+}
+
+/// A box of the host's in a row of text: in place of the text of `range`,
+/// which is one thing then that a caret goes past, or, when that is empty,
+/// between two chars (a hint of a parameter's name, what an input method
+/// composes).
+@derive(Copy, Eq, Show)
+struct Inlay {
+    range: editing.Span,
+    width: f64,
+    /// Which of the host's it is.
+    item: u64 = 0,
+}
+
+/// What the text is measured with.
+priv struct Fonts {
+    /// The editor's font.
+    base: Face,
+    tab_size: u64,
+    faces: Vec<Face> = [],
+    /// In order, apart, none empty.
+    runs: Vec<FontRun> = [],
+    /// In order, apart, each on one line.
+    inlays: Vec<Inlay> = [],
+}
+
+/// The first run that ends after `at`.
+priv fn run_from(fonts: Fonts, at: u64) -> u64 { fonts.runs.view_of().partition_point { run => run.range.end <= at } }
+
+/// The font of the text at `at`. `run` is the first run that ends after the
+/// last place asked for, before this one.
+priv fn face_at(fonts: Fonts, mut run: u64, at: u64) -> view Face from { fonts } {
+    while run < fonts.runs.len() && fonts.runs[run].range.end <= at {
+        run += 1
+    }
+    let has_own = run < fonts.runs.len() && fonts.runs[run].range.start <= at
+    if has_own { fonts.faces[fonts.runs[run].face] } else { fonts.base }
+}
+
+/// One thing in a row that a caret goes past in one step: a cluster, or what
+/// an inlay shows. Its place is in the text that was walked.
+@derive(Copy)
+priv struct Unit {
+    start: u64,
+    end: u64,
+    /// Which inlay it is.
+    inlay: Option<u64>,
+}
+
+/// A walk along a text's units. It does not hold the text and the inlays:
+/// each step takes them again.
+@derive(Copy)
+priv struct UnitWalk {
+    /// Where the text starts in the whole text.
+    base: u64,
+    ascii: bool,
+    at: u64 = 0,
+    /// Where the clusters end that the walk is among: at the next inlay, which
+    /// may start inside what would be a cluster.
+    run_end: u64,
+    /// The next inlay, and the one after the last.
+    next: u64,
+    last: u64,
+}
+
+/// Starts to walk `text`, which starts at `base` of the whole text. Inlays
+/// between two chars at its very end belong to what follows a wrap, unless
+/// `include_end`.
+priv fn walk_units(text: str, base: u64, inlays: [Inlay], include_end: bool) -> UnitWalk {
+    let end = base + text.len()
+    let next = inlays.partition_point { one => one.range.start < base }
+    // They are apart, so their ends are in order too.
+    let last = inlays.partition_point { one =>
+        one.range.start < base || one.range.end <= end && (include_end || one.range.start < end)
+    }
+    let run_end = if next < last { inlays[next].range.start - base } else { text.len() }
+    UnitWalk { base, ascii: text.is_ascii(), run_end, next, last: std.num.max(next, last) }
+}
+
+/// The next unit.
+priv fn next_unit(mut walk: UnitWalk, text: str, inlays: [Inlay]) -> Option<Unit> {
+    let start = walk.at
+    if start < walk.run_end {
+        let run: view str = text[start..walk.run_end]
+        walk.at = start + (if walk.ascii { 1 } else { std.text.next_grapheme(run, 0) })
+        return .Some(Unit { start, end: walk.at, inlay: .None })
+    }
+    if walk.next >= walk.last {
+        return .None
+    }
+    let inlay = walk.next
+    walk.at = inlays[inlay].range.end - walk.base
+    walk.next += 1
+    walk.run_end = if walk.next < walk.last { inlays[walk.next].range.start - walk.base } else { text.len() }
+    .Some(Unit { start, end: walk.at, inlay: .Some(inlay) })
+}
+
+/// How far `unit` of the text that `walk` walks goes from `x` on.
+priv fn unit_width(fonts: Fonts, mut run: u64, walk: UnitWalk, text: str, unit: Unit, x: f64) -> f64 {
+    if unit.inlay is .Some(i) {
+        return fonts.inlays[i].width
+    }
+    let cluster: view str = text[unit.start..unit.end]
+    face_at(fonts, mut run, walk.base + unit.start).advance_at(cluster, x, fonts.tab_size)
+}
+
+/// The width of `text`, at `base` of the whole text, from x 0.
+priv fn row_width(fonts: Fonts, base: u64, text: str, include_end: bool) -> f64 {
+    if fonts.runs.is_empty() && fonts.inlays.is_empty() {
+        return fonts.base.text_width(text, fonts.tab_size)
+    }
+    let run = run_from(fonts, base)
+    let walk = walk_units(text, base, fonts.inlays, include_end)
+    let x = 0.0
+    while next_unit(mut walk, text, fonts.inlays) is .Some(unit) {
+        x += unit_width(fonts, mut run, walk, text, unit, x)
+    }
+    x
+}
+
+/// The bytes whose font is another one with `new` than with `old`.
+priv fn changed_fonts(
+    old: [FontRun], old_faces: [Face], new: [FontRun], new_faces: [Face],
+) -> Option<editing.Span> {
+    let prefix: u64 = 0
+    let shorter = std.num.min(old.len(), new.len())
+    while prefix < shorter && same_font(old[prefix], old_faces, new[prefix], new_faces) {
+        prefix += 1
+    }
+    if prefix == old.len() && prefix == new.len() {
+        return .None
+    }
+    let suffix: u64 = 0
+    while prefix + suffix < shorter
+        && same_font(old[old.len() - 1 - suffix], old_faces, new[new.len() - 1 - suffix], new_faces) {
+        suffix += 1
+    }
+    let changed: Option<editing.Span> = .None
+    for run in old[prefix..old.len() - suffix] {
+        changed = .Some(joined_span(changed, run.range))
+    }
+    for run in new[prefix..new.len() - suffix] {
+        changed = .Some(joined_span(changed, run.range))
+    }
+    changed
+}
+
+priv fn same_font(a: FontRun, a_faces: [Face], b: FontRun, b_faces: [Face]) -> bool {
+    a.range == b.range && a_faces[a.face] == b_faces[b.face]
+}
+
+/// `range` and all of `span`.
+priv fn joined_span(span: Option<editing.Span>, range: editing.Span) -> editing.Span {
+    let .Some(so_far) = span else { return range }
+    editing.Span { start: std.num.min(so_far.start, range.start), end: std.num.max(so_far.end, range.end) }
+}

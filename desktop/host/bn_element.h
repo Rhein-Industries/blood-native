@@ -4,7 +4,7 @@
  *
  * A library has a C file with a class of its own and a function that adds it, and calls that before the app runs:
  *
- *     static void *make(BnElement *e) { (void)e; return g_object_ref_sink(gtk_label_new("")); }
+ *     static void *make(BnElement *e) { (void)e; return gtk_label_new(""); }
  *     static void set(BnElement *e, const char *name, BnValue v) {
  *         if (!strcmp(name, "text")) { char *s = bn_element_string(v); gtk_label_set_text(bn_element_view(e), s); free(s); }
  *     }
@@ -30,8 +30,8 @@ typedef struct { double x, y, w, h, seen_x, seen_y, seen_w, seen_h, scale; } BnP
 /* What makes the views of one name. Only `name` and `make` are needed. */
 typedef struct {
     const char *name; /* `acme/map`; what begins with `bn/` is for this library */
-    /* Makes the platform's view: a GtkWidget, NSView or UIView, which the host then owns one reference of, or a child window
-     * of bn_element_parent as an HWND. NULL shows an empty box. */
+    /* Makes the platform's view: a GtkWidget as gtk_..._new returns it, an NSView or UIView with a reference that the
+     * host then owns, or a child window of bn_element_parent as an HWND. NULL shows an empty box. */
     void *(*make)(BnElement *e);
     /* An attribute is another one than before, in no order among several. With BN_VALUE_NONE it is not set any more, and
      * the view is as if it never was. What `v` points to is gone after the call. */

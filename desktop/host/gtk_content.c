@@ -61,7 +61,66 @@ void bn_view_set_inner(BnView *v, GtkWidget *inner) {
     }
 }
 
+/* ---- views that the app or a library makes ---- */
+
+static GPtrArray *elements; /* the BnViews with one */
+static GdkFrameClock *painted;
+
+/* Where they are comes from layouts, scrolling, transforms and all that is on its way, so a look after each frame is the
+ * simplest. What did not change is not told again. */
+static void on_painted(GdkFrameClock *clock, gpointer data) {
+    (void)clock, (void)data;
+    for (guint i = 0; i < elements->len; i++) {
+        BnView *v = g_ptr_array_index(elements, i);
+        graphene_rect_t r;
+        if (!v->inner || !gtk_widget_compute_bounds(v->inner, bn_window, &r)) continue;
+        graphene_rect_t seen = r, in;
+        gboolean any = gtk_widget_get_mapped(v->inner);
+        for (GtkWidget *w = GTK_WIDGET(v); w && any; w = gtk_widget_get_parent(w)) {
+            if (w != bn_window && gtk_widget_get_overflow(w) != GTK_OVERFLOW_HIDDEN) continue;
+            any = gtk_widget_compute_bounds(w, bn_window, &in) && graphene_rect_intersection(&seen, &in, &seen);
+        }
+        BnPlace at = {.x = r.origin.x, .y = r.origin.y, .w = r.size.width, .h = r.size.height, .scale = gtk_widget_get_scale_factor(v->inner)};
+        if (any) at.seen_x = seen.origin.x, at.seen_y = seen.origin.y, at.seen_w = seen.size.width, at.seen_h = seen.size.height;
+        bn_element_place(v->element, &at);
+    }
+}
+
+void bn_watch_elements(void) {
+    GdkFrameClock *clock = elements && bn_window ? gtk_widget_get_frame_clock(bn_window) : NULL;
+    if (clock == painted) return;
+    if (painted) { g_signal_handlers_disconnect_by_func(painted, on_painted, NULL); g_object_unref(painted); }
+    painted = clock ? g_object_ref(clock) : NULL;
+    if (painted) g_signal_connect(painted, "after-paint", G_CALLBACK(on_painted), NULL);
+}
+
+static void on_element(uint64_t id, uint32_t kind, double a, double b, const char *text) { bn_push((BnEvent){.kind = kind, .id = id, .a = a, .b = b, .text = text}); }
+
+static void set_element(BnView *v, BnIn *in) {
+    if (v->element) return; /* the name of a node stays */
+    bn_element_host(on_element);
+    v->element = bn_element_make(v->id, bn_str(in), v);
+    if (!v->element) return;
+    GtkWidget *w = bn_element_view(v->element);
+    if (w) bn_view_set_inner(v, w);
+    if (!elements) elements = g_ptr_array_new();
+    g_ptr_array_add(elements, v);
+}
+
+void bn_view_end_element(BnView *v) {
+    BnElement *e = v->element;
+    if (!e) return;
+    v->element = NULL;
+    g_ptr_array_remove(elements, v);
+    if (!elements->len) g_clear_pointer(&elements, g_ptr_array_unref);
+    bn_watch_elements();
+    bn_element_end(e);
+}
+
+/* ---- all of it ---- */
+
 void bn_view_drop_content(BnView *v) {
+    bn_view_end_element(v);
     release_inner(v);
     v->inner = NULL;
     v->holder = NULL;
@@ -467,6 +526,13 @@ const char *bn_link_at(BnView *v, double x, double y) {
     return NULL;
 }
 
+void bn_tell_picture(BnView *v) {
+    if (!(v->wants & BN_WANTS_LOAD)) return;
+    int w = v->image ? gdk_paintable_get_intrinsic_width(v->image) : 0, h = v->image ? gdk_paintable_get_intrinsic_height(v->image) : 0;
+    bn_push((BnEvent){.kind = BN_EV_PICTURE, .id = v->id, .a = v->image ? 1 : 2, .b = w, .c = h, .text = v->why_not});
+    bn_push((BnEvent){.kind = BN_EV_LOADED, .id = v->id, .a = v->image != NULL});
+}
+
 static void set_image(BnView *v, BnIn *in) {
     BnImage i = bn_image(in);
     char *uri = bn_dup(i.uri);
@@ -476,7 +542,9 @@ static void set_image(BnView *v, BnIn *in) {
         v->image = t ? GDK_PAINTABLE(t) : NULL;
         g_free(v->uri);
         v->uri = g_strdup(uri);
-        if (v->wants & BN_WANTS_LOAD) bn_push((BnEvent){.kind = BN_EV_LOADED, .id = v->id, .a = t != NULL});
+        g_free(v->why_not);
+        v->why_not = t ? NULL : g_strdup(bn_picture_error());
+        bn_tell_picture(v);
     }
     g_free(uri);
 }
@@ -488,6 +556,7 @@ static void read_content(BnView *v) {
     case BN_KIND_IMAGE: set_image(v, &in); break;
     case BN_KIND_INPUT: set_field(v, &in); break;
     case BN_KIND_CONTROL: set_control(v, &in); break;
+    case BN_KIND_NATIVE: set_element(v, &in); break;
     case BN_KIND_SCROLL: set_scroll(v, &in); break;
     default: break;
     }

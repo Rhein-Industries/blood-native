@@ -120,6 +120,18 @@ void bn_drop_focus(GtkWidget *w) {
     if (f && (f == w || gtk_widget_is_ancestor(f, w))) gtk_window_set_focus(GTK_WINDOW(bn_window), NULL);
 }
 
+/* Puts the focus into what is in the view: at its first or its last widget that takes it, or where it says itself. */
+gboolean bn_focus_element(BnView *v, int how) {
+    GtkWidget *f = gtk_window_get_focus(GTK_WINDOW(bn_window));
+    if (!v->element) return FALSE;
+    if (how == BN_FOCUS_HERE && f && v->inner && (f == v->inner || gtk_widget_is_ancestor(f, v->inner))) return TRUE;
+    if (bn_element_focus(v->element, how)) return TRUE;
+    if (!v->inner) return FALSE;
+    /* From the outside, or GTK would go on from the widget that has it. */
+    if (f && gtk_widget_is_ancestor(f, GTK_WIDGET(v))) gtk_window_set_focus(GTK_WINDOW(bn_window), NULL);
+    return gtk_widget_child_focus(v->inner, how == BN_FOCUS_BACK ? GTK_DIR_TAB_BACKWARD : GTK_DIR_TAB_FORWARD);
+}
+
 gboolean bn_grab(BnView *v, gboolean select) {
     if (v->edit && GTK_IS_TEXT(v->edit) && !select) return gtk_text_grab_focus_without_selecting(GTK_TEXT(v->edit));
     return gtk_widget_grab_focus(GTK_WIDGET(v));
@@ -636,9 +648,10 @@ void bn_view_goes(BnView *v) {
 void bn_view_wants(BnView *v, uint32_t wants) {
     gboolean own = v->kind == BN_KIND_CONTROL, off = (wants & BN_DISABLED) != 0, linked = v->links != NULL;
     uint32_t told = off ? 0 : wants;
-    if (wants & ~v->wants & BN_WANTS_LOAD && v->uri) bn_push((BnEvent){.kind = BN_EV_LOADED, .id = v->id, .a = v->image != NULL});
+    gboolean asks = wants & ~v->wants & BN_WANTS_LOAD && v->uri;
     gboolean edge = ((v->wants ^ wants) & BN_RESIZE_ANY) != 0;
     v->wants = wants;
+    if (asks) bn_tell_picture(v);
     if (edge) bn_view_cursor(v, NULL);
     /* The core forgets these as well, so nobody waits for their end. */
     if (!(told & BN_WANTS_HOVER)) v->hovered = FALSE;
@@ -649,7 +662,7 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     gtk_widget_set_focusable(GTK_WIDGET(v), (told & BN_FOCUSABLE) && !v->edit && !own);
     gtk_widget_set_sensitive(GTK_WIDGET(v), !off);
     if (v->click && linked != GPOINTER_TO_INT(g_object_get_data(G_OBJECT(v->click), "bn-links"))) attach(v, &v->click, FALSE, NULL);
-    gboolean clicks = linked || wants & BN_WANTS_CONTEXT || (!own && (v->edit || wants & (BN_WANTS_PRESS | BN_FOCUSABLE)));
+    gboolean clicks = linked || wants & BN_WANTS_CONTEXT || (!own && !v->element && (v->edit || wants & (BN_WANTS_PRESS | BN_FOCUSABLE)));
     attach(v, &v->click, clicks, linked ? make_link_click : make_click);
     if (linked) g_object_set_data(G_OBJECT(v->click), "bn-links", GINT_TO_POINTER(TRUE));
     if (!(told & BN_WANTS_POINTER)) v->dragging = FALSE;
@@ -947,6 +960,8 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
     /* GTK would put the menu of a field where nobody sees it. */
     if (is_native(v) && (!strcmp(name, "ContextMenu") || (!strcmp(name, "F10") && mods == BN_SHIFT)) && !is_in_window(v)) return TRUE;
     if (is_native(v) && !is_plain_tab(name, mods) && !(strcmp(name, "Backspace") == 0 && !mods && is_at_start(v)) && !sends_field(v, name, mods)) return FALSE;
+    /* What an element has in it is GTK's to go through, up to its end. */
+    if (v && v->element && v->inner && is_plain_tab(name, mods) && gtk_widget_child_focus(v->inner, mods ? GTK_DIR_TAB_BACKWARD : GTK_DIR_TAB_FORWARD)) return TRUE;
     send_key(k, code, name, mods, TRUE, repeats);
     /* Shortcuts may also be GTK's or the desktop's. */
     return !(mods & (BN_CTRL | BN_ALT | BN_SUPER)) || g_utf8_strlen(name, -1) > 1;

@@ -333,6 +333,7 @@ void bn_close(void) {
     portal = 0;
     g_clear_object(&bus);
     bn_input_close();
+    bn_keep_end();
     GtkWidget *w = bn_window;
     /* Nothing that happens from here on is an event. */
     bn_window = NULL;
@@ -366,7 +367,7 @@ static void create(BnIn *in) {
     uint32_t layer = bn_u32(in);
     uint8_t role = bn_u8(in);
     BnView *p = parent ? bn_find(parent) : bn_stage, *s = after ? bn_find(after) : NULL;
-    if (in->bad || !id || kind > BN_KIND_CONTROL || !p || p->depth >= MOST_DEEP || bn_find(id)) return;
+    if (in->bad || !id || kind > BN_KIND_NATIVE || !p || p->depth >= MOST_DEEP || bn_find(id)) return;
     GtkWidget *holder = GTK_WIDGET(bn_holder(p));
     if (after && (!s || gtk_widget_get_parent(GTK_WIDGET(s)) != holder)) return;
     /* A field or a control is GTK's and takes no others inside. */
@@ -385,7 +386,9 @@ static void create(BnIn *in) {
 
 static void forget(GtkWidget *w) {
     for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) forget(c);
-    if (BN_IS_VIEW(w) && BN_VIEW(w)->id) g_hash_table_remove(views, &BN_VIEW(w)->id);
+    if (!BN_IS_VIEW(w)) return;
+    bn_view_end_element(BN_VIEW(w));
+    if (BN_VIEW(w)->id) g_hash_table_remove(views, &BN_VIEW(w)->id);
 }
 
 static void remove_view(BnView *v) {
@@ -560,7 +563,7 @@ static void paste_selected(BnView *v) {
 static void apply(BnIn *in, uint8_t op) {
     BnView *v = NULL;
     /* Every operation up to the choice of a text names its node first. */
-    if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT || op == BN_OP_PASTE_SELECTED) v = bn_find(bn_u64(in));
+    if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT || op == BN_OP_PASTE_SELECTED || op == BN_OP_TELL || op == BN_OP_FOCUS_INTO || op == BN_OP_SNAPSHOT) v = bn_find(bn_u64(in));
     if (!v || v != fresh || op < BN_OP_FRAME || op > BN_OP_EXTENT) place_fresh();
     switch (op) {
     case BN_OP_CREATE: create(in); break;
@@ -599,6 +602,9 @@ static void apply(BnIn *in, uint8_t op) {
         g_free(text);
         break;
     }
+    case BN_OP_ATTRS: if (v) bn_element_attrs(v->element, in); break;
+    case BN_OP_TELL: if (v) bn_element_command(v->element, in); break;
+    case BN_OP_FOCUS_INTO: if (v) bn_focus_element(v, bn_u8(in) ? BN_FOCUS_BACK : BN_FOCUS_FORWARD); break;
     case BN_OP_FOCUS: if (v) bn_command_focus(v); break;
     case BN_OP_BLUR: gtk_window_set_focus(GTK_WINDOW(bn_window), NULL); break;
     case BN_OP_REVEAL: reveal(v); break;
@@ -623,6 +629,10 @@ static void apply(BnIn *in, uint8_t op) {
     }
     case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); push_env(); break; }
     case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_changed(); g_free(path); break; }
+    case BN_OP_KEEP_FONT: { BnFont f = bn_font(in); if (!in->bad && bn_keep_font(f)) fonts_changed(); break; }
+    case BN_OP_KEEP_PICTURE: { BnStr name = bn_str(in); BnPicture p = bn_picture(in); if (!in->bad) bn_keep_picture(name, p); break; }
+    case BN_OP_DROP_PICTURE: { BnStr name = bn_str(in); if (!in->bad) bn_drop_picture(name); break; }
+    case BN_OP_SNAPSHOT: { float scale = bn_f32(in); if (v && !in->bad) bn_snapshot(v, scale); break; }
     default: break; /* from a later version of the core */
     }
 }
@@ -646,6 +656,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     place_fresh();
     bn_update_reach();
     bn_link_views();
+    bn_watch_elements();
     if (whole) bn_read_out(known);
     if (whole && !shown) {
         shown = TRUE;

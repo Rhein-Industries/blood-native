@@ -7,7 +7,7 @@ dir=$(mktemp -d)
 labwc=
 trap '[ -z "$labwc" ] || kill $labwc 2>/dev/null; rm -rf "$dir"' EXIT
 "${CC:-clang}" -std=c17 -g -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined $(pkg-config --cflags gtk4 pangoft2) \
-    desktop/host/gtk*.c desktop/host/post.c checks/wayland.c -o "$dir/wayland" $(pkg-config --libs gtk4 pangoft2 fontconfig wayland-client x11) -lm
+    desktop/host/gtk*.c desktop/host/post.c desktop/host/element.c checks/wayland.c -o "$dir/wayland" $(pkg-config --libs gtk4 pangoft2 fontconfig wayland-client x11) -lm
 mkdir -m 700 "$dir/run" "$dir/labwc"
 echo '<labwc_config><core><decoration>client</decoration></core></labwc_config>' >"$dir/labwc/rc.xml"
 unset DISPLAY WAYLAND_DISPLAY

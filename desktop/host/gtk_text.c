@@ -44,14 +44,17 @@ static void add(PangoAttrList *list, PangoAttribute *a, guint from, guint to) {
 
 static PangoFontDescription *font_of(BnTextStyle t) {
     PangoFontDescription *font = pango_font_description_new();
+    int weight = t.weight;
+    gboolean italic = t.italic;
     if (t.family.len) {
-        char *family = bn_dup(t.family);
-        pango_font_description_set_family(font, family);
+        char *family = bn_dup(t.family), *real = bn_real_families(family, &weight, &italic);
+        pango_font_description_set_family(font, real ? real : family);
+        g_free(real);
         g_free(family);
     }
     if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, 10000)));
-    if (t.weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(t.weight, 1, 1000));
-    if (t.italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
+    if (weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(weight, 1, 1000));
+    if (italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
     return font;
 }
 
@@ -814,24 +817,30 @@ static GdkTexture *read_data(const char *uri) {
     }
     if (!raw) return NULL;
     GBytes *bytes = g_bytes_new_take(raw, len);
-    GdkTexture *t = len ? gdk_texture_new_from_bytes(bytes, NULL) : NULL;
+    GError *e = NULL;
+    GdkTexture *t = len ? gdk_texture_new_from_bytes(bytes, &e) : NULL;
+    if (!t) bn_picture_failed(e, "there is nothing in it");
     g_bytes_unref(bytes);
     return t;
 }
 
 GdkTexture *bn_texture(const char *uri) {
     if (!*uri) return NULL;
+    if (g_str_has_prefix(uri, "kept:")) return bn_kept_picture(uri);
+    bn_picture_failed(NULL, "it is not an address of a picture");
     gboolean data = g_str_has_prefix(uri, "data:");
     char *path = data ? NULL : g_str_has_prefix(uri, "file:") ? g_filename_from_uri(uri, NULL, NULL) : g_strdup(uri);
     GStatBuf at;
-    if (!data && (!path || g_stat(path, &at) != 0)) { g_free(path); return NULL; }
+    if (!data && (!path || g_stat(path, &at) != 0)) { bn_picture_failed(NULL, "there is no such file"); g_free(path); return NULL; }
     char *key = data ? g_strdup(uri) : g_strdup_printf("%s\n%" G_GINT64_FORMAT " %" G_GINT64_FORMAT, path, (gint64)at.st_mtime, (gint64)at.st_size);
     if (!pictures) pictures = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     GdkTexture *t = g_hash_table_lookup(pictures, key);
     if (t) {
         g_free(key);
     } else {
-        t = data ? read_data(uri) : gdk_texture_new_from_filename(path, NULL);
+        GError *e = NULL;
+        t = data ? read_data(uri) : gdk_texture_new_from_filename(path, &e);
+        if (e) bn_picture_failed(e, "");
         if (t) {
             if (g_hash_table_size(pictures) >= most_pictures) g_hash_table_foreach_remove(pictures, is_idle, NULL);
             g_hash_table_insert(pictures, key, t);

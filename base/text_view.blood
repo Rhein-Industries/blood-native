@@ -30,6 +30,8 @@ pub struct TextViewOptions {
     pub matches: Vec<markup.TextRange> = []
     /// Which of `matches` is the current one. The page scrolls there when it becomes another one.
     pub current: Option<u64> = .None
+    /// Scrolls to a part of the text.
+    pub reveal: TextReveal = TextReveal {}
     /// A button on every block of code that copies it.
     pub copy_code: bool = true
     /// More buttons for blocks of code. A press sends `.Code`.
@@ -50,6 +52,10 @@ pub struct TextViewOptions {
     pub style: style.Style = style.Style {}
 }
 
+/// A part of the text to scroll to, in bytes of what `text_of_source` gives. Another `count` than before does it
+/// once.
+@derive(Copy, Eq) pub struct TextReveal { pub range: markup.TextRange = markup.TextRange {}, pub count: u64 = 0 }
+
 /// A button in the corner of blocks of code.
 pub struct CodeAction { pub id: str, pub label: str, pub icon: icons.Icon }
 
@@ -69,18 +75,28 @@ pub struct TextLooks {
     /// The size of the letters. Headings, code and gaps follow it.
     pub size: f64 = 15.0
     pub text: style.Style = style.Style {}
-    /// All headings, then the first three levels.
+    /// All headings, then each level.
     pub heading: style.Style = style.Style {}
     pub h1: style.Style = style.Style {}
     pub h2: style.Style = style.Style {}
     pub h3: style.Style = style.Style {}
+    pub h4: style.Style = style.Style {}
+    pub h5: style.Style = style.Style {}
+    pub h6: style.Style = style.Style {}
     pub link: style.TextStyle = style.TextStyle {}
     /// A node of an extension within a text, such as a mention.
     pub node: style.TextStyle = style.TextStyle {}
     pub strong: style.TextStyle = style.TextStyle {}
+    /// What `==` or `<mark>` marks.
+    pub highlight: style.TextStyle = style.TextStyle {}
     /// Code within a text.
     pub code: style.TextStyle = style.TextStyle {}
     pub code_block: style.Style = style.Style {}
+    /// A formula on lines of its own.
+    pub formula: style.Style = style.Style {}
+    pub list: style.Style = style.Style {}
+    /// The bullets and numbers of lists.
+    pub marker: style.TextStyle = style.TextStyle {}
     pub quote: style.Style = style.Style {}
     pub alert: style.Style = style.Style {}
     pub table: style.Style = style.Style {}
@@ -88,6 +104,12 @@ pub struct TextLooks {
     pub table_cell: style.Style = style.Style {}
     pub rule: style.Style = style.Style {}
     pub picture: style.Style = style.Style {}
+    /// The line of a disclosure that always shows.
+    pub summary: style.Style = style.Style {}
+    pub footnotes: style.Style = style.Style {}
+    /// Behind the matches of a search, and behind the current one.
+    pub found: style.Color = style.Color {}
+    pub found_now: style.Color = style.Color {}
 }
 
 pub enum TextEvent {
@@ -122,19 +144,33 @@ pub enum TextPart {
 
 @derive(Copy, Eq, Show) pub enum PartKind { Node, Code, Formula, Picture, AboveTable }
 
+/// What became of a part that an app was asked for.
+pub enum PartDrawn {
+    /// The app drew it.
+    Own
+    /// It gets its usual look.
+    Usual
+    /// For code: it gets its usual look with colors of the app's own, in order and apart from each other.
+    Colored(Vec<CodeColor>)
+}
+
+/// A stretch of code in a look of its own, in bytes of the code.
+pub struct CodeColor { pub start: u64, pub end: u64, pub look: style.TextStyle }
+
 /// Draws parts in the app's own way.
 pub trait TextParts<Msg> {
     /// Whether to ask `draw` for parts of this kind. `name` is the language of code and the name of a node.
     fn wants(s: Self, kind: PartKind, name: str) -> bool;
-    /// `true` if it drew `part`, `false` for the usual look.
-    fn draw(s: Self, mut v: native.View<Msg>, part: TextPart) -> bool;
+    /// Draws `part`, or leaves it to the text view. It is asked in every update, so an app keeps what takes long to
+    /// find out.
+    fn draw(s: Self, mut v: native.View<Msg>, part: TextPart) -> PartDrawn;
 }
 
 /// The usual look for everything.
 pub struct UsualParts<Msg> {}
 impl<Msg> TextParts<Msg> for UsualParts<Msg> {
     fn wants(_s: Self, _kind: PartKind, _name: str) -> bool { false }
-    fn draw(_s: Self, mut _v: native.View<Msg>, _part: TextPart) -> bool { false }
+    fn draw(_s: Self, mut _v: native.View<Msg>, _part: TextPart) -> PartDrawn { .Usual }
 }
 
 /// Shows `source`. Give it the whole text every time; what did not change is not read again.
@@ -205,6 +241,9 @@ priv fn draw_text<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, move m: textv
         p.ends = .Some((textview.Spot { text: area.lines[e.0.text].id, byte: e.0.byte }, textview.Spot { text: area.lines[e.1.text].id, byte: e.1.byte }))
     }
 
+    if m.shown is .Some(was) && was != o.reveal.count { p.goal = .Some(o.reveal.range) }
+    else if p.current is .Some(i) && i < p.found.len() { p.goal = .Some(p.found[i]) }
+
     let starts = m.starts()
     let above = false
     let tasks: u64 = 0
@@ -218,7 +257,7 @@ priv fn draw_text<Msg, P: TextParts<Msg>>(mut v: native.View<Msg>, move m: textv
     p.task = tasks
     if m.notes.len() > 0 { draw_notes(mut v, m.notes, starts, m.blocks.len(), mut p, parts) }
     if o.streaming && o.caret { draw_caret_bar(mut v, column, p) }
-    if o.current is .Some(i) && i < p.found.len() { reveal_match(mut v, mut m, column, p) } else { m.revealed = .None }
+    reveal_goal(mut v, mut m, column, p, o.reveal.count, starts)
     if o.link_hints && p.hovered is .Some(l) && !area.dragging && area.menu.is_none() { draw_hint(mut v, l, area, m.area) }
     v.close()
 
@@ -303,12 +342,20 @@ priv fn draw_caret_bar<Msg>(mut v: native.View<Msg>, column: u64, p: Page) {
     let _ = v.add("caret", .View, move look, .None, 0, native.Access { hidden: true })
 }
 
-/// Scrolls to the current match when it is another one than before.
-priv fn reveal_match<Msg>(mut v: native.View<Msg>, mut m: textview.View, column: u64, p: Page) {
-    let .Some(i) = p.current else { return }
-    let to = (p.found[i].start, p.found[i].end)
-    if m.revealed == .Some(to) { return }
-    let .Some(spot) = p.match_at else { return }
+/// Scrolls to what the app asked for, or to the current match when it is another one than before.
+priv fn reveal_goal<Msg>(mut v: native.View<Msg>, mut m: textview.View, column: u64, p: Page, count: u64, starts: Vec<u64>) {
+    if m.shown.is_none() { m.shown = .Some(count) }
+    let .Some(to) = p.goal else { m.revealed = .None; return }
+    let once = m.shown != .Some(count)
+    if !once && m.revealed == .Some(to) { return }
+    let .Some(spot) = p.goal_at else {
+        // It is in something without text of its own, such as a picture: then to the block that has it.
+        let block: Option<u64> = .None
+        for i in 0..m.blocks.len() { if starts[i] <= to.start { block = .Some(m.blocks[i].id) } }
+        if block is .Some(id) { v.ask(.Reveal(native.child_id(column, "b$id", 0))) }
+        if once { m.shown = .Some(count) } else { m.revealed = .Some(to) }
+        return
+    }
     let .Some(c) = v.caret_at(spot.text, spot.byte) else { return }
     let root = v.bounds_of(column) ?? layout.Rect {}
     let f = v.bounds_of(spot.text) ?? layout.Rect {}
@@ -316,7 +363,7 @@ priv fn reveal_match<Msg>(mut v: native.View<Msg>, mut m: textview.View, column:
     look.look.inert = true
     let mark = v.add("match", .View, move look, .None, 0, native.Access { hidden: true })
     v.ask(.Reveal(mark))
-    m.revealed = .Some(to)
+    if once { m.shown = .Some(count) } else { m.revealed = .Some(to) }
 }
 
 /// How long the pointer rests on a link until its hint shows, in milliseconds.

@@ -1,0 +1,382 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/map.rs and tables/mod.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Tables as grids: which cell covers which slot, as prosemirror-tables maps them.
+namespace richtext
+
+/// What a node is in a table. A node type says it with `tableRole` in its spec's extra keys.
+@derive(Copy, Eq, Show) pub enum TableRole {
+    Table
+    Row
+    Cell
+    HeaderCell
+}
+
+/// The role as a spec writes it.
+pub fn TableRole.name(r: TableRole) -> str { match r { .Table => "table", .Row => "row", .Cell => "cell", .HeaderCell => "header_cell" } }
+
+pub fn TableRole.from_name(name: str) -> Option<TableRole> {
+    match name { "table" => .Some(.Table), "row" => .Some(.Row), "cell" => .Some(.Cell), "header_cell" => .Some(.HeaderCell), _ => .None }
+}
+
+/// Whether it is a cell of either kind.
+pub fn NodeType.is_cell(k: NodeType) -> bool { k.table_role() == .Some(.Cell) || k.table_role() == .Some(.HeaderCell) }
+
+pub fn NodeType.is_table(k: NodeType) -> bool { k.table_role() == .Some(.Table) }
+
+/// A schema's node types for tables: the first of each role.
+@derive(Copy, Eq, Show) pub struct TableTypes { pub table: NodeType, pub row: NodeType, pub cell: NodeType, pub header_cell: NodeType }
+
+/// None when the schema has no tables.
+pub fn Schema.table_types(s: Schema) -> Option<TableTypes> {
+    .Some(TableTypes { table: first_of(s, .Table)?, row: first_of(s, .Row)?, cell: first_of(s, .Cell)?, header_cell: first_of(s, .HeaderCell)? })
+}
+
+priv fn first_of(s: Schema, role: TableRole) -> Option<NodeType> {
+    for d in s.nodes { if d.kind.table_role() == .Some(role) { return .Some(d.kind) } }
+    .None
+}
+
+/// A part of a table: columns from `left` to before `right`, rows from `top` to before `bottom`.
+@derive(Copy, Eq, Show) pub struct CellRect { pub left: u64, pub top: u64, pub right: u64, pub bottom: u64 }
+
+/// The smallest part with both in it.
+pub fn CellRect.union(a: CellRect, b: CellRect) -> CellRect {
+    CellRect {
+        left: std.num.min<u64>(a.left, b.left),
+        top: std.num.min<u64>(a.top, b.top),
+        right: std.num.max<u64>(a.right, b.right),
+        bottom: std.num.max<u64>(a.bottom, b.bottom),
+    }
+}
+
+/// A direction in a table.
+@derive(Copy, Eq, Show) pub enum Axis {
+    /// Along a row.
+    Horizontal
+    /// Along a column.
+    Vertical
+}
+
+/// Something about a table that is not a full grid. Cells are named by where they start in its content.
+@derive(Eq, Show) pub enum TableProblem {
+    /// The cell at `pos` covers slots of others: its last `count` columns from there on.
+    Collision { row: u64, pos: u64, count: u64 }
+    /// The row has `count` slots without a cell.
+    Missing { row: u64, count: u64 }
+    /// The cell at `pos` spans `count` rows more than there are.
+    LongRowspan { pos: u64, count: u64 }
+    /// The widths of the cell at `pos` are not those of its columns, which `widths` has.
+    WrongWidths { pos: u64, widths: Vec<f64> }
+    /// It has no rows or no columns.
+    Empty
+    /// It has more slots than `MAX_SLOTS`, and no map.
+    TooLarge
+}
+
+/// A cell and what it covers.
+@derive(Copy, Eq, Show) pub struct PlacedCell { pub pos: u64, pub rect: CellRect }
+
+/// A table as a grid. Positions are offsets in the table's content: add where that starts to get
+/// positions in the document.
+pub struct TableMap {
+    /// How many columns there are.
+    pub width: u64 = 0
+    /// How many rows there are.
+    pub height: u64 = 0
+    /// Where the cell at each slot starts, row by row; 0 where there is none.
+    pub slots: Vec<u64> = []
+    pub problems: Vec<TableProblem> = []
+    /// Each cell once, in the order of the document.
+    pub cells: Vec<PlacedCell> = []
+    /// The width of each column in points, from the first cell that gives one.
+    pub column_widths: Vec<Option<f64>> = []
+}
+
+/// The most slots a table may have to be mapped.
+pub const MAX_SLOTS: u64 = 1 << 20
+
+// Browsers read a larger span as these.
+priv const MAX_COLSPAN: u64 = 1000
+priv const MAX_ROWSPAN: u64 = 65534
+
+/// How many columns a cell covers: 1 where it does not say, at most 1000.
+pub fn colspan(cell: Node) -> u64 { span_attr(cell, "colspan", MAX_COLSPAN) }
+
+/// How many rows a cell covers: 1 where it does not say, at most 65534.
+pub fn rowspan(cell: Node) -> u64 { span_attr(cell, "rowspan", MAX_ROWSPAN) }
+
+priv fn span_attr(cell: Node, name: str, most: u64) -> u64 {
+    let .Some(v) = cell.attrs.get_view(name) else { return 1 }
+    let n = v.as_f64() ?? 1.0
+    if n < 1.0 { 1 } else if n >= most.to_f64() { most } else { n.to_u64() }
+}
+
+/// The widths a cell gives the columns it covers, 0 for none. None when it gives none at all.
+priv fn cell_widths(attrs: Attrs) -> Option<Vec<f64>> {
+    let v = attrs.get_view("colwidth") ?? return .None
+    if !(v is .List { .. }) { return .None }
+    let out: Vec<f64> = []
+    let i: u64 = 0
+    while v.at_view(i) is .Some(w) {
+        out.push(w.as_f64() ?? 0.0)
+        i += 1
+    }
+    .Some(out)
+}
+
+/// A width as JSON has it: `100`, not `100.0`.
+priv fn width_json(w: f64) -> std.json.Value {
+    if w == w.floor() && w.abs() < 1000000000000000.0 { std.json.Value.from_i64(w.to_i64()) } else { std.json.Value.from_f64(w) }
+}
+
+priv fn widths_json(widths: Vec<f64>) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new<std.json.Value>()
+    for w in widths { items.push(width_json(w)) }
+    .List { items }
+}
+
+/// The most common width of a column so far and how many cells have it.
+@derive(Copy) priv struct ColumnCount { width: f64, count: u64 }
+
+/// What is counted while the cells are laid out.
+priv struct MapWork { counts: Vec<Option<ColumnCount>>, collides: bool = false }
+
+/// Lays out the cells of a table.
+pub fn TableMap.of(table: Node) -> TableMap {
+    let width = find_width(table)
+    let height = table.len()
+    if height > 0 && width > MAX_SLOTS / height { return TableMap { problems: [.TooLarge] } }
+    let m = TableMap { width, height, slots: Vec.filled(width * height, 0), column_widths: Vec.filled(width, .None) }
+    let work = MapWork { counts: Vec.filled(width, .None) }
+    let slot: u64 = 0
+    let pos: u64 = 0
+    for row in 0..height {
+        let cells = table.child(row)
+        pos += 1
+        for cell in cells.content.nodes {
+            while slot < m.slots.len() && m.slots[slot] != 0 { slot += 1 }
+            place_cell(mut m, mut work, cell, pos, row, slot)
+            slot += colspan(cell)
+            pos += cell.size()
+        }
+        let missing: u64 = 0
+        while slot < (row + 1) * width {
+            if m.slots[slot] == 0 { missing += 1 }
+            slot += 1
+        }
+        if missing > 0 { m.problems.push(.Missing { row, count: missing }) }
+        pos += 1
+    }
+    if width == 0 || height == 0 { m.problems.push(.Empty) }
+    if work.collides { scan_cells(mut m, table) }
+    let counts = work.counts
+    if counts.any({ c => match c { .Some(k) => k.count < height, .None => false } }) { find_wrong_widths(mut m, table, counts) }
+    m
+}
+
+/// Puts a cell in its slots, the first of which is `first`.
+priv fn place_cell(mut m: TableMap, mut work: MapWork, cell: Node, pos: u64, row: u64, first: u64) {
+    let across = colspan(cell)
+    let down = rowspan(cell)
+    let widths = cell_widths(cell.attrs) ?? []
+    for h in 0..down {
+        if row + h >= m.height {
+            m.problems.push(.LongRowspan { pos, count: down - h })
+            break
+        }
+        for w in 0..across {
+            let slot = first + h * m.width + w
+            if slot < m.slots.len() && m.slots[slot] == 0 {
+                m.slots[slot] = pos
+            } else {
+                work.collides = true
+                m.problems.push(.Collision { row, pos, count: across - w })
+            }
+            if w < widths.len() && widths[w] != 0.0 { count_width(mut work.counts, slot % m.width, widths[w]) }
+        }
+    }
+    if work.collides || first >= m.slots.len() { return }
+    let left = first % m.width
+    let top = first / m.width
+    m.cells.push(PlacedCell { pos, rect: CellRect { left, top, right: std.num.min<u64>(left + across, m.width), bottom: std.num.min<u64>(top + down, m.height) } })
+    note_widths(mut m.column_widths, left, widths)
+}
+
+priv fn count_width(mut counts: Vec<Option<ColumnCount>>, column: u64, width: f64) {
+    if counts[column] is .Some(c) {
+        if c.width == width { counts[column] = .Some(ColumnCount { width, count: c.count + 1 }) }
+        else if c.count == 1 { counts[column] = .Some(ColumnCount { width, count: 1 }) }
+    } else { counts[column] = .Some(ColumnCount { width, count: 1 }) }
+}
+
+priv fn note_widths(mut columns: Vec<Option<f64>>, left: u64, widths: Vec<f64>) {
+    for i in 0..widths.len() {
+        let column = (left + i) % columns.len()
+        if widths[i] > 0.0 && columns[column] is .None { columns[column] = .Some(widths[i]) }
+    }
+}
+
+/// Finds the cells from the slots, for a table where some collide.
+priv fn scan_cells(mut m: TableMap, table: Node) {
+    m.cells.clear()
+    m.column_widths = Vec.filled(m.width, .None)
+    let seen: std.Set<u64> = std.Set.new()
+    for i in 0..m.slots.len() {
+        let pos = m.slots[i]
+        if pos == 0 || !seen.insert(pos) { continue }
+        let rect = CellRect { left: i % m.width, top: i / m.width, right: i % m.width + 1, bottom: i / m.width + 1 }
+        while rect.right < m.width && m.slots[i + rect.right - rect.left] == pos { rect.right += 1 }
+        while rect.bottom < m.height && m.slots[i + m.width * (rect.bottom - rect.top)] == pos { rect.bottom += 1 }
+        m.cells.push(PlacedCell { pos, rect })
+        if table.node_at(pos) is .Some(cell) { note_widths(mut m.column_widths, rect.left, cell_widths(cell.attrs) ?? []) }
+    }
+    m.cells.sort_by({ a, b => a.pos.cmp(b.pos) })
+}
+
+/// Reports the cells whose widths are not those most cells of their columns have, before all else.
+priv fn find_wrong_widths(mut m: TableMap, table: Node, counts: Vec<Option<ColumnCount>>) {
+    let found: Vec<TableProblem> = []
+    let seen: std.Set<u64> = std.Set.new()
+    for i in 0..m.slots.len() {
+        let pos = m.slots[i]
+        if pos == 0 || !seen.insert(pos) { continue }
+        let .Some(cell) = table.node_at(pos) else { continue }
+        let across = colspan(cell)
+        let has = cell_widths(cell.attrs) ?? []
+        let widths: Vec<f64> = Vec.filled(std.num.max<u64>(across, has.len()), 0.0)
+        for j in 0..has.len() { widths[j] = has[j] }
+        let is_wrong = false
+        for j in 0..across {
+            let .Some(c) = counts[(i + j) % m.width] else { continue }
+            if j < has.len() && has[j] == c.width { continue }
+            widths[j] = c.width
+            is_wrong = true
+        }
+        if is_wrong { found.push(.WrongWidths { pos, widths }) }
+    }
+    found.append_move(std.mem.take(mut m.problems))
+    m.problems = move found
+}
+
+/// How many columns the widest row has, with the cells of rows above that span into it.
+priv fn find_width(table: Node) -> u64 {
+    let widest: u64 = 0
+    // The cells of rows above: the row before which they end, and their columns.
+    let open: Vec<(u64, u64)> = []
+    for row in 0..table.len() {
+        open.retain({ o => o.0 > row })
+        let width: u64 = 0
+        for o in open { width += o.1 }
+        for cell in table.child(row).content.nodes {
+            width += colspan(cell)
+            if rowspan(cell) > 1 { open.push((row + rowspan(cell), colspan(cell))) }
+        }
+        widest = std.num.max<u64>(widest, width)
+    }
+    widest
+}
+
+/// What the cell at `pos` covers. None when no cell starts there.
+pub fn TableMap.find_cell(m: TableMap, pos: u64) -> Option<CellRect> {
+    let low: u64 = 0
+    let high = m.cells.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if m.cells[mid].pos == pos { return .Some(m.cells[mid].rect) }
+        if m.cells[mid].pos < pos { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// The cell next to the one at `pos`. None at the edge of the table.
+pub fn TableMap.next_cell(m: TableMap, pos: u64, axis: Axis, direction: Direction) -> Option<u64> {
+    let r = m.find_cell(pos) ?? return .None
+    let forward = direction == .Forward
+    if axis == .Horizontal {
+        if (if forward { r.right == m.width } else { r.left == 0 }) { return .None }
+        return .Some(m.slots[r.top * m.width + if forward { r.right } else { r.left - 1 }])
+    }
+    if (if forward { r.bottom == m.height } else { r.top == 0 }) { return .None }
+    .Some(m.slots[r.left + m.width * if forward { r.bottom } else { r.top - 1 }])
+}
+
+/// The smallest rectangle with the cells at `a` and `b` in it. Cells may reach out of it.
+pub fn TableMap.rect_between(m: TableMap, a: u64, b: u64) -> Option<CellRect> {
+    let from = m.find_cell(a) ?? return .None
+    let to = m.find_cell(b) ?? return .None
+    .Some(from.union(to))
+}
+
+/// The cells whose first slot is in a rectangle, row by row.
+pub fn TableMap.cells_in(m: TableMap, rect: CellRect) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: std.Set<u64> = std.Set.new()
+    for row in rect.top..rect.bottom {
+        for col in rect.left..rect.right {
+            let at = row * m.width + col
+            let pos = m.slots[at]
+            if !seen.insert(pos) { continue }
+            let starts_left = col == rect.left && col > 0 && m.slots[at - 1] == pos
+            let starts_above = row == rect.top && row > 0 && m.slots[at - m.width] == pos
+            if !starts_left && !starts_above { out.push(pos) }
+        }
+    }
+    out
+}
+
+/// Where a cell that starts at a row and column goes in the table's content: before the first cell of
+/// the row from that column on, or at its end.
+pub fn TableMap.position_at(m: TableMap, row: u64, col: u64, table: Node) -> u64 {
+    if row >= table.len() { return table.content.size }
+    let start = table.content.offset_at(row)
+    // Past the cells of rows above that span into this one.
+    let at = row * m.width + col
+    let end = (row + 1) * m.width
+    while at < end && m.slots[at] < start { at += 1 }
+    if at >= end { start + table.child(row).size() - 1 } else { m.slots[at] }
+}
+
+/// Whether all cells of a column are header cells.
+pub fn TableMap.is_header_column(m: TableMap, table: Node, col: u64) -> bool {
+    for row in 0..m.height { if !is_header_at(table, m.slots[col + row * m.width]) { return false } }
+    true
+}
+
+/// Whether all cells of a row are header cells.
+pub fn TableMap.is_header_row(m: TableMap, table: Node, row: u64) -> bool {
+    for col in 0..m.width { if !is_header_at(table, m.slots[col + row * m.width]) { return false } }
+    true
+}
+
+priv fn is_header_at(table: Node, pos: u64) -> bool {
+    match table.node_at(pos) { .Some(cell) => cell.kind.table_role() == .Some(.HeaderCell), .None => false }
+}
+
+/// The attributes of a cell without `count` columns of the ones it covers, from its column `at` on.
+priv fn without_columns(attrs: Attrs, at: u64, count: u64) -> Attrs {
+    let out = attrs.clone()
+    let span = attrs.get_u64("colspan") ?? 1
+    out.set("colspan", std.json.Value.from_u64(std.num.max<u64>(span.saturating_sub(count), 1)))
+    if cell_widths(attrs) is .Some(widths) {
+        let left: Vec<f64> = []
+        for i in 0..widths.len() { if i < at || i >= at + count { left.push(widths[i]) } }
+        out.set("colwidth", if left.any({ w => w > 0.0 }) { widths_json(left) } else { std.json.Value.Null })
+    }
+    out
+}
+
+/// The attributes of a cell that covers `count` columns more, before its column `at`.
+priv fn with_columns(attrs: Attrs, at: u64, count: u64) -> Attrs {
+    let out = attrs.clone()
+    let span = attrs.get_u64("colspan") ?? 1
+    out.set("colspan", std.json.Value.from_u64(span + count))
+    if cell_widths(attrs) is .Some(widths) {
+        let more: Vec<f64> = []
+        let place = std.num.min<u64>(at, widths.len())
+        for i in 0..widths.len() + 1 {
+            if i == place { for _ in 0..count { more.push(0.0) } }
+            if i < widths.len() { more.push(widths[i]) }
+        }
+        out.set("colwidth", if more.any({ w => w > 0.0 }) { widths_json(more) } else { std.json.Value.Null })
+    }
+    out
+}

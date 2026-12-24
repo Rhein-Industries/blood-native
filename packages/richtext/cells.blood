@@ -1,0 +1,251 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/tables/cell_selection.rs and tables/util.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Selections of table cells, and finding the cell or table around a position.
+namespace richtext
+
+/// Whether selected cells are whole rows or columns. A selection that is stays so when the table
+/// changes.
+@derive(Copy, Eq, Show) pub enum CellReach { Part, Rows, Columns, Table }
+
+/// Whether the selection is all cells of one or more columns.
+pub fn Selection.is_columns(s: Selection) -> bool { s is .Cells { reach, .. } && (reach == .Columns || reach == .Table) }
+
+/// Whether the selection is all cells of one or more rows.
+pub fn Selection.is_rows(s: Selection) -> bool { s is .Cells { reach, .. } && (reach == .Rows || reach == .Table) }
+
+/// A table around a position: where its content starts and how it is laid out.
+priv struct TableAround { table: view Node, start: u64, map: TableMap }
+
+priv fn is_row(n: Node) -> bool { n.kind.table_role() == .Some(.Row) }
+
+/// Whether a cell starts right after a position.
+priv fn points_at_cell(p: ResolvedPos) -> bool { p.depth > 0 && is_row(p.parent()) && p.index(p.depth) < p.parent().len() && p.text_offset() == 0 }
+
+/// The table that a position before one of its cells is in.
+priv fn table_around(p: ResolvedPos) -> TableAround {
+    let table = p.node(p.depth - 1)
+    TableAround { table, start: p.start(p.depth - 1), map: TableMap.of(table) }
+}
+
+priv fn in_same_table(a: ResolvedPos, b: ResolvedPos) -> bool { a.depth == b.depth && a.depth >= 1 && a.start(a.depth - 1) == b.start(b.depth - 1) }
+
+/// The cells between the ones that start at `anchor` and `head`. None unless both are cells of the
+/// same table.
+pub fn Selection.cells(doc: Node, anchor: u64, head: u64) -> Option<Selection> {
+    let a = resolve_in(doc, anchor)
+    let b = resolve_in(doc, head)
+    if a.pos != anchor || b.pos != head || !points_at_cell(a) || !points_at_cell(b) || !in_same_table(a, b) { return .None }
+    cells_between(table_around(a), anchor, head)
+}
+
+priv fn cells_between(at: TableAround, anchor: u64, head: u64) -> Option<Selection> {
+    let rect = at.map.rect_between(anchor - at.start, head - at.start) ?? return .None
+    let cell = at.table.node_at(head - at.start) ?? return .None
+    let rows = rect.left == 0 && rect.right == at.map.width
+    let columns = rect.top == 0 && rect.bottom == at.map.height
+    let reach: CellReach = if rows && columns { .Table } else if rows { .Rows } else if columns { .Columns } else { .Part }
+    .Some(.Cells { anchor, head, from: head + 1, to: head + 1 + cell.content.size, reach })
+}
+
+/// All cells of the rows from the one of the cell at `anchor` to that of the one at `head`.
+pub fn Selection.rows(doc: Node, anchor: u64, head: u64) -> Option<Selection> { reaching(doc, anchor, head, .Horizontal) }
+
+/// All cells of the columns from the one of the cell at `anchor` to that of the one at `head`.
+pub fn Selection.columns(doc: Node, anchor: u64, head: u64) -> Option<Selection> { reaching(doc, anchor, head, .Vertical) }
+
+/// Moves the ends of a selection of cells to the edges of the table along an axis.
+priv fn reaching(doc: Node, anchor: u64, head: u64, axis: Axis) -> Option<Selection> {
+    let a = resolve_in(doc, anchor)
+    let b = resolve_in(doc, head)
+    if a.pos != anchor || b.pos != head || !points_at_cell(a) || !points_at_cell(b) || !in_same_table(a, b) { return .None }
+    let at = table_around(a)
+    let m: view TableMap = at.map
+    let from = m.find_cell(anchor - at.start) ?? return .None
+    let to = m.find_cell(head - at.start) ?? return .None
+    let is_row = axis == .Horizontal
+    let swap = if is_row { from.left > to.left } else { from.top > to.top }
+    // The end that comes first in the table goes to its first edge, the other to its last.
+    let first = if swap { to } else { from }
+    let last = if swap { from } else { to }
+    let first_pos = if swap { head } else { anchor }
+    let last_pos = if swap { anchor } else { head }
+    if is_row {
+        if first.left > 0 { first_pos = at.start + m.slots[first.top * m.width] }
+        if last.right < m.width { last_pos = at.start + m.slots[m.width * (last.top + 1) - 1] }
+    } else {
+        if first.top > 0 { first_pos = at.start + m.slots[first.left] }
+        if last.bottom < m.height { last_pos = at.start + m.slots[m.width * (m.height - 1) + last.right - 1] }
+    }
+    if swap { cells_between(at, last_pos, first_pos) } else { cells_between(at, first_pos, last_pos) }
+}
+
+/// Selected cells after a change that moved their ends. Rows and columns stay whole ones.
+priv fn map_cells(doc: Node, anchor: u64, head: u64, reach: CellReach) -> Selection {
+    let found: Option<Selection> = match reach {
+        .Rows | .Table => Selection.rows(doc, anchor, head),
+        .Columns => Selection.columns(doc, anchor, head),
+        .Part => .None,
+    }
+    if found is .Some(s) { return s }
+    Selection.cells(doc, anchor, head) ?? Selection.between(doc, anchor, head)
+}
+
+/// What selected cells cover, with the table they are in.
+priv struct SelectedCells { at: TableAround, rect: CellRect }
+
+priv fn selected_rect(doc: Node, s: Selection) -> Option<SelectedCells> from { doc } {
+    if s is .Cells { anchor, head, .. } {
+        let at = table_around(resolve_in(doc, anchor))
+        let rect = at.map.rect_between(anchor - at.start, head - at.start) ?? return .None
+        return .Some(SelectedCells { at, rect })
+    }
+    .None
+}
+
+/// Where the selected cells start, in the order of the document. Empty when no cells are selected.
+pub fn Selection.cell_positions(s: Selection, doc: Node) -> Vec<u64> {
+    let c = selected_rect(doc, s) ?? return []
+    let out = c.at.map.cells_in(c.rect).map({ pos => pos + c.at.start })
+    out.sort()
+    out
+}
+
+/// The content of the selected cells, that of the head first.
+priv fn cell_ranges(doc: Node, s: Selection, first: Range) -> Vec<Range> {
+    let out: Vec<Range> = [first]
+    for pos in s.cell_positions(doc) {
+        if pos + 1 == first.from { continue }
+        if doc.node_at(pos) is .Some(cell) { out.push(Range { from: pos + 1, to: pos + 1 + cell.content.size }) }
+    }
+    out
+}
+
+/// The selected cells as rows of a table, or as the table when all of it is selected. A cell that
+/// reaches out of the rectangle is made as small as its part there, and is empty when it starts
+/// outside: then it holds its first block without what is in that.
+pub fn cells_content(doc: Node, s: Selection) -> Slice {
+    if s.is_rows() && s.is_columns() && s is .Cells { anchor, .. } {
+        let p = resolve_in(doc, anchor)
+        return Slice.new(Fragment.of([p.node(p.depth - 1).to_owned()]), 1, 1)
+    }
+    let c = selected_rect(doc, s) ?? return Slice.empty()
+    let table = c.at.table
+    let m: view TableMap = c.at.map
+    let seen: std.Set<u64> = std.Set.new()
+    let rows: Vec<Node> = []
+    for row in c.rect.top..c.rect.bottom {
+        let cells: Vec<Node> = []
+        for col in c.rect.left..c.rect.right {
+            let pos = m.slots[row * m.width + col]
+            if !seen.insert(pos) { continue }
+            let .Some(r) = m.find_cell(pos) else { continue }
+            let .Some(cell) = table.node_at(pos) else { continue }
+            cells.push(cut_cell(cell, r, c.rect))
+        }
+        rows.push(table.child(row).with_content(Fragment.of(cells)))
+    }
+    Slice.new(Fragment.of(rows), 1, 1)
+}
+
+/// A cell that covers `r` as it is in `part`.
+priv fn cut_cell(cell: Node, r: CellRect, part: CellRect) -> Node {
+    let attrs = cell.attrs.clone()
+    let left = part.left.saturating_sub(r.left)
+    let right = r.right.saturating_sub(part.right)
+    if left > 0 { attrs = without_columns(attrs, 0, left) }
+    if right > 0 { attrs = without_columns(attrs, r.right - r.left - left - right, right) }
+    if r.top < part.top || r.bottom > part.bottom {
+        attrs.set("rowspan", std.json.Value.from_u64(std.num.min<u64>(r.bottom, part.bottom) - std.num.max<u64>(r.top, part.top)))
+    }
+    let out = cell.clone()
+    out.attrs = attrs
+    if left == 0 && r.top >= part.top { return out }
+    out.with_content(Fragment.of([emptied(cell.child(0))]))
+}
+
+/// A block with nothing in its first textblock, and nothing else.
+priv fn emptied(n: Node) -> Node {
+    if n.len() == 0 { return n.clone() }
+    if n.inline_content() { return n.with_content(Fragment.new()) }
+    n.with_content(Fragment.of([emptied(n.child(0))]))
+}
+
+/// The cells between the ones around two positions, or in them, for dragging from one to the other.
+/// Of tables in tables, those that hold both. None when they are in the same cell or not in one table.
+pub fn Selection.cells_around(doc: Node, anchor: u64, head: u64) -> Option<Selection> {
+    let a = cell_around(doc, anchor) ?? cell_near(doc, anchor) ?? return .None
+    let b = cell_around(doc, head) ?? cell_near(doc, head) ?? return .None
+    if a == b { return .None }
+    loop {
+        let from = resolve_in(doc, a)
+        let to = resolve_in(doc, b)
+        if in_same_table(from, to) { break }
+        if from.depth >= to.depth { a = outer_cell(doc, from) ?? return .None } else { b = outer_cell(doc, to) ?? return .None }
+    }
+    if a == b { return .None }
+    Selection.cells(doc, a, b)
+}
+
+/// The cell around the table that a position before a cell is in.
+priv fn outer_cell(doc: Node, p: ResolvedPos) -> Option<u64> {
+    if p.depth < 2 { return .None }
+    cell_around(doc, p.before(p.depth - 1))
+}
+
+/// Where the innermost cell with a position in it starts.
+pub fn cell_around(doc: Node, pos: u64) -> Option<u64> {
+    let p = resolve_in(doc, pos)
+    let d = p.depth
+    while d > 1 {
+        d -= 1
+        if is_row(p.node(d)) { return .Some(p.before(d + 1)) }
+    }
+    .None
+}
+
+/// Where the first cell in what comes right after a position starts, or else the last in what comes
+/// right before it.
+pub fn cell_near(doc: Node, pos: u64) -> Option<u64> {
+    let p = resolve_in(doc, pos)
+    let after = p.node_after()
+    let at = p.pos
+    while after is .Some(n) {
+        if n.kind.is_cell() { return .Some(at) }
+        after = match n.content.first() { .Some(c) => .Some(c.to_owned()), .None => .None }
+        at += 1
+    }
+    let before = p.node_before()
+    at = p.pos
+    while before is .Some(n) {
+        if n.kind.is_cell() { return .Some(at - n.size()) }
+        before = match n.content.last() { .Some(c) => .Some(c.to_owned()), .None => .None }
+        at = at.saturating_sub(1)
+    }
+    .None
+}
+
+/// Whether the head of the selection is in a table.
+pub fn EditorState.is_in_table(s: EditorState) -> bool {
+    let p = resolve_in(s.doc, s.selection.head())
+    for d in 1..p.depth + 1 { if is_row(p.node(d)) { return true } }
+    false
+}
+
+/// Where the cell that commands work on starts: the last of the selected ones, or the one around the
+/// head of the selection or next to it.
+pub fn EditorState.current_cell(s: EditorState) -> Option<u64> {
+    if s.selection is .Cells { anchor, head, .. } { return .Some(std.num.max<u64>(anchor, head)) }
+    if s.selection is .Node { from, .. } && s.selection.selected_node(s.doc) is .Some(n) && n.kind.is_cell() { return .Some(from) }
+    let head = s.selection.head()
+    .Some(cell_around(s.doc, head) ?? cell_near(s.doc, head) ?? return .None)
+}
+
+/// Where the innermost table with a position in it starts.
+pub fn table_at(doc: Node, pos: u64) -> Option<u64> {
+    let p = resolve_in(doc, pos)
+    let d = p.depth
+    while d > 0 {
+        if p.node(d).kind.is_table() { return .Some(p.before(d)) }
+        d -= 1
+    }
+    .None
+}

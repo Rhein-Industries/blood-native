@@ -1,0 +1,356 @@
+// Ported from nsh crates/nsh-core/src/runtime/updater.rs and crates/nsh-updater/src/lib.rs
+// (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace updater
+
+priv const APP_URL: str = "https://x.dev/app.tar.gz"
+priv const PAYLOAD: [u8; 16] = b"0123456789abcdef"
+
+/// `bytes` at [[APP_URL]], as a manifest describes it.
+priv fn wanted(bytes: [u8]) -> Wanted {
+    Wanted { url: APP_URL, sha256: sha256(bytes), size: .Some(bytes.len()) }
+}
+
+/// Two tries after the first, a second apart.
+priv fn few() -> Options { Options { attempts: 2, backoff: std.time.seconds(1) } }
+
+/// None at all.
+priv fn once() -> Options { Options { attempts: 0 } }
+
+priv fn yes(_p: Progress) -> bool { true }
+
+priv fn dropped(bytes: u64) -> Step { .Drop { bytes } }
+
+priv fn refused(why: str) -> Step { .Refuse { why: why.clone(), again: true } }
+
+/// Why the fetch failed, or "".
+priv fn fetch_end(want: Wanted, dest: str, options: Options, report: |Progress| -> bool) -> str needs { Transport, std.sys.Fs, std.sys.Clock } {
+    fetch(want, dest, options, report) catch {
+        Error.Canceled => return "canceled",
+        Error.Download { why } => return why.clone(),
+        std.sys.IoError { path, .. } => return "file system: $path",
+        e => return "$e",
+    }
+    ""
+}
+
+/// Fetches `bytes` into `dir/app` from a server that follows `script`, with what it was asked.
+priv struct Run { asked: Vec<u64>, seen: Vec<Progress>, slept: u64, error: str }
+
+priv fn run(dir: str, served: [u8], want: Wanted, options: Options, script: Vec<Step>, go_on: |Progress| -> bool) -> Run needs { std.sys.Fs } {
+    let shelf = one_file(APP_URL, served, script)
+    let seen: Vec<Progress> = []
+    let error: str = ""
+    let slept: u64 = 0
+    provide { Scripted(shelf.share()), std.sys.Clock.Test } {
+        error = fetch_end(want, "$dir/app", options, { now =>
+            seen.push(now)
+            go_on(now)
+        })
+        slept = std.sys.Clock.now()
+    }
+    Run { asked: offsets(move shelf), seen, slept, error }
+}
+
+priv fn file_is(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let have: Option<Vec<u8>> = try std.sys.Fs.read(path)
+    have is .Some(got) && got.view_of() == bytes
+}
+
+/// Writes a file, and the directories above it.
+priv fn put(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, bytes.to_vec())?
+}
+
+priv fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? true }
+
+test "a download is checked for size and hash" {
+    let cases: Vec<(Vec<Vec<u8>>, Option<u64>, bool)> = [
+        ([[104], [105]], .Some(2), true),
+        ([[104, 105]], .None, true),
+        ([[104, 111]], .Some(2), false),
+        ([[104, 105, 33]], .Some(2), false),
+        ([[104]], .Some(2), false),
+        ([], .None, false),
+    ]
+    for (chunks, size, ok) in cases {
+        let check = Check.new(Wanted { size, ..wanted(b"hi") }, once())
+        let took = true
+        for chunk in chunks { if (try check.update(chunk)) is .Err(_) { took = false } }
+        assert (took && (try check.finish()) is .Ok(_)) == ok
+    }
+    // A hash in capitals is the same hash.
+    let loud = Check.new(Wanted { sha256: std.text.ascii_upper_str(sha256(b"hi")).clone(), ..wanted(b"hi") }, once())
+    assert loud.update(b"hi")? == 2
+    loud.finish()?
+}
+
+test "without a size, a download still ends somewhere" {
+    let endless = Check.new(Wanted { size: .None, ..wanted(b"hi") }, Options { max_size: 4 })
+    assert endless.update(b"abcd")? == 4
+    assert (try endless.update(b"e")) is .Err(.Download { .. })
+}
+
+test "a broken download goes on from the bytes it has" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let first = run(at, PAYLOAD, wanted(PAYLOAD), once(), [dropped(6)], yes)
+        assert first.error == "connection reset" && first.asked == [0]
+        assert file_is("$at/app.part", PAYLOAD[..6]) && !is_there("$at/app")
+        let second = run(at, PAYLOAD, wanted(PAYLOAD), once(), [dropped(5)], yes)
+        assert second.asked == [6] && file_is("$at/app.part", PAYLOAD[..11])
+        assert second.seen == [Progress { received: 6, total: .Some(16) }, Progress { received: 11, total: .Some(16) }]
+        let third = run(at, PAYLOAD, wanted(PAYLOAD), once(), [], yes)
+        assert third.error == "" && third.asked == [11]
+        assert third.seen == [Progress { received: 11, total: .Some(16) }, Progress { received: 16, total: .Some(16) }]
+        assert !is_there("$at/app.part") && file_is("$at/app", PAYLOAD)
+    }
+}
+
+test "passing failures are retried from the partial file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        // Each pass brings something, so two retries are enough for all of them.
+        let r = run(at, PAYLOAD, wanted(PAYLOAD), few(), [dropped(4), dropped(4), .Status { code: 503 }, .Short { bytes: 4 }], yes)
+        assert r.error == "" && r.asked == [0, 4, 8, 8, 12]
+        assert file_is("$at/app", PAYLOAD)
+        // The short 206 needs no wait, because a server may cap its answers.
+        assert r.slept == 1_000_000_000 + 1_000_000_000 + 2_000_000_000
+    }
+}
+
+test "retries give up without progress and keep the part" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let r = run(at, PAYLOAD, wanted(PAYLOAD), few(), [dropped(5), refused("connection refused"), refused("connection refused")], yes)
+        assert r.error == "connection refused" && r.asked == [0, 5, 5]
+        assert file_is("$at/app.part", PAYLOAD[..5])
+        // One second, then two.
+        assert r.slept == 3_000_000_000
+        // Nothing at all leaves nothing.
+        let none = run(at, PAYLOAD, Wanted { sha256: sha256(b"x"), ..wanted(PAYLOAD) }, few(), [.Status { code: 404 }], yes)
+        assert none.error == "HTTP 404" && none.asked == [5]
+    }
+}
+
+test "a missing file, a refused redirect and a cancellation are not retried" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let gone = run(at, PAYLOAD, wanted(PAYLOAD), few(), [.Status { code: 404 }], yes)
+        assert gone.error == "HTTP 404" && gone.asked == [0] && !is_there("$at/app.part")
+        let redirect = run(at, PAYLOAD, wanted(PAYLOAD), few(), [.Refuse { why: "redirect to plain HTTP", again: false }], yes)
+        assert redirect.error == "redirect to plain HTTP" && redirect.asked == [0]
+        // Canceled at the first bytes: they stay for the next time.
+        let canceled = run(at, PAYLOAD, wanted(PAYLOAD), few(), [], { _ => false })
+        assert canceled.error == "canceled" && canceled.asked == [0] && !is_there("$at/app")
+        assert file_is("$at/app.part", PAYLOAD[..7])
+        // Canceled while it waits to try again.
+        let waiting = run(at, PAYLOAD, wanted(PAYLOAD), Options { backoff: std.time.seconds(60) }, [refused("connection reset")], { _ => false })
+        assert waiting.error == "canceled" && waiting.asked == [7] && waiting.slept == 0
+    }
+}
+
+test "the longest wait there is can be canceled" {
+    provide { std.sys.Clock.Test } {
+        for retry in [1u32, 5, 4_294_967_295] {
+            assert (try wait(std.time.Duration { ns: std.i64.MAX }, retry, { => false })) is .Err(.Canceled)
+        }
+        // A wait below zero is none.
+        wait(std.time.Duration { ns: std.i64.MIN }, 5, { => true })?
+        assert std.sys.Clock.now() == 0
+    }
+}
+
+test "a server that ignores the range starts over" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let payload = b"abcdefg"
+        put("$at/app.part", payload[..5])?
+        let r = run(at, payload, wanted(payload), once(), [.IgnoreRange], yes)
+        // The progress never jumped to 5 before it went back.
+        assert r.asked == [5] && r.seen == [Progress { received: 7, total: .Some(7) }]
+        assert !is_there("$at/app.part") && file_is("$at/app", payload)
+    }
+}
+
+test "a corrupt part is downloaded again from the start, once" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        put("$at/app.part", b"XXXXX")?
+        let r = run(at, PAYLOAD, wanted(PAYLOAD), few(), [], yes)
+        assert r.error == "" && r.asked == [5, 0] && file_is("$at/app", PAYLOAD)
+        // More bytes than there should be are dropped before anything is asked.
+        std.sys.Fs.remove("$at/app")?
+        put("$at/app.part", b"0123456789abcdef and more")?
+        let long = run(at, PAYLOAD, wanted(PAYLOAD), few(), [], yes)
+        assert long.asked == [0] && file_is("$at/app", PAYLOAD)
+    }
+}
+
+test "a file that isn't the manifest's never arrives" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        // Same length, one bit off.
+        let tampered = run(at, b"0123456789abcdeg", wanted(PAYLOAD), few(), [], yes)
+        assert tampered.error.starts_with("SHA-256 ") && tampered.asked == [0]
+        assert !is_there("$at/app") && !is_there("$at/app.part")
+        // Too long: refused at the first byte too many.
+        let long = run(at, b"0123456789abcdef0123456789", wanted(PAYLOAD), few(), [], yes)
+        assert long.error == "more than the 16 bytes the manifest says" && !is_there("$at/app")
+        assert long.seen.len() == 2 && !is_there("$at/app.part")
+        // Too short, though the server says that is all.
+        let short = run(at, PAYLOAD[..9], wanted(PAYLOAD), few(), [], yes)
+        assert short.error == "9 bytes, the manifest says 16" && !is_there("$at/app") && !is_there("$at/app.part")
+    }
+}
+
+test "a truncated body is not the end of the file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        // The manifest has no size, so only the server's own count shows it.
+        let r = run(at, PAYLOAD, Wanted { size: .None, ..wanted(PAYLOAD) }, few(), [.Short { bytes: 6 }], yes)
+        assert r.error == "" && r.asked == [0, 6] && file_is("$at/app", PAYLOAD)
+    }
+}
+
+test "416 finishes a complete part and drops a stale one" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        let unsized = Wanted { size: .None, ..wanted(PAYLOAD) }
+        put("$at/app.part", PAYLOAD)?
+        let done = run(at, PAYLOAD, unsized, once(), [.Status { code: 416 }], yes)
+        assert done.error == "" && done.asked == [16] && file_is("$at/app", PAYLOAD) && !is_there("$at/app.part")
+        std.sys.Fs.remove("$at/app")?
+        put("$at/app.part", b"stale-oversized-bytes-on-disk")?
+        let stale = run(at, PAYLOAD, unsized, once(), [.Status { code: 416 }], yes)
+        assert stale.error == "" && stale.asked == [29, 0] && file_is("$at/app", PAYLOAD)
+        // A server that has nothing for a whole request isn't asked again.
+        std.sys.Fs.remove("$at/app")?
+        let never = run(at, PAYLOAD, unsized, few(), [.Status { code: 416 }], yes)
+        assert never.error == "HTTP 416" && never.asked == [0]
+    }
+}
+
+test "what is already there needs no request" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        put("$at/app.part", PAYLOAD)?
+        let part = run(at, PAYLOAD, wanted(PAYLOAD), once(), [], yes)
+        assert part.asked.is_empty() && part.error == "" && file_is("$at/app", PAYLOAD) && !is_there("$at/app.part")
+        let again = run(at, PAYLOAD, wanted(PAYLOAD), once(), [], yes)
+        assert again.asked.is_empty() && again.seen == [Progress { received: 16, total: .Some(16) }]
+        // Unless it has been changed since.
+        put("$at/app", b"0123456789abcdeX")?
+        let changed = run(at, PAYLOAD, wanted(PAYLOAD), once(), [], yes)
+        assert changed.asked == [0] && file_is("$at/app", PAYLOAD)
+    }
+}
+
+test "a server that caps its answers is asked for the rest" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        put("$at/app.part", PAYLOAD[..4])?
+        let slices: Vec<Step> = [.Slice { bytes: 4 }, .Slice { bytes: 4 }, .Slice { bytes: 4 }]
+        let r = run(at, PAYLOAD, wanted(PAYLOAD), once(), slices, yes)
+        assert r.error == "" && r.asked == [4, 8, 12] && file_is("$at/app", PAYLOAD)
+    }
+}
+
+test "a body that starts elsewhere or is empty is not written" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        put("$at/app.part", PAYLOAD[..4])?
+        let off = run(at, PAYLOAD, wanted(PAYLOAD), once(), [.Misaligned], yes)
+        assert off.error == "the body starts at byte 5, not 4" && file_is("$at/app.part", PAYLOAD[..4])
+        std.sys.Fs.remove("$at/app.part")?
+        let empty = run(at, PAYLOAD, wanted(PAYLOAD), once(), [.Short { bytes: 0 }], yes)
+        assert empty.error == "empty response" && !is_there("$at/app.part")
+    }
+}
+
+test "a second download of the same file is refused, a link in its place too" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("updater")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let at = dir.path()
+        std.sys.Fs.with_lock("$at/app.part.lock", .ExclusiveNonBlocking, { =>
+            let r = run(at, PAYLOAD, wanted(PAYLOAD), few(), [], yes)
+            assert r.error == "another download of this update is in progress" && r.asked.is_empty()
+        })?
+        // Someone else's link in a shared folder must not send the bytes to another file.
+        put("$at/victim", b"mine")?
+        std.sys.Fs.symlink("$at/victim", "$at/app.part")?
+        let linked = run(at, PAYLOAD, wanted(PAYLOAD), once(), [], yes)
+        assert linked.error == "file system: $at/app.part" && file_is("$at/victim", b"mine")
+    }
+}
+
+test "a feed is read, checked and offered" {
+    let feed = feed_of_version("1.2.0")?
+    let text = std.json.encode(test_manifest("1.3.0", "app.tar.gz"))
+    let files: std.Map<str, Vec<u8>> = std.Map.new()
+    files.insert("https://dl.example.com/app/latest.json", bytes_of(text))
+    let shelf = server(files, [], 7)
+    defer release_server(move shelf)
+    // Without its signature it's worth nothing.
+    provide { Scripted(shelf.share()) } {
+        assert (try feed.look("linux-x86_64", .Everyone)) is .Err(.Download { why }) && why.contains("latest.json.sig: HTTP 404")
+    }
+    files.insert("https://dl.example.com/app/latest.json.sig", signature_of(text))
+    let signed = server(files, [], 7)
+    defer release_server(move signed)
+    provide { Scripted(signed.share()) } {
+        assert feed.look("linux-x86_64", .Everyone)? is .Some(update) && update.url == "https://dl.example.com/app/app.tar.gz"
+        assert feed.look("windows-x86_64", .Everyone)? is .None
+    }
+    // Cut short on the way, broken off, or far too big.
+    for step in [Step.Short { bytes: 20 }, Step.Drop { bytes: 20 }, Step.Status { code: 500 }] {
+        let bad = server(files, [step.clone()], 7)
+        defer release_server(move bad)
+        provide { Scripted(bad.share()) } { assert (try feed.look("linux-x86_64", .Everyone)) is .Err(.Download { .. }) }
+    }
+    files.insert("https://dl.example.com/app/latest.json", Vec.zeroed_u8(1_048_577))
+    let big = std.sync.Shared.new_mutex<Server>(Server { files, script: [], piece: 65_536 })
+    defer release_server(move big)
+    provide { Scripted(big.share()) } {
+        assert (try feed.look("linux-x86_64", .Everyone)) is .Err(.Download { why }) && why.ends_with("over 1 MiB")
+    }
+}
+
+test "notes come from their own file, or else from the manifest" {
+    let update = Available { version: "2.0.0", notes: .Some("Fixes"), localized_notes: std.Map.new(), url: "https://x.dev/a", sha256: .None, size: .None, delta: .None }
+    update.localized_notes.insert("ja", NotesFile { url: "https://x.dev/ja.md", sha256: sha256("修正") })
+    update.localized_notes.insert("fr", NotesFile { url: "https://x.dev/ja.md", sha256: SOME_HASH })
+    update.localized_notes.insert("de", NotesFile { url: "https://x.dev/de.md", sha256: SOME_HASH })
+    let shelf = one_file("https://x.dev/ja.md", bytes_of("修正"), [])
+    defer release_server(move shelf)
+    provide { Scripted(shelf.share()) } {
+        assert update.read_notes("ja-JP") == .Some("修正")
+        // Changed, missing, or not in this language.
+        for locale in ["fr", "de", "en"] { assert update.read_notes(locale) == .Some("Fixes") }
+    }
+}

@@ -285,7 +285,7 @@ void tray_menu(UINT number) {
     is_open = TRUE;
     /* Otherwise it stays when the user clicks elsewhere. */
     SetForegroundWindow(helper);
-    int chosen = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON | (GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : 0u), i->at.x, i->at.y, helper, NULL);
+    int chosen = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | (GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : 0u), i->at.x, i->at.y, helper, NULL);
     is_open = FALSE;
     /* As Windows wants it, or the next one closes at once. The icon may have gone meanwhile. */
     PostMessageW(helper, WM_NULL, 0, 0);

@@ -439,6 +439,12 @@ static void page_links(void) {
 
     /* All the way: Windows starts the app for a link, and the one that runs hears of it. */
     memset(events, 0, sizeof events);
+    /* Wine knows no links of a single user. */
+    BOOL wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
+    if (wine) {
+        RegSetKeyValueW(HKEY_CLASSES_ROOT, L"bloodcheck", L"URL Protocol", REG_SZ, L"", 2);
+        RegSetKeyValueW(HKEY_CLASSES_ROOT, L"bloodcheck\\shell\\open\\command", NULL, REG_SZ, command, (DWORD)(wcslen(command) + 1) * 2);
+    }
     o = ask(BN_ASK_OPEN_URL, "u"), out_text(&o, "bloodcheck:hello?a=1&b=%20");
     s = asked(&o, "u");
     In in;
@@ -447,6 +453,7 @@ static void page_links(void) {
     go_on(200);
     check("a link opens the app that runs", is_done(s) && args && args[0] && wcscmp(args[0], L"bloodcheck:hello?a=1&b=%20") == 0 && !args[1] && events[BN_EV_REOPEN] == 1, "%s, %ls, opened again %d times", s, args && args[0] ? args[0] : L"nothing", events[BN_EV_REOPEN]);
     if (args) free_wides(args);
+    if (wine) RegDeleteTreeW(HKEY_CLASSES_ROOT, L"bloodcheck");
 
     o = ask(41, "links");
     out_words(&o, 1, "bloodtaken");
@@ -574,13 +581,18 @@ static void page_dialogs(void) {
     PostMessageW(d, WM_COMMAND, IDCANCEL, 0);
     s = said("d", 5000);
     check("one that is closed says no files", strcmp(s, "files") == 0, "%s", s);
-    dialog(BN_ASK_OPEN, "", TRUE);
+    WCHAR *inner = in_folder(L"inner");
+    CreateDirectoryW(inner, NULL);
+    dialog(BN_ASK_OPEN, "inner", TRUE);
     d = window_like(NULL, L"Checked dialog", 8000);
     go_on(800);
     PostMessageW(d, WM_COMMAND, IDOK, 0);
     s = said("d", 5000);
-    char *in = narrow(folder);
-    check("a folder can be chosen", strncmp(s, "files <", 7) == 0 && strstr(s, "chosen.txt") == NULL, "%s, in %s", s, in);
+    char *in = narrow(inner);
+    snprintf(want, sizeof want, "files <%s>", in);
+    check("a folder can be chosen", _stricmp(s, want) == 0, "%s, not %s", s, want);
+    RemoveDirectoryW(inner);
+    free(inner);
     if (strcmp(s, "nothing") == 0 && d) PostMessageW(d, WM_COMMAND, IDCANCEL, 0);
     free(in);
 
@@ -605,6 +617,8 @@ static void page_dialogs(void) {
     if (d) SetForegroundWindow(d);
     go_on(200);
     type(VK_ESCAPE);
+    /* The one of Wine knows no Escape. */
+    if (IsWindow(d) && GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version")) PostMessageW(d, WM_CLOSE, 0, 0);
     chosen = answer(BN_TELL_CHOSEN, "r", 3000, &answered, NULL) ? in_u32(&answered) : 77;
     check("and with Escape, which is the button that cancels", chosen == 0, "%u: %s", chosen, said("r", 0));
 
@@ -632,6 +646,7 @@ static void page_dialogs(void) {
             GetSystemTimeAsFileTime(&now);
             double ms = (double)((ULONGLONG)now.dwHighDateTime << 32 | now.dwLowDateTime) / 10000 - 11644473600000.0;
             found |= _stricmp(path, nm) == 0 && fabs(at - ms) < 60000;
+            if (!found) printf("        %s, %g s ago\n", path, (ms - at) / 1000);
             free(path), free(mime);
         }
     }
@@ -726,7 +741,7 @@ static void page_tray(void) {
     m = window_like(L"#32768", NULL, 3000);
     go_on(200);
     menu_text(m, text, sizeof text);
-    check("the app hears that it opens, and may change it", told, "it does not hear it");
+    check("the app hears that it opens, and may change it", told && strcmp(text, "[New]") == 0, "%d, %s", told, text);
     type(VK_ESCAPE);
     go_on(200);
     check("a menu that is closed says nothing", strcmp(chosen_in("icon", 200), "nothing") == 0, "%s", chosen_in("icon", 0));

@@ -383,7 +383,9 @@ void recent_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     else if (what == ADD && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) failed_with(tag, HRESULT_FROM_WIN32(GetLastError()));
     else {
         if (what == ADD) {
-            SHAddToRecentDocs(SHARD_PATHW, path);
+            ITEMIDLIST *item = ILCreateFromPathW(path);
+            if (item) SHAddToRecentDocs(SHARD_PIDL, item);
+            if (item) ILFree(item);
             /* Windows writes it down a little later. */
             for (int i = 0; i < 10 && !is_used(path); i++) Sleep(100);
         }

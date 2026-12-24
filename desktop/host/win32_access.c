@@ -1216,9 +1216,7 @@ void bn_access_announce(BnStr text, BOOL at_once) {
 
 void bn_access_go_on_from(BnView *v) {
     reads_from = v->id;
-    if (!bn_uia.answer || !bn_uia.listening()) return;
-    v = element_of(v);
-    if (v) bn_uia.raise(&provider_of(v)->simple, DID_FOCUS);
+    if (bn_uia.answer && bn_uia.listening()) tell_focus();
 }
 
 LRESULT bn_access_object(HWND window, WPARAM w, LPARAM l) {

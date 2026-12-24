@@ -34,7 +34,7 @@ extern char said_text[8192]; /* its last answer */
 /* Everything it says in a stretch of time. */
 const char *said_for(double ms, uint32_t kinds);
 #define ONLY(kind) (1u << (kind))
-#define ANY (~(ONLY(BN_EV_FRAME) | ONLY(BN_EV_ENV)))
+#define ANY (~(ONLY(BN_EV_FRAME) | ONLY(BN_EV_ENV) | ONLY(BN_EV_FACTS)))
 #define MAIN (ANY & ~(ONLY(BN_EV_HOVER) | ONLY(BN_EV_ACTIVE) | ONLY(BN_EV_FOCUS) | ONLY(BN_EV_SELECT)))
 /* What a field says besides the keys it leaves to the app. */
 #define IN_FIELDS (MAIN & ~ONLY(BN_EV_KEY))
@@ -111,6 +111,9 @@ void shared_finger(void);
 void first_orders(void);
 void by_a_view(void); /* without a window manager */
 
+/* replay_life.c */
+void page_life(void); /* with a window manager */
+
 /* replay_parts.c */
 void page_parts(void);
 
@@ -128,6 +131,7 @@ void page_roles(void);
 void read_controls(void);
 extern int lost_elements;     /* how many a screen reader found in the wrong place */
 void said_links(void);        /* the links in texts, for screen readers */
+void said_acts(void);         /* what it offers to do, and what it says by itself */
 void said_more(void);         /* what an app may say of a view beyond its name */
 const char *read_names(void); /* every element with its name and states, a line for each */
 void drop_element(void);      /* before the window closes */

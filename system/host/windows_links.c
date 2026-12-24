@@ -67,9 +67,12 @@ static BOOL can_be_key(const WCHAR *s) { return *s && wcslen(s) < 200 && !wcspbr
 
 static WCHAR *scheme_key(const WCHAR *scheme) { return joined(CLASSES, scheme, NULL); }
 
-/* Another app that is there has the scheme. */
+/* Another app that is there has the scheme, for this user or for all of them. */
 static BOOL is_taken(const WCHAR *key) {
-    WCHAR *at = joined(key, L"\\shell\\open\\command", NULL), *command = registry_text(at, NULL), *owner = registry_text(key, L"BloodApp"), *other = command ? program_of(command) : NULL;
+    WCHAR *at = joined(key, L"\\shell\\open\\command", NULL), *command = registry_text(at, NULL), all[1024];
+    DWORD size = sizeof all;
+    if (!command && RegGetValueW(HKEY_LOCAL_MACHINE, at, NULL, RRF_RT_REG_SZ, NULL, all, &size) == ERROR_SUCCESS) command = copy_wide(all);
+    WCHAR *owner = registry_text(key, L"BloodApp"), *other = command ? program_of(command) : NULL;
     BOOL ours = !command || starts_this(command) || (owner && wcscmp(owner, app_id) == 0);
     BOOL taken = !ours && GetFileAttributesW(other) != INVALID_FILE_ATTRIBUTES;
     free(at), free(command), free(owner), free(other);

@@ -22,27 +22,6 @@ static void on_room(GtkAdjustment *a, gpointer data) {
     gtk_widget_queue_draw(GTK_WIDGET(((BnView *)data)->holder));
 }
 
-/* GTK keeps a wheel that turns down from the page even over an area that only scrolls sideways. So what
- * scrolls that area hears of its own direction alone, and of the other one while Shift swaps them. */
-static gboolean before_wheel(GtkEventControllerLegacy *c, GdkEvent *e, gpointer data) {
-    BnView *v = data;
-    if (gdk_event_get_event_type(e) != GDK_SCROLL) return FALSE;
-    gboolean swapped = (gdk_event_get_modifier_state(e) & GDK_SHIFT_MASK) != 0;
-    GListModel *all = gtk_widget_observe_controllers(gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(c)));
-    for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
-        GtkEventController *s = g_list_model_get_item(all, i);
-        if (GTK_IS_EVENT_CONTROLLER_SCROLL(s)) {
-            GtkEventControllerScrollFlags f = gtk_event_controller_scroll_get_flags(GTK_EVENT_CONTROLLER_SCROLL(s)) & ~GTK_EVENT_CONTROLLER_SCROLL_BOTH_AXES;
-            if (v->scroll_x || (swapped && v->scroll_y)) f |= GTK_EVENT_CONTROLLER_SCROLL_HORIZONTAL;
-            if (v->scroll_y || (swapped && v->scroll_x)) f |= GTK_EVENT_CONTROLLER_SCROLL_VERTICAL;
-            gtk_event_controller_scroll_set_flags(GTK_EVENT_CONTROLLER_SCROLL(s), f);
-        }
-        g_object_unref(s);
-    }
-    g_object_unref(all);
-    return FALSE;
-}
-
 static void release_inner(BnView *v) {
     if (v->settling) g_source_remove(v->settling);
     v->settling = 0;
@@ -73,10 +52,6 @@ void bn_view_set_inner(BnView *v, GtkWidget *inner) {
     v->inner = inner;
     if (inner) gtk_widget_insert_before(inner, GTK_WIDGET(v), gtk_widget_get_first_child(GTK_WIDGET(v)));
     if (v->holder) {
-        GtkEventController *c = gtk_event_controller_legacy_new();
-        gtk_event_controller_set_propagation_phase(c, GTK_PHASE_CAPTURE);
-        g_signal_connect(c, "event", G_CALLBACK(before_wheel), v);
-        gtk_widget_add_controller(inner, c);
         g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(inner)), "value-changed", G_CALLBACK(on_scrolled), v);
         g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(inner)), "value-changed", G_CALLBACK(on_scrolled), v);
         g_signal_connect(gtk_scrolled_window_get_hadjustment(GTK_SCROLLED_WINDOW(inner)), "changed", G_CALLBACK(on_room), v);
@@ -222,6 +197,7 @@ static void make_edit(BnView *v, gboolean many) {
         gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(scroller), t);
         gtk_text_view_set_wrap_mode(GTK_TEXT_VIEW(t), GTK_WRAP_WORD_CHAR);
         gtk_text_view_set_accepts_tab(GTK_TEXT_VIEW(t), FALSE);
+        bn_watch_scroller(v, scroller);
         bn_view_set_inner(v, scroller);
         GtkTextBuffer *b = gtk_text_view_get_buffer(GTK_TEXT_VIEW(t));
         g_signal_connect(b, "changed", G_CALLBACK(on_text), v);
@@ -462,9 +438,9 @@ static void set_text(BnView *v, BnIn *in) {
 const char *bn_link_at(BnView *v, double x, double y) {
     if (!v->links || !v->layout) return NULL;
     graphene_rect_t r = bn_inside(v, &v->look, v->frame.w, v->frame.h);
-    if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(r.size.width + 0.6));
+    if (pango_layout_get_width(v->layout) >= 0) pango_layout_set_width(v->layout, bn_units(r.size.width + BN_HAIR));
     int at, trailing;
-    if (!pango_layout_xy_to_index(v->layout, bn_units(x - r.origin.x), bn_units(y - r.origin.y), &at, &trailing)) return NULL;
+    if (!pango_layout_xy_to_index(v->layout, bn_units(x - r.origin.x - bn_text_shift(v->layout, r.size.width)), bn_units(y - r.origin.y), &at, &trailing)) return NULL;
     for (guint i = 0; i < v->links->len; i++) {
         BnLink *l = &g_array_index(v->links, BnLink, i);
         if ((guint)at >= l->from && (guint)at < l->to) return l->url;

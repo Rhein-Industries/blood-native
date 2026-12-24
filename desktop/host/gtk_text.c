@@ -113,6 +113,19 @@ G_GNUC_END_IGNORE_DEPRECATIONS
     return l;
 }
 
+float bn_text_shift(PangoLayout *l, float room) {
+    if (pango_layout_get_width(l) >= 0) return 0; /* Pango has it in place */
+    PangoAlignment side = pango_layout_get_alignment(l);
+    gboolean rtl = pango_layout_line_get_resolved_direction(pango_layout_get_line_readonly(l, 0)) == PANGO_DIRECTION_RTL;
+    if (side != PANGO_ALIGN_CENTER && rtl != (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL)) side = side == PANGO_ALIGN_LEFT ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_LEFT;
+    PangoRectangle r;
+    pango_layout_get_extents(l, NULL, &r);
+    float spare = room - (float)r.width / PANGO_SCALE;
+    /* A text that is too long runs over at its end. */
+    if (spare < 0) return rtl ? spare : 0;
+    return side == PANGO_ALIGN_LEFT ? 0 : side == PANGO_ALIGN_CENTER ? spare / 2 : spare;
+}
+
 /* ---- sizes ---- */
 
 static void sizes_of(PangoLayout *l, double *w, double *h, double *baseline) {
@@ -236,8 +249,8 @@ static char *css_of(BnTextStyle t, uint32_t hint) {
 
 static void load_sheet(void) {
     GString *all = g_string_new(".bn-plain, .bn-plain text { background: none; } .bn-plain { padding: 0; min-height: 0; }\n"
-        /* Themes color what is selected in an entry, not in a GtkText on its own. */
-        ".bn-plain > selection { background-color: alpha(@theme_selected_bg_color, 0.35); }\n");
+        /* Themes show what is selected in a line only inside an entry of GTK's. */
+        ".bn-plain > selection { background-color: rgba(141, 141, 141, 0.5); } .bn-plain > selection:focus-within { background-color: alpha(@theme_selected_bg_color, 0.3); }\n");
     GHashTableIter i;
     gpointer r;
     g_hash_table_iter_init(&i, rules);

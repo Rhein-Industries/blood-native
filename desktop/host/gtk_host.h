@@ -56,7 +56,7 @@ struct _BnView {
     gboolean leaves_out; /* it or a view inside did not draw something that was too far away */
     guint glide;        /* the scrolling under way */
 
-    gboolean hovered, active;
+    gboolean hovered, active, dragging, over; /* `over`: something is dragged over it */
     GtkEventController *click, *drag, *motion, *wheel, *drop;
     GSimpleAction *press; /* for screen readers */
 
@@ -83,6 +83,8 @@ void bn_push(BnEvent ev);
 gboolean bn_is_waiting(BnView *v, uint8_t kind);
 BnView *bn_find(uint64_t id);
 BnView *bn_owner(GtkWidget *w);
+/* Whether it was made in this very update, so that nobody has seen it yet. */
+gboolean bn_is_new(BnView *v);
 void bn_root_resized(int w, int h);
 void bn_scroll_to(BnView *v, double x, double y, gboolean smooth);
 
@@ -104,8 +106,30 @@ void bn_offer_press(BnView *v);
 gboolean bn_press_link(BnView *v, const char *url);
 void bn_key(const char *name, uint32_t mods);
 void bn_set_hovered(BnView *v, gboolean on);
+/* Lets the wheel and the keys that nobody used go on from `scroller`, which is inside `v`. */
+void bn_watch_scroller(BnView *v, GtkWidget *scroller);
 /* Where the caret stands in the node that text is typed into. */
 void bn_type_at(BnView *v, BnRect at);
+
+/* What counts as a double click, a triple one and so on. */
+int bn_count_clicks(BnView *v, uint32_t button, double x, double y);
+
+/* The window manager holds the pointer now: the release of its button is not heard here. */
+void bn_pointer_taken(void);
+/* Takes the press of `g` for itself: no other view hears of it any more. */
+void bn_claim(GtkGesture *g);
+
+/* gtk_window.c */
+/* Puts right what GTK would stumble over. Call it before GTK starts. */
+void bn_before_start(void);
+extern const char *bn_nvidia; /* the file that is there with NVIDIA's driver */
+/* A press on a view that is a title bar or an edge of the window, and a drag that began with it. */
+void bn_bar_pressed(BnView *v, GtkGesture *g, guint button, double x, double y);
+void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy);
+const char *bn_edge_cursor(uint32_t wants);
+uint32_t bn_window_state(void); /* of BN_ENV_* */
+void bn_maximize(void);
+void bn_restore(void);
 
 /* gtk_view.c */
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
@@ -127,6 +151,11 @@ void bn_view_drop_content(BnView *v);
 void bn_update_bars(BnView *v);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 const char *bn_link_at(BnView *v, double x, double y);
+/* The core takes a size up to this much over whole pixels for whole pixels. Lines must still break as
+ * they were measured. */
+#define BN_HAIR 0.02
+/* How far a text whose lines are as long as they are starts from the left edge of `room`. */
+float bn_text_shift(PangoLayout *l, float room);
 
 /* gtk_access.c */
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind);

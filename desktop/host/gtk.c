@@ -14,7 +14,7 @@ static GQueue events = G_QUEUE_INIT;
 static GByteArray *current; /* the event bn_next returned */
 static gint woken;
 static gint64 started;
-static guint64 births;
+static guint64 births, known; /* views made so far, and before the update at hand */
 static gboolean shown, frame_asked;
 static guint fonts;         /* how often the system's fonts changed */
 static int stage_w, stage_h;
@@ -30,6 +30,8 @@ BnView *bn_owner(GtkWidget *w) {
     }
     return NULL;
 }
+
+gboolean bn_is_new(BnView *v) { return bn_applying && v->born > known; }
 
 double bn_now(void) {
     if (!started) started = g_get_monotonic_time();
@@ -174,8 +176,7 @@ static void push_env(void) {
     if (lower && strstr(lower, "contrast")) flags |= BN_ENV_CONTRAST;
     if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
     if (gtk_window_is_active(GTK_WINDOW(bn_window))) flags |= BN_ENV_ACTIVE;
-    if (gtk_window_is_maximized(GTK_WINDOW(bn_window))) flags |= BN_ENV_MAXIMIZED;
-    if (gtk_window_is_fullscreen(GTK_WINDOW(bn_window))) flags |= BN_ENV_FULLSCREEN;
+    flags |= bn_window_state();
     g_free(theme);
     g_free(lower);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(bn_window));
@@ -187,6 +188,9 @@ void bn_root_resized(int w, int h) {
     stage_w = w;
     stage_h = h;
     push_env();
+    /* GTK is about to place what is inside and to paint. An app that waits answers right now, so that this
+     * frame already shows what it makes of the new size. */
+    if (shown) bn_turn();
 }
 
 static void on_surroundings(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; push_env(); }
@@ -207,11 +211,12 @@ static void on_fonts(GObject *o, GParamSpec *p, gpointer data) {
 
 static const char *const look_settings[] = {"notify::gtk-application-prefer-dark-theme", "notify::gtk-theme-name", "notify::gtk-enable-animations"};
 static const char *const window_states[] = {"notify::is-active", "notify::maximized", "notify::fullscreened"};
-static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba"};
+static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba", "notify::gtk-hint-font-metrics", "notify::gtk-font-rendering"};
 
 /* GTK does not say whether the desktop is dark; the settings portal does. */
 static GDBusConnection *bus;
 static guint portal;
+static int own_dark = -1; /* what GTK's settings said before the portal did */
 
 static void portal_says(GVariant *value) {
     GVariant *v = g_variant_ref(value);
@@ -223,7 +228,12 @@ static void portal_says(GVariant *value) {
     /* 1 is dark, 2 light, and anything else no preference. */
     if (bn_window && g_variant_is_of_type(v, G_VARIANT_TYPE_UINT32)) {
         guint32 n = g_variant_get_uint32(v);
-        if (n == 1 || n == 2) g_object_set(gtk_widget_get_settings(bn_window), "gtk-application-prefer-dark-theme", n == 1, NULL);
+        GtkSettings *s = gtk_widget_get_settings(bn_window);
+        gboolean is, says = n == 1 || n == 2, dark = n == 1;
+        g_object_get(s, "gtk-application-prefer-dark-theme", &is, NULL);
+        if (own_dark < 0) own_dark = is;
+        if (!says) { dark = own_dark; own_dark = -1; }
+        if (dark != is) g_object_set(s, "gtk-application-prefer-dark-theme", dark, NULL);
     }
     g_variant_unref(v);
 }
@@ -279,6 +289,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     if (bn_window) return 0;
     char *t = bn_dup((BnStr){(const char *)title, (uint32_t)title_len});
     name_program(t);
+    bn_before_start();
     if (!gtk_init_check()) { g_free(t); return 0; }
     bn_now();
     views = g_hash_table_new(g_int64_hash, g_int64_equal);
@@ -295,11 +306,12 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     for (size_t i = 0; i < G_N_ELEMENTS(window_states); i++) g_signal_connect(bn_window, window_states[i], G_CALLBACK(on_surroundings), NULL);
     GtkSettings *s = gtk_widget_get_settings(bn_window);
     for (size_t i = 0; i < G_N_ELEMENTS(look_settings); i++) g_signal_connect(s, look_settings[i], G_CALLBACK(on_surroundings), NULL);
-    for (size_t i = 0; i < G_N_ELEMENTS(font_settings); i++) g_signal_connect(s, font_settings[i], G_CALLBACK(on_fonts), NULL);
+    for (size_t i = 0; i < G_N_ELEMENTS(font_settings); i++) if (g_object_class_find_property(G_OBJECT_GET_CLASS(s), font_settings[i] + strlen("notify::"))) g_signal_connect(s, font_settings[i], G_CALLBACK(on_fonts), NULL);
     bn_input_open();
     /* The window has its surface, and so its scale, but shows only with the first content. */
     gtk_widget_realize(bn_window);
     g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::scale", G_CALLBACK(on_surroundings), NULL);
+    g_signal_connect(gtk_native_get_surface(GTK_NATIVE(bn_window)), "notify::state", G_CALLBACK(on_surroundings), NULL);
     g_bus_get(G_BUS_TYPE_SESSION, NULL, on_bus, NULL);
     push_locale();
     push_env();
@@ -512,6 +524,8 @@ static void on_pasted(GObject *clipboard, GAsyncResult *result, gpointer data) {
     g_free(text);
 }
 
+static void paste(BnView *v, GdkClipboard *from) { gdk_clipboard_read_text_async(from, NULL, on_pasted, g_memdup2(&v->id, sizeof v->id)); }
+
 static void resize(float w, float h) {
     if (w >= 1 && h >= 1) gtk_window_set_default_size(GTK_WINDOW(bn_window), (int)MIN(w, 30000), (int)MIN(h, 30000));
 }
@@ -519,7 +533,7 @@ static void resize(float w, float h) {
 static void apply(BnIn *in, uint8_t op) {
     BnView *v = NULL;
     /* Every operation up to the choice of a text names its node first. */
-    if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT) v = bn_find(bn_u64(in));
+    if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT || op == BN_OP_PASTE_SELECTED) v = bn_find(bn_u64(in));
     if (!v || v != fresh || op < BN_OP_FRAME || op > BN_OP_EXTENT) place_fresh();
     switch (op) {
     case BN_OP_CREATE: create(in); break;
@@ -557,9 +571,12 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_OPEN_URL: { BnStr u = bn_str(in); if (!in->bad) open_url(u); break; }
     case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad) resize(w, h); break; }
     case BN_OP_MINIMIZE: gtk_window_minimize(GTK_WINDOW(bn_window)); break;
-    case BN_OP_MAXIMIZE: if (gtk_window_is_maximized(GTK_WINDOW(bn_window))) gtk_window_unmaximize(GTK_WINDOW(bn_window)); else gtk_window_maximize(GTK_WINDOW(bn_window)); break;
+    case BN_OP_MAXIMIZE: bn_maximize(); break;
+    case BN_OP_RESTORE: bn_restore(); break;
     case BN_OP_FULLSCREEN: { uint8_t on = bn_u8(in); if (in->bad) break; if (on) gtk_window_fullscreen(GTK_WINDOW(bn_window)); else gtk_window_unfullscreen(GTK_WINDOW(bn_window)); break; }
-    case BN_OP_PASTE: if (v) gdk_clipboard_read_text_async(gtk_widget_get_clipboard(bn_window), NULL, on_pasted, g_memdup2(&v->id, sizeof v->id)); break;
+    case BN_OP_PASTE: if (v) paste(v, gtk_widget_get_clipboard(bn_window)); break;
+    case BN_OP_COPY_SELECTED: { char *t = bn_dup(bn_str(in)); if (!in->bad) gdk_clipboard_set_text(gtk_widget_get_primary_clipboard(bn_window), t); g_free(t); break; }
+    case BN_OP_PASTE_SELECTED: if (v) paste(v, gtk_widget_get_primary_clipboard(bn_window)); break;
     case BN_OP_TYPE_AT: {
         BnRect r;
         r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
@@ -574,7 +591,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     BnIn in = {bytes, bytes + len, 0};
     if (!bn_window) return 0;
     uint32_t version = bn_u32(&in);
-    guint64 since = births;
+    known = births;
     gboolean whole = FALSE;
     if (version != BN_WIRE_VERSION) in.bad = 1;
     bn_changes = 0;
@@ -589,7 +606,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     place_fresh();
     bn_update_reach();
     bn_link_views();
-    if (whole) bn_read_out(since);
+    if (whole) bn_read_out(known);
     if (whole && !shown) {
         shown = TRUE;
         gtk_window_present(GTK_WINDOW(bn_window));

@@ -1,0 +1,175 @@
+// Ported from nsh crates/nsh-platform-linux/src/desktop_file.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Desktop entries: the `.desktop` files that tell a Linux desktop how to start an app, what it opens
+/// and whether it starts at login. See the Desktop Entry Specification.
+namespace system
+
+/// The program an `Exec` value starts, `exec` being without the escapes of its text. None for one that
+/// the specification does not allow, such as `"/a"-b`, which shells and GLib read as a longer word.
+priv fn program_of(exec: str) -> Option<str> {
+    let s = std.text.trim_start(exec)
+    let out = ""
+    if s.starts_with("\"") {
+        let at: u64 = 1
+        let from = at
+        loop {
+            if at >= s.len() { return .None }
+            let c = s.byte(at)
+            if c == '"' { break }
+            if c == '\\' {
+                out.push(s[from..at])
+                at += 1
+                if at >= s.len() { return .None }
+                from = at
+            }
+            at += 1
+            continue
+        }
+        out.push(s[from..at])
+        if at + 1 < s.len() && s.byte(at + 1) != ' ' && s.byte(at + 1) != '\t' { return .None }
+    } else {
+        let end = s.find_byte_from(0, { c => c == ' ' || c == '\t' }) ?? s.len()
+        out = s[..end].clone()
+        for i in 0..out.len() { if out.byte(i) == '"' || out.byte(i) == '\'' || out.byte(i) == '\\' { return .None } }
+    }
+    let program = out.replace("%%", "%")
+    if program.is_empty() { .None } else { .Some(program) }
+}
+
+/// The value of `key` in the group `[Desktop Entry]`, without its escapes. The last one counts, as for
+/// GLib.
+priv fn entry_value(text: str, key: str) -> Option<str> {
+    let found: Option<str> = .None
+    let inside = false
+    for raw in text.split("\n") {
+        // Only ASCII white space is trimmed: other spaces belong to the value.
+        let line = ascii_trimmed(raw)
+        if line.starts_with("[") && line.ends_with("]") {
+            inside = line == "[Desktop Entry]"
+            continue
+        }
+        if !inside { continue }
+        let .Some(at) = line.find_byte_from(0, { c => c == '=' }) else { continue }
+        if ascii_trimmed(line[..at]) == key { found = .Some(unescaped(ascii_trimmed(line[at + 1..]))) }
+    }
+    found
+}
+
+/// A value that is `true` or `1`, `false` or `0`. None for anything else.
+priv fn entry_flag(text: str, key: str) -> Option<bool> {
+    match entry_value(text, key)? {
+        "true" | "1" => .Some(true)
+        "false" | "0" => .Some(false)
+        _ => .None
+    }
+}
+
+priv fn ascii_trimmed(s: view str) -> str { s.clone().trim_bytes { c => std.text.is_ascii_space(c) } }
+
+/// A text as an entry writes it. Spaces and tabs at the ends, which readers trim, are written as
+/// escapes too.
+priv fn escaped(value: str) -> str {
+    let blank = 0u64
+    while blank < value.len() && (value.byte(blank) == ' ' || value.byte(blank) == '\t') { blank += 1 }
+    let end = value.len()
+    while end > blank && (value.byte(end - 1) == ' ' || value.byte(end - 1) == '\t') { end -= 1 }
+    let out = ""
+    let from: u64 = 0
+    for i in 0..value.len() {
+        let is_edge = i < blank || i >= end
+        let mark = match value.byte(i) {
+            '\\' => "\\\\"
+            ' ' if is_edge => "\\s"
+            '\t' if is_edge => "\\t"
+            '\n' => "\\n"
+            '\r' => "\\r"
+            _ => continue
+        }
+        out.push(value[from..i])
+        out.push(mark)
+        from = i + 1
+    }
+    out.push(value[from..])
+    out
+}
+
+/// Undoes `escaped`.
+priv fn unescaped(value: str) -> str {
+    let out = ""
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < value.len() {
+        if value.byte(at) != '\\' || at + 1 == value.len() {
+            at += 1
+            continue
+        }
+        out.push(value[from..at])
+        from = at + 2
+        match value.byte(at + 1) {
+            's' => out.push(" ")
+            'n' => out.push("\n")
+            't' => out.push("\t")
+            'r' => out.push("\r")
+            // The character itself.
+            _ => from = at + 1
+        }
+        at += 2
+    }
+    out.push(value[from..])
+    out
+}
+
+/// The characters that make an argument of `Exec` need quotes.
+priv const RESERVED: str = " \t\n\r\"'\\><~|&;$$*?#()`%="
+
+/// One argument of `Exec`, in quotes only if it needs them: some launchers take the first word with them.
+priv fn exec_word(arg: str) -> str {
+    let is_plain = !arg.is_empty()
+    for i in 0..arg.len() { for k in 0..RESERVED.len() { if arg.byte(i) == RESERVED.byte(k) { is_plain = false } } }
+    if is_plain { return arg.clone() }
+    let quoted = arg.replace("\\", "\\\\").replace("\"", "\\\"").replace("`", "\\`").replace("$$", "\\$$").replace("%", "%%")
+    escaped("\"$quoted\"")
+}
+
+/// A name for people, on one line.
+priv fn one_line(name: str) -> str {
+    let out = ""
+    for c in name.chars() { if c < ' ' || c == 0x7f { out.push(" ") } else { std.text.push_scalar(mut out, c) } }
+    out
+}
+
+/// Whether an app id can name a file.
+priv fn names_file(id: str) -> bool {
+    if id.is_empty() || id.starts_with(".") { return false }
+    for i in 0..id.len() { if id.byte(i) == '/' || id.byte(i) < ' ' || id.byte(i) == 0x7f { return false } }
+    true
+}
+
+/// The text of a file, or none if there is no such file. Bytes that are no UTF-8 are replaced.
+priv fn read_entry(path: str) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(path)? { return .None }
+    .Some(std.text.from_utf8_lossy(std.sys.Fs.read(path)?))
+}
+
+/// Writes a file so that a reader sees the old one or the new one, never a part.
+priv fn save_whole(folder: str, name: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    let draft = "$folder/.$name.new"
+    std.sys.Fs.write(draft, std.slice.to_vec(std.bytes.of_str(text)))?
+    std.sys.Fs.rename(draft, "$folder/$name")?
+}
+
+/// The person's folder for what `variable` names, such as `$XDG_CONFIG_HOME`, else `below` their home.
+priv fn xdg_folder(variable: str, below: str) -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty(variable) is .Some(dir) && dir.starts_with("/") { return .Some(dir) }
+    let home = std.sys.Env.var_non_empty("HOME")?
+    .Some("$home/$below")
+}
+
+/// Whether the app runs in a Flatpak or a Snap, whose paths mean nothing to the desktop and whose
+/// package says itself what the app opens.
+priv fn is_boxed(program: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let has_info = try { std.sys.Fs.exists("/.flatpak-info")? } catch { std.sys.IoError { .. } => false }
+    if has_info { return true }
+    // A program that a snap started has the variable too.
+    match std.sys.Env.var_non_empty("SNAP") { .Some(dir) => program.starts_with("$dir/"), .None => false }
+}

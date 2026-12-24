@@ -36,6 +36,11 @@ static GLogWriterOutput on_log(GLogLevelFlags level, const GLogField *fields, gs
     /* GTK counts for itself which widgets a button holds down, for the look of its own. It miscounts when the
      * pointer leaves the window or the widget goes away while a button is held, and mends that here. */
     if (strstr(text, "accounting of active state")) return G_LOG_WRITER_HANDLED;
+    /* When a text is dropped on a field of one line GTK 4.14 tells screen readers of one that is -1 letters long. */
+    if (strstr(text, "gtk_accessible_text_get_contents: assertion 'end >= start'")) return G_LOG_WRITER_HANDLED;
+    /* What is typed in a field of several lines can move its scroll bar after the layout of a frame, which then lacks
+     * the bar. */
+    if (strstr(text, "Trying to snapshot GtkGizmo")) return G_LOG_WRITER_HANDLED;
     if (complaints++ < 10) fprintf(stderr, "      %s: %s\n", domain, text);
     if (g_getenv("BN_TRAP")) G_BREAKPOINT();
     return G_LOG_WRITER_HANDLED;

@@ -2,6 +2,7 @@
 #ifndef BLOOD_NATIVE_GTK_HOST_H
 #define BLOOD_NATIVE_GTK_HOST_H
 
+#define BN_KNOWS_RARE
 #include "native_host.h"
 #include <gtk/gtk.h>
 

@@ -238,7 +238,7 @@ typedef struct {
     float ms, delay;
     uint32_t animate; /* BN_ANIMATE_* */
     float easing[4];
-    BnRare *rare;     /* NULL for most */
+    BnRare *rare;     /* NULL for most, and for all where BN_KNOWS_RARE is not defined before this file */
 } BnLook;
 
 static inline void bn_rare_free(BnRare *r) {
@@ -399,6 +399,11 @@ static inline BnLook bn_look(BnIn *in) {
         bn_easing(in, l.easing);
     }
     if (f & ~0x3fffu) l.rare = bn_rare(in, f);
+#ifndef BN_KNOWS_RARE
+    /* A host that knows nothing of it may copy a look and free both. */
+    bn_rare_free(l.rare);
+    l.rare = NULL;
+#endif
     return l;
 }
 
@@ -894,8 +899,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * What came later without another version, since a host goes past what it does not know. All of it is there in
  * the GTK host; a host that lacks some of it shows the rest as before:
  *
- * - BnRare, for filters, what is behind a box, cuts, masks, turns in space, motion that goes on by itself and
- *   times of their own for some of what changes. BN_ANIMATE_FILTER and its like tell what eases of it.
+ * - BnRare, for hosts that define BN_KNOWS_RARE before they include this file: filters, what is behind a box, cuts,
+ *   masks, turns in space, motion that goes on by itself and times of their own for some of what changes. BN_ANIMATE_FILTER and its like tell what eases of it.
  * - bn_text_more and BnLetters behind a text and a field: where lines are cut and stand, lines under letters,
  *   shadows, raised letters, features and axes of fonts, colors of the caret and of what is selected, and holes that
  *   other views lie in. A picture has its place and hard pixels.

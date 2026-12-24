@@ -19,31 +19,10 @@
 @interface BNHolder : UIView
 @end
 
-/* The text of one node, laid out once and drawn as it was measured. desktop/host/appkit_text.m makes
- * it for both hosts. */
-@interface BNText : NSObject {
-@public
-    BnText head;
-    NSString *plain;  /* as the app gave it */
-    BOOL has_links;
-    double w, h, baseline;
-}
-- (instancetype)initWithText:(BnIn *)in;
-- (instancetype)initWithString:(NSString *)s style:(BnTextStyle)t align:(uint8_t)align;
-/* Breaks the lines; a width below 0 leaves them as long as they are. Sizes are rounded to pixels
- * after measuring: with a little `slack` the lines break as they did then. */
-- (void)layOut:(double)width slack:(double)slack;
-- (NSUInteger)lines;
-/* How far ink may reach beyond the box of the lines. */
-- (double)overhang;
-/* Draws the lines that reach into `part`. */
-- (void)drawAt:(CGPoint)p selected:(NSRange)range in:(CGRect)part;
-- (NSUInteger)indexAt:(CGPoint)p;
-- (NSString *)linkAt:(CGPoint)p;      /* nil where there is none */
-- (void)eachLink:(void (^)(NSString *link, NSString *words))use;
-- (NSRange)wordAt:(NSUInteger)i clicks:(NSInteger)clicks;
-- (NSString *)shown;
-@end
+#define BN_FONT UIFont
+#define BN_COLOR UIColor
+/* The code behind this is that of the host for macOS: see uikit_names.h. */
+#include "../../desktop/host/appkit_shared.h"
 
 /* The view behind every node. Its anchor is its upper left corner, so its center is where it is.
  * Layers of its own draw its look, below and above those of its children; `inner` is UIKit's own
@@ -98,8 +77,9 @@
     BOOL redraw;        /* out of date */
     CGRect ink_all;     /* where there is something to draw */
     BOOL partly;        /* `ink` does not cover all of it */
-    BnAccess access;    /* its strings are not kept: see the three below */
-    NSString *access_label, *access_hint, *access_value;
+    BnAccess access;    /* its strings and actions are not kept: see below */
+    NSString *access_label, *access_hint, *access_value, *access_more;
+    NSArray<NSArray<NSString *> *> *access_actions; /* the name of each and what the user hears */
     id spoken;          /* stands for the node where VoiceOver sees others inside it */
     BOOL told;          /* `inner` speaks the value that the app gave */
     BOOL hovered, active, focused;
@@ -118,7 +98,7 @@ typedef struct {
 extern BNView *bn_stage;    /* holds the page and the overlays; nil without a scene */
 extern BOOL bn_applying;    /* the app's changes are being made */
 void bn_begin(UIView *in, NSData *saved); /* builds the stage and makes the app if there is none yet */
-void bn_end(void);          /* the stage goes; the app stays */
+void bn_close_stage(void);          /* the stage goes; the app stays */
 NSData *bn_saved(void);     /* what the app wants to have when it comes back */
 void bn_push(BnEvent ev);
 void bn_say(BNView *v, BnEvent ev);  /* about `v`, unless it is gone */
@@ -139,9 +119,25 @@ double bn_scale(void);
 BOOL bn_may_move(void);     /* unless the user asked for less motion */
 BOOL bn_is_rtl(void);
 
+void bn_leave_asked(uint32_t code); /* the system ends the app: tells it so at once */
+
 /* uikit_controller.m */
+void bn_nothing_asked(void); /* the app is another one: all is as if it had asked for nothing */
 void bn_set_title(NSString *s);
 void bn_set_fullscreen(BOOL on);
+void bn_set_appearance(uint8_t look);        /* 0 the system's, 1 light, 2 dark */
+void bn_set_status_bar(uint8_t text, BOOL hidden, BOOL animated);
+void bn_set_orientations(uint32_t which);    /* BN_PORTRAIT and so on, 0 for all that the app allows */
+
+/* uikit_system.m: what surrounds the app besides its window, and what it asks of the system */
+void bn_push_facts(void);    /* those that are news to the app */
+void bn_push_clock(void);
+void bn_push_woke(void);
+void bn_forget_facts(void);  /* the app is another one, which knows none of them */
+void bn_set_background(BOOL on);
+void bn_haptic(uint8_t tap); /* BN_TAP_* */
+void bn_haptics_ready(void); /* the user touches the screen, so one may be due soon */
+void bn_open_settings(void);
 
 /* uikit_view.m */
 void bn_view_set_look(BNView *v, BnLook look);
@@ -162,32 +158,9 @@ void bn_quietly(void (^change)(void)); /* without Core Animation's own animation
 CGRect bn_on_stage(BNView *v);
 extern BOOL bn_following;             /* views move along with the keyboard */
 
-/* uikit_look.m */
-@interface BNLook : NSObject
-- (instancetype)initOn:(CALayer *)host;
-- (void)show:(const BnLook *)l width:(double)w height:(double)h;
-@end
-CGColorRef bn_color(uint32_t c) CF_RETURNS_RETAINED;
-UIColor *bn_ns_color(uint32_t c);
-/* The outline of a view, `grow` larger on every side. */
-CGMutablePathRef bn_outline(const BnLook *l, double w, double h, double grow) CF_RETURNS_RETAINED;
-/* Rounds and clips `layer`, which has the size of the view less `inset` on every side. */
-void bn_clip(CALayer *layer, const BnLook *l, double w, double h, BnSides inset);
-BnStop *bn_unroll(const BnGradient *g, double reach, int *n);
-
-/* uikit_text.m */
-UIFont *bn_font(BnTextStyle t);
-double bn_line_height(UIFont *f);
-void bn_forget_fonts(void);           /* others may be there now */
-NSString *bn_cased(NSString *s, uint8_t text_case, BOOL *inside_word);
-void bn_with_appkit(CGContextRef c, void (^draw)(void)); /* what draws by UIKit's own means */
-
-/* uikit_canvas.m */
-void bn_canvas_paint(CGContextRef c, BnIn *in, UIColor *ink, BOOL up);
-CGImageRef bn_load_image(NSString *uri) CF_RETURNS_NOT_RETAINED; /* a file or a data: address */
-
 /* uikit_field.m */
 void bn_set_field(BNView *v, BnIn *in);
+void bn_dress_again(BNView *v);       /* the system's ways have changed, and the text in it stays */
 void bn_place_inner(BNView *v);
 void bn_set_inner(BNView *v, UIView *inner);
 void bn_select(BNView *v, NSUInteger from, NSUInteger to);
@@ -234,6 +207,8 @@ BOOL bn_drags(BNView *scroll);        /* a finger inside it belongs to a node th
 void bn_hover_again(void);            /* views moved under a resting pointer */
 void bn_settle(void);                 /* does what bn_hover_again asked for */
 void bn_let_go(void);                 /* of everything that is held down */
+void bn_want_back(BOOL on);           /* the app has something to go back to */
+BOOL bn_go_back(void);                /* without a gesture; NO if nobody wants it */
 void bn_show_menu(CGPoint on_stage);  /* what can be done with the selected text */
 void bn_set_pressed(BNView *v, BOOL on);
 BOOL bn_reached(BNView *v);           /* not behind a modal overlay */
@@ -276,6 +251,8 @@ void bn_view_set_access(BNView *v, BnAccess a);
 void bn_speak(BNView *v);             /* hands on to UIKit's own view what the app says about the node */
 void bn_text_changed(BNView *v);      /* a status or an alert around it is read out ... */
 void bn_read_out(uint64_t since);     /* ... by this; one born later than `since` is not news */
+void bn_announce(NSString *s, BOOL at_once);
+void bn_read_from(BNView *v);         /* VoiceOver goes on from here */
 void bn_tree_changed(BNView *opened); /* views came or went; `opened` is a new overlay or nil */
 
 #endif

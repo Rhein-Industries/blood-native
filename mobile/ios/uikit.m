@@ -53,6 +53,7 @@ BOOL bn_is_rtl(void) { return bn_stage.effectiveUserInterfaceLayoutDirection == 
 @implementation BNQueued
 @end
 
+static NSData *encode(const BnEvent *e, NSData *text, double time);
 static NSMutableArray<BNQueued *> *events;
 static uint64_t first; /* BN_NEW_VIEWS until the app has heard of the new stage */
 
@@ -112,6 +113,14 @@ BOOL bn_is_waiting(BNView *v, uint8_t kind) {
     return NO;
 }
 
+static NSData *encode(const BnEvent *e, NSData *text, double time) {
+    uint32_t len = (uint32_t)text.length;
+    NSMutableData *out = [NSMutableData dataWithCapacity:BN_EVENT_HEAD + len];
+    const struct { const void *p; size_t n; } parts[] = {{&e->kind, 1}, {&e->id, 8}, {&time, 8}, {&e->a, 8}, {&e->b, 8}, {&e->c, 8}, {&e->d, 8}, {&e->mods, 4}, {&e->code, 4}, {&len, 4}, {text.bytes, len}};
+    for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) if (parts[i].n) [out appendBytes:parts[i].p length:parts[i].n];
+    return out;
+}
+
 /* The next event as bytes, or nil. One from a view that is gone is passed over, also if another view
  * has its id by now. */
 static NSData *take(void) {
@@ -122,34 +131,54 @@ static NSData *take(void) {
         BNView *v = q->born ? bn_find(e->id) : nil;
         if (q->born && (!v || v->born != q->born)) continue;
         if (e->kind == BN_EV_ENV) first = 0;
-        uint32_t len = (uint32_t)q->text.length;
-        NSMutableData *out = [NSMutableData dataWithCapacity:BN_EVENT_HEAD + len];
-        const struct { const void *p; size_t n; } parts[] = {{&e->kind, 1}, {&e->id, 8}, {&q->time, 8}, {&e->a, 8}, {&e->b, 8}, {&e->c, 8}, {&e->d, 8}, {&e->mods, 4}, {&e->code, 4}, {&len, 4}, {q->text.bytes, len}};
-        for (size_t i = 0; i < sizeof parts / sizeof *parts; i++) if (parts[i].n) [out appendBytes:parts[i].p length:parts[i].n];
-        return out;
+        return encode(e, q->text, q->time);
     }
     return nil;
 }
 
 /* ---- the app ---- */
 
-/* An app that failed has lost its state, and what it shows would answer nobody any more. Ending here
- * leaves a report with the reason. */
-static void look_for_failure(void) {
-    int32_t code = blood_last_trap_code();
-    if (!code) return;
-    const char *why = blood_last_trap_msg();
-    [NSException raise:@"BNAppFailed" format:@"The app failed (%d): %s", code, why ? why : "it gave no reason"];
-}
-
 static BOOL stepping;
 static NSTimer *alarm_clock;
+static void clear_stage(void);
+
+/* Why the last call of the library failed, or nil if it did not. */
+static NSString *failure(void) {
+    int32_t code = blood_last_trap_code();
+    if (!code) return nil;
+    const char *why = blood_last_trap_msg();
+    return [NSString stringWithFormat:@"%s (%d)", why && *why ? why : "It gave no reason", code];
+}
+
+/* What the app shows would answer nobody any more. Ending here leaves a report with the reason. */
+static void give_up_on(NSString *why) { [NSException raise:@"BNAppFailed" format:@"The app failed: %@", why]; }
+
+static double call(NSData *event) {
+    static const uint8_t none[1];
+    return bn_app_step(app, event.length ? event.bytes : none, event.length, bn_now());
+}
+
+/* Lets an app that failed go on as it was before, on an empty stage. See BN_EV_FAILED. */
+static double recover(NSString *why) {
+    NSLog(@"The app failed and goes on as it was before: %@", why);
+    clear_stage();
+    bn_nothing_asked();
+    bn_want_back(NO);
+    double wait = call(encode(&(BnEvent){.kind = BN_EV_FAILED}, [why dataUsingEncoding:NSUTF8StringEncoding], bn_now()));
+    if (failure() || wait == BN_OVER) give_up_on(why);
+    /* If it failed over one of these, it has yet to hear of them. */
+    first = BN_NEW_VIEWS;
+    bn_push_env();
+    bn_forget_facts();
+    bn_push_clock();
+    return wait;
+}
 
 static void step(NSData *event) {
-    static const uint8_t none[1];
     stepping = YES;
-    double wait = bn_app_step(app, event.length ? event.bytes : none, event.length, bn_now());
-    look_for_failure();
+    double wait = call(event);
+    NSString *why = failure();
+    if (why) wait = recover(why);
     stepping = NO;
     [alarm_clock invalidate];
     alarm_clock = nil;
@@ -192,7 +221,8 @@ static void start(NSData *saved) {
     static const uint8_t none[1];
     started = YES;
     app = bn_app_start(saved.length ? saved.bytes : none, saved.length);
-    look_for_failure();
+    NSString *why = failure();
+    if (why) give_up_on(why);
 }
 
 void bn_keep(const uint8_t *state, size_t len) { kept = [NSData dataWithBytes:state length:len]; }
@@ -201,9 +231,21 @@ NSData *bn_saved(void) {
     kept = nil;
     if (app && !over && !stepping) {
         bn_app_save(app);
-        look_for_failure();
+        NSString *why = failure();
+        if (why) {
+            stepping = YES;
+            recover(why);
+            stepping = NO;
+        }
     }
     return kept;
+}
+
+/* The app hears of it now, as there is no other turn of the loop. */
+void bn_leave_asked(uint32_t code) {
+    if (!app || over || !bn_stage) return;
+    bn_push((BnEvent){.kind = BN_EV_CLOSE, .code = code});
+    bn_run();
 }
 
 /* iOS has no way for an app to end itself, and takes one that does for one that failed. What the app
@@ -295,6 +337,8 @@ void bn_push_env(void) {
     if (!first && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods && [edges isEqual:last_edges]) return;
     last = now;
     last_edges = edges;
+    /* First, so that the first page is laid out with them. */
+    bn_push_facts();
     bn_push(now);
 }
 
@@ -310,8 +354,18 @@ void bn_set_keyboard(double height) {
     bn_push_env();
 }
 
-/* The system's colors, or the size of a pixel, are not what they were. */
+/* Texts start on the side that the system's language does, and fields as well. */
+static void read_again(BOOL fields) {
+    for (BNView *v in views.allValues) {
+        if (v->text) bn_view_set_content(v, v->content);
+        else if (fields && v->edit) bn_dress_again(v);
+    }
+}
+
+/* The system's colors, its direction, or the size of a pixel, are not what they were. */
 void bn_surroundings_changed(void) {
+    static BOOL rtl;
+    if (rtl != bn_is_rtl()) { rtl = !rtl; read_again(YES); }
     for (BNView *v in views.allValues) bn_view_change(v, YES);
     bn_push_env();
 }
@@ -319,19 +373,23 @@ void bn_surroundings_changed(void) {
 void bn_fonts_changed(void) {
     fonts++;
     bn_forget_fonts();
+    bn_push_facts();
     bn_forget_controls();
-    for (BNView *v in views.allValues) if (v->text) bn_view_set_content(v, v->content);
+    read_again(NO);
     bn_push_env();
 }
 
 /* ---- the stage ---- */
 
 void bn_begin(UIView *in, NSData *saved) {
-    bn_end();
+    bn_close_stage();
     if (over) {
         bn_app_stop(app);
         app = 0;
         started = over = NO;
+        bn_forget_facts();
+        bn_nothing_asked();
+        bn_want_back(NO);
     }
     views = [NSMutableDictionary dictionary];
     [events removeAllObjects];
@@ -346,19 +404,24 @@ void bn_begin(UIView *in, NSData *saved) {
     NSString *language = NSLocale.preferredLanguages.firstObject;
     if (language) bn_push((BnEvent){.kind = BN_EV_LOCALE, .id = BN_NEW_VIEWS, .text = language.UTF8String});
     [in addSubview:stage];
+    bn_push_clock();
     bn_push_env();
 }
 
 static void remove_view(BNView *v);
 
-void bn_end(void) {
-    if (!bn_stage) return;
+static void clear_stage(void) {
     bn_let_go();
     bn_blur();
     for (BNView *v in bn_children(bn_stage)) remove_view(v);
     [beat stop];
     frame_wanted = NO;
     [moving removeAllObjects];
+}
+
+void bn_close_stage(void) {
+    if (!bn_stage) return;
+    clear_stage();
     [alarm_clock invalidate];
     alarm_clock = nil;
     [bn_stage removeFromSuperview];
@@ -519,6 +582,17 @@ static BOOL apply(BnIn *all) {
         /* An app fills what iOS gives it: these are for windows. */
         case BN_OP_RESIZE: bn_f32(in); bn_f32(in); break;
         case BN_OP_MINIMIZE: case BN_OP_MAXIMIZE: break;
+        /* iOS shows and ends apps as the user wants, and asks nobody. */
+        case BN_OP_SHOW: case BN_OP_ANSWER: break;
+        case BN_OP_RESTORE: bn_set_fullscreen(NO); break;
+        case BN_OP_BACK: { BOOL on = bn_u8(in) != 0; if (!in->bad) bn_want_back(on); break; }
+        case BN_OP_APPEARANCE: { uint8_t look = bn_u8(in); if (!in->bad) bn_set_appearance(look); break; }
+        case BN_OP_ANNOUNCE: { BOOL at_once = bn_u8(in) != 0; BnStr t = bn_str(in); if (!in->bad) bn_announce(bn_string(t), at_once); break; }
+        case BN_OP_READER_FOCUS: bn_read_from(bn_find(bn_u64(in))); break;
+        case BN_OP_HAPTIC: { uint8_t tap = bn_u8(in); if (!in->bad) bn_haptic(tap); break; }
+        case BN_OP_STATUS_BAR: { uint8_t text = bn_u8(in); BOOL hidden = bn_u8(in) != 0, animated = bn_u8(in) != 0; if (!in->bad) bn_set_status_bar(text, hidden, animated); break; }
+        case BN_OP_ORIENTATIONS: { uint32_t which = bn_u32(in); if (!in->bad) bn_set_orientations(which); break; }
+        case BN_OP_APP_SETTINGS: bn_open_settings(); break;
         case BN_OP_FULLSCREEN: { BOOL on = bn_u8(in) != 0; if (!in->bad) bn_set_fullscreen(on); break; }
         case BN_OP_PASTE: bn_paste_into(bn_find(bn_u64(in))); break;
         case BN_OP_TYPE_AT: {

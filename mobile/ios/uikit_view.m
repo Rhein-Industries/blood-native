@@ -38,7 +38,9 @@ static void draw_ink(BNView *v, CGContextRef c, CGRect part);
 @implementation BNView
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
+        /* The layer keeps its position, so with another anchor it would stand elsewhere. */
         self.layer.anchorPoint = CGPointMake(0, 0);
+        self.frame = f;
         self.clipsToBounds = NO;
         self.multipleTouchEnabled = YES;
         bn_look_plain(&look);
@@ -349,7 +351,7 @@ static void place_ink(BNView *v, const BnLook *l, BOOL redraw) {
         if (v->text) {
             /* Letters may reach out of their lines, and lines out of the view. */
             double o = v->text.overhang;
-            at = CGRectUnion(in, CGRectMake(in.origin.x, in.origin.y, v->text->w, v->text->h));
+            at = CGRectUnion(in, CGRectMake(in.origin.x + v->text->left, in.origin.y, v->text->w, v->text->h));
             at = CGRectIntegral(CGRectInset(at, -o, -o));
         }
     }

@@ -719,22 +719,6 @@ static const char *key_name(guint key, char buf[8]) {
     return buf;
 }
 
-/* On a Greek or Russian keyboard, Ctrl and the key with C on it is still Ctrl+C. */
-static guint latin(guint key, guint code, GdkModifierType state) {
-    if (gdk_keyval_to_unicode(key) < 128 || !(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))) return key;
-    GdkKeymapKey *keys = NULL;
-    guint *values = NULL, found = key;
-    int n = 0;
-    if (!gdk_display_map_keycode(gdk_display_get_default(), code, &keys, &values, &n)) return key;
-    for (int i = 0; i < n && found == key; i++) {
-        gunichar c = gdk_keyval_to_unicode(values[i]);
-        if (keys[i].level == 0 && c > ' ' && c < 127) found = values[i];
-    }
-    g_free(keys);
-    g_free(values);
-    return found;
-}
-
 /* The key's place, as the web names it. X11 and Wayland number keys as the kernel does, from 8. */
 static const char *place_name(guint code) {
     static const char *const names[] = {
@@ -749,6 +733,25 @@ static const char *place_name(guint code) {
         [119] = "Pause", [125] = "MetaLeft", "MetaRight", "ContextMenu"};
     const char *name = code >= 8 && code - 8 < G_N_ELEMENTS(names) ? names[code - 8] : NULL;
     return name ? name : "";
+}
+
+/* On a Greek or Russian keyboard, Ctrl and the key with C on it is still Ctrl+C. If no layout
+ * with these letters is there to ask, the key's place says which one it is. */
+static guint latin(guint key, guint code, GdkModifierType state) {
+    if (gdk_keyval_to_unicode(key) < 128 || !(state & (GDK_CONTROL_MASK | GDK_ALT_MASK | GDK_SUPER_MASK))) return key;
+    GdkKeymapKey *keys = NULL;
+    guint *values = NULL, found = key;
+    int n = 0;
+    if (!gdk_display_map_keycode(gdk_display_get_default(), code, &keys, &values, &n)) return key;
+    for (int i = 0; i < n && found == key; i++) {
+        gunichar c = gdk_keyval_to_unicode(values[i]);
+        if (keys[i].level == 0 && c > ' ' && c < 127) found = values[i];
+    }
+    g_free(keys);
+    g_free(values);
+    const char *place = place_name(code);
+    if (found == key && g_str_has_prefix(place, "Key")) found = (guint)g_ascii_tolower(place[3]);
+    return found;
 }
 
 /* What the key types without modifiers, in the layout at work. */

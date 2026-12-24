@@ -443,6 +443,30 @@ static void selections(void) {
     drain(0);
 }
 
+/* The letters on the keys, as `setxkbmap` names them. */
+static void layout(const char *name) {
+    GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, "setxkbmap", name, NULL);
+    if (p) g_subprocess_wait(p, NULL, NULL);
+    g_clear_object(&p);
+    drain(200);
+}
+
+static void other_letters(void) {
+    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); field(1, FALSE, ""); wants(1, BN_FOCUSABLE); tell(BN_OP_FOCUS); u64(1); end();
+    drain(100);
+    unsigned w = XKeysymToKeycode(screen, GDK_KEY_w), ctrl = XKeysymToKeycode(screen, GDK_KEY_Control_L);
+    static const char *const layouts[] = {"ru", "ru,us", "gr"};
+    for (size_t i = 0; i < G_N_ELEMENTS(layouts); i++) {
+        layout(layouts[i]);
+        x_key(screen, ctrl, 1, 0); x_key(screen, w, 1, 0); x_key(screen, w, 0, 0); x_key(screen, ctrl, 0, 0);
+        XSync(screen, False);
+        expect("1 key ctrl-Control, 1 key ctrl-w", "the key with W on it closes the window whatever letters are on it");
+    }
+    layout("us");
+    begin(); remove_it(1); end();
+    drain(0);
+}
+
 static void plain_text(uint64_t id, const char *t) {
     tell(BN_OP_CONTENT); u64(id); u32(11 + 8 + (uint32_t)strlen(t) + 29);
     u8(0); u32(0); u8(0); u8(0); u32(1);
@@ -779,7 +803,7 @@ int main(int argc, char **argv) {
         if (!has_input()) return 2;
         if (!strcmp(mode, "asked")) { bars(); inside_a_bar(); edges(); }
         else if (!strcmp(mode, "drop")) drops(argv[0]);
-        else { beside_a_field(); inside_a_card(); selections(); fonts(); looks(); }
+        else { beside_a_field(); inside_a_card(); selections(); other_letters(); fonts(); looks(); }
         bn_close();
     }
     if (r) return r;

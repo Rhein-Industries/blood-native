@@ -9,6 +9,9 @@ const ANY = 1e8
 /** How many texts are remembered. */
 const MOST = 5000
 
+/** How large a page usually shows a letter, for texts that cannot be measured. */
+const GUESS = { w: 7, h: 17, baseline: 13 }
+
 /** Bytes as a string of as many letters, to look something up by. */
 function letters(bytes) {
   let out = ''
@@ -29,6 +32,12 @@ export class Measurer {
     this.edge = this.box.appendChild(document.createElement('div'))
     this.edge.append(Object.assign(document.createElement('span'), { textContent: 'x' }), document.createElement('i'))
     this.edge.lastChild.style.display = 'inline-block'
+    // How large the page shows 100 points: it may have put the app into something scaled.
+    this.ruler = this.box.appendChild(document.createElement('div'))
+    this.ruler.style.width = '100px'
+    this.factor = 0
+    /** Sizes were asked for while nothing of the app was laid out by the browser, and are guesses. */
+    this.blind = false
     this.controls = []
     this.lines = new Map()
     /** Sizes of texts by their bytes. */
@@ -40,6 +49,20 @@ export class Measurer {
   forget() {
     this.lines.clear()
     this.sizes.clear()
+  }
+
+  /** How many pixels of the page a point of the app takes, or 0 while the page does not show it. Found out once for each step. */
+  scale() { return (this.factor ||= this.ruler.getBoundingClientRect().width / 100) }
+
+  /** The place and size of an element in points of the app. */
+  rect(el) { return this.points(el.getBoundingClientRect()) }
+
+  points(r) {
+    const k = this.factor || 1
+    if (k === 1) return r
+    // What the browser counts in, so that nothing gets larger by being divided.
+    const u = (x) => Math.round((x / k) * 64) / 64
+    return { left: u(r.left), top: u(r.top), right: u(r.right), bottom: u(r.bottom), width: u(r.width), height: u(r.height) }
   }
 
   /** Has a font of the page loaded that `style` names, and says when it is there: Safari sends no event for it. */
@@ -55,6 +78,7 @@ export class Measurer {
 
   /** Leaves no text behind that a search of the page or a test would find twice. */
   rest() {
+    this.factor = 0
     if (!this.used) return
     this.used = false
     this.copy.textContent = ''
@@ -67,9 +91,9 @@ export class Measurer {
     let l = this.lines.get(css)
     if (!l) {
       this.edge.style.cssText = `white-space:pre;${css}`
-      const top = this.edge.getBoundingClientRect()
-      const base = this.edge.lastChild.getBoundingClientRect().bottom
-      l = { height: top.height, baseline: base - top.top, ascent: base - this.edge.firstChild.getBoundingClientRect().top }
+      const top = this.rect(this.edge)
+      const base = this.rect(this.edge.lastChild).bottom
+      l = { height: top.height, baseline: base - top.top, ascent: base - this.rect(this.edge.firstChild).top }
       this.lines.set(css, l)
     }
     return l
@@ -80,7 +104,8 @@ export class Measurer {
     this.used = true
     const r = new Reader(buffer, at, len)
     let size = { w: 0, h: 0, baseline: 0 }
-    if (kind === Kind.TEXT) size = this.textIn(r, w >= 0 ? w : room)
+    if (!this.scale()) size = this.guess(kind, r, w >= 0 ? w : room)
+    else if (kind === Kind.TEXT) size = this.textIn(r, w >= 0 ? w : room)
     else if (kind === Kind.INPUT) size = this.field(readField(r), w >= 0 ? w : room)
     else if (kind === Kind.IMAGE) size = this.image(readImage(r), w, h)
     else if (kind === Kind.CONTROL) size = this.control(readControl(r))
@@ -89,6 +114,14 @@ export class Measurer {
     out[0] = w >= 0 ? w : Math.ceil(size.w * scale) / scale
     out[1] = h >= 0 ? h : Math.ceil(size.h * scale) / scale
     out[2] = size.baseline
+  }
+
+  /** About what a content needs. What it really does is asked again once the app is shown. */
+  guess(kind, r, room) {
+    this.blind = true
+    if (kind !== Kind.TEXT) return { w: kind === Kind.IMAGE ? 0 : 120, h: kind === Kind.IMAGE ? 0 : GUESS.h, baseline: GUESS.baseline }
+    const w = readText(r).spans.reduce((n, s) => n + s.text.length, 0) * GUESS.w
+    return { w: Math.min(w, room), h: GUESS.h * Math.max(1, Math.ceil(w / Math.max(GUESS.w, room))), baseline: GUESS.baseline }
   }
 
   /** The size of the text in `r`. The layout asks for one in several widths, and more than once. All widths that leave it as it is on its own have one answer. */
@@ -120,7 +153,7 @@ export class Measurer {
     fillText(copy, t)
     copy.style.width = 'max-content'
     if (room < ANY) copy.style.maxWidth = `${room}px`
-    const box = copy.getBoundingClientRect()
+    const box = this.rect(copy)
     let w = box.width
     if (t.wrap && w >= room - 0.02) {
       // Lines were broken, which leaves the box as wide as the room. Give the widest line.
@@ -129,8 +162,9 @@ export class Measurer {
       let left = Infinity
       let right = -Infinity
       for (const line of range.getClientRects()) {
-        left = Math.min(left, line.left)
-        right = Math.max(right, line.right)
+        const l = this.points(line)
+        left = Math.min(left, l.left)
+        right = Math.max(right, l.right)
       }
       if (right > left) w = Math.min(w, right - left)
     }
@@ -138,7 +172,7 @@ export class Measurer {
     if (copy.firstElementChild) {
       const at = t.spans.findIndex((s) => s.text)
       const first = copy.children[at].getClientRects()[0]
-      if (first) baseline = first.top - box.top + this.line(t.spans[at].style).ascent
+      if (first) baseline = this.points(first).top - box.top + this.line(t.spans[at].style).ascent
     }
     return { w, h: box.height, baseline }
   }
@@ -151,7 +185,7 @@ export class Measurer {
     copy.style.cssText = `width:${room < ANY ? `${room}px` : 'max-content'};${fontCss(f.style)}`
     // A line break at the end starts a line, which `pre-wrap` shows only if something follows.
     copy.textContent = `${f.text}\u200b`
-    return { w: 160, h: copy.getBoundingClientRect().height, baseline: l.baseline }
+    return { w: 160, h: this.rect(copy).height, baseline: l.baseline }
   }
 
   image(i, w, h) {
@@ -172,12 +206,12 @@ export class Measurer {
       this.box.append(s.el)
     }
     setLabel(s, c.label)
-    const box = s.el.getBoundingClientRect()
+    const box = this.rect(s.el)
     let baseline = box.height
     if (s.label && c.label) {
       const mark = s.label.appendChild(document.createElement('i'))
       mark.style.display = 'inline-block'
-      baseline = mark.getBoundingClientRect().bottom - box.top
+      baseline = this.rect(mark).bottom - box.top
       mark.remove()
     }
     return { w: box.width, h: box.height, baseline }

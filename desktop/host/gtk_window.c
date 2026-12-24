@@ -140,17 +140,20 @@ void bn_bar_dragged(BnView *v, GtkGestureDrag *g, double dx, double dy) {
 /* ---- how it lies on the screen ---- */
 
 /* How high the title bar is that GTK puts into the window, as it does on Wayland. Where the window manager has one
- * around the window it is 0. */
-static int bar_height(void) {
+ * around the window it is 0. GTK hides it in full screen; then this is the one that comes back. The package
+ * `system` asks for it, too. */
+int bn_bar_height(void) {
+    static int last;
+    if (!bn_window || gtk_window_is_fullscreen(GTK_WINDOW(bn_window))) return last;
     int high = 0;
     for (GtkWidget *w = gtk_widget_get_first_child(bn_window); w; w = gtk_widget_get_next_sibling(w)) {
         if (gtk_widget_has_css_class(w, "default-decoration")) gtk_widget_measure(w, GTK_ORIENTATION_VERTICAL, -1, NULL, &high, NULL, NULL);
     }
-    return high;
+    return last = high;
 }
 
 void bn_set_size(double w, double h) {
-    if (w >= 1 && h >= 1) gtk_window_set_default_size(GTK_WINDOW(bn_window), (int)MIN(w, 30000), (int)MIN(h, 30000) + bar_height());
+    if (w >= 1 && h >= 1) gtk_window_set_default_size(GTK_WINDOW(bn_window), (int)MIN(w, 30000), (int)MIN(h, 30000) + bn_bar_height());
 }
 
 uint32_t bn_window_state(void) {

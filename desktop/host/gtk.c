@@ -334,6 +334,11 @@ void bn_close(void) {
     /* Nothing that happens from here on is an event. */
     bn_window = NULL;
     bn_stage = NULL;
+    /* A file dialog or a link that was just asked for wants to know the name of the window's surface first, and
+     * GTK reaches for that surface when the name comes, also if it is gone. So the answers come before it goes. */
+    gtk_widget_set_visible(w, FALSE);
+    gdk_display_sync(gtk_widget_get_display(w));
+    for (int i = 0; i < 1000 && g_main_context_iteration(NULL, FALSE); i++) {}
     gtk_window_destroy(GTK_WINDOW(w));
     while (g_main_context_iteration(NULL, FALSE)) {}
     g_clear_pointer(&views, g_hash_table_destroy);

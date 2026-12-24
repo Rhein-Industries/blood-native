@@ -1,0 +1,357 @@
+// Ported from nsh crates/nsh-base/src/tree.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What an app keeps of a tree, and how a person's doings change it. `tree` draws it.
+namespace base
+
+/// The items of a tree and what a person has done with them. The app keeps one for each tree and
+/// hands every `TreeStep` that `tree` sends to `on`.
+pub struct TreeState {
+    /// The items, and which of them are open, selected, checked and looked for. Change it as you
+    /// like: `s.files.tree.set_filter("read")`, `s.files.tree.multiple = true`.
+    pub tree: structure.Tree
+    /// The last move was made with the keys: the row they act on shows a ring.
+    priv keyed: bool = false
+    priv renaming: Option<TreeEdit> = .None
+    /// The row under the held pointer, and the items that move with it once it has gone far enough.
+    priv held: Option<TreeHold> = .None
+    priv drag: Option<structure.TreeDrag> = .None
+    /// How often a row was to come into view, and which item's: `.None` for the one keys act on.
+    priv calls: u64 = 0
+    priv called: Option<str> = .None
+}
+
+priv struct TreeEdit { id: str, text: str }
+
+/// `at` is where the pointer is, in the part of the tree that shows.
+priv struct TreeHold { id: str, at: layout.Point, clicks: u64 = 1 }
+
+/// Something `tree` noticed. Apps hand it to `TreeState.on` and need not look inside.
+pub enum TreeStep {
+    Focus { on: bool, visible: bool = false }
+    Key(structure.Press)
+    /// So many rows down, or up when negative.
+    Page(i64)
+    /// Opens every folder beside the one the keys act on.
+    OpenAll
+    Press { id: str, clicks: u64 = 1, mods: structure.Modifiers = structure.Modifiers {} }
+    /// A press on the mark that opens a folder.
+    Toggle(str)
+    Check(str)
+    /// The pointer went down on the row of `id`.
+    Hold { id: str, at: layout.Point, clicks: u64 = 1 }
+    /// It moved, still down, to `fraction` of the height of row `row`. `inside` is false away from
+    /// the tree, where nothing can be dropped.
+    Drag { at: layout.Point, row: u64, fraction: f64, depth: u64, inside: bool = true, now: f64 = 0.0 }
+    Drop
+    /// Escape, or the platform took the pointer away.
+    Cancel
+    /// The time has come that a folder under the dragged items opens.
+    Tick(f64)
+    /// Moves the selected items with the keys.
+    Shift(TreeWay)
+    StartRename(str)
+    Type(str)
+    Rename
+    CancelRename
+    Menu { id: str, at: layout.Point, keyed: bool = false }
+}
+
+/// Where the keys move items: past the one before or behind them, into the folder before them, or
+/// out of the folder they are in.
+@derive(Copy, Eq, Show) pub enum TreeWay { Up, Down, In, Out }
+
+/// What a person did to a tree. The tree has changed already: an app that wants something else
+/// puts it back.
+@derive(Eq) pub enum TreeEvent {
+    /// These items are open now, in the order they were opened.
+    ExpandedChange(Vec<str>)
+    /// These items are selected now: at most one, unless the tree is `multiple`.
+    SelectedChange(Vec<str>)
+    /// These leaves are checked now, in the order of the tree.
+    CheckedChange(Vec<str>)
+    Expand(str)
+    Collapse(str)
+    /// This folder was opened with nothing in it, for the first time. Bring its items with
+    /// `tree.set_children`, or give up with `tree.fail_load`.
+    Load(str)
+    /// Enter on a leaf, or a double press on any item. Open a file here, not when it is selected:
+    /// the arrow keys select one after the other.
+    Action(str)
+    /// A row was pressed: `clicks` is 1 for a click or tap, 2 for a double one, 0 for a screen
+    /// reader's. Comes after what the press selected and opened. Keys never send it.
+    ItemPress { id: str, clicks: u64 }
+    /// These items are at a new place now.
+    Move(structure.Relocation)
+    /// The item is called `label` now.
+    Rename { id: str, label: str }
+    /// The menu of the item is asked for, at a point of the window. The item is selected.
+    Menu { id: str, at: layout.Point }
+}
+
+pub fn TreeState.new(items: Vec<structure.TreeItem>) -> TreeState { TreeState { tree: structure.Tree.new(items) } }
+
+/// The item whose name is being edited.
+pub fn TreeState.renaming(s: TreeState) -> Option<str> { if s.renaming is .Some(e) { .Some(e.id.clone()) } else { .None } }
+
+/// Whether items are being dragged.
+pub fn TreeState.is_dragging(s: TreeState) -> bool { s.drag.is_some() }
+
+/// Opens the folders above the item and scrolls to its row. Nothing happens for an unknown id.
+pub fn TreeState.reveal(mut s: TreeState, id: str) -> Vec<TreeEvent> {
+    let events = tree_events(s.tree.reveal(id))
+    if s.tree.row_of(id).is_some() { s.call_row(.Some(id.clone())) }
+    events
+}
+
+/// Puts a field in the place of the item's name, as F2 does in a `renamable` tree: for a menu, or
+/// for an item that was just added.
+pub fn TreeState.start_rename(mut s: TreeState, id: str) -> Vec<TreeEvent> {
+    let events = s.finish_rename()
+    events.append_move(s.reveal(id))
+    if s.tree.row_of(id) is .Some(at) {
+        let row = s.tree.row(at)
+        if !row.disabled { s.renaming = .Some(TreeEdit { id: row.id.clone(), text: row.label.clone() }) }
+    }
+    events
+}
+
+/// Ends the editing of a name and gives the item the new one. An empty name changes nothing.
+pub fn TreeState.finish_rename(mut s: TreeState) -> Vec<TreeEvent> {
+    let .Some(e) = std.mem.replace(mut s.renaming, .None) else { return [] }
+    let label = e.text.trim()
+    if label.is_empty() || !s.tree.set_label(e.id, label) { return [] }
+    [.Rename { id: e.id, label }]
+}
+
+/// Carries out what `tree` noticed and returns what an app may want to know, in order.
+pub fn TreeState.on(mut s: TreeState, step: TreeStep) -> Vec<TreeEvent> {
+    match step {
+        .Focus { on, visible } => {
+            // After a press the tree has the focus already, and shows no ring.
+            if on && !s.tree.is_focused() {
+                s.keyed = visible
+                // Tab came here: the row with the ring has to be seen.
+                if visible { s.call_row(.None) }
+            }
+            if on { let _ = s.tree.focus() } else { s.tree.blur() }
+            []
+        }
+        .Key(press) => {
+            if s.renaming.is_some() || !s.tree.focus() { return [] }
+            s.keyed = true
+            let reply = s.tree.key(press)
+            if reply.used { s.call_row(.None) }
+            tree_events(reply.events)
+        }
+        .Page(by) => s.page(by)
+        .OpenAll => s.open_beside()
+        .Press { id, clicks, mods } => {
+            let events = s.let_go()
+            events.append_move(tree_events(s.tree.press(id, clicks, mods)))
+            events
+        }
+        .Toggle(id) => {
+            let events = s.let_go()
+            events.append_move(tree_events(s.tree.toggle(id)))
+            events
+        }
+        .Check(id) => {
+            let events = s.let_go()
+            events.append_move(tree_events(s.tree.check(id)))
+            events
+        }
+        .Hold { id, at, clicks } => { s.held = .Some(TreeHold { id: id.clone(), at, clicks }); [] }
+        .Drag { at, row, fraction, depth, inside, now } => {
+            let .Some(held) = std.mem.replace(mut s.held, .None) else { return [] }
+            let events: Vec<TreeEvent> = []
+            if s.drag.is_none() {
+                events = s.finish_rename()
+                s.drag = s.tree.drag(held.id)
+                s.keyed = false
+            }
+            held.at = at
+            s.held = .Some(held)
+            if std.mem.replace(mut s.drag, .None) is .Some(d) {
+                if inside { d.move_over(s.tree, row, fraction, depth, now) } else { d.leave() }
+                s.drag = .Some(d)
+            }
+            events
+        }
+        .Drop => {
+            s.held = .None
+            let .Some(d) = std.mem.replace(mut s.drag, .None) else { return [] }
+            tree_events(s.tree.drop(d))
+        }
+        .Cancel => { s.held = .None; s.drag = .None; [] }
+        .Tick(now) => {
+            let .Some(d) = std.mem.replace(mut s.drag, .None) else { return [] }
+            let events = tree_events(d.tick(mut s.tree, now))
+            s.drag = .Some(d)
+            events
+        }
+        .Shift(way) => s.shift(way)
+        .StartRename(id) => s.start_rename(id)
+        .Type(text) => {
+            if std.mem.replace(mut s.renaming, .None) is .Some(e) { s.renaming = .Some(TreeEdit { id: e.id, text: text.clone() }) }
+            []
+        }
+        .Rename => s.finish_rename()
+        .CancelRename => { s.renaming = .None; [] }
+        .Menu { id, at, keyed } => {
+            let events = s.let_go()
+            s.keyed = keyed
+            if !s.tree.selected().contains(id) {
+                s.tree.set_selected([id.clone()])
+                events.push(.SelectedChange([id.clone()]))
+            }
+            events.push(.Menu { id: id.clone(), at })
+            events
+        }
+    }
+}
+
+/// The pointer is up again, and has the word now: nothing is dragged, no ring, no field.
+priv fn TreeState.let_go(mut s: TreeState) -> Vec<TreeEvent> {
+    s.held = .None
+    s.drag = .None
+    s.keyed = false
+    s.called = .None
+    s.finish_rename()
+}
+
+/// Has the row of `id` scrolled into view, or the one that keys act on.
+priv fn TreeState.call_row(mut s: TreeState, move id: Option<str>) {
+    s.called = id
+    s.calls += 1
+}
+
+/// Selects the row `by` rows away, or the nearest enabled one on the way there.
+priv fn TreeState.page(mut s: TreeState, by: i64) -> Vec<TreeEvent> {
+    if s.renaming.is_some() || !s.tree.focus() { return [] }
+    let .Some(from) = s.tree.cursor() else { return [] }
+    let back = by < 0
+    let far = if back { (0 - by).to_u64() } else { by.to_u64() }
+    let to = if back { if far > from { 0 } else { from - far } } else { std.num.min(from + far, s.tree.len() - 1) }
+    while to != from && s.tree.row(to).disabled { if back { to += 1 } else { to -= 1 } }
+    s.keyed = true
+    s.call_row(.None)
+    let id = s.tree.row(to).id
+    if s.tree.selected() == [id.clone()] { return [] }
+    s.tree.set_selected([id.clone()])
+    [.SelectedChange([id])]
+}
+
+priv fn TreeState.open_beside(mut s: TreeState) -> Vec<TreeEvent> {
+    if s.renaming.is_some() || !s.tree.focus() { return [] }
+    let .Some(at) = s.tree.cursor() else { return [] }
+    let depth = s.tree.row(at).depth
+    let first = at
+    while first > 0 && s.tree.row(first - 1).depth >= depth { first -= 1 }
+    let ids: Vec<str> = []
+    let i = first
+    while i < s.tree.len() {
+        let row = s.tree.row(i)
+        if row.depth < depth { break }
+        if row.depth == depth && row.folder && !row.expanded && !row.disabled { ids.push(row.id) }
+        i += 1
+    }
+    if ids.is_empty() { return [] }
+    let events: Vec<TreeEvent> = []
+    // All at once, as each change goes through the whole tree. A folder without rows below it may
+    // have to be loaded, which only `toggle` asks for. So does what a filter closed.
+    let one_by_one = move ids
+    if !s.tree.is_filtered() {
+        let open = s.tree.expanded()
+        let all = open.clone()
+        all.append_move(one_by_one.clone())
+        s.tree.set_expanded(all)
+        let empty = [id.clone() for id in one_by_one if !has_rows(s.tree, id)]
+        let full = [id.clone() for id in one_by_one if !empty.contains(id)]
+        open.append_move(full.clone())
+        s.tree.set_expanded(open)
+        if !full.is_empty() { events.push(.ExpandedChange(s.tree.expanded())) }
+        for id in full { events.push(.Expand(id.clone())) }
+        one_by_one = move empty
+    }
+    for id in one_by_one { events.append_move(tree_events(s.tree.toggle(id))) }
+    events
+}
+
+priv fn has_rows(t: structure.Tree, id: str) -> bool {
+    let .Some(at) = t.row_of(id) else { return false }
+    at + 1 < t.len() && t.row(at + 1).depth > t.row(at).depth
+}
+
+/// The last row of what is under row `at`, or `at` itself.
+priv fn last_row_under(t: structure.Tree, at: u64) -> u64 {
+    let depth = t.row(at).depth
+    let last = at
+    while last + 1 < t.len() && t.row(last + 1).depth > depth { last += 1 }
+    last
+}
+
+/// The row of the item before the one of row `at` in the same folder.
+priv fn row_before(t: structure.Tree, at: u64) -> Option<u64> {
+    let depth = t.row(at).depth
+    let i = at
+    while i > 0 {
+        i -= 1
+        let d = t.row(i).depth
+        if d == depth { return .Some(i) }
+        if d < depth { return .None }
+    }
+    .None
+}
+
+/// Moves the item the keys act on, with the others if it is one of the selected.
+priv fn TreeState.shift(mut s: TreeState, way: TreeWay) -> Vec<TreeEvent> {
+    if s.renaming.is_some() || !s.tree.focus() { return [] }
+    let .Some(at) = s.tree.cursor() else { return [] }
+    let .Some(d) = s.tree.drag(s.tree.row(at).id) else { return [] }
+    if d.ids.is_empty() { return [] }
+    let first = s.tree.row_of(d.ids[0]) ?? at
+    let last = s.tree.row_of(d.ids[d.ids.len() - 1]) ?? at
+    let depth = s.tree.row(first).depth
+    d.drop = match way {
+        .Up => if row_before(s.tree, first) is .Some(to) { s.tree.drop_at(d.ids, to, 0.0, depth) } else { .None }
+        .Down => {
+            let next = last_row_under(s.tree, last) + 1
+            let level = s.tree.row(last).depth
+            if next >= s.tree.len() || s.tree.row(next).depth < level { return [] }
+            s.tree.drop_at(d.ids, last_row_under(s.tree, next), 1.0, level)
+        }
+        .In => {
+            let .Some(to) = row_before(s.tree, first) else { return [] }
+            if !s.tree.row(to).folder { return [] }
+            s.tree.drop_at(d.ids, to, 0.5, 0)
+        }
+        .Out => {
+            if depth == 0 { return [] }
+            let above = first
+            while above > 0 && s.tree.row(above).depth >= depth { above -= 1 }
+            s.tree.drop_at(d.ids, last_row_under(s.tree, above), 1.0, depth - 1)
+        }
+    }
+    let into: Option<str> = if way == .In && d.drop is .Some(drop) { drop.parent.clone() } else { .None }
+    let events = tree_events(s.tree.drop(move d))
+    // What went into a closed folder stays in sight.
+    if into is .Some(id) && !events.is_empty() {
+        if s.tree.row_of(id) is .Some(row) && !s.tree.row(row).expanded { events.append_move(tree_events(s.tree.toggle(id))) }
+    }
+    s.keyed = true
+    if !events.is_empty() { s.call_row(.None) }
+    events
+}
+
+priv fn tree_events(events: Vec<structure.Tree.Event>) -> Vec<TreeEvent> {
+    [match e {
+        .ExpandedChange(ids) => TreeEvent.ExpandedChange(ids.clone())
+        .SelectedChange(ids) => TreeEvent.SelectedChange(ids.clone())
+        .CheckedChange(ids) => TreeEvent.CheckedChange(ids.clone())
+        .Expand(id) => TreeEvent.Expand(id.clone())
+        .Collapse(id) => TreeEvent.Collapse(id.clone())
+        .Load(id) => TreeEvent.Load(id.clone())
+        .Action(id) => TreeEvent.Action(id.clone())
+        .ItemPress { id, clicks } => TreeEvent.ItemPress { id: id.clone(), clicks }
+        .Move(m) => TreeEvent.Move(m.clone())
+    } for e in events]
+}

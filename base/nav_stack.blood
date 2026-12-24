@@ -1,0 +1,394 @@
+// Ported from nsh crates/nsh-core/src/navigation.rs and nsh-js/src/navigation.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Pages over each other, of which the top one shows, with a way back. A new page slides in over the one
+/// before and slides away again.
+///
+/// The app keeps the stack among its state and says where to go: `s.nav.push(.Letter(3))`, `s.nav.pop(1)`.
+/// What the user does comes as a `NavStep`, for `nav_step`:
+///
+///     pub struct App { nav: structure.NavStack<Route> }
+///     App { nav: base.nav_routes([Route.Inbox]) }
+///
+///     base.nav_stack(mut v, "nav", s.nav, { step => .Nav(step) }) { move route, mut v => draw_page(s, route, mut v) }
+///
+///     .Nav(step) => { let _ = base.nav_step(mut s.nav, step) }
+///
+/// Escape, Alt with the left arrow, the button in a page's header and a swipe from the edge of the screen
+/// go back, Alt with the right arrow forward again. Pages that are covered stay as they are, with their
+/// scroll positions and what was typed, and the focus returns to where it was.
+namespace base
+
+/// What a user or the clock does to a stack. Hand it to `nav_step`.
+@derive(Copy, Eq, Show) pub enum NavStep {
+    Back
+    Forward
+    /// A finger at the edge starts to pull the page away, pulls it this part of its width, and lets it go
+    /// at this many widths a second.
+    SwipeStart
+    SwipeTo(f64)
+    SwipeEnd(f64)
+    /// A motion begins or is over at this time.
+    Tick(f64)
+    /// Pages fade instead of moving, as the user asked the system for.
+    Calm(bool)
+}
+
+/// A stack of these routes, the lowest first, whose pages slide. Desktop apps that rather switch at once
+/// set `animation: .None`.
+pub fn nav_routes<R: std.Clone>(move routes: Vec<R>, animation: structure.PageAnimation = .Slide) -> structure.NavStack<R> {
+    let n = structure.NavStack.new(move routes)
+    n.options.animation = animation
+    for page in n.pages() { n.set_options(page.key, n.options) }
+    n
+}
+
+/// Applies a step to the stack. What it returns tells an app that wants to know what became of it: which
+/// page a user left, or that one with `pop_on_back` off was asked to go.
+pub fn nav_step<R: std.Clone>(mut n: structure.NavStack<R>, step: NavStep) -> Vec<structure.NavEvent> {
+    match step {
+        .Back => n.back().events
+        .Forward => n.go_forward()
+        .SwipeStart => n.swipe_start().events
+        .SwipeTo(x) => {
+            n.swipe_to(x)
+            []
+        }
+        .SwipeEnd(speed) => n.swipe_end(speed)
+        .Tick(now) => n.tick(now)
+        .Calm(on) => {
+            n.reduced_motion = on
+            []
+        }
+    }
+}
+
+/// Whether a swipe from the edge goes back.
+@derive(Copy, Eq, Show) pub enum EdgeSwipe {
+    /// Where fingers point.
+    Auto
+    Always
+    Never
+}
+
+pub struct NavStackOptions {
+    pub swipe: EdgeSwipe = .Auto
+    /// Escape, Alt with an arrow and the back key.
+    pub keys: bool = true
+    /// Keeps covered pages in place. Without it they are drawn anew when they show again.
+    pub keeps_covered: bool = true
+    /// What a screen reader calls the stack.
+    pub label: str = ""
+    pub style: style.Style = style.Style {}
+}
+
+/// The width of the edge where a swipe begins.
+priv const EDGE: f64 = 20.0
+
+/// Shows the top page of `nav`. `page` draws the page of a route: with `nav_page` for a header with a title
+/// and a way back, or anything else.
+pub fn nav_stack<R: std.Clone + std.Storable, Msg>(
+    mut v: native.View<Msg>, key: str, nav: structure.NavStack<R>, send: (NavStep) -> Msg, move o: NavStackOptions = NavStackOptions {},
+    page: (move R, mut native.View<Msg>) -> (),
+) {
+    let NavStackOptions { swipe, keys, keeps_covered, label, style: own } = move o
+    let env = v.env()
+    let c = v.colors()
+    let id = v.id_of(key)
+    let _ = v.open(key, filling(own).clip().with(own), 0, native.Access { role: .Region, label: move label })
+    let width = (v.size_of(id) ?? layout.Size { w: env.width, h: env.height }).w
+    let moving = nav.is_moving()
+    let layers = nav.layers(width, env.now)
+    let mounted = nav.mounted()
+    let top_key = match nav.top() { .Some(p) => p.key, .None => 0 }
+    let steps: Vec<NavStep> = []
+    let below: u64 = 0
+    let head = 0.0
+    for i in 0..mounted.len() {
+        let p = mounted[i]
+        let layer: Option<structure.PageLayer> = .None
+        for l in layers { if l.page == p.key { layer = .Some(l) } }
+        if layer.is_none() && !keeps_covered { continue }
+        let name = "page-${p.key}"
+        let node = v.id_of(name)
+        let _ = v.open(name, page_look(layer, i > 0 && moving, env, c))
+        // Has the focus until something on the page takes it. The page itself would take it from its fields.
+        let _ = v.add("focus", .View, style.new().absolute().top(0.0).left(0.0).size(1.0, 1.0), .None, native.FOCUSABLE, native.Access { label: v.kept_text(title_of(node)) })
+        let outer = v.kept_text(NAV_PAGE)
+        v.keep(NAV_PAGE, .Text("${node}"))
+        v.keep(has_back(node), .Flag(i > 0))
+        v.keep(before_of(node), .Text(v.kept_text(title_of(below))))
+        let route = p.route.clone()
+        page(move route, mut v)
+        v.keep(NAV_PAGE, .Text(outer))
+        if layer is .Some(l) && l.dim > 0.0 {
+            let shade = style.new().fill().bg(style.rgba(0x000000ff).opacity(l.dim))
+            shade.look.inert = true
+            let _ = v.add("shade", .View, move shade)
+        }
+        v.close()
+        // The button in its header.
+        let asks = asks_back(node)
+        if v.flag(asks) {
+            v.keep(asks, .Flag(false))
+            steps.push(.Back)
+        }
+        if p.key == top_key { head = v.number(head_of(node)) }
+        below = node
+    }
+    // While pages move nothing on them can be pressed.
+    if moving { let _ = v.add("shield", .View, style.new().fill(), .None, native.WANTS_PRESS, native.Access { hidden: true }) }
+    if swipe == .Always || (swipe == .Auto && env.touch) { if nav.len() > 1 { edge_strip(mut v, width, head, mut steps) } }
+    if keys && v.key_at(id) is .Some(k) {
+        if step_of(k, env, v.is_in_field(), nav.takes_back(), nav.can_go_forward()) is .Some(step) {
+            v.stop()
+            if !k.repeat { steps.push(step) }
+        }
+    }
+    if env.reduced_motion != nav.reduced_motion { steps.push(.Calm(env.reduced_motion)) }
+    if moving {
+        match nav.next_tick(env.now) {
+            // A finger holds the page.
+            .None => {}
+            // One that has not begun answers with the next millisecond.
+            .Some(at) => if at <= env.now + 1.0 { steps.push(.Tick(env.now)) } else {
+                v.animate()
+                v.wake(at)
+            }
+        }
+    }
+    nav_focus(mut v, id, top_key)
+    v.close()
+    for step in steps { v.send(send(step)) }
+}
+
+/// How a page stands: where its layer is, or out of sight. A page that comes over another has a shadow.
+priv fn page_look(layer: Option<structure.PageLayer>, over: bool, env: native.Env, c: style.Palette) -> style.Style {
+    let s = style.new().fill().bg(c.background)
+    match layer {
+        .None => s.look.hidden = true
+        .Some(l) => {
+            if l.x != 0.0 { s.look.transform.x = if env.rtl { -l.x } else { l.x } }
+            s.look.opacity = l.opacity
+            if over && l.x != 0.0 { s = (move s).shadow(style.Shadow { blur: 24.0, color: style.rgba(0x00000033) }) }
+        }
+    }
+    move s
+}
+
+/// Where the page that is being drawn has its node, for `nav_page` wherever it stands inside. A stack in a
+/// page of another puts back what was there.
+priv const NAV_PAGE: u64 = 0
+
+// What a stack and its pages tell each other in the same pass, under ids that no node has.
+priv fn has_back(page: u64) -> u64 { native.child_id(page, "has back", 0) }
+priv fn before_of(page: u64) -> u64 { native.child_id(page, "before", 0) }
+priv fn asks_back(page: u64) -> u64 { native.child_id(page, "asks back", 0) }
+priv fn head_of(page: u64) -> u64 { native.child_id(page, "head", 0) }
+priv fn title_of(page: u64) -> u64 { native.child_id(page, "title", 0) }
+
+/// Which way a key goes in a stack that has pages there.
+priv fn step_of(k: native.Key, env: native.Env, in_field: bool, back: bool, forward: bool) -> Option<NavStep> {
+    // Apple's keyboards go through words with Option and an arrow.
+    let arrows = k.mods == native.ALT && !(env.apple && in_field)
+    let brackets = env.apple && k.mods == native.SUPER
+    let is_back = match k.key {
+        "Escape" => k.mods == 0
+        "ArrowLeft" => arrows && !env.rtl
+        "ArrowRight" => arrows && env.rtl
+        "[" => brackets
+        "BrowserBack" | "GoBack" => true
+        _ => false
+    }
+    let is_forward = match k.key {
+        "ArrowLeft" => arrows && env.rtl
+        "ArrowRight" => arrows && !env.rtl
+        "]" => brackets
+        "BrowserForward" => true
+        _ => false
+    }
+    if is_back && back { .Some(.Back) } else if is_forward && forward { .Some(.Forward) } else { .None }
+}
+
+/// The strip at the edge where a finger starts to pull the top page away, below its header.
+priv fn edge_strip<Msg>(mut v: native.View<Msg>, width: f64, head: f64, mut steps: Vec<NavStep>) {
+    let env = v.env()
+    let s = style.new().absolute().top(head).bottom(0.0).w(EDGE)
+    let id = v.add("edge", .View, if env.rtl { (move s).right(0.0) } else { (move s).left(0.0) }, .None, native.WANTS_POINTER)
+    let .Some(.Pointer(p)) = v.take(id) else { return }
+    // Where it began, where and when it was last, how fast it is, and whether it is a swipe by now.
+    let was = v.numbers(id)
+    let x = if env.rtl { -p.at.x } else { p.at.x }
+    if p.phase == .Down {
+        v.keep(id, .Numbers([x, x, env.now, 0.0, 0.0]))
+        return
+    }
+    if was.len() != 5 || p.phase == .Hover { return }
+    let swipes = was[4] != 0.0
+    if p.phase == .Move {
+        // A few points may be a press that trembles.
+        if !swipes && x - was[0] < 4.0 { return }
+        if !swipes { steps.push(.SwipeStart) }
+        steps.push(.SwipeTo((x - was[0]) / width.max(1.0)))
+        let passed = env.now - was[2]
+        // Two moves within a millisecond say nothing about speed.
+        if passed < 1.0 {
+            v.keep(id, .Numbers([was[0], was[1], was[2], was[3], 1.0]))
+        } else {
+            v.keep(id, .Numbers([was[0], x, env.now, (x - was[1]) / width.max(1.0) / passed * 1000.0, 1.0]))
+        }
+        return
+    }
+    v.keep(id, .Numbers([]))
+    if !swipes { return }
+    // A finger that rested before it let go did not throw.
+    let speed = if p.phase == .Cancel { -100.0 } else if env.now - was[2] > 100.0 { 0.0 } else { was[3] }
+    steps.push(.SwipeEnd(speed))
+}
+
+/// Takes the focus along to another page, and back to where it was on a page that shows again.
+priv fn nav_focus<Msg>(mut v: native.View<Msg>, id: u64, top: u64) {
+    let was = v.number(id)
+    v.keep(id, .Number(top.to_f64()))
+    let focused = v.mem.focused()
+    let page = v.id_of("page-${top}")
+    let start = native.child_id(page, "focus", 0)
+    if was == top.to_f64() {
+        // Ids are longer than what a number holds.
+        if focused is .Some(at) && at != start && v.holds_focus(page) { v.keep(page, .Numbers([(at >> 32).to_f64(), (at & 0xffffffff).to_f64()])) }
+        return
+    }
+    if was == 0.0 || (focused.is_some() && !v.holds_focus(id)) { return }
+    let last = v.numbers(page)
+    v.ask(.Focus(if last.len() == 2 { last[0].to_u64() << 32 | last[1].to_u64() } else { start }))
+}
+
+pub struct NavPageOptions {
+    pub title: str = ""
+    /// Begins the page with its title in large letters, which scrolls away into the header.
+    pub large: bool = false
+    pub header: bool = true
+    /// Shows a way back in the header where there is one.
+    pub back: bool = true
+    /// What stands beside the arrow on Apple's phones, instead of the title of the page before.
+    pub back_title: str = ""
+    /// What a screen reader calls the way back.
+    pub back_label: str = "Back"
+    /// Puts the title in the middle. Unset, it is there on Apple's systems and beside the arrow on others.
+    pub centered: Option<bool> = .None
+    /// Lets the page scroll under its header.
+    pub scroll: bool = true
+    pub bar: style.Style = style.Style {}
+    /// The style of the box that holds what `body` declares.
+    pub style: style.Style = style.Style {}
+}
+
+/// A page of a `nav_stack`: a header with the title and the way back, and what `body` declares below it.
+/// It fills what it is in, so a `bottom_bar` may stand below it. Without a stack around it there is no way
+/// back.
+pub fn nav_page<Msg>(mut v: native.View<Msg>, move o: NavPageOptions = NavPageOptions {}, body: (mut native.View<Msg>) -> ()) {
+    nav_page_with(mut v, { mut _v => {} }, move o, body)
+}
+
+/// `nav_page` with more in its header: `tools` declares what stands at its end, such as a button to edit.
+pub fn nav_page_with<Msg>(
+    mut v: native.View<Msg>, tools: (mut native.View<Msg>) -> (), move o: NavPageOptions = NavPageOptions {}, body: (mut native.View<Msg>) -> (),
+) {
+    let NavPageOptions { title, large, header, back, back_title, back_label, centered, scroll, bar, style: own } = move o
+    let env = v.env()
+    let c = v.colors()
+    let page = std.num.parse_u64(v.kept_text(NAV_PAGE)) ?? 0
+    v.keep(title_of(page), .Text(title.clone()))
+    let scroller = v.id_of("scroll")
+    let y = if scroll && (header || large) { v.scroll_of(scroller).y } else { 0.0 }
+    if header {
+        let id = v.id_of("header")
+        v.keep(head_of(page), .Number((v.size_of(id) ?? layout.Size {}).h))
+        let before = if back_title.is_empty() { v.kept_text(before_of(page)) } else { move back_title }
+        // The line shows once something is under the header.
+        let line = c.border.opacity(if scroll { (y / 8.0).max(0.0).min(1.0) } else { 1.0 })
+        let on = insets_at(mut v, id)
+        let look = style.new().shrink(0.0).items(.Center).min_h((if env.touch && !env.apple { 56.0 } else { 44.0 }) + on.top).pad_x(if env.touch { 8.0 } else { 12.0 })
+            .bg(c.background).underline(1.0, line).with(bar)
+        look.box.dir = if env.rtl { .RowReverse } else { .Row }
+        look.box.padding = clear_of(look.box.padding, on, SafeEdges { bottom: false })
+        let middle = centered ?? env.apple
+        let start = v.size_of(native.child_id(id, "start", 0)) ?? layout.Size {}
+        let end = v.size_of(native.child_id(id, "end", 0)) ?? layout.Size {}
+        let _ = v.open("header", move look)
+        let shown = if large { ((y - 24.0) / 16.0).max(0.0).min(1.0) } else { 1.0 }
+        let words = style.new().font_size(if env.touch { 17.0 } else { 15.0 }).weight(600).truncate().opacity(shown)
+        // In the middle of the header, not of what its sides leave.
+        if middle && !title.is_empty() {
+            let s = style.new().fill().center().pad_x(start.w.max(end.w) + 20.0)
+            s.box.inset.top = .Px(on.top)
+            s.look.inert = true
+            let _ = v.open("title", move s, 0, native.Access { role: if large { .None } else { .Heading }, level: 1, hidden: large })
+            v.text("text", title, words.clone())
+            v.close()
+        }
+        let row = style.new().shrink(0.0).items(.Center)
+        row.box.dir = if env.rtl { .RowReverse } else { .Row }
+        let _ = v.open("start", row.clone())
+        if back && v.flag(has_back(page)) && back_button(mut v, before, back_label) { v.keep(asks_back(page), .Flag(true)) }
+        v.close()
+        if !middle && !title.is_empty() {
+            // Without an arrow the title begins where the page does.
+            let aside = if start.w > 0.0 || env.touch { 8.0 } else { 4.0 }
+            let place = style.new().shrink(1.0).min_w(0.0)
+            if env.rtl { place.box.margin.right = .Px(aside) } else { place.box.margin.left = .Px(aside) }
+            let _ = v.open("title", move place, 0, native.Access { role: if large { .None } else { .Heading }, level: 1, hidden: large })
+            v.text("text", title, move words)
+            v.close()
+        }
+        let _ = v.add("space", .View, style.new().flex(1.0))
+        let _ = v.open("end", (move row).gap(4.0))
+        tools(mut v)
+        v.close()
+        v.close()
+    }
+    if scroll {
+        let on = insets_at(mut v, scroller)
+        let room = style.new().flex(1.0).min_h(0.0)
+        room.box.overflow_x = .Hidden
+        room.box.overflow_y = .Scroll
+        let _ = v.open("scroll", move room, native.WANTS_SCROLL, native.Access {}, .Scroll(native.ScrollAxes {}))
+        if large { large_title(mut v, title) }
+        let look = style.new().with(own)
+        look.box.padding = clear_of(look.box.padding, on, SafeEdges { top: false })
+        let _ = v.open("content", move look)
+        body(mut v)
+        v.close()
+        v.close()
+    } else {
+        if large { large_title(mut v, title) }
+        let _ = v.open("content", style.new().flex(1.0).min_h(0.0).with(own))
+        body(mut v)
+        v.close()
+    }
+}
+
+priv fn large_title<Msg>(mut v: native.View<Msg>, title: str) {
+    let env = v.env()
+    let _ = v.open("large", style.new().shrink(0.0).pad_x(16.0).pad_y(8.0), 0, native.Access { role: .Heading, level: 1 })
+    v.text("text", title, style.new().font_size(if env.touch { 34.0 } else { 28.0 }).weight(700).truncate())
+    v.close()
+}
+
+/// The way back in a header; whether it was pressed.
+priv fn back_button<Msg>(mut v: native.View<Msg>, before: str, label: str) -> bool {
+    let env = v.env()
+    let c = v.colors()
+    // Apple's phones say where it goes to.
+    let words = env.apple && env.touch && !before.is_empty()
+    let look = button_look(.Ghost, .Medium, !words, v.state("back"), true, env, c)
+    if words { look = (move look).pad_x(4.0).gap(2.0).font_size(17.0).weight(400).bg(style.Color.clear()) }
+    look.box.dir = if env.rtl { .RowReverse } else { .Row }
+    let pressed = v.open_press("back", move look, label: label.clone())
+    if env.apple {
+        icon(mut v, "icon", if env.rtl { icons.CHEVRON_RIGHT } else { icons.CHEVRON_LEFT }, size: if env.touch { 24.0 } else { 18.0 })
+    } else {
+        icon(mut v, "icon", if env.rtl { icons.ARROW_RIGHT } else { icons.ARROW_LEFT }, size: 18.0)
+    }
+    if words { v.text("text", before, style.new().max_w(120.0).truncate()) }
+    v.close()
+    pressed
+}

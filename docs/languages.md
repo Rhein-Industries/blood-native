@@ -87,6 +87,8 @@ From then on:
 - An app in Arabic, Hebrew or Persian runs from right to left: rows, padding, menus, the arrow keys.
 - Chinese and Japanese texts get the forms of characters that belong to them, where the platform has fonts for both.
 
+A text in another language than the app says so with `style.new().lang("ja")`, for the same reason.
+
 In `on`, `cx.say` and `cx.formats` do the same, for a notification or the title of the window. A value of `Text` says what is
 meant, not how it reads. Keep it in your state rather than the words, and a message that is on screen changes its language
 like everything else.
@@ -127,6 +129,15 @@ while the app runs: save it with the rest of your settings and set it again at t
 | `v.regional()` | The settings one by one: languages, time zone, units and more |
 
 The two can differ. Someone in Zurich can have an English system with Swiss dates, and gets both.
+
+What the platforms do so far:
+
+| | Linux (GTK) | Browser | Others |
+|---|---|---|---|
+| The list of the user's languages | yes | yes | Windows and iOS; macOS tells only the first |
+| Dates and numbers of another country than the language | yes | no | no |
+| Direction, texts, formats and menus in the language chosen in the app | yes | yes | yes |
+| Text fields, forms of characters and screen readers in that language | yes, but not screen readers | yes | no, those stay in the system's |
 
 ## Before you ship
 

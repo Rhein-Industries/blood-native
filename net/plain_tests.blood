@@ -1,0 +1,170 @@
+/// What needs no network: addresses, pieces, bodies, lists of hosts.
+namespace net
+
+test "a query is added, changed and taken away" {
+    assert add_query("https://a.org/x", "q", "native shell") == "https://a.org/x?q=native%20shell"
+    assert add_query("https://a.org/x?a=1#top", "b", "2&3") == "https://a.org/x?a=1&b=2%263#top"
+    assert set_query("https://a.org/x?page=1&q=a&page=3", "page", "2") == "https://a.org/x?page=2&q=a"
+    assert set_query("https://a.org/x", "page", "2") == "https://a.org/x?page=2"
+    assert drop_query("https://a.org/x?page=1&q=a", "page") == "https://a.org/x?q=a"
+    assert drop_query("https://a.org/x?page=1#end", "page") == "https://a.org/x#end"
+    assert query_of("https://a.org/x?q=a+b%21&n", "q") == .Some("a b!")
+    assert query_of("https://a.org/x?q=a+b%21&n", "n") == .Some("")
+    assert query_of("https://a.org/x?q=1", "z") == .None
+}
+
+test "text cut inside a letter waits for the rest" {
+    let d = TextPieces.new()
+    let all = std.bytes.of_str("aé€😀z")
+    let out = ""
+    for b in all { out.push(d.push([b])) }
+    assert out == "aé€😀z" && d.end() == ""
+    assert d.push([0xe2, 0x82]) == "" && d.end() == "�"
+    // A mark at the start says only that it is UTF-8.
+    assert d.push([0xef]) == "" && d.push([0xbb, 0xbf, 'a']) == "a"
+}
+
+test "old encodings are read by their name" {
+    let d = TextPieces.for_type("text/html; charset=\"ISO-8859-1\"")
+    assert d.push([0xe9, 0x80]) == "é€"
+    let w = TextPieces.for_type("text/plain;charset=utf-16le")
+    assert w.push([0xff, 0xfe, 'a', 0, 0x3d]) == "a"
+    assert w.push([0xd8]) == "" && w.push([0, 0xde]) == "😀"
+    let k = TextPieces.for_type("text/plain; charset=klingon")
+    assert k.push([0xc3, 0xa9]) == "é"
+}
+
+test "lines end in three ways, also between two pieces" {
+    let l = LinePieces.new()
+    assert l.push("a\r") == ["a"]
+    assert l.push("\nb\n\nc") == ["b", ""]
+    assert l.push("d\re") == ["cd"]
+    assert l.end() == .Some("e") && l.end() == .None
+}
+
+priv fn events_of(text: str) -> Vec<ServerEvent> {
+    let (l, p) = (LinePieces.new(), EventPieces.new())
+    let out: Vec<ServerEvent> = []
+    for line in l.push(text) { if p.push(line) is .Some(e) { out.push(e.clone()) } }
+    out
+}
+
+test "events of a server are put together from their lines" {
+    let all = events_of(": hello\n\ndata: a\ndata:  b\nid: 7\nretry: 200\n\nevent: add\ndata:{\"x\":1}\n\nevent: lost\n\ndata\n\nretry: 2x\ndata: never ends")
+    assert all.len() == 3
+    assert all[0] == ServerEvent { data: "a\n b", id: "7", retry: .Some(200) }
+    assert all[1] == ServerEvent { event: "add", data: "{\"x\":1}", id: "7", retry: .Some(200) }
+    assert all[2].event == "message" && all[2].data == ""
+}
+
+test "a form with files names its parts and cannot be broken by a name" {
+    let r = post("https://a.org/").with_parts([field("title", "Sun\r\nset"), bytes_field("p\"x", [1, 2], "a\nb.jpg", "image/jpeg"), file_field("f", "/tmp/dir/c.txt", "text/plain")])
+    let (parts, kind) = r.body.parts("M")
+    assert kind == .Some("multipart/form-data; boundary=M")
+    let text = ""
+    for p in parts { match p { .Bytes(b) => text.push(std.text.from_utf8_lossy(b)), .File(path) => text.push("<$path>") } }
+    assert text == "--M\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nSun\r\nset\r\n--M\r\nContent-Disposition: form-data; name=\"p%22x\"; filename=\"a%0D%0Ab.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n\u{1}\u{2}\r\n--M\r\nContent-Disposition: form-data; name=\"f\"; filename=\"c.txt\"\r\nContent-Type: text/plain\r\n\r\n</tmp/dir/c.txt>\r\n--M--\r\n"
+}
+
+test "a list of hosts takes names, those below a name, and all" {
+    let h = Hosts { hosts: ["API.example.com", "*.cdn.example.com"] }
+    assert h.allows("GET", "https://api.example.com/x") && h.allows("DELETE", "http://api.EXAMPLE.com:8080/")
+    assert h.allows("GET", "https://a.b.cdn.example.com/") && !h.allows("GET", "https://cdn.example.com/")
+    assert !h.allows("GET", "https://xcdn.example.com/") && !h.allows("GET", "https://evil.io/")
+    // The host is what stands after the last `@`, and a browser reads `\` as `/`.
+    assert !h.allows("GET", "https://api.example.com@evil.io/") && !h.allows("GET", "https://evil.io\\@api.example.com/")
+    assert !h.allows("GET", "https://api.example.com.evil.io/") && !h.allows("GET", "https://api.example.com./")
+    assert !h.allows("GET", "file:///etc/passwd") && !h.allows("GET", "nonsense")
+    assert h.allows("GET", "data:,hi")
+    assert Hosts { hosts: ["*"] }.allows("GET", "https://evil.io/") && !Hosts {}.allows("GET", "https://a.org/")
+}
+
+test "a rule narrows the method, the port and the path" {
+    let h = Hosts { rules: [Rule { host: "q.example.com", methods: ["get"], schemes: ["https"], port: .Some(443), paths: ["/one"], below: ["/v1", "/my%20notes/"] }] }
+    assert h.allows("GET", "https://q.example.com/one?x=1") && h.allows("GET", "https://q.example.com:443/v1/a") && h.allows("GET", "https://q.example.com/v1")
+    assert h.allows("GET", "https://q.example.com/my notes/a")
+    assert !h.allows("POST", "https://q.example.com/one") && !h.allows("GET", "http://q.example.com/one") && !h.allows("GET", "https://q.example.com:444/one")
+    assert !h.allows("GET", "https://q.example.com/v10") && !h.allows("GET", "https://q.example.com/v1/../two") && !h.allows("GET", "https://q.example.com/v1/%2e%2e/two")
+    assert h.allows("GET", "wss://q.example.com/v1/live") && !h.allows("GET", "ws://q.example.com/v1/live")
+}
+
+test "sockets are listed one by one" {
+    let h = Hosts { hosts: ["*"], sockets: ["TCP.example.com:9000", "[::1]:7"] }
+    assert h.allows_socket("tcp.example.com", 9000) && h.allows_socket("tcp.example.com.", 9000) && h.allows_socket("::1", 7) && h.allows_socket("[::1]", 7)
+    assert !h.allows_socket("tcp.example.com", 9001) && !h.allows_socket("a.org", 443)
+}
+
+priv fn zeros(n: u64) -> Vec<u8> { [0 for _ in 0..n] }
+
+priv const MASK: [u8; 4] = [1, 2, 3, 4]
+
+/// A frame as a server sends it.
+priv fn plain_frame(first: u8, bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [first]
+    if bytes.len() < 126 { out.push(bytes.len().to_u8()) } else {
+        out.push(126)
+        out.push((bytes.len() >> 8).to_u8())
+        out.push((bytes.len() & 255).to_u8())
+    }
+    out.append_move(std.slice.to_vec(bytes))
+    out
+}
+
+/// What comes out of these bytes, given one by one, written down.
+priv fn read_frames(bytes: [u8], most: u64 = 1000) -> str {
+    let r = FrameReader { most }
+    let out = ""
+    for b in bytes {
+        r.push([b])
+        while true {
+            match (try r.next()) {
+                .Ok(.Some(f)) => match f { .Text(s) => out.push("t:$s "), .Binary(b) => out.push("b:${b.len()} "), .Ping(b) => out.push("p:${b.len()} "), .Close(c) => out.push("c:${c.code}${c.reason} ") }
+                .Ok(.None) => break
+                .Err(e) => {
+                    out.push("!${e.code}")
+                    return out
+                }
+            }
+        }
+    }
+    out
+}
+
+test "frames of a server are read, whole and in pieces" {
+    let all: Vec<u8> = []
+    all.append_move(plain_frame(0x01, [0xe2, 0x82]))
+    all.append_move(plain_frame(0x89, [1]))
+    all.append_move(plain_frame(0x80, [0xac]))
+    all.append_move(plain_frame(0x82, zeros(300)))
+    all.append_move(plain_frame(0x81, []))
+    all.append_move(plain_frame(0x88, [3, 232, 'o', 'k']))
+    assert read_frames(all) == "p:1 t:€ b:300 t: c:1000ok "
+    assert read_frames(plain_frame(0x88, [])) == "c:1005 "
+}
+
+test "frames that break the rules end the connection with the right code" {
+    assert read_frames(plain_frame(0xc1, [])) == "!1002" && read_frames(plain_frame(0x83, [])) == "!1002"
+    assert read_frames(frame(TEXT, "a", MASK)) == "!1002" && read_frames(plain_frame(0x09, [])) == "!1002"
+    assert read_frames(plain_frame(0x80, [])) == "!1002" && read_frames(plain_frame(0x81, [0xff])) == "!1007"
+    assert read_frames(plain_frame(0x88, [3])) == "!1002" && read_frames(plain_frame(0x88, [3, 238])) == "!1002"
+    assert read_frames(plain_frame(0x82, zeros(11)), 10) == "!1009"
+    let two = plain_frame(0x01, [1])
+    two.append_move(plain_frame(0x81, [1]))
+    assert read_frames(two) == "!1002"
+}
+
+test "a client hides what it sends" {
+    assert frame(TEXT, "ab", MASK) == [0x81, 0x82, 1, 2, 3, 4, 'a' ^ 1, 'b' ^ 2]
+    assert frame(BINARY, zeros(126), MASK).len() == 126 + 8 && frame(BINARY, zeros(70000), MASK).len() == 70000 + 14
+    assert close_frame(1000, "x", MASK) == [0x88, 0x83, 1, 2, 3, 4, 3 ^ 1, 232 ^ 2, 'x' ^ 3]
+    // The example of the standard.
+    assert accept_for("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "an answer to the greeting has to fit" {
+    let ok: Vec<(str, str)> = [("Upgrade", "WebSocket"), ("sec-websocket-accept", accept_for("k")), ("Sec-WebSocket-Protocol", "v2")]
+    assert (try check_greeting(101, ok, "k", ["v1", "v2"])) == .Ok("v2")
+    assert (try check_greeting(101, ok, "k", ["v1"])) is .Err(.Protocol(_))
+    assert (try check_greeting(101, ok, "other", ["v2"])) is .Err(.Protocol(_))
+    assert (try check_greeting(403, ok, "k", ["v2"])) is .Err(.Status(403))
+}

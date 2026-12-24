@@ -9,7 +9,7 @@ GdkRGBA bn_rgba(uint32_t c) {
     return (GdkRGBA){(float)(c >> 24) / 255, (float)((c >> 16) & 0xff) / 255, (float)((c >> 8) & 0xff) / 255, (float)(c & 0xff) / 255};
 }
 
-char *bn_dup(BnStr s) { return g_utf8_make_valid(s.p, s.len); }
+char *bn_dup(BnStr s) { return g_utf8_make_valid(s.p ? s.p : "", s.p ? s.len : 0); }
 
 int bn_units(double x) { return (int)ceil(CLAMP(x, -2e6, 2e6) * PANGO_SCALE); }
 
@@ -43,6 +43,15 @@ static void add(PangoAttrList *list, PangoAttribute *a, guint from, guint to) {
     pango_attr_list_insert(list, a);
 }
 
+/* One without a size has the desktop's. How much larger the user wants it is for the core to say: it knows which texts
+ * follow that, and what the app has set itself. */
+static float size_of(BnTextStyle t) {
+    if (t.size > 0) return t.size;
+    const PangoFontDescription *font = pango_context_get_font_description(bn_pango());
+    double size = (double)pango_font_description_get_size(font) / PANGO_SCALE;
+    return (float)(pango_font_description_get_size_is_absolute(font) ? size / bn_text_scale() : size * 96 / 72);
+}
+
 static PangoFontDescription *font_of(BnTextStyle t) {
     PangoFontDescription *font = pango_font_description_new();
     if (t.family.len) {
@@ -51,6 +60,7 @@ static PangoFontDescription *font_of(BnTextStyle t) {
         g_free(family);
     }
     if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, 10000)));
+    else if (bn_text_scale() != 1) pango_font_description_set_absolute_size(font, bn_units((double)size_of(t)));
     if (t.weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(t.weight, 1, 1000));
     if (t.italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
     return font;
@@ -144,10 +154,6 @@ static char *settings_of(BnIn list, int n, gboolean axes, gboolean css) {
     return g_string_free(s, FALSE);
 }
 
-static float size_of(BnTextStyle t) {
-    return t.size > 0 ? t.size : (float)pango_font_description_get_size(pango_context_get_font_description(bn_pango())) / PANGO_SCALE * (pango_font_description_get_size_is_absolute(pango_context_get_font_description(bn_pango())) ? 1 : 96.f / 72);
-}
-
 /* How high letters stand, in points, among others in the style `around`. */
 static double raised(PangoContext *cx, const BnLetters *l, BnTextStyle own, BnTextStyle around) {
     double size = (double)size_of(around);
@@ -174,6 +180,11 @@ static double raised(PangoContext *cx, const BnLetters *l, BnTextStyle own, BnTe
 
 /* What Pango can do of the letters. */
 static void add_letters(PangoContext *cx, PangoAttrList *into, const BnLetters *l, BnTextStyle own, BnTextStyle around, guint from, guint to) {
+    if (l->lang.len) {
+        char *tag = bn_dup(l->lang);
+        add(into, pango_attr_language_new(bn_language_of(tag)), from, to);
+        g_free(tag);
+    }
     if (l->n_features) {
         char *f = settings_of(l->features, l->n_features, FALSE, FALSE);
         if (*f) add(into, pango_attr_font_features_new(f), from, to);
@@ -577,6 +588,17 @@ static void sizes_of(PangoLayout *l, double *w, double *h, double *baseline) {
     *baseline = (double)pango_layout_get_baseline(l) / PANGO_SCALE;
 }
 
+/* The widest space that a style puts between letters. Pango breaks a line that has no room for one behind
+ * its last letter, too, though it does not count it in the width of the line. */
+static double letter_spacing(PangoLayout *l) {
+    PangoAttrList *attrs = pango_layout_get_attributes(l);
+    GSList *all = attrs ? pango_attr_list_get_attributes(attrs) : NULL;
+    int most = 0;
+    for (GSList *a = all; a; a = a->next) if (((PangoAttribute *)a->data)->klass->type == PANGO_ATTR_LETTER_SPACING) most = MAX(most, ((PangoAttrInt *)a->data)->value);
+    g_slist_free_full(all, (GDestroyNotify)pango_attribute_destroy);
+    return (double)most / PANGO_SCALE;
+}
+
 void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap) {
     if (cap < 3) return;
     out[0] = out[1] = out[2] = 0;
@@ -587,6 +609,8 @@ void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, doubl
     if (kind == BN_KIND_TEXT) {
         PangoLayout *l = bn_text_layout(&in, NULL, width, NULL);
         sizes_of(l, &mw, &mh, &baseline);
+        double wide = ceil(mw + letter_spacing(l));
+        mw = width >= 0 ? MAX(mw, MIN(wide, width)) : wide;
         g_object_unref(l);
     } else if (kind == BN_KIND_INPUT) {
         BnField f = bn_field(&in);
@@ -687,7 +711,7 @@ static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {
     if (t.color) g_string_append_printf(css, "color: #%08x; ", t.color);
     if (l->caret || t.color) g_string_append_printf(css, "caret-color: #%08x; ", l->caret ? l->caret : t.color | 0xff);
     if (t.family.len) add_families(css, t.family);
-    if (t.size > 0) add_px(css, "font-size", MIN(t.size, 10000));
+    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", MIN(size_of(t), 10000));
     if (t.weight) g_string_append_printf(css, "font-weight: %d; ", CLAMP(t.weight, 1, 1000));
     if (t.italic) g_string_append(css, "font-style: italic; ");
     if (t.line_height > 0) add_px(css, "line-height", MIN(t.line_height, 100000));
@@ -803,6 +827,8 @@ static gboolean is_idle(gpointer key, gpointer t, gpointer data) {
     (void)key, (void)data;
     return G_OBJECT(t)->ref_count == 1;
 }
+
+void bn_forget_pictures(void) { if (pictures) g_hash_table_foreach_remove(pictures, is_idle, NULL); }
 
 static GdkTexture *read_data(const char *uri) {
     const char *comma = strchr(uri, ',');

@@ -259,7 +259,9 @@ static void set_field(BnView *v, BnIn *in) {
     if (in->bad) return;
     if (!v->edit || !!f.multiline != GTK_IS_TEXT_VIEW(v->edit)) make_edit(v, f.multiline);
     set_rule(v, bn_rule(f.style, &f.letters, f.hint_color));
-    pango_context_set_language(gtk_widget_get_pango_context(v->edit), bn_language());
+    char *spoken = bn_dup(f.letters.lang);
+    pango_context_set_language(gtk_widget_get_pango_context(v->edit), *spoken ? bn_language_of(spoken) : bn_language());
+    g_free(spoken);
     char *text = bn_dup(f.text), *hint = bn_dup(f.hint);
     GtkInputPurpose purpose = f.purpose < G_N_ELEMENTS(purposes) ? purposes[f.purpose] : GTK_INPUT_PURPOSE_FREE_FORM;
     GtkInputHints hints = purpose == GTK_INPUT_PURPOSE_FREE_FORM ? GTK_INPUT_HINT_NONE : GTK_INPUT_HINT_NO_SPELLCHECK | GTK_INPUT_HINT_NO_EMOJI | (purpose == GTK_INPUT_PURPOSE_PASSWORD ? GTK_INPUT_HINT_PRIVATE : 0);

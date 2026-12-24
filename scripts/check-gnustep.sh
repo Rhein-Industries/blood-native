@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Runs the checks of the AppKit host (desktop/host/appkit*.m) on Linux: its own, in
-# desktop/host/appkit*_checks.m, and the program `checks`. GNUstep stands in for AppKit and
+# desktop/host/appkit*_checks.m, those of the macOS side of `system`, in system/host/macos_checks.m, and the
+# program `checks`. GNUstep stands in for AppKit and
 # desktop/host/appkit_gnustep.m for the layers GNUstep does not have. They cover the tree of views,
 # their places, text, fields, controls, scrolling, keys, focus, events, drawings, broken buffers,
 # memory and some colors on the screen. It is no substitute for scripts/check.sh and the host's own
@@ -55,14 +56,20 @@ if [ "${1:-}" = --types ]; then
     export PATH=$root/bin:$PATH
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
-    mkdir "$work/CoreText" "$work/QuartzCore"
-    touch "$work/CoreText/CoreText.h"
-    echo '#import "../../scripts/apple_declarations.h"' > "$work/QuartzCore/QuartzCore.h"
+    # Every framework is that one file.
+    for f in CoreText QuartzCore CoreGraphics Network Carbon ImageIO MediaPlayer ServiceManagement UniformTypeIdentifiers UserNotifications; do
+        mkdir "$work/$f"
+        echo '#import "../../scripts/apple_declarations.h"' > "$work/$f/$f.h"
+    done
     flags=$(gnustep-config --objc-flags | sed 's/-MMD -MP//; s/-Wall//; s/-DGNUSTEP //')
     failed=0
     for f in appkit*.m; do
         [ "$f" != appkit_gnustep.m ] || continue
         "$clang" $flags -UGNUSTEP "-I$work" -I. -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -fsyntax-only "$f" || failed=1
+    done
+    cd ../../system/host
+    for f in macos*.m; do
+        "$clang" $flags -UGNUSTEP "-I$work" -I. -I../../desktop/host -include ../../scripts/apple_declarations.h -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -fsyntax-only "$f" || failed=1
     done
     exit $failed
 fi
@@ -83,15 +90,18 @@ cp -r ./*/ workspace.blood package.lock "$work"
 export PATH=$root/bin:$PATH LD_LIBRARY_PATH=$root/lib
 
 # In this copy the Linux host is the AppKit one.
-python3 - "$work/desktop" <<'PY'
+python3 - "$work" <<'PY'
 import glob, json, os, sys
-at = sys.argv[1]
-sources = sorted("host/" + os.path.basename(f) for f in glob.glob(at + "/host/appkit*.m") if not f.endswith("_checks.m"))
-text = open(at + "/package.blood").read()
-start, end = text.index("linux: Link {"), text.index("macos: Link {")
-link = 'linux: Link { c_sources: %s, c_flags: ["-fobjc-arc"], libs: ["gnustep-gui", "gnustep-base", "objc", "cairo", "m"] }' % json.dumps(sources)
-open(at + "/package.blood", "w").write(text[:start] + link + "\n        " + text[end:])
+for package, files, more in [("desktop", "appkit*.m", []), ("system", "macos*.m", ["host/provide.c"])]:
+    at = os.path.join(sys.argv[1], package)
+    sources = more + sorted("host/" + os.path.basename(f) for f in glob.glob(at + "/host/" + files) if not f.endswith("_checks.m"))
+    text = open(at + "/package.blood").read()
+    start, end = text.index("linux: Link {"), text.index("macos: Link {")
+    link = 'linux: Link { c_sources: %s, c_flags: ["-fobjc-arc"], libs: ["gnustep-gui", "gnustep-base", "objc", "cairo", "m"] }' % json.dumps(sources)
+    open(at + "/package.blood", "w").write(text[:start] + link + "\n        " + text[end:])
 PY
+# A package in the folder of another is not looked for there.
+sed -i "s#../../desktop/host/#$work/desktop/host/#" "$work"/system/host/macos*
 
 # Its loop of the system is one of GTK's. The host's own checks have one of AppKit's.
 sed -i 's/^#ifdef __linux__/#if 0/' "$work/checks/loop.c"
@@ -111,6 +121,7 @@ BLOOD_CC=$work/cc blood build "$module" -o "${out:=$work/run-checks}"
 [[ $(ldd "$out") == *gnustep-gui* ]] || { echo "not linked against GNUstep" >&2; exit 1; }
 [ "${1:-}" != --app ] || exit 0
 "$work/cc" -fobjc-arc desktop/host/appkit*.m -x c desktop/host/post.c -x none -o "$work/host-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
+"$work/cc" -fobjc-arc $(ls desktop/host/appkit*.m system/host/macos*.m | grep -v '/appkit.*_checks') -x c desktop/host/post.c -x none -o "$work/system-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
 run=()
 if [ -z "${DISPLAY:-}" ]; then run=(xvfb-run -a); fi
 # Programs with GNUstep share a process for the clipboard, which they find through this folder and
@@ -119,5 +130,6 @@ export TEMP=$work/tmp
 mkdir -m 700 "$TEMP"
 # GNUstep catches the signal that asks a program to end.
 "${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/host-checks"
+"${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/system-checks"
 "${run[@]}" timeout -k 5 "${CHECK_SECONDS:-600}" "$work/run-checks" "$@"
 "${run[@]}" timeout -k 5 60 "$work/run-checks" work

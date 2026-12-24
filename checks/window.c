@@ -206,6 +206,7 @@ static void edges(void) {
 
 typedef struct { double w, h; uint32_t state; } Told;
 static Told told;
+static gboolean unseen; /* what it was told of the background */
 static int updates;
 
 /* An app whose only view fills the window. */
@@ -216,6 +217,7 @@ static uint32_t answer(size_t n) {
         begin(); place(1, 0, 0, (float)g.a, (float)g.b); end();
         updates++;
     }
+    if (g.kind == BN_EV_FACTS && strstr(g.text, "background\x1f")) unseen = strstr(g.text, "background\x1f" "1") != NULL;
     return g.kind;
 }
 static uint32_t answer_all(void *app) { (void)app; while (answer(bn_next(0))) {} return 0; }
@@ -282,8 +284,10 @@ static void states(void) {
     state_is(!told.state && told.w == 620 && told.h == 440, "one step takes it back from both");
     command(BN_OP_MINIMIZE);
     state_is(told.state == BN_ENV_MINIMIZED, "it is put away and says so");
+    check(unseen, "and that it is in the background");
     command(BN_OP_RESTORE);
     state_is(!told.state && told.w == 620, "and comes back");
+    check(!unseen, "to where it is seen");
     begin(); tell(BN_OP_RESIZE); f32(1); f32(1); end(); live(500);
     state_is(told.w >= 1 && told.h >= 1 && told.w < 200, "too small a size gives the smallest there is");
     begin(); tell(BN_OP_RESIZE); f32(500); f32(400); end(); live(500);

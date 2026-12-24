@@ -379,6 +379,7 @@ line = app.hears("^Launched") or ""
 check("its arguments and folder arrive", "args: [--second," in line and HOME in line, line)
 check("and its links and files", app.hears("^Link { 0: checks://again }") and app.hears("^Open "), app.lines[app.read :])
 check("there is still one window", len(windows()) == 1, windows())
+check("which hears that the user wanted it back", any(line == "Reopened" for line in app.lines), app.lines)
 if info:
     app.read = len(app.lines)
     info.launch_uris(["checks://from-the-desktop"], None)
@@ -415,6 +416,10 @@ app.answer("a", "withdraw", "a")
 check("one is taken back", notices.last("CloseNotification") == (2,), notices.last("CloseNotification"))
 app.answer("all", "withdraw-all", "all")
 check("and then the rest", until(lambda: notices.last("CloseNotification") == (3,)), notices.last("CloseNotification"))
+app.answer("mail", "picture-note", "mail", "/tmp/a.png")
+check("a picture goes with it", notices.last("Notify")[6].get("image-path") == "/tmp/a.png", notices.last("Notify"))
+for what in ("name", "about", "pictures"):
+    check(f"Linux has no `{what}` and says so", "Refusal.Unavailable" in app.answer("no", what, "no"), app.lines[-1:])
 badges = []
 bus.signal_subscribe(None, "com.canonical.Unity.LauncherEntry", "Update", None, None, 0, lambda *a: badges.append(a[5].unpack()))
 app.answer("badge", "badge", "12")
@@ -784,6 +789,12 @@ if shutil.which("xclip"):
 check("an image is copied", "Done" in app.answer("c", "copy-image", "c") and "true" in app.answer("p", "has-image", "p"), app.lines[-1:])
 line = app.answer("p", "paste-image", "p")
 check("and pasted", "width: 2, height: 2" in line, line[:200])
+check("data of the app's own is copied", "Done" in app.answer("c", "copy-data", "c", "application/x-card"), app.lines[-1:])
+line = app.answer("p", "paste-data", "p", "application/x-card")
+check("and comes back as it was", "kind: application/x-card" in line and re.search(r"\b0\D+1\D+255\b", line), line)
+check("with a text for others", "a card" in app.answer("p", "paste", "p"), app.lines[-1:])
+check("a kind that is not there is none", "None" in app.answer("p", "paste-data", "p", "application/x-other"), app.lines[-1:])
+check("a kind has to be one", "not a MIME type" in app.answer("p", "paste-data", "p", "card"), app.lines[-1:])
 check("files are copied", "Done" in app.answer("c", "copy-files", "c", f"{HOME}/a b.note", f"{HOME}/plain.txt"), app.lines[-1:])
 line = app.answer("p", "paste-files", "p")
 check("and pasted", f"{HOME}/a b.note" in line and "plain.txt" in line, line)
@@ -831,28 +842,28 @@ if box:
     # No letter of a label is a key: the app wrote an underscore and means one.
     key("alt+c")
     key("Return")
-check("Enter takes the preferred button", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 2 } \}'), app.lines[-1:])
+check("Enter takes the preferred button", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 2 }, text:  \}'), app.lines[-1:])
 app.ask("alert", "q", "Close the note?")
 box = dialog()
 settle(300)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Escape")
-check("Escape takes the one that cancels", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 0 } \}'), app.lines[-1:])
+check("Escape takes the one that cancels", app.hears(r'^Chosen \{ tag: q, button: Option.Some { value: 0 }, text:  \}'), app.lines[-1:])
 app.ask("odd-alert", "q", "One")
 box = dialog()
 settle(300)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Escape")
-check("a button that is not there is never the answer", app.hears(r'^Chosen \{ tag: q, button: Option.None \}'), app.lines[-1:])
+check("a button that is not there is never the answer", app.hears(r'^Chosen \{ tag: q, button: Option.None, text:  \}'), app.lines[-1:])
 app.ask("odd-alert", "q")
 box = dialog()
 settle(300)
 if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Tab", "space")
-check("a box without buttons can be closed", app.hears(r'^Chosen \{ tag: q, button: Option.None \}'), app.lines[-1:])
+check("a box without buttons can be closed", app.hears(r'^Chosen \{ tag: q, button: Option.None, text:  \}'), app.lines[-1:])
 app.read = len(app.lines)
 start = app.read
 for title in ("One", "\u05e9\u05dc\u05d5\u05dd " * 200):
@@ -1055,6 +1066,81 @@ if shutil.which("openbox") and shutil.which("xwininfo"):
     manager.wait()
 else:
     print("left out: the window's place and mode, which need openbox and xwininfo")
+
+# --- The end of the session ---
+
+
+def ended(app):
+    """The code that it ended with, or None."""
+    until(lambda: app.process.poll() is not None)
+    settle(100)
+    return app.process.poll()
+
+
+CLIENT = "/org/gnome/SessionManager/Client1"
+session = Service(
+    "org.gnome.SessionManager",
+    "/org/gnome/SessionManager",
+    '<interface name="org.gnome.SessionManager">'
+    + method("RegisterClient", ["s", "s"], ["o"])
+    + method("UnregisterClient", ["o"])
+    + method("Inhibit", ["s", "u", "s", "u"], ["u"])
+    + method("Uninhibit", ["u"])
+    + "</interface>",
+    {"RegisterClient": GLib.Variant("(o)", (CLIENT,)), "Inhibit": GLib.Variant("(u)", (5,))},
+)
+client = Service(
+    "org.gnome.SessionManager",
+    CLIENT,
+    '<interface name="org.gnome.SessionManager.ClientPrivate">' + method("EndSessionResponse", ["b", "s"]) + "</interface>",
+    {},
+)
+session.start()
+
+
+def begins():
+    session.calls.clear()
+    client.calls.clear()
+    new = App()
+    until(lambda: windows() and session.last("RegisterClient"))
+    check("the app joins the session under its id", (session.last("RegisterClient") or [""])[0] == ID, session.calls)
+    settle(300)
+    return new
+
+
+app = begins()
+client.signal("QueryEndSession", GLib.Variant("(u)", (0,)))
+check("an app with nothing to lose lets the session end", until(lambda: client.last("EndSessionResponse")) == (True, ""), client.calls)
+settle(300)
+check("but goes on until it does", app.process.poll() is None and not session.count("Inhibit"), session.calls)
+client.signal("CancelEndSession", None)
+client.signal("EndSession", GLib.Variant("(u)", (0,)))
+check("then it saves and ends", ended(app) == 0 and app.lines[-1:] == ["Quitting"], app.lines[-3:])
+
+app = begins()
+app.ask("unsaved", "on")
+settle(300)
+client.signal("QueryEndSession", GLib.Variant("(u)", (0,)))
+check("an app with something to lose asks", app.hears("^MayEnd { why: Leave.Logout }"), app.lines[-3:])
+check("while the session waits for it", until(lambda: session.last("Inhibit")) == (ID, 0, "Finishing before it quits", 1), session.calls)
+app.ask("stay")
+settle(300)
+check("it may say no", app.process.poll() is None and not session.count("Uninhibit"), session.calls)
+client.signal("CancelEndSession", None)
+check("which is over with the question", until(lambda: session.last("Uninhibit")) == (5,), session.calls)
+client.signal("QueryEndSession", GLib.Variant("(u)", (0,)))
+until(lambda: session.count("Inhibit") == 2)
+app.ask("quit")
+check("or save and end", ended(app) == 0 and app.lines[-1:] == ["Quitting"] and session.count("Uninhibit") == 2, (app.lines[-3:], session.calls))
+
+app = begins()
+app.ask("unsaved", "on")
+settle(300)
+app.process.terminate()
+check("SIGTERM asks as well", app.hears("^MayEnd { why: Leave.Terminate }"), app.lines[-3:])
+app.process.terminate()
+check("and does not ask twice", ended(app) == -15, app.process.poll())
+session.stop()
 
 check("nothing went wrong inside", not trouble, trouble)
 print(f"{passed} passed, {failed} failed")

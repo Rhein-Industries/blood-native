@@ -1,0 +1,250 @@
+// Ported in part from nsh crates/nsh-core/src/core/{layout,text_measure,cut_text}.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+/// What becomes of a text once its box is known: it is cut at its start or in its middle, gets smaller until it
+/// fits, breaks its lines earlier for a word that would be alone, or sits lower in a high box. The host is told
+/// only the outcome, so it is the same on every platform. All of it is worked out from the sizes that the
+/// platform measures, and only for texts that ask for it.
+namespace native
+
+/// What was found for a text in a box of one size.
+@derive(Copy) priv struct TextFit {
+    scale: f64 = 1.0
+    /// The width that its lines are broken at.
+    width: f64 = 0.0
+    /// The bytes that gave way to an ellipsis.
+    cut: Option<(u64, u64)> = .None
+    /// How far it starts below the top.
+    top: f64 = 0.0
+}
+
+/// A text as the app gave it, where the host is told of another one.
+struct Whole { text: Text, stamp: u64, cut: Option<(u64, u64)> }
+
+/// What was found for texts lately, by the text and its box.
+struct Fits { known: Map<u64, TextFit> }
+
+/// Texts with these settings are few: when there are more, the window was resized a while.
+priv const MOST_FITS: u64 = 4096
+/// Sizes that differ by less are the same.
+priv const SLACK: f64 = 0.5
+/// How short a last line is, as a share of the box, that `pretty` does not leave alone.
+priv const LONE: f64 = 0.25
+const ELLIPSIS: str = "\u{2026}"
+
+/// Whether the app wants more for the text than a host does.
+priv fn Text.needs_fit(t: Text) -> bool { t.shrink_to < 1.0 || t.at != 0.0 || t.is_pretty() || t.cut is .Start | .Middle && (t.lines > 0 || !t.wrap) }
+
+/// The text without what is worked out here.
+priv fn Text.settled_down(t: Text) -> Text {
+    let out = t.clone()
+    out.at = 0.0
+    if out.cut is .Start | .Middle && (out.lines > 0 || !out.wrap) { out.cut = .End }
+    for s in mut out.spans { if s.style.letters is .Some(l) && l.view().pretty { s.style.letter { x => x.pretty = false } } }
+    move out
+}
+
+/// The text with letters of `by` times their size. What fills its holes stays as large as it is.
+priv fn Text.smaller(t: Text, by: f64) -> Text {
+    let out = t.sized(by)
+    for i in 0..out.spans.len() { out.spans[i].room = t.spans[i].room }
+    move out
+}
+
+/// A text in the room of its box, to be tried out in other sizes and with parts left out.
+priv struct Trial { text: view Text, w: f64, h: f64, zoom: f64 }
+
+priv fn Trial.size(r: Trial, t: Text, lines: u32, room: Option<f64>) -> layout.LeafSize needs { Gauge } {
+    let free = t.clone()
+    free.lines = lines
+    gauged(.Text(move free), r.zoom, UNKNOWN, UNKNOWN, match room { .Some(w) => w.max(1.0), .None => 1.0e9 })
+}
+
+/// Whether all of `t` can be seen in the box and in the lines it may have.
+priv fn Trial.fits(r: Trial, t: Text) -> bool needs { Gauge } {
+    if !t.wrap {
+        let own = r.size(t, 0, .None)
+        return own.w <= r.w + 0.01 && own.h <= r.h + SLACK
+    }
+    let own = r.size(t, 0, .Some(r.w))
+    if own.w > r.w + SLACK || own.h > r.h + SLACK { return false }
+    t.lines == 0 || own.h <= r.size(t, t.lines, .Some(r.w)).h + SLACK
+}
+
+/// The largest share of its size, down to `least`, that the text fits at, in steps of a 64th.
+priv fn Trial.scale(r: Trial, least: f64) -> f64 needs { Gauge } {
+    if r.fits(r.text) { return 1.0 }
+    let lo: u64 = std.num.max<u64>((least.clamp(0.05, 1.0) * 64.0).ceil().to_u64(), 1)
+    let hi: u64 = 64
+    let from = lo
+    // The smallest one is taken even if it does not fit either.
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if r.fits(r.text.smaller(mid.to_f64() / 64.0)) { lo = mid } else { hi = mid }
+    }
+    if lo == from { least } else { lo.to_f64() / 64.0 }
+}
+
+/// The text without the bytes `from..to`, which an ellipsis stands for.
+fn Text.without(t: Text, from: u64, to: u64) -> Text {
+    let out = t.clone()
+    out.spans = []
+    let at: u64 = 0
+    let left = ""
+    let place: Option<u64> = .None
+    for s in t.spans {
+        let end = at + s.text.len()
+        if from > at || end <= from {
+            // All of it or its beginning.
+            let part = s.clone()
+            part.text = s.text[..std.num.min<u64>(from, end) - at].clone()
+            if !part.text.is_empty() || end <= from { out.spans.push(move part) }
+        }
+        if from < end && to > at { left.push(s.text[std.num.max<u64>(from, at) - at..std.num.min<u64>(to, end) - at]) }
+        if from >= at && from < end {
+            place = .Some(out.spans.len())
+            out.spans.push(Span { text: ELLIPSIS, style: s.style.clone(), link: s.link.clone() })
+        }
+        if to < end && to > at || at >= to {
+            let part = s.clone()
+            part.text = s.text[std.num.max<u64>(to, at) - at..].clone()
+            if !part.text.is_empty() { out.spans.push(move part) }
+        }
+        at = end
+    }
+    if place is .Some(i) { out.spans[i].copies = .Some(move left) }
+    move out
+}
+
+/// The bytes to leave out for `kept` letters to stay, of a text whose letters start at `marks`.
+priv fn gap(marks: Vec<u64>, kept: u64, cut: style.Cut) -> (u64, u64) {
+    let before = if cut == .Start { 0 } else { (kept + 1) / 2 }
+    (marks[before], marks[marks.len() - 1 - (kept - before)])
+}
+
+/// The fewest bytes at the start or in the middle that have to go for the text to fit.
+priv fn Trial.cut(r: Trial, t: Text, how: style.Cut) -> Option<(u64, u64)> needs { Gauge } {
+    if r.fits(t) { return .None }
+    let all = ""
+    for s in t.spans { all.push(s.text) }
+    let marks: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < all.len() {
+        at = std.text.next_grapheme(all, at)
+        marks.push(at)
+    }
+    let letters = marks.len() - 1
+    if letters == 0 { return .None }
+    let lo: u64 = 0
+    let hi = letters
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        let (a, b) = gap(marks, mid, how)
+        if r.fits(t.without(a, b)) { lo = mid } else { hi = mid }
+    }
+    .Some(gap(marks, lo, how))
+}
+
+/// How wide the last line of the text is that is broken at the width `w`.
+priv fn last_line(t: Text, w: f64, stamp: u64, zoom: f64, sizes: Sizes) -> f64 needs { Gauge } {
+    let ruler = Ruler.new(t, w, stamp, zoom, sizes)
+    let line = ruler.line_at(std.f64.INFINITY)
+    ruler.width_of(line.from, ruler.end_of(line))
+}
+
+/// The width that lines are broken at so that the last one is not much shorter than the others, if as many lines
+/// are enough for that.
+priv fn Trial.pretty_width(r: Trial, t: Text, stamp: u64, sizes: Sizes) -> f64 needs { Gauge } {
+    let high = r.size(t, 0, .Some(r.w)).h
+    let one = r.size(t, 1, .Some(r.w)).h
+    if high < one * 1.5 || t.spans.any({ s => s.text.contains("\n") }) || t.align == .Justify { return r.w }
+    if last_line(t, r.w, stamp, r.zoom, sizes) >= r.w * LONE { return r.w }
+    let good: Option<f64> = .None
+    let lo = r.w * 0.5
+    let hi = r.w
+    for _ in 0..7 {
+        let mid = pixels_down((lo + hi) / 2.0, sizes.scale)
+        // Narrower than this it would take another line.
+        if r.size(t, 0, .Some(mid)).h > high + SLACK { lo = mid } else if last_line(t, mid, stamp, r.zoom, sizes) >= r.w * LONE { good = .Some(mid); lo = mid } else { hi = mid }
+    }
+    good ?? r.w
+}
+
+/// Fits the text of the node at `at`, whose frame is known.
+fn Scene.fit_text(mut s: Scene, mut nodes: Vec<Node>, at: u64) needs { Gauge } {
+    let .Text(given) = nodes[at].content else { return }
+    if !given.needs_fit() { return }
+    // The host is told of a text that has nothing of this left, for one that can do it as well not to do it again.
+    let t = given.clone()
+    nodes[at].content = .Text(t.settled_down())
+    let n = nodes[at]
+    if n.stamp == 0 { return }
+    let w = n.frame.w - n.border.left - n.border.right - n.pad.left - n.pad.right
+    let h = n.frame.h - n.border.top - n.border.bottom - n.pad.top - n.pad.bottom
+    if w <= 0.0 || h <= 0.0 || n.look.hidden { return }
+    let how: u64 = match t.cut { .End => 0, .Start => 1, .Middle => 2, .Clip => 3 }
+    let key = mix(mix(mix(mix(mix(n.stamp, s.sizes.seed), w.to_bits()), h.to_bits()), t.shrink_to.to_bits()), how * 2 + if t.is_pretty() { 1 } else { 0 })
+    let known = s.fits.known.lookup(mix(key, t.at.to_bits()))
+    let f = known ?? find_fit(t, n.stamp, w, h, s.mem.env.zoom, s.sizes)
+    if known.is_none() {
+        if s.fits.known.len() >= MOST_FITS { s.fits.known.clear() }
+        s.fits.known.insert(mix(key, t.at.to_bits()), f)
+    }
+    let align = t.align
+    if f.scale != 1.0 || f.cut.is_some() {
+        let shown = t.settled_down().smaller(f.scale)
+        if f.cut is .Some(c) { shown = shown.without(c.0, c.1) }
+        let whole = Whole { text: t.clone(), stamp: n.stamp, cut: f.cut }
+        nodes[at].content = .Text(move shown)
+        nodes[at].whole = .Some(Box.new(move whole))
+        nodes[at].stamp = stamp_of(nodes[at].content, mut std.bytes.Bytes.new())
+        // Who cannot see it hears all of it.
+        if f.cut.is_some() && nodes[at].access.label.is_empty() && nodes[at].whole is .Some(kept) {
+            let all = kept.view().text.spoken() ?? kept.view().text.plain()
+            nodes[at].access.label = move all
+        }
+    }
+    nodes[at].pad.top += f.top
+    let free = w - f.width
+    if free <= 0.0 { return }
+    match align {
+        .Center => { nodes[at].pad.left += free / 2.0; nodes[at].pad.right += free / 2.0 }
+        .End | .Right => nodes[at].pad.left += free
+        _ => nodes[at].pad.right += free
+    }
+}
+
+priv fn find_fit(given: Text, stamp: u64, w: f64, h: f64, zoom: f64, sizes: Sizes) -> TextFit needs { Gauge } {
+    let f = TextFit { width: w }
+    let bare = given.settled_down()
+    let r = Trial { text: bare, w, h, zoom }
+    if given.shrink_to < 1.0 { f.scale = r.scale(given.shrink_to) }
+    let t = bare.smaller(f.scale)
+    if bare.cut != given.cut { f.cut = r.cut(t, given.cut) }
+    if f.cut is .Some(c) { t = t.without(c.0, c.1) }
+    // The parts of a text of another size are not those that were measured under its stamp.
+    if given.is_pretty() { f.width = r.pretty_width(t, mix(mix(stamp, f.scale.to_bits()), match f.cut { .Some(c) => mix(c.0, c.1), .None => 0 }), sizes) }
+    if given.at != 0.0 {
+        let high = r.size(t, t.lines, if t.wrap { .Some(f.width) } else { .None }).h
+        f.top = pixels_down((h - high).max(0.0) * given.at.clamp(0.0, 1.0), sizes.scale)
+    }
+    f
+}
+
+/// All its letters.
+pub fn Text.plain(t: Text) -> str {
+    let all = ""
+    for s in t.spans { all.push(s.text) }
+    move all
+}
+
+/// Where the byte `byte` of what the app gave stands in what is shown.
+fn Whole.to_shown(k: Whole, byte: u64) -> u64 {
+    let .Some(c) = k.cut else { return byte }
+    if byte <= c.0 { byte } else if byte < c.1 { c.0 } else { byte - c.1 + c.0 + ELLIPSIS.len() }
+}
+
+/// The other way round. A place in the ellipsis is where the text was cut.
+fn Whole.to_given(k: Whole, byte: u64) -> u64 {
+    let .Some(c) = k.cut else { return byte }
+    if byte <= c.0 { byte } else if byte < c.0 + ELLIPSIS.len() { c.0 } else { byte - c.0 - ELLIPSIS.len() + c.1 }
+}

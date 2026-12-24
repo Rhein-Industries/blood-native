@@ -5,6 +5,7 @@
 #include <math.h>
 
 static BNScroll *area_of(BNView *v) { return (BNScroll *)v->inner; }
+static NSHashTable<BNView *> *areas; /* all that scroll */
 
 /* How far it can go; more than the content where the keyboard covers its end. */
 static CGPoint farthest(BNView *v) {
@@ -26,7 +27,7 @@ static CGPoint farthest(BNView *v) {
         if (!still && (across ? !v->scroll_x : !v->scroll_y)) return NO;
         BOOL ends = across ? end.x <= 0 || (go.x < 0 ? at.x >= end.x - 0.5 : at.x <= 0.5) : end.y <= 0;
         for (BNView *o = ends && !still ? bn_parent(v) : nil; o; o = bn_parent(o)) {
-            if (o->holder && (across ? o->scroll_x && farthest(o).x > 0 : o->scroll_y && farthest(o).y > 0)) return NO;
+            if (o->holder && o->by_user && (across ? o->scroll_x && farthest(o).x > 0 : o->scroll_y && farthest(o).y > 0)) return NO;
         }
     }
     return [super gestureRecognizerShouldBegin:g];
@@ -67,7 +68,6 @@ void bn_make_scroll(BNView *v) {
     /* The app keeps clear of the notch by itself, where it wants to. */
     s.contentInsetAdjustmentBehavior = UIScrollViewContentInsetAdjustmentNever;
     s.automaticallyAdjustsScrollIndicatorInsets = NO;
-    s.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
     v->holder = [[BNHolder alloc] initWithFrame:CGRectZero];
     /* The scroll view clips, and what stands out of the content belongs to it. */
     v->holder.clipsToBounds = NO;
@@ -77,12 +77,36 @@ void bn_make_scroll(BNView *v) {
     [v->wrap addSubview:s];
     v->inner = s;
     v->reported = CGPointMake(0, 0);
+    if (!areas) areas = [NSHashTable weakObjectsHashTable];
+    [areas addObject:v];
+}
+
+/* The bars keep clear of the keyboard as well as of what the app has in their way. */
+static void place_bars(BNView *v) {
+    BNScroll *s = area_of(v);
+    UIEdgeInsets clear = v->bar_inset;
+    clear.bottom += s.contentInset.bottom;
+    if (!UIEdgeInsetsEqualToEdgeInsets(clear, s.verticalScrollIndicatorInsets)) s.verticalScrollIndicatorInsets = clear;
+    if (!UIEdgeInsetsEqualToEdgeInsets(clear, s.horizontalScrollIndicatorInsets)) s.horizontalScrollIndicatorInsets = clear;
 }
 
 void bn_set_scroll(BNView *v, BnIn *in) {
-    v->scroll_x = bn_u8(in) != 0;
-    v->scroll_y = bn_u8(in) != 0;
-    v->bars = bn_u8(in) != 0;
+    static const UIScrollViewKeyboardDismissMode drags[] = {UIScrollViewKeyboardDismissModeNone, UIScrollViewKeyboardDismissModeOnDrag, UIScrollViewKeyboardDismissModeInteractive};
+    BnScroll c = bn_scroll(in);
+    if (in->bad) return;
+    BNScroll *s = area_of(v);
+    v->scroll_x = c.x != 0;
+    v->scroll_y = c.y != 0;
+    v->bars = c.bars != 0;
+    v->by_user = c.by_user != 0;
+    v->bar_inset = UIEdgeInsetsMake(c.bar_inset.top, c.bar_inset.left, c.bar_inset.bottom, c.bar_inset.right);
+    s.bounces = c.bounce != 2;
+    /* What scrolls downwards alone can be pulled even if all of it fits, as everywhere on iOS. */
+    s.alwaysBounceVertical = v->scroll_y && (c.bounce == 1 || (c.bounce == 0 && !v->scroll_x));
+    s.alwaysBounceHorizontal = v->scroll_x && c.bounce == 1;
+    s.decelerationRate = c.fling > 0 ? MIN(c.fling, 0.9999) : UIScrollViewDecelerationRateNormal;
+    s.keyboardDismissMode = drags[c.drag_keyboard <= 2 ? c.drag_keyboard : 0];
+    place_bars(v);
 }
 
 CGPoint bn_scrolled(BNView *v) { return v->holder ? area_of(v).contentOffset : CGPointZero; }
@@ -103,9 +127,8 @@ void bn_place_scroll(BNView *v) {
     BOOL fits = v->bars && all.width >= 60 && all.height >= 60;
     s.showsVerticalScrollIndicator = fits && v->scroll_y;
     s.showsHorizontalScrollIndicator = fits && v->scroll_x;
-    s.alwaysBounceVertical = v->scroll_y && !v->scroll_x;
-    s.scrollEnabled = v->scroll_x || v->scroll_y;
-    s.scrollsToTop = v->scroll_y;
+    s.scrollEnabled = v->by_user && (v->scroll_x || v->scroll_y);
+    s.scrollsToTop = v->by_user && v->scroll_y;
     /* UIKit moves the content by itself when it no longer fills the view, which scrollViewDidScroll
      * tells the app of like any other movement. */
     if (!CGRectEqualToRect(f, s.frame)) s.frame = f;
@@ -168,35 +191,67 @@ void bn_reveal(BNView *v) { if (v) show(v, v.bounds); }
 /* The room between the caret and the keyboard. */
 enum { ABOVE = 12 };
 
-static void cover(BNView *v, double height) {
-    for (BNView *c in bn_children(v)) cover(c, height);
-    if (!v->holder) return;
+static double covered;            /* the height of the keyboard that the page has had time to make room for */
+static __weak BNView *typed_in;   /* where the caret was when it was last brought into view, and its place there */
+static CGRect caret_was;
+
+/* Where the keyboard begins in the space of a stage that is not moved up. */
+static double keyboard_top(void) { return bn_stage.bounds.size.height - covered; }
+
+static void cover(BNView *v) {
     BNScroll *s = area_of(v);
     CGRect f = [bn_stage convertRect:s.bounds fromView:s];
-    double under = height > 0 && !v.isHidden ? MAX(0, MIN(CGRectGetMaxY(f) - (CGRectGetMaxY(bn_stage.bounds) - height), f.size.height)) : 0;
+    double under = covered > 0 && !v.isHidden ? MAX(0, MIN(CGRectGetMaxY(f) - keyboard_top(), f.size.height)) : 0;
     UIEdgeInsets now = s.contentInset;
-    if (now.bottom == under) return;
+    if (fabs(now.bottom - under) < 0.01) return;
     now.bottom = under;
     s.contentInset = now;
-    s.verticalScrollIndicatorInsets = now;
+    place_bars(v);
+}
+
+static void cover_all(void) { for (BNView *v in areas.allObjects) if (bn_find(v->nid) == v) cover(v); }
+
+/* A field that nothing scrolls, in a page that does not make room for the keyboard: the whole page goes up. */
+static void move_up(BNView *v) {
+    double hidden = v ? CGRectGetMaxY(bn_caret_on_stage(v)) + ABOVE - keyboard_top() : 0;
+    CGRect all = bn_stage.bounds;
+    all.origin.y = covered > 0 ? MAX(0, MIN(hidden, covered)) : 0;
+    if (fabs(all.origin.y - bn_stage.bounds.origin.y) > 0.01) bn_stage.bounds = all;
+}
+
+/* Where text is being typed, or nil. */
+static BNView *typing(void) {
+    BNView *v = bn_focused();
+    return v && (v->edit || v->wants & BN_WANTS_TEXT) ? v : nil;
+}
+
+static BOOL is_scrolled(BNView *v) {
+    while ((v = bn_parent(v))) if (v->holder) return YES;
+    return NO;
 }
 
 void bn_keyboard_covers(double height) {
     if (!bn_stage) return;
-    /* What was moved up before starts anew. */
-    CGRect all = bn_stage.bounds;
-    all.origin = CGPointZero;
-    if (!CGPointEqualToPoint(bn_stage.bounds.origin, CGPointZero)) bn_stage.bounds = all;
-    cover(bn_stage, height);
-    BNView *v = bn_focused();
-    if (height <= 0 || !v || !(v->edit || v->wants & BN_WANTS_TEXT)) return;
-    CGRect caret = bn_caret_on_stage(v);
-    show(v, [v convertRect:CGRectInset(caret, 0, -ABOVE) fromView:bn_stage]);
-    /* A field that nothing scrolls, in a page that does not make room for the keyboard: the whole
-     * page goes up. */
-    caret = bn_caret_on_stage(v);
-    double hidden = CGRectGetMaxY(caret) + ABOVE - (all.size.height - height);
-    if (hidden <= 0) return;
-    all.origin.y = MIN(hidden, height);
-    bn_stage.bounds = all;
+    covered = height;
+    typed_in = nil;
+    cover_all();
+    if (height > 0 && typing()) bn_keyboard_follows(); else move_up(nil);
+}
+
+/* What the user scrolls away while the keyboard is up stays away until they type or go to another field. */
+void bn_keyboard_follows(void) {
+    if (covered <= 0 || !bn_stage) return;
+    cover_all();
+    BNView *v = typing();
+    /* Without a focus the page stays where it is, and comes down with the keyboard. */
+    if (!v) { typed_in = nil; return; }
+    CGRect caret = bn_caret_on_stage(v), own = [v convertRect:caret fromView:bn_stage];
+    if (typed_in != v || !CGRectEqualToRect(own, caret_was)) {
+        typed_in = v;
+        caret_was = own;
+        show(v, CGRectInset(own, 0, -ABOVE));
+        move_up(v);
+    } else if (!is_scrolled(v)) {
+        move_up(v);
+    }
 }

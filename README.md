@@ -59,6 +59,7 @@ blood run tasks.main     # a task list
 blood run gallery.main   # every component
 blood run foldersizes.main -- /usr   # work in the background
 blood run languages.main             # an app in five languages
+blood run webreader.main   # loads an address
 blood run terminal_tasks.main        # the task list in this terminal
 ```
 

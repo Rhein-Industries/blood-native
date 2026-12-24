@@ -1,0 +1,749 @@
+// Ported from nsh crates/nsh-base/src/editor/completion.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Suggestions while typing. The editor asks (`CompletionRequest`), whoever
+// knows the language answers (`Completion.present`), and until the word ends
+// the answer is narrowed down by what is typed. nsh hears of edits as they
+// are made; here `follow` is called after each event and finds out itself.
+namespace codeedit
+
+/// How many suggestions show at once, and how many a page moves.
+const COMPLETION_ROWS: u64 = 10
+priv const COMPLETION_PAGE: u64 = 9
+/// The width up to which a list grows, and the least it has.
+const COMPLETION_MAX_WIDTH: f64 = 480.0
+const COMPLETION_MIN_WIDTH: f64 = 160.0
+/// The room beside a row's text, and between its columns.
+const COMPLETION_PADDING: f64 = 8.0
+const COMPLETION_GAP: f64 = 6.0
+/// How wide the documentation beside the list gets.
+const DOCUMENTATION_WIDTH: f64 = 320.0
+/// The chars of the longest detail that the list makes room for.
+priv const DETAIL_CHARS: u64 = 32
+
+/// What a suggestion is, as language servers call it.
+@derive(Copy, Eq, Show)
+enum CompletionKind {
+    Text,
+    Method,
+    Function,
+    Constructor,
+    Field,
+    Variable,
+    Class,
+    Interface,
+    Module,
+    Property,
+    Unit,
+    Value,
+    Enum,
+    Keyword,
+    Snippet,
+    Color,
+    File,
+    Reference,
+    Folder,
+    EnumMember,
+    Constant,
+    Struct,
+    Event,
+    Operator,
+    TypeParameter,
+}
+
+/// The few letters a list has for it.
+fn CompletionKind.short(kind: CompletionKind) -> str {
+    match kind {
+        .Text => "abc",
+        .Method | .Function => "fn",
+        .Constructor => "new",
+        .Field => "fld",
+        .Variable => "var",
+        .Class => "cls",
+        .Interface => "ifc",
+        .Module => "mod",
+        .Property => "prop",
+        .Unit => "unit",
+        .Value => "val",
+        .Enum => "enum",
+        .Keyword => "kw",
+        .Snippet => "snip",
+        .Color => "clr",
+        .File => "file",
+        .Reference => "ref",
+        .Folder => "dir",
+        .EnumMember => "mem",
+        .Constant => "const",
+        .Struct => "st",
+        .Event => "ev",
+        .Operator => "op",
+        .TypeParameter => "T",
+    }
+}
+
+/// The kind that a language server's number (`CompletionItemKind`) stands for.
+fn completion_kind(number: u64) -> Option<CompletionKind> {
+    match number {
+        1 => .Some(.Text),
+        2 => .Some(.Method),
+        3 => .Some(.Function),
+        4 => .Some(.Constructor),
+        5 => .Some(.Field),
+        6 => .Some(.Variable),
+        7 => .Some(.Class),
+        8 => .Some(.Interface),
+        9 => .Some(.Module),
+        10 => .Some(.Property),
+        11 => .Some(.Unit),
+        12 => .Some(.Value),
+        13 => .Some(.Enum),
+        14 => .Some(.Keyword),
+        15 => .Some(.Snippet),
+        16 => .Some(.Color),
+        17 => .Some(.File),
+        18 => .Some(.Reference),
+        19 => .Some(.Folder),
+        20 => .Some(.EnumMember),
+        21 => .Some(.Constant),
+        22 => .Some(.Struct),
+        23 => .Some(.Event),
+        24 => .Some(.Operator),
+        25 => .Some(.TypeParameter),
+        _ => .None,
+    }
+}
+
+/// A suggestion.
+@derive(Eq, Show)
+struct CompletionItem {
+    /// What the list shows.
+    label: str,
+    kind: Option<CompletionKind> = .None,
+    /// More about it, at the end of its row: a type, a signature.
+    detail: Option<str> = .None,
+    /// Shown beside the list while it is selected.
+    documentation: Option<str> = .None,
+    /// What accepting it puts in; None: the label.
+    insert_text: Option<str> = .None,
+    /// Whether that is a snippet; one of the kind `.Snippet` always is.
+    snippet: bool = false,
+    /// What the typed chars are looked for in; None: the label.
+    filter_text: Option<str> = .None,
+    /// What it is ordered by among equal ones; None: the label.
+    sort_text: Option<str> = .None,
+    /// What it replaces, in the text as it was when it was asked for; None: what
+    /// was typed of the word.
+    range: Option<editing.Span> = .None,
+    /// Edits elsewhere that go with it, as an import: in the same text, apart
+    /// from each other and from what it replaces.
+    edits: Vec<editing.Replacement> = [],
+}
+
+/// Why suggestions are asked for.
+@derive(Copy, Eq, Show)
+enum CompletionTrigger {
+    /// A word is being typed.
+    Typing,
+    /// One of `Completion.triggers` was typed.
+    Character,
+    /// The user asked (`Completion.invoke`).
+    Invoked,
+}
+
+/// Asks for suggestions: answer with `Completion.present`. `utf16_position`
+/// has the offsets as language servers count them.
+@derive(Eq, Show)
+struct CompletionRequest {
+    /// Which request it is; only the last one's answer is taken.
+    id: u64,
+    /// The caret.
+    offset: u64,
+    /// What there is of the word, from `query_start` to the caret.
+    query: str,
+    query_start: u64,
+    trigger: CompletionTrigger,
+    /// The one of `Completion.triggers` that was typed.
+    character: Option<str> = .None,
+}
+
+/// The answer that shows.
+priv struct Menu {
+    items: Vec<CompletionItem>,
+    /// There are more: typing on asks again.
+    incomplete: bool,
+    candidates: Vec<Candidate> = [],
+    selected: u64 = 0,
+    /// The first row in view.
+    top: u64 = 0,
+}
+
+/// The word that suggestions are for.
+priv struct CompletionSession {
+    id: u64,
+    query_start: u64,
+    trigger: CompletionTrigger,
+    character: Option<str>,
+    /// The version of the text that was asked about last.
+    asked: u64,
+    /// The edits since the request that `menu` answers, and how many of them
+    /// came before the last request.
+    changes: Vec<editing.Change> = [],
+    asked_after: u64 = 0,
+    menu: Option<Menu> = .None,
+}
+
+/// The suggestions of an editor.
+struct Completion {
+    /// What asks for suggestions when it is typed: ".", "::", "@".
+    triggers: Vec<str> = [],
+    /// Off, it never asks for any.
+    enabled: bool = true,
+    priv last_id: u64 = 0,
+    priv session: Option<CompletionSession> = .None,
+    /// Always empty: what matches while there is no list.
+    priv none: Vec<Candidate> = [],
+    /// What it knows of the editor.
+    priv version: u64 = 0,
+    priv caret: editing.Selection = editing.Selection {},
+}
+
+/// The suggestions of `e`.
+fn Completion.new(e: CodeEditor, move triggers: Vec<str>) -> Completion {
+    Completion { triggers: move triggers, version: e.revisions().text, caret: e.selections().primary() }
+}
+
+// ---- Following the editor ----
+
+/// Something happened in `e`: call it after each event. `typed` is the text
+/// that `type_text` just took, or empty. Gives a request when suggestions are
+/// needed.
+fn Completion.follow(mut c: Completion, e: CodeEditor, typed: str) -> Option<CompletionRequest> {
+    let news = e.news(c.version)
+    let caret = e.selections().primary()
+    let moved = caret != c.caret
+    c.version = e.revisions().text
+    c.caret = caret
+    if !c.enabled || e.options().read_only {
+        c.close()
+        return .None
+    }
+    match news {
+        .Same => {
+            if moved && !c.holds(e) {
+                c.close()
+            } else if moved {
+                c.refine(e)
+            }
+            .None
+        },
+        .Reload => {
+            c.close()
+            if typed.is_empty() { .None } else { c.typed(e, typed) }
+        },
+        .Changed { changes, .. } => {
+            if std.mem.take(mut c.session) is .Some(session) {
+                session.changes.append_copy(changes)
+                c.session = .Some(move session)
+            }
+            if typed.is_empty() { c.edited(e, changes) } else { c.typed(e, typed) }
+        },
+    }
+}
+
+/// Text was typed at the carets.
+priv fn Completion.typed(mut c: Completion, e: CodeEditor, text: str) -> Option<CompletionRequest> {
+    let text_now = e.text()
+    let primary = e.selections().primary()
+    let caret = primary.head
+    if !primary.is_empty() {
+        c.close()
+        return .None
+    }
+    let start = word_start(text_now, caret, e.rules())
+    let typed_start = if caret > text.len() { caret - text.len() } else { 0 }
+    let found = c.trigger_at(text_now, caret, text)
+    let from = caret
+    if found is .None && start < caret && start > typed_start {
+        // The trigger came with the first chars of the word after it: ".pr".
+        found = c.trigger_at(text_now, start, text[0..start - typed_start])
+        from = start
+    }
+    if found is .Some(character) {
+        return .Some(c.ask(e, from, .Character, .Some(character.clone())))
+    }
+    let before = text_now.char_before(caret)
+    let in_word = if before is .Some(ch) { e.rules().is_word_char(ch) } else { false }
+    if !in_word {
+        c.close()
+        return .None
+    }
+    if c.holds(e) {
+        return c.refine_or_ask(e)
+    }
+    c.close()
+    // In the middle of a word it is being edited, not written.
+    if text_now.char_at(caret) is .Some(ch) && e.rules().is_word_char(ch) {
+        return .None
+    }
+    .Some(c.ask(e, start, .Typing, .None))
+}
+
+/// Which of the triggers the text has right before `end`, of which `typed` is
+/// the end.
+priv fn Completion.trigger_at(c: Completion, text: editing.Rope, end: u64, typed: str) -> Option<str> {
+    for trigger in c.triggers {
+        if trigger.is_empty() || trigger.len() > end || typed.is_empty() {
+            continue
+        }
+        let last = std.text.char_start_before(trigger, trigger.len())
+        let start = end - trigger.len()
+        if typed.ends_with(trigger[last..]) && text.clip(start) == start
+            && text.slice(editing.Span { start, end }) == trigger {
+            return .Some(trigger.clone())
+        }
+    }
+    .None
+}
+
+/// The text changed in another way: by Backspace, a paste, or an undo.
+priv fn Completion.edited(mut c: Completion, e: CodeEditor, changes: [editing.Change]) -> Option<CompletionRequest> {
+    let .Some(session) = c.session else { return .None }
+    let start = session.query_start
+    // A word that was deleted again is given up.
+    let gone = session.trigger == .Typing && e.selections().primary().head == start
+    if gone || !changes.all({ change => change.range.start >= start }) || !c.holds(e) {
+        c.close()
+        return .None
+    }
+    c.refine_or_ask(e)
+}
+
+/// Whether the caret is still in the word that suggestions are for.
+priv fn Completion.holds(c: Completion, e: CodeEditor) -> bool {
+    let .Some(session) = c.session else { return false }
+    let primary = e.selections().primary()
+    let start = session.query_start
+    primary.is_empty() && start <= primary.head
+        && word_start(e.text(), primary.head, e.rules()) <= start
+}
+
+/// The word chars before `offset` on its line: where the word there starts.
+priv fn word_start(text: editing.Rope, offset: u64, rules: editing.CodeRules) -> u64 {
+    let start = offset
+    text.each_char_before(offset) { at, c =>
+        if c == '\n' || !rules.is_word_char(c) {
+            return false
+        }
+        start = at
+        true
+    }
+    start
+}
+
+/// Narrows the list down to what is typed now, or asks again if it was not
+/// complete.
+priv fn Completion.refine_or_ask(mut c: Completion, e: CodeEditor) -> Option<CompletionRequest> {
+    let again = if c.session is .Some(session) && session.menu is .Some(menu) { menu.incomplete } else { false }
+    if again {
+        return .Some(c.ask_again(e))
+    }
+    c.refine(e)
+    .None
+}
+
+/// The items for what is typed now, the best one selected.
+priv fn Completion.refine(mut c: Completion, e: CodeEditor) {
+    let .Some(session) = std.mem.take(mut c.session) else { return }
+    let caret = std.num.max(e.selections().primary().head, session.query_start)
+    let query = e.text().slice(editing.Span { start: session.query_start, end: caret })
+    if std.mem.take(mut session.menu) is .Some(menu) {
+        menu.candidates = rank_items(menu.items, query)
+        menu.selected = 0
+        menu.top = 0
+        session.menu = .Some(move menu)
+    }
+    c.session = .Some(move session)
+}
+
+// ---- Asking and answering ----
+
+/// Asks about a new word.
+priv fn Completion.ask(
+    mut c: Completion, e: CodeEditor, query_start: u64, trigger: CompletionTrigger, move character: Option<str>,
+) -> CompletionRequest {
+    c.last_id += 1
+    c.session = .Some(CompletionSession {
+        id: c.last_id,
+        query_start,
+        trigger,
+        character: character.clone(),
+        asked: c.version,
+    })
+    let offset = e.selections().primary().head
+    CompletionRequest {
+        id: c.last_id,
+        offset,
+        query: e.text().slice(editing.Span { start: query_start, end: offset }),
+        query_start,
+        trigger,
+        character: move character,
+    }
+}
+
+/// Asks about the same word again; the list there is stays until the answer.
+priv fn Completion.ask_again(mut c: Completion, e: CodeEditor) -> CompletionRequest {
+    c.refine(e)
+    c.last_id += 1
+    let offset = e.selections().primary().head
+    let request = CompletionRequest { id: c.last_id, offset, query: "", query_start: offset, trigger: .Typing }
+    if std.mem.take(mut c.session) is .Some(session) {
+        session.id = c.last_id
+        session.asked = c.version
+        session.asked_after = session.changes.len()
+        request.query_start = session.query_start
+        request.query = e.text().slice(editing.Span { start: session.query_start, end: offset })
+        request.trigger = session.trigger
+        request.character = session.character.clone()
+        c.session = .Some(move session)
+    }
+    request
+}
+
+/// The user wants suggestions here. None where there can be none: in a
+/// selection, or when it is off.
+fn Completion.invoke(mut c: Completion, e: CodeEditor) -> Option<CompletionRequest> {
+    let primary = e.selections().primary()
+    c.close()
+    c.version = e.revisions().text
+    c.caret = primary
+    if !c.enabled || e.options().read_only || !primary.is_empty() {
+        return .None
+    }
+    .Some(c.ask(e, word_start(e.text(), primary.head, e.rules()), .Invoked, .None))
+}
+
+/// The answer to request `id`, which shows unless it comes too late.
+/// `incomplete`: there are more than these, so ask again as the word goes on.
+/// Gives a request if the text changed while such an answer was on its way.
+fn Completion.present(
+    mut c: Completion, e: CodeEditor, id: u64, move items: Vec<CompletionItem>, incomplete: bool,
+) -> Option<CompletionRequest> {
+    let .Some(session) = c.session else { return .None }
+    if session.id != id {
+        return .None
+    }
+    let edited = session.asked != e.revisions().text
+    if c.version != e.revisions().text || !c.holds(e) {
+        c.close()
+        return .None
+    }
+    if items.is_empty() {
+        if incomplete && edited {
+            return .Some(c.ask_again(e))
+        }
+        c.close()
+        return .None
+    }
+    if std.mem.take(mut c.session) is .Some(answered) {
+        // The ranges of the items are in the text of their request.
+        answered.changes = answered.changes.slice(answered.asked_after, answered.changes.len())
+        answered.asked_after = 0
+        answered.menu = .Some(Menu { items: move items, incomplete })
+        c.session = .Some(move answered)
+    }
+    c.refine(e)
+    if incomplete && edited { .Some(c.ask_again(e)) } else { .None }
+}
+
+/// Closes the list, and takes no answer any more. The editor lost the focus, or
+/// Escape was pressed. Whether a list showed.
+fn Completion.close(mut c: Completion) -> bool {
+    let open = c.is_open()
+    c.session = .None
+    open
+}
+
+// ---- The list ----
+
+/// Whether there is a list to show.
+fn Completion.is_open(c: Completion) -> bool { !c.candidates().is_empty() }
+
+/// The items that match what is typed, best first.
+fn Completion.candidates(c: Completion) -> [Candidate] from { c } {
+    if c.session is .Some(session) && session.menu is .Some(menu) { menu.candidates } else { c.none }
+}
+
+/// The item of row `row` of the list.
+fn Completion.item(c: Completion, row: u64) -> Option<view CompletionItem> from { c } {
+    if c.session is .Some(session) && session.menu is .Some(menu) && row < menu.candidates.len() {
+        return menu.items.get_view(menu.candidates[row].index)
+    }
+    .None
+}
+
+/// Which row of the list is selected.
+fn Completion.selected(c: Completion) -> u64 {
+    if c.session is .Some(session) && session.menu is .Some(menu) { menu.selected } else { 0 }
+}
+
+/// The rows of the list in view.
+fn Completion.rows(c: Completion) -> RowSpan {
+    let .Some(session) = c.session else { return RowSpan { first: 0, end: 0 } }
+    let .Some(menu) = session.menu else { return RowSpan { first: 0, end: 0 } }
+    RowSpan { first: menu.top, end: std.num.min(menu.top + COMPLETION_ROWS, menu.candidates.len()) }
+}
+
+/// Where the word starts that the list is for: it goes below that.
+fn Completion.anchor(c: Completion) -> Option<u64> {
+    if c.session is .Some(session) { .Some(session.query_start) } else { .None }
+}
+
+/// Selects the row `by` further on. With `wrap` the first comes after the last.
+/// Whether another one is selected.
+fn Completion.move_by(mut c: Completion, by: i64, wrap: bool) -> bool {
+    let count = c.candidates().len().to_i64()
+    if count == 0 {
+        return false
+    }
+    let to = c.selected().to_i64() + by
+    c.select(if wrap { ((to % count + count) % count).to_u64() } else { std.num.clamp(to, 0, count - 1).to_u64() })
+}
+
+/// Selects row `row`, as the pointer over it does, and scrolls it into view.
+/// Whether it was another one.
+fn Completion.select(mut c: Completion, row: u64) -> bool {
+    if row >= c.candidates().len() || row == c.selected() {
+        return false
+    }
+    let .Some(session) = std.mem.take(mut c.session) else { return false }
+    if std.mem.take(mut session.menu) is .Some(menu) {
+        menu.selected = row
+        if row < menu.top {
+            menu.top = row
+        } else if row >= menu.top + COMPLETION_ROWS {
+            menu.top = row + 1 - COMPLETION_ROWS
+        }
+        session.menu = .Some(move menu)
+    }
+    c.session = .Some(move session)
+    true
+}
+
+/// Scrolls the list by `rows`; the selection stays.
+fn Completion.scroll(mut c: Completion, rows: i64) {
+    let count = c.candidates().len()
+    let .Some(session) = std.mem.take(mut c.session) else { return }
+    if std.mem.take(mut session.menu) is .Some(menu) {
+        let last = if count > COMPLETION_ROWS { count - COMPLETION_ROWS } else { 0 }
+        menu.top = std.num.clamp(menu.top.to_i64() + rows, 0, last.to_i64()).to_u64()
+        session.menu = .Some(move menu)
+    }
+    c.session = .Some(move session)
+}
+
+/// What a key does to an open list.
+@derive(Copy, Eq, Show)
+enum MenuKey {
+    /// Nothing: it is the editor's.
+    Other,
+    Moved,
+    /// The selected item is wanted: call `accept`.
+    Accept,
+    Closed,
+}
+
+/// A key while the list shows. Call it before the editor gets the key.
+fn Completion.key(mut c: Completion, press: editing.KeyPress) -> MenuKey {
+    if !c.is_open() {
+        return .Other
+    }
+    let mods = press.stroke.mods
+    let plain = mods == editing.Mods {}
+    let ctrl = mods == editing.Mods { ctrl: true }
+    let page = COMPLETION_PAGE.to_i64()
+    match press.stroke.key {
+        .Up if plain => { let _moved = c.move_by(-1, true) },
+        .Down if plain => { let _moved = c.move_by(1, true) },
+        .Char(ch) if ctrl && ch == 'p' => { let _moved = c.move_by(-1, true) },
+        .Char(ch) if ctrl && ch == 'n' => { let _moved = c.move_by(1, true) },
+        .PageUp if plain => { let _moved = c.move_by(-page, false) },
+        .PageDown if plain => { let _moved = c.move_by(page, false) },
+        .Enter | .Tab if plain => { return if press.repeat { .Moved } else { .Accept } },
+        .Escape if plain => {
+            c.close()
+            return .Closed
+        },
+        _ => { return .Other },
+    }
+    .Moved
+}
+
+/// How large the list is.
+@derive(Copy, Eq, Show)
+struct CompletionSize {
+    width: f64,
+    /// Of the column with the kinds; 0 without any.
+    kind_width: f64,
+    /// The rows that show at once.
+    rows: u64,
+}
+
+/// The size of the list in a font where a digit is `digit` wide. The longest of
+/// the first 1000 labels and details have room.
+fn Completion.size(c: Completion, digit: f64) -> CompletionSize {
+    let labels: u64 = 0
+    let details: u64 = 0
+    let kinds = false
+    let count = c.candidates().len()
+    for row in 0..count {
+        let .Some(item) = c.item(row) else { break }
+        kinds = kinds || item.kind is .Some(_)
+        if row < 1000 {
+            labels = std.num.max(labels, char_count(item.label))
+            if item.detail is .Some(detail) {
+                details = std.num.max(details, std.num.min(char_count(detail), DETAIL_CHARS))
+            }
+        }
+    }
+    let kind_width = if kinds { digit * 5.0 } else { 0.0 }
+    let gaps = (if kinds { 1.0 } else { 0.0 }) + (if details > 0 { 1.0 } else { 0.0 })
+    // The border has a point on each side.
+    let text = digit * (labels + details).to_f64()
+    let width = text + kind_width + COMPLETION_GAP * gaps + COMPLETION_PADDING * 2.0 + 2.0
+    CompletionSize {
+        width: std.num.clamp(width, COMPLETION_MIN_WIDTH, COMPLETION_MAX_WIDTH),
+        kind_width,
+        rows: std.num.min(count, COMPLETION_ROWS),
+    }
+}
+
+priv fn char_count(text: str) -> u64 {
+    let count: u64 = 0
+    for _ in text.chars() {
+        count += 1
+    }
+    count
+}
+
+// ---- Accepting ----
+
+/// An item that was accepted.
+struct AcceptedCompletion {
+    item: CompletionItem,
+    /// The walk through its places, when it is a snippet with some.
+    walk: Option<SnippetWalk> = .None,
+}
+
+/// Puts the item of row `row` (None: the selected one) into `e`, as one step to
+/// undo, and closes the list. The other carets that have the same text before
+/// them get it, too. None when there is no such item, or the text changed where
+/// its edits belong.
+fn Completion.accept(mut c: Completion, mut e: CodeEditor, row: Option<u64>) -> Option<AcceptedCompletion> {
+    let item: Option<CompletionItem> =
+        if c.item(row ?? c.selected()) is .Some(one) { .Some(one.to_owned()) } else { .None }
+    let session = std.mem.take(mut c.session)
+    let .Some(accepted) = item else { return .None }
+    let .Some(word) = session else { return .None }
+    if e.options().read_only || c.version != e.revisions().text {
+        return .None
+    }
+    let caret = e.selections().primary().head
+    let range = editing.Span { start: word.query_start, end: caret }
+    if accepted.range is .Some(given) {
+        // What was typed since belongs to it.
+        range.start = editing.map_offset(word.changes, given.start, .Left)
+        range.end = std.num.max(range.start, editing.map_offset(word.changes, given.end, .Right))
+        if range.start != e.text().clip(range.start) || range.end != e.text().clip(range.end) {
+            return .None
+        }
+    }
+    let source = accepted.insert_text ?? accepted.label.clone()
+    let snippet: Option<Snippet> = if accepted.snippet || accepted.kind == Option.Some(CompletionKind.Snippet) {
+        .Some(Snippet.parse(source))
+    } else {
+        .None
+    }
+    let edits: Vec<editing.Replacement> = if snippet is .Some(parsed) {
+        [editing.Replacement { range, text: parsed.text.clone() }]
+    } else {
+        at_all_carets(e, range, editing.normalize_breaks(source), !accepted.edits.is_empty())
+    }
+    let .Some(start) = add_edits(e.text(), word.changes, mut edits, accepted.edits, range.start) else { return .None }
+    let _outcome = e.edit(edits)
+    let walk: Option<SnippetWalk> = .None
+    if snippet is .Some(parsed) {
+        walk = SnippetWalk.start(mut e, parsed, start)
+    }
+    c.version = e.revisions().text
+    c.caret = e.selections().primary()
+    .Some(AcceptedCompletion { item: move accepted, walk: move walk })
+}
+
+/// `range`, around the primary caret, replaced by `text`, and the same at every
+/// other caret with the same text before it on its line. With `whole` what comes
+/// after the carets has to be the same, too.
+priv fn at_all_carets(e: CodeEditor, range: editing.Span, text: str, whole: bool) -> Vec<editing.Replacement> {
+    let caret = e.selections().primary().head
+    let edits: Vec<editing.Replacement> = [editing.Replacement { range, text: text.clone() }]
+    if range.start > caret || range.end < caret {
+        return edits
+    }
+    let source = e.text()
+    let prefix = source.slice(editing.Span { start: range.start, end: caret })
+    let suffix = source.slice(editing.Span { start: caret, end: range.end })
+    for one in e.selections().all().view_of() {
+        if !one.is_empty() || one.head == caret || one.head < prefix.len() {
+            continue
+        }
+        let start = one.head - prefix.len()
+        let end = one.head + suffix.len()
+        let line = source.line_range(source.line_of(one.head))
+        if start < line.start || end > line.end || source.clip(start) != start || source.clip(end) != end {
+            continue
+        }
+        let same = source.slice(editing.Span { start, end: one.head }) == prefix
+            && (!whole || source.slice(editing.Span { start: one.head, end }) == suffix)
+        if same {
+            edits.push(editing.Replacement { range: editing.Span { start, end }, text: text.clone() })
+        }
+    }
+    edits
+}
+
+/// Adds `extra`, whose ranges are in the text before `changes`, to `edits`, and
+/// gives where the text at `start` is after all of them. None when one of them
+/// is not where it was, or in the way of another: then none may be made.
+priv fn add_edits(
+    text: editing.Rope, changes: [editing.Change], mut edits: Vec<editing.Replacement>, extra: [editing.Replacement],
+    start: u64,
+) -> Option<u64> {
+    for one in extra {
+        let range = one.range
+        for change in changes {
+            if range.start > range.end || change.range.start < range.end && range.start < change.range.end {
+                return .None
+            }
+            let end_bias: editing.Bias = if range.is_empty() { .Right } else { .Left }
+            range = editing.Span {
+                start: editing.map_offset([change], range.start, .Right),
+                end: editing.map_offset([change], range.end, end_bias),
+            }
+        }
+        if range.start > range.end || text.clip(range.start) != range.start || text.clip(range.end) != range.end {
+            return .None
+        }
+        edits.push(editing.Replacement { range, text: editing.normalize_breaks(one.text) })
+    }
+    edits.sort_by { a, b =>
+        if a.range.start != b.range.start { a.range.start.cmp(b.range.start) } else { a.range.end.cmp(b.range.end) }
+    }
+    let at = start
+    for i in 0..edits.len() {
+        let range = edits[i].range
+        if i > 0 && (range.start < edits[i - 1].range.end || range.start == edits[i - 1].range.start) {
+            return .None
+        }
+        if range.start < start {
+            at = at + edits[i].text.len() - range.len()
+        }
+    }
+    .Some(at)
+}

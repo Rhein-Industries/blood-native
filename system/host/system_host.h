@@ -1,6 +1,6 @@
 /* What the package `system` needs from a platform. One implementation per platform: linux*.c for GTK 4
- * and D-Bus, macos*.m for AppKit, apple*.m for what macOS and iOS
- * share, and mobile/ios/uikit_system*.m for UIKit. none.c is for the platforms that have none yet and says so to every request. provide.c is
+ * and D-Bus, macos*.m for AppKit, windows*.c for Win32 and WinRT, apple*.m for what macOS and iOS share, and
+ * mobile/ios/uikit_*.m for UIKit. none.c is for the platforms that have none yet and says so to every request. provide.c is
  * the same everywhere.
  *
  * Everything is called on the main thread, and nothing waits for the person or for another program,
@@ -130,9 +130,10 @@ enum {
      * if it is 1, f64 the quality of a JPEG; flag "keep the format". All are turned upright. -> PICTURES */
     BN_ASK_PICTURES = 38,
     BN_ASK_PERFORM = 39, /* text: the role of a menu item, which is done as if that had been chosen */
-    /* The app starts when the person logs in: u8 0 only ask, 1 no, 2 yes -> AUTOSTART. Only macOS gets it. */
+    /* The app starts when the person logs in: u8 0 only ask, 1 no, 2 yes -> AUTOSTART. On Linux Blood does it. */
     BN_ASK_AUTOSTART = 40,
-    BN_ASK_COPY_DATA = 41,  /* a count and so many, each text MIME type, u32 length, the bytes */
+    /* What the app opens, for the registry; only the host for Windows gets it: see encode_links in system/wire.blood. */
+    BN_ASK_LINKS = 41,
     BN_ASK_PASTE_DATA = 42, /* text MIME type -> DATA */
     BN_ASK_PUSH = 43, /* flag: takes what servers send, or no longer -> PUSH_READY, or DONE for no longer */
     BN_ASK_PUSH_DONE = 44, /* the work with the tag of a PUSHED is done: u8 0 nothing was new, 1 something was, 2 it failed */
@@ -140,6 +141,7 @@ enum {
      * setting; flag, and if it is 1 u8 of BN_SHOW_*. None takes the setting back. */
     BN_ASK_IN_FRONT = 45,
     BN_ASK_WITHDRAW_THREAD = 46, /* text: the thread whose notifications of others go */
+    BN_ASK_COPY_DATA = 47,  /* a count and so many, each text MIME type, u32 length, the bytes */
 };
 
 /* A menu is a count and so many entries, each after the submenu it is in:

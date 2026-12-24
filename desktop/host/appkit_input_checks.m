@@ -543,6 +543,7 @@ static void bent_controls(void) {
         BNView *v = bn_find(n);
         NSView<NSTextInputClient> *t = n == 6 ? (id)((NSTextField *)v->edit).currentEditor : (id)v->edit;
         CHECK([t respondsToSelector:@selector(firstRectForCharacterRange:actualRange:)]);
+        CHECK([((NSTextView *)t).insertionPointColor isEqual:NSColor.labelColor]);
         NSRect all = bn_on_screen(v, v.bounds), r = [t firstRectForCharacterRange:NSMakeRange(4, 1) actualRange:NULL];
         CHECK(NSMinX(r) > NSMinX(all) + 30); CHECK(NSMaxX(r) < NSMaxX(all)); CHECK(NSMinY(r) > NSMinY(all) - 8); CHECK(NSMaxY(r) < NSMaxY(all) + 8); CHECK(r.size.height > 20);
     }

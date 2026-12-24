@@ -267,6 +267,8 @@ static NSDictionary *extras(BnTextStyle t) {
 
 static void dress_editor(BNView *v) {
     NSTextView *t = field_of(v) ? editor_of(v) : nil;
+    /* The window lends the same one to every field, as the last left it. */
+    if (t) t.insertionPointColor = field_of(v).textColor;
     if (!t || !v->extras || t.hasMarkedText) return;
     [t.textStorage addAttributes:v->extras range:NSMakeRange(0, t.textStorage.length)];
     NSMutableDictionary *next = [t.typingAttributes mutableCopy];

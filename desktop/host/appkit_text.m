@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-platform-macos/src/text.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-platform-macos/src/text.rs and nsh-core/src/style.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* Text: fonts, lines and measuring. TextKit breaks the lines and draws the glyphs; where each line
  * goes is worked out here, so that line heights are centered as in CSS and a text is drawn exactly
  * as it was measured. */

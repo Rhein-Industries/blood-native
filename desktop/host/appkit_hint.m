@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-platform-macos/src/{popup,text}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-core/src/core/cut_text.rs and nsh-platform-macos/src/popup.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* A text that was cut shows whole in a small window below it while the pointer rests on it. A tooltip
  * of the app's own goes first. Screen readers get the whole text from the view itself. */
 #import "appkit_host.h"

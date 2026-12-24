@@ -1,0 +1,429 @@
+// Ported from Taffy (https://github.com/DioxusLabs/taffy, MIT), changed.
+/// The columns and rows a grid has, and between which of their lines each item is.
+///
+/// Lines are counted from the first track that the style gives: line 0 is in front of it, and the
+/// lines of tracks before it, which are only there because an item is, have negative numbers.
+namespace layout
+
+/// Lines and spans beyond this count as this. A grid has no line further from its start.
+priv const FAR: i64 = 10000
+
+/// How many tracks a grid has along one axis: in front of the ones the style gives, those, and
+/// after them.
+@derive(Copy) priv struct GridCount { before: i64 = 0, given: i64 = 0, after: i64 = 0 }
+
+/// What an item asks for along one axis: how many tracks, and from which line on, if it says so.
+@derive(Copy) priv struct GridAsk { from: Option<i64> = .None, len: i64 = 1 }
+
+/// The lines on both sides of an item.
+@derive(Copy) priv struct GridLines { from: i64 = 0, to: i64 = 0 }
+
+/// Tracks next to each other that are taken, along a row or a column.
+@derive(Copy) priv struct GridRun { from: i64, to: i64, next: u64 }
+
+/// Where a dense grid goes on looking for room for items of this size: there is none before it.
+@derive(Copy) priv struct GridSeen { len: i64, lines: i64, at: i64, row: i64 }
+
+/// Which cells are taken, while a grid's items are placed: for each column and each row the first of
+/// its runs, which are in order and do not touch. A grid can have far more cells than items.
+priv struct GridTaken {
+    cols: Vec<u64> = []
+    rows: Vec<u64> = []
+    runs: Vec<GridRun> = []
+    /// How far each track across the flow is filled by items that ask for that track only.
+    filled: Vec<i64> = []
+    /// How far the search has come for each size of item.
+    seen: Vec<GridSeen> = []
+}
+
+priv fn lower(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn upper(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+/// How many tracks there are, as an index past the last one.
+priv fn tracks_in(c: GridCount) -> u64 { (c.before + c.given + c.after).to_u64() }
+
+/// The track after `line`, counted from the grid's first one.
+priv fn track_after(c: GridCount, line: i64) -> u64 { (line + c.before).to_u64() }
+
+/// What `a` and `b`, the two sides of an item, ask for in a grid of `given` tracks. Two lines may be
+/// in either order; two on the same line are as if there was no second one, and of two spans the
+/// first counts.
+priv fn grid_ask(a: Line, b: Line, given: i64) -> GridAsk {
+    let from = grid_line(a, given)
+    let len = grid_span(a) ?? grid_span(b) ?? 1
+    if grid_line(b, given) is .Some(to) {
+        let .Some(x) = from else { return GridAsk { from: .Some(to - len), len } }
+        if x == to { return GridAsk { from } }
+        return GridAsk { from: .Some(lower(x, to)), len: upper(x, to) - lower(x, to) }
+    }
+    GridAsk { from, len }
+}
+
+priv fn grid_line(l: Line, given: i64) -> Option<i64> {
+    let .At(n) = l else { return .None }
+    if n == 0 { return .None }
+    // Far from the last line can be near the first one, if there are many tracks between them.
+    let near = upper(lower(n, FAR + 1), -2 * FAR - 1)
+    .Some(upper(lower(if near > 0 { near - 1 } else { near + given + 1 }, FAR), -FAR))
+}
+
+priv fn grid_span(l: Line) -> Option<i64> {
+    let .Span(n) = l else { return .None }
+    .Some(if n < 1 { 1 } else if n > FAR.to_u64() { FAR } else { n.to_i64() })
+}
+
+/// The lines from `from` on, as far as a grid goes.
+priv fn grid_lines(from: i64, len: i64) -> GridLines {
+    let start = upper(lower(from, FAR - 1), -FAR)
+    GridLines { from: start, to: upper(lower(from + len, FAR), start + 1) }
+}
+
+/// Adds the tracks to `c` that items need which say where they are, and enough for the widest of
+/// the others. More rows, or columns, come as items are placed, but none in front.
+priv fn grid_count(v: Solver, first: u64, x: bool, given: i64) -> GridCount {
+    let c = GridCount { given }
+    let widest: i64 = 0
+    for i in first..v.grid_items.len() {
+        let ask = if x { v.grid_items[i].ask_x } else { v.grid_items[i].ask_y }
+        if ask.from is .Some(from) {
+            let l = grid_lines(from, ask.len)
+            c.before = upper(c.before, -l.from)
+            c.after = upper(c.after, l.to - given)
+        } else {
+            widest = upper(widest, ask.len)
+        }
+    }
+    c.after = upper(c.after, widest - given - c.before)
+    c
+}
+
+/// The runs of one row or column, starting at `first`, with `l` added to them. Returns the first.
+priv fn run_add(mut runs: Vec<GridRun>, first: u64, l: GridLines) -> u64 {
+    let back = NONE
+    let i = first
+    while i != NONE && runs[i].to < l.from {
+        back = i
+        i = runs[i].next
+    }
+    if i == NONE || runs[i].from > l.to {
+        let new = runs.len()
+        runs.push(GridRun { from: l.from, to: l.to, next: i })
+        if back == NONE { return new }
+        runs[back].next = new
+        return first
+    }
+    let to = upper(runs[i].to, l.to)
+    let next = runs[i].next
+    while next != NONE && runs[next].from <= to {
+        to = upper(to, runs[next].to)
+        next = runs[next].next
+    }
+    runs[i] = GridRun { from: lower(runs[i].from, l.from), to, next }
+    first
+}
+
+/// The first line from which the tracks `across` are free that are taken somewhere in `along`; no
+/// line if they are free there. `lists` are the runs of all tracks across, `c` how many those are.
+priv fn run_jump(lists: Vec<u64>, runs: Vec<GridRun>, c: GridCount, along: GridLines, across: GridLines) -> Option<i64> {
+    let past: Option<i64> = .None
+    for k in track_after(c, across.from)..track_after(c, across.to) {
+        if k >= lists.len() { return past }
+        let i = lists[k]
+        while i != NONE && runs[i].from < along.to {
+            if runs[i].to > along.from { past = .Some(upper(past ?? runs[i].to, runs[i].to)) }
+            i = runs[i].next
+        }
+    }
+    past
+}
+
+/// The grid that items are being placed in.
+@derive(Copy) priv struct GridShape {
+    cols: GridCount
+    rows: GridCount
+    flow_col: bool
+    dense: bool
+}
+
+/// `run_jump` along the flow, or across it.
+priv fn grid_jump(t: GridTaken, g: GridShape, flow: bool, along: GridLines, across: GridLines) -> Option<i64> {
+    if flow != g.flow_col { run_jump(t.rows, t.runs, g.rows, along, across) } else { run_jump(t.cols, t.runs, g.cols, along, across) }
+}
+
+/// Puts item `i` in the grid: `main` along the flow, `cross` across it.
+priv fn grid_put(mut v: Solver, mut g: GridShape, i: u64, main: GridLines, cross: GridLines) {
+    let cols = if g.flow_col { cross } else { main }
+    let rows = if g.flow_col { main } else { cross }
+    v.grid_items[i].cols = cols
+    v.grid_items[i].rows = rows
+    g.cols.after = upper(g.cols.after, cols.to - g.cols.given)
+    g.rows.after = upper(g.rows.after, rows.to - g.rows.given)
+    while v.grid_taken.cols.len() < tracks_in(g.cols) { v.grid_taken.cols.push(NONE) }
+    while v.grid_taken.rows.len() < tracks_in(g.rows) { v.grid_taken.rows.push(NONE) }
+    for k in track_after(g.rows, rows.from)..track_after(g.rows, rows.to) {
+        let first = v.grid_taken.rows[k]
+        v.grid_taken.rows[k] = run_add(mut v.grid_taken.runs, first, cols)
+    }
+    for k in track_after(g.cols, cols.from)..track_after(g.cols, cols.to) {
+        let first = v.grid_taken.cols[k]
+        v.grid_taken.cols[k] = run_add(mut v.grid_taken.runs, first, rows)
+    }
+}
+
+/// Places the items from `first` on, and adds the tracks to `g` that they need.
+priv fn grid_place(mut v: Solver, mut g: GridShape, first: u64) {
+    let end = v.grid_items.len()
+    v.grid_taken.cols.clear()
+    v.grid_taken.rows.clear()
+    v.grid_taken.runs.clear()
+    v.grid_taken.filled.clear()
+    v.grid_taken.seen.clear()
+
+    // 1. Those that say where they are.
+    for i in first..end {
+        let (main, cross) = grid_asks(v.grid_items[i], g)
+        if main.from is .Some(m) && cross.from is .Some(c) { grid_put(mut v, mut g, i, grid_lines(m, main.len), grid_lines(c, cross.len)) }
+    }
+
+    // 2. Those that say which row they are in, or which column if the flow is along that.
+    let start = if g.flow_col { -g.rows.before } else { -g.cols.before }
+    let top = if g.flow_col { -g.cols.before } else { -g.rows.before }
+    for i in first..end {
+        let (main, cross) = grid_asks(v.grid_items[i], g)
+        let .Some(c) = cross.from else { continue }
+        if main.from.is_some() { continue }
+        let row = grid_lines(c, cross.len)
+        let k = (row.from - top).to_u64()
+        for _ in v.grid_taken.filled.len()..k + 1 { v.grid_taken.filled.push(start) }
+        let at = if g.dense { start } else { v.grid_taken.filled[k] }
+        while grid_jump(v.grid_taken, g, true, GridLines { from: at, to: at + main.len }, row) is .Some(past) { at = past }
+        let l = grid_lines(at, main.len)
+        grid_put(mut v, mut g, i, l, row)
+        v.grid_taken.filled[k] = upper(v.grid_taken.filled[k], l.to)
+    }
+
+    // 3. The others, one after another.
+    let at = start
+    let row = top
+    for i in first..end {
+        let (main, cross) = grid_asks(v.grid_items[i], g)
+        if cross.from.is_some() { continue }
+        if main.from is .Some(m) {
+            let l = grid_lines(m, main.len)
+            if l.from < at { row += 1 }
+            while grid_jump(v.grid_taken, g, false, GridLines { from: row, to: row + cross.len }, l) is .Some(past) { row = past }
+            at = l.from
+        } else if g.dense {
+            let k = seen_at(mut v.grid_taken.seen, GridSeen { len: main.len, lines: cross.len, at: start, row: top })
+            let from = v.grid_taken.seen[k]
+            let (x, y) = grid_search(v.grid_taken, g, main.len, cross.len, from.at, from.row)
+            at = x
+            row = y
+            v.grid_taken.seen[k] = GridSeen { len: main.len, lines: cross.len, at, row }
+        } else {
+            let (x, y) = grid_search(v.grid_taken, g, main.len, cross.len, at, row)
+            at = x
+            row = y
+        }
+        let l = grid_lines(at, main.len)
+        let down = grid_lines(row, cross.len)
+        grid_put(mut v, mut g, i, l, down)
+        at = if g.dense { start } else { l.to }
+        row = if g.dense { top } else { down.from }
+    }
+}
+
+/// The place in `seen` for items as large as `new`, which is added if they are the first ones.
+priv fn seen_at(mut seen: Vec<GridSeen>, new: GridSeen) -> u64 {
+    for k in 0..seen.len() { if seen[k].len == new.len && seen[k].lines == new.lines { return k } }
+    seen.push(new)
+    seen.len() - 1
+}
+
+/// What item `i` asks for along the flow, and across it.
+priv fn grid_asks(i: GridItem, g: GridShape) -> (GridAsk, GridAsk) { if g.flow_col { (i.ask_y, i.ask_x) } else { (i.ask_x, i.ask_y) } }
+
+/// The first free place for `len` by `lines` cells from `at` in line `row` on. The grid gets no
+/// wider for it.
+priv fn grid_search(t: GridTaken, g: GridShape, len: i64, lines: i64, from: i64, line: i64) -> (i64, i64) {
+    let main = if g.flow_col { g.rows } else { g.cols }
+    let start = -main.before
+    let end = main.given + main.after
+    let at = from
+    let row = line
+    while true {
+        if at + len > end {
+            if at == start { return (at, row) }
+            at = start
+            row += 1
+            continue
+        }
+        let .Some(past) = grid_jump(t, g, true, GridLines { from: at, to: at + len }, GridLines { from: row, to: row + lines }) else { return (at, row) }
+        at = past
+    }
+    (at, row)
+}
+
+/// A track, or the gap in front of one, while the tracks of a grid are sized.
+priv struct GridTrack {
+    /// The bounds of its size. `cap` is the argument of `fit-content()`; `most` is then `MaxContent`.
+    least: Bound
+    most: Bound
+    cap: Length = .Auto
+    /// Takes no room: a repeated track with nothing in it, or the gap at either end of the grid.
+    gone: bool = false
+    /// Where it starts, from the grid's outer corner.
+    at: f64 = 0.0
+    size: f64 = 0.0
+    /// The size up to which it grows into the room there is.
+    limit: f64 = 0.0
+    /// `cap` as a number, or infinity.
+    top: f64 = 0.0
+    /// Whether `limit` was only set just now, and may still grow.
+    open: bool = false
+    /// How much more it is to get, for the items looked at together.
+    more: f64 = 0.0
+    /// While room is shared among tracks: in which part, up to which size, from which one, and how
+    /// much it got.
+    share: f64 = 0.0
+    bound: f64 = 0.0
+    from: f64 = 0.0
+    got: f64 = 0.0
+    /// What aligning the tracks will probably add to this gap.
+    spread: f64 = 0.0
+    /// Of a row: how many of the items that start in it are aligned by their baselines, and the
+    /// lowest of those.
+    mates: u64 = 0
+    base: f64 = 0.0
+}
+
+/// A track as `t` says.
+priv fn grid_track(t: Track) -> GridTrack {
+    match t {
+        .Auto => GridTrack { least: .Auto, most: .Auto }
+        .Px(x) => GridTrack { least: .Px(x), most: .Px(x) }
+        .Percent(p) => GridTrack { least: .Percent(p), most: .Percent(p) }
+        .Fr(f) => GridTrack { least: .Auto, most: .Fr(f) }
+        .MinContent => GridTrack { least: .MinContent, most: .MinContent }
+        .MaxContent => GridTrack { least: .MaxContent, most: .MaxContent }
+        .MinMax { min, max_fr } => GridTrack { least: .Px(min), most: .Fr(max_fr) }
+        .Between { min, max } => GridTrack { least: if min is .Fr(_) { .Auto } else { min }, most: max }
+        .FitContent(l) => GridTrack { least: .Auto, most: .MaxContent, cap: l }
+    }
+}
+
+priv fn grid_gap(gap: Length) -> GridTrack {
+    match gap {
+        .Px(x) => GridTrack { least: .Px(x), most: .Px(x) }
+        .Percent(p) => GridTrack { least: .Percent(p), most: .Percent(p) }
+        .Auto => GridTrack { least: .Px(0.0), most: .Px(0.0) }
+    }
+}
+
+priv fn grid_gone() -> GridTrack { GridTrack { least: .Px(0.0), most: .Px(0.0), gone: true } }
+
+/// A bound as a number, if it does not depend on content or on the room.
+priv fn bound_px(b: Bound, of: Option<f64>) -> Option<f64> {
+    match b {
+        .Px(x) => .Some(x)
+        .Percent(p) => if of is .Some(o) { .Some(p * o) } else { .None }
+        _ => .None
+    }
+}
+
+/// How often the tracks of `more` are repeated, and how many tracks the style then gives along the
+/// axis. `size` is the inside of the grid, `least` says that it is only its least size: the
+/// repeated tracks fill that, and else they stay within it.
+priv fn grid_given(list: Vec<Track>, more: Option<Repeat>, gap: Length, size: Option<f64>, least: bool) -> (i64, i64) {
+    let fixed: i64 = if list.len() > FAR.to_u64() { FAR } else { list.len().to_i64() }
+    let .Some(r) = more else { return (0, fixed) }
+    let n = r.tracks.len().to_i64()
+    if n == 0 { return (0, 0) }
+    let others: f64 = 0.0
+    let each: f64 = 0.0
+    for t in list {
+        if grid_length(t, size) is .Some(x) { others += x } else { return (0, 0) }
+    }
+    for t in r.tracks {
+        if grid_length(t, size) is .Some(x) { each += x } else { return (0, 0) }
+    }
+    let times: i64 = 1
+    if size is .Some(all) {
+        let space = px0(gap, size)
+        let first = others + each + (fixed + n - 1).to_f64() * space
+        if first <= all {
+            // Tracks that take next to no room count as one point, as CSS suggests, or they would go
+            // on for ever. Tenths of a size fit ten times, whatever the rounding.
+            let count = (all - first) / big(each + n.to_f64() * space, 1.0)
+            let again = if least { (count - GRAIN).ceil() } else { (count + GRAIN).floor() }
+            times = 1 + lower(again.to_i64(), FAR)
+        }
+    }
+    let at = if r.at < fixed.to_u64() { r.at.to_i64() } else { fixed }
+    times = lower(times, (FAR - at + n - 1) / n)
+    (times, lower(fixed + n * times, FAR))
+}
+
+/// The size that a track with a length on one side has for this; 1 if it is a part of something
+/// unknown, where it does not matter.
+priv fn grid_length(t: Track, of: Option<f64>) -> Option<f64> {
+    let g = grid_track(t)
+    let all: Option<f64> = .Some(of ?? 1.0)
+    let lo = bound_px(g.least, all)
+    if bound_px(g.most, all) is .Some(hi) { return .Some(at_least(hi, lo)) }
+    lo
+}
+
+/// Adds the tracks of one axis to `tracks`: a gap, then each track with the gap behind it. `lists`
+/// are the runs of taken cells in each, `turns` the sizes of the tracks that the style does not
+/// give.
+priv fn grid_lay(mut tracks: Vec<GridTrack>, lists: Vec<u64>, c: GridCount, list: Vec<Track>, more: Option<Repeat>, times: i64, turns: Vec<Track>, gap: Length) {
+    let first = tracks.len()
+    let all = tracks_in(c)
+    let before = c.before.to_u64()
+    let given = c.given.to_u64()
+    tracks.reserve(2 * all + 1)
+    tracks.push(grid_gone())
+    // The last turn ends right in front of the tracks that are given.
+    for k in 0..before {
+        tracks.push(if turns.len() == 0 { grid_track(.Auto) } else { grid_track(turns[turns.len() - 1 - (before - 1 - k) % turns.len()]) })
+        tracks.push(grid_gap(gap))
+    }
+    // Those from `at` to `past` are repeated ones.
+    let at = given
+    let past = given
+    let fit = false
+    if more is .Some(r) {
+        at = small_index(small_index(r.at, list.len()), given)
+        past = small_index(at + r.tracks.len() * times.to_u64(), given)
+        fit = r.fit && past > at
+    }
+    for k in 0..given {
+        let t = if k < at { list[k] } else if k >= past { list[k - (past - at)] } else { repeated(more, k - at) }
+        let empty = fit && k >= at && k < past && (before + k >= lists.len() || lists[before + k] == NONE)
+        tracks.push(if empty { grid_gone() } else { grid_track(t) })
+        tracks.push(if empty { grid_gone() } else { grid_gap(gap) })
+    }
+    if fit && before + past == all {
+        // Nothing comes after the empty ones, so the gap in front of them goes too.
+        let k = tracks.len() - 1
+        while k > first && ((k - first) % 2 == 0 || tracks[k].gone) {
+            tracks[k] = grid_gone()
+            k -= 1
+        }
+    }
+    for k in 0..all - before - given {
+        tracks.push(if turns.len() == 0 { grid_track(.Auto) } else { grid_track(turns[k % turns.len()]) })
+        tracks.push(grid_gap(gap))
+    }
+    let last = tracks.len() - 1
+    tracks[last] = grid_gone()
+}
+
+priv fn small_index(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// The `k`th of the repeated tracks.
+priv fn repeated(more: Option<Repeat>, k: u64) -> Track {
+    if more is .Some(r) { return r.tracks[k % r.tracks.len()] }
+    .Auto
+}

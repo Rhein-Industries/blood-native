@@ -1,0 +1,447 @@
+// Ported from nsh crates/nsh-core/src/image/decoded.rs (Apache-2.0, Copyright 2026 Longbridge),
+// changed.
+/// Decoded images at the size they show, from the request to the picture: what is in memory, what
+/// has to be read, what has to be decoded, and who waits for it. Plain state: the program that owns
+/// it reads and decodes, on threads of its own or not.
+namespace images
+
+/// Which frames of an animated image to keep.
+@derive(Copy, Eq, Show, Hash) pub enum Keep {
+    /// All of them, for a view that plays it.
+    All
+    /// The first, for a canvas that draws a bitmap.
+    First
+}
+
+/// An image somebody needs.
+pub struct ImageRequest {
+    pub location: Location
+    /// The size in points that its source declares.
+    pub declared: Option<layout.Size> = .None
+    /// How a view shows it.
+    pub want: Want = Want {}
+    pub keep: Keep = .All
+    pub priority: Priority = .Normal
+}
+
+/// A picture made by the caller's decoder, whatever `V` it is.
+pub struct Decoded<V: Discard + Storable> {
+    pub value: V
+    /// Its own size, whatever size it was decoded at.
+    pub natural: Natural
+    /// The longest side it was decoded with, in pixels. 0: its own.
+    pub longest: u32
+    /// The `Location.key` it came from.
+    pub source: str
+}
+
+/// A decode to do now. End it with `Images.finish_decode` or `Images.fail_decode`, whatever happens.
+pub struct Decode {
+    /// Where the bytes are: `Images.bytes`, or `Memory` for `Location.Memory`.
+    pub location: Location
+    /// `.None`: its header did not say. Decode it at its own size then.
+    pub natural: Option<Natural>
+    /// The longest side to decode at, in pixels.
+    pub longest: u32
+    pub keep: Keep
+    pub priority: Priority = .Normal
+    priv key: str
+    priv id: u64 = 0
+    /// Whether it leaves with its last lease.
+    priv transient: bool = false
+}
+
+/// How a request ended.
+pub enum Outcome {
+    /// It is in memory for as long as the lease is held: `Images.get_view`, then `Images.release`.
+    Ready(Lease)
+    Failed(str)
+}
+
+/// The end of the request that `wait` names.
+pub struct Ended { pub wait: u64, pub outcome: Outcome }
+
+/// Work that nobody waits for any more. End it all the same, by its `id`, when it has stopped.
+@derive(Copy, Eq, Show) pub enum Stop { Read(u64), Decode(u64) }
+
+/// Pictures decoded at the size they show, by place, size and frames, in one budget. Requests for
+/// the same read or the same decode share it.
+///
+/// Ask with `load`. Then, until each gives none, run the reads of `start_read` and the decodes of
+/// `start_decode`, tell how they end, and hand out what `take_ended` gives.
+pub struct Images<V: Discard + Storable> {
+    priv cache: Cache<Decoded<V>>
+    /// The reads. Its `encoded` keeps the bytes for a while.
+    pub loader: Loader = Loader {}
+    priv decodes: Queue
+    /// The decodes that have not started, by their key.
+    priv pending: Map<str, Decode> = Map.new()
+    /// The bytes that decodes need, by `Location.key`. They go back to `Loader.encoded` after.
+    priv files: Map<str, InUse> = Map.new()
+    /// The natural sizes of the images that have a picture in memory, and how many they have.
+    priv naturals: Map<str, Known> = Map.new()
+    priv waits: Map<u64, Waiting> = Map.new()
+    priv reading: Map<Ticket, u64> = Map.new()
+    priv decoding: Map<Ticket, u64> = Map.new()
+    priv next: u64 = 1
+    priv ended: Vec<Ended> = []
+    /// Whether to keep the pictures that leave until `take_dropped`, for those that own something
+    /// outside this program's memory, such as a texture.
+    pub keeps_dropped: bool = false
+    priv dropped: Vec<V> = []
+}
+
+priv struct InUse { bytes: Vec<u8>, users: u64 = 0 }
+@derive(Copy) priv struct Known { natural: Natural, pictures: u64 = 0 }
+priv struct Waiting { request: ImageRequest, stage: At }
+/// What a request waits for.
+@derive(Copy) priv enum At { Read(Ticket), Decode(Ticket) }
+
+/// Pictures in `limit` bytes (see `default_budget`), decoded as many at once as `slots` says (see
+/// `decodes`).
+pub fn Images.new<V: Storable>(limit: u64, slots: Slots) -> Images<V> {
+    let cache: Cache<Decoded<V>> = Cache.new(limit)
+    cache.keeps_dropped = true
+    Images { cache: move cache, decodes: Queue.new(slots) }
+}
+
+/// The key a picture of natural size `natural` is kept by, to count what it costs elsewhere with
+/// `add_cost`.
+pub fn ImageRequest.key(r: ImageRequest, natural: Natural) -> str {
+    picture_key(r.location.key(), r.longest(natural), r.keep)
+}
+
+/// The longest side it decodes with.
+pub fn ImageRequest.longest(r: ImageRequest, natural: Natural) -> u32 {
+    r.want.longest(natural, r.location.density(), r.declared)
+}
+
+priv fn picture_key(source: str, longest: u32, keep: Keep) -> str {
+    if keep is .First { "$longest first $source" } else { "$longest $source" }
+}
+
+/// The natural size of the image at `source`, a `Location.key`, while a picture of it is in memory.
+pub fn Images.natural<V: Storable>(i: Images<V>, source: str) -> Option<Natural> {
+    let .Some(k) = i.naturals.get_view(source) else { return .None }
+    .Some(k.natural)
+}
+
+/// A lease on the picture for `request`, if it is in memory.
+pub fn Images.cached<V: Storable>(mut i: Images<V>, request: ImageRequest) -> Option<Lease> {
+    let .Some(natural) = i.natural(request.location.key()) else { return .None }
+    i.cache.lease(request.key(natural))
+}
+
+pub fn Images.get_view<V: Storable>(i: Images<V>, lease: Lease) -> Option<view Decoded<V>> { i.cache.get_view(lease) }
+
+/// Another lease on the same picture.
+pub fn Images.share<V: Storable>(mut i: Images<V>, lease: Lease) -> Option<Lease> { i.cache.share(lease) }
+
+/// Gives a lease back. The picture stays while there is room.
+pub fn Images.release<V: Storable>(mut i: Images<V>, move lease: Lease) {
+    i.cache.release(move lease)
+    settle(mut i)
+}
+
+/// Asks for a picture and gives the number of the request. `take_ended` says how it ends, at once
+/// when the picture is in memory. `memory` has the app's own images, `now` is the time of the
+/// `Loader`.
+pub fn Images.load<V: Storable>(mut i: Images<V>, memory: Memory, move request: ImageRequest, now: i64) -> u64 {
+    let id = i.next
+    i.next += 1
+    if i.cached(request) is .Some(lease) {
+        end(mut i, id, .Ready(move lease))
+        return id
+    }
+    let source = request.location.key()
+    if request.location is .Memory(uri) {
+        let .Some(held) = memory.get_view(uri) else {
+            end(mut i, id, .Failed("no such image in memory"))
+            return id
+        }
+        let natural = i.natural(source)
+        if natural.is_none() { natural = held.natural() }
+        ask_decode(mut i, id, move request, natural, held is .Rgba { .. })
+        return id
+    }
+    // A decode that needs the same bytes has them.
+    if i.files.contains(source) {
+        ask_file(mut i, id, move request)
+        return id
+    }
+    let r = i.loader.ask(request.location, request.priority, now)
+    match r.asked {
+        .Ready | .Here => {
+            use_bytes(mut i, source)
+            ask_file(mut i, id, move request)
+        }
+        .Failed(message) => end(mut i, id, .Failed(message.clone())),
+        .Waiting(ticket) => {
+            i.reading.insert(ticket, id)
+            i.waits.insert(id, Waiting { request: move request, stage: .Read(ticket) })
+        }
+    }
+    for ticket in r.turned_away {
+        if i.reading.remove(ticket) is .Some(other) {
+            let _ = i.waits.remove(other)
+            end(mut i, other, .Failed(TOO_MANY.clone()))
+        }
+    }
+    id
+}
+
+priv fn end<V: Storable>(mut i: Images<V>, wait: u64, move outcome: Outcome) {
+    i.ended.push(Ended { wait, outcome: move outcome })
+}
+
+/// The requests that ended since the last call. A request that was given up never does.
+pub fn Images.take_ended<V: Storable>(mut i: Images<V>) -> Vec<Ended> { std.mem.take(mut i.ended) }
+
+/// Takes the bytes at `source` out of the loader's cache, where they could be dropped before they
+/// are decoded.
+priv fn use_bytes<V: Storable>(mut i: Images<V>, source: str) {
+    if i.loader.encoded.take(source) is .Some(bytes) { i.files.insert(source.clone(), InUse { bytes: move bytes }) }
+}
+
+/// Asks for the decode of a file whose bytes are in `files`.
+priv fn ask_file<V: Storable>(mut i: Images<V>, id: u64, move request: ImageRequest) {
+    let source = request.location.key()
+    let natural = i.natural(source)
+    if natural.is_none() && i.files.get_view(source) is .Some(f) { natural = images.natural(f.bytes) }
+    ask_decode(mut i, id, move request, natural, false)
+    done_with(mut i, source, 0)
+}
+
+priv fn ask_decode<V: Storable>(mut i: Images<V>, id: u64, move request: ImageRequest, natural: Option<Natural>, transient: bool) {
+    let source = request.location.key()
+    let longest: u32 = if natural is .Some(n) { request.longest(n) } else { 0 }
+    let key = picture_key(source, longest, request.keep)
+    if i.cache.lease(key) is .Some(lease) {
+        end(mut i, id, .Ready(move lease))
+        return
+    }
+    if !i.decodes.contains(key) {
+        i.pending.insert(key.clone(), Decode {
+            location: request.location.clone(), natural, longest, keep: request.keep, key: key.clone(), transient,
+        })
+        if i.files.index_of_opt(source) is .Some(at) {
+            let files: [InUse] = i.files.values_view_mut()
+            files[at].users += 1
+        }
+    }
+    let .Some(ticket) = i.decodes.ask(key, "", request.priority).ticket else {
+        // Only a caller that bounds the decodes gets here.
+        let _ = i.pending.remove(key)
+        done_with(mut i, source, 1)
+        end(mut i, id, .Failed(TOO_MANY.clone()))
+        return
+    }
+    i.decoding.insert(ticket, id)
+    i.waits.insert(id, Waiting { request: move request, stage: .Decode(ticket) })
+}
+
+/// `users` decodes less need the bytes at `source`. When none does, the loader keeps them.
+priv fn done_with<V: Storable>(mut i: Images<V>, source: str, users: u64) {
+    let .Some(at) = i.files.index_of_opt(source) else { return }
+    let files: [InUse] = i.files.values_view_mut()
+    files[at].users = files[at].users.saturating_sub(users)
+    if files[at].users > 0 { return }
+    if i.files.remove(source) is .Some(f) { let _ = i.loader.encoded.insert(source, move f.bytes) }
+}
+
+/// The read to start next.
+pub fn Images.start_read<V: Storable>(mut i: Images<V>) -> Option<Started> { i.loader.start() }
+
+/// A read ended with `bytes`. Its images are decoded next.
+pub fn Images.finish_read<V: Storable>(mut i: Images<V>, read: Started, move bytes: Vec<u8>) {
+    let waited = read_over(mut i.loader, read)
+    if waited.is_empty() {
+        let _ = i.loader.encoded.insert(read.key, move bytes)
+        return
+    }
+    // One user until all who waited have asked for their decodes.
+    if i.files.index_of_opt(read.key) is .Some(at) {
+        let files: [InUse] = i.files.values_view_mut()
+        files[at].users += 1
+    } else {
+        i.files.insert(read.key.clone(), InUse { bytes: move bytes, users: 1 })
+    }
+    for ticket in waited {
+        let .Some(id) = i.reading.remove(ticket) else { continue }
+        let .Some(w) = i.waits.remove(id) else { continue }
+        ask_file(mut i, id, move w.request)
+    }
+    done_with(mut i, read.key, 1)
+}
+
+pub fn Images.fail_read<V: Storable>(mut i: Images<V>, read: Started, message: str, now: i64) {
+    for ticket in i.loader.fail_read(read, message, now) {
+        let .Some(id) = i.reading.remove(ticket) else { continue }
+        let _ = i.waits.remove(id)
+        end(mut i, id, .Failed(message.clone()))
+    }
+}
+
+/// The requests that hear of `loaded` bytes that came in. See `Loader.progress`.
+pub fn Images.progress<V: Storable>(mut i: Images<V>, read: Started, loaded: u64, total: u64, now: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for ticket in i.loader.progress(read, loaded, total, now) {
+        if i.reading.get_cloned(ticket) is .Some(id) { out.push(id) }
+    }
+    out
+}
+
+/// The decode to start next.
+pub fn Images.start_decode<V: Storable>(mut i: Images<V>) -> Option<Decode> {
+    loop {
+        let .Some(s) = i.decodes.start() else { return .None }
+        let .Some(d) = i.pending.remove(s.key) else {
+            let _ = i.decodes.finish(s.key, s.id)
+            continue
+        }
+        d.id = s.id
+        d.priority = s.priority
+        // A decode that had been given up may have made it meanwhile.
+        let .Some(lease) = i.cache.lease(d.key) else { return .Some(move d) }
+        hand_out(mut i, d, move lease)
+    }
+}
+
+/// What names a decode in `Stop.Decode`.
+pub fn Decode.id(d: Decode) -> u64 { d.id }
+
+/// The bytes a decode of a file or a download needs. `.None` for one from `Memory`.
+pub fn Images.bytes<V: Storable>(i: Images<V>, d: Decode) -> Option<view Vec<u8>> {
+    let .Some(f) = i.files.get_view(d.location.key()) else { return .None }
+    .Some(f.bytes)
+}
+
+/// A decode ended with a picture that takes `cost` bytes, the same in a texture included. The
+/// decoder's word on the natural size counts more than the header's.
+pub fn Images.finish_decode<V: Storable>(mut i: Images<V>, move d: Decode, move value: V, natural: Natural, cost: u64) {
+    let source = d.location.key()
+    let known = i.naturals.get_cloned(source) ?? Known { natural }
+    // Counted before it goes in: that may push out another picture of the same image.
+    i.naturals.insert(source.clone(), Known { natural, pictures: known.pictures + 1 })
+    let picture = Decoded { value: move value, natural, longest: d.longest, source: source.clone() }
+    let lease = if d.transient {
+        i.cache.insert_transient(d.key, move picture, cost)
+    } else {
+        i.cache.insert(d.key, move picture, cost)
+    }
+    hand_out(mut i, d, move lease)
+}
+
+/// Decode `d` is over: gives everyone who waited for it a lease like `lease`, and that one back.
+priv fn hand_out<V: Storable>(mut i: Images<V>, d: Decode, move lease: Lease) {
+    for ticket in i.decodes.finish(d.key, d.id) {
+        let .Some(id) = i.decoding.remove(ticket) else { continue }
+        let _ = i.waits.remove(id)
+        if i.cache.share(lease) is .Some(own) { end(mut i, id, .Ready(move own)) }
+    }
+    i.cache.release(move lease)
+    settle(mut i)
+    done_with(mut i, d.location.key(), 1)
+}
+
+pub fn Images.fail_decode<V: Storable>(mut i: Images<V>, move d: Decode, message: str) {
+    for ticket in i.decodes.finish(d.key, d.id) {
+        let .Some(id) = i.decoding.remove(ticket) else { continue }
+        let _ = i.waits.remove(id)
+        end(mut i, id, .Failed(message.clone()))
+    }
+    done_with(mut i, d.location.key(), 1)
+}
+
+/// The request `wait` is given up. Gives the work that nobody needs now, which can stop. If it has
+/// ended and `take_ended` has not said so yet, its lease goes back.
+pub fn Images.give_up<V: Storable>(mut i: Images<V>, wait: u64) -> Option<Stop> {
+    let .Some(w) = i.waits.remove(wait) else {
+        let others: Vec<Ended> = []
+        let ended = std.mem.take(mut i.ended)
+        for e in move ended {
+            if e.wait != wait {
+                others.push(move e)
+            } else if e.outcome is .Ready(lease) {
+                i.release(lease.clone())
+            }
+        }
+        i.ended = move others
+        return .None
+    }
+    match w.stage {
+        .Read(ticket) => {
+            let _ = i.reading.remove(ticket)
+            let .Some(id) = i.loader.cancel(ticket) else { return .None }
+            .Some(.Read(id))
+        }
+        .Decode(ticket) => {
+            let _ = i.decoding.remove(ticket)
+            let key = ticket_key(i.decodes, ticket) ?? ""
+            let running = i.decodes.cancel(ticket)
+            if running is .Some(id) { return .Some(.Decode(id)) }
+            // It had not started, and nobody else waits for it.
+            if !i.decodes.contains(key) && i.pending.remove(key).is_some() {
+                done_with(mut i, w.request.location.key(), 1)
+            }
+            .None
+        }
+    }
+}
+
+/// Changes how much a request is needed, as when its view scrolls in or out.
+pub fn Images.set_priority<V: Storable>(mut i: Images<V>, wait: u64, priority: Priority) {
+    let .Some(at) = i.waits.index_of_opt(wait) else { return }
+    let waits: [Waiting] = i.waits.values_view_mut()
+    waits[at].request.priority = priority
+    match waits[at].stage {
+        .Read(ticket) => i.loader.set_priority(ticket, priority),
+        .Decode(ticket) => i.decodes.set_priority(ticket, priority),
+    }
+}
+
+/// Forgets the natural sizes of images whose last picture left.
+priv fn settle<V: Storable>(mut i: Images<V>) {
+    let left = i.cache.take_dropped()
+    for d in move left {
+        let picture = move d.value
+        if i.naturals.index_of_opt(picture.source) is .Some(at) {
+            let known: [Known] = i.naturals.values_view_mut()
+            known[at].pictures = known[at].pictures.saturating_sub(1)
+            if known[at].pictures == 0 { let _ = i.naturals.remove(picture.source) }
+        }
+        if i.keeps_dropped { i.dropped.push(move picture.value) }
+    }
+}
+
+/// The pictures that left since the last call. Empty unless `keeps_dropped`.
+pub fn Images.take_dropped<V: Storable>(mut i: Images<V>) -> Vec<V> { std.mem.take(mut i.dropped) }
+
+/// Counts `more` bytes for the picture at `key`, as when a texture is made from it.
+pub fn Images.add_cost<V: Storable>(mut i: Images<V>, key: str, more: i64) {
+    i.cache.add_cost(key, more)
+    settle(mut i)
+}
+
+/// Drops the picture at `key`, leased or not.
+pub fn Images.remove<V: Storable>(mut i: Images<V>, key: str) {
+    i.cache.remove(key)
+    settle(mut i)
+}
+
+pub fn Images.set_limit<V: Storable>(mut i: Images<V>, limit: u64) {
+    i.cache.set_limit(limit)
+    settle(mut i)
+}
+
+/// Drops the pictures that no lease holds, the files' bytes and the failures, as when the system
+/// runs out of memory.
+pub fn Images.clear<V: Storable>(mut i: Images<V>) {
+    i.cache.clear()
+    i.loader.clear()
+    settle(mut i)
+}
+
+/// How many pictures are in memory, and what they take.
+pub fn Images.len<V: Storable>(i: Images<V>) -> u64 { i.cache.len() }
+pub fn Images.used<V: Storable>(i: Images<V>) -> u64 { i.cache.used() }

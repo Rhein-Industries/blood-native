@@ -1,0 +1,274 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where rows start when most of them were never measured. Only the rows that differ from the
+/// estimate are stored, in sorted blocks with running sums: a million rows of one size take no
+/// memory, and finding a row by its offset takes a binary search over the blocks and one short scan.
+namespace lists
+
+/// The most entries of a block before it splits.
+priv const BLOCK_MOST: u64 = 64
+/// The entries a block gets when all of them are built at once, which leaves it room to grow.
+priv const BLOCK_FILL: u64 = 48
+
+/// How much longer than the estimate a row is.
+@derive(Copy) priv struct Entry { row: u64, by: f64 }
+
+priv struct Block { entries: Vec<Entry>, sum: f64 }
+
+/// The rows that differ from the estimate. No entry has a difference of zero.
+priv struct Deltas {
+    blocks: Vec<Block> = []
+    /// `sums[b]` is the sum of the blocks before `b`. One longer than `blocks`, or empty.
+    sums: Vec<f64> = []
+}
+
+priv fn sum_of(entries: [Entry]) -> f64 {
+    let sum = 0.0
+    for e in entries { sum += e.by }
+    sum
+}
+
+/// How many blocks start at a row before `row`.
+priv fn blocks_before(d: Deltas, row: u64) -> u64 {
+    let (lo, hi): (u64, u64) = (0, d.blocks.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.blocks[mid].entries[0].row < row { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn deltas_total(d: Deltas) -> f64 { if d.sums.len() > 0 { d.sums[d.sums.len() - 1] } else { 0.0 } }
+
+/// The sum of the differences of the rows before `row`.
+priv fn deltas_before(d: Deltas, row: u64) -> f64 {
+    let b = blocks_before(d, row)
+    if b == 0 { return 0.0 }
+    let entries = d.blocks[b - 1].entries.view_of()
+    if entries[entries.len() - 1].row < row { return d.sums[b] }
+    let sum = d.sums[b - 1]
+    for e in entries {
+        if e.row >= row { break }
+        sum += e.by
+    }
+    sum
+}
+
+/// Sets how much `row` differs from the estimate.
+priv fn deltas_set(mut d: Deltas, row: u64, by: f64) {
+    if d.blocks.len() == 0 {
+        if by != 0.0 { deltas_build(mut d, [Entry { row, by }]) }
+        return
+    }
+    let b = blocks_before(d, row + 1).saturating_sub(1)
+    let (lo, hi): (u64, u64) = (0, d.blocks[b].entries.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.blocks[b].entries[mid].row < row { lo = mid + 1 } else { hi = mid }
+    }
+    let found = lo < d.blocks[b].entries.len() && d.blocks[b].entries[lo].row == row
+    if found && by == 0.0 {
+        let _ = d.blocks[b].entries.try_remove(lo)
+        if d.blocks[b].entries.len() == 0 { let _ = d.blocks.try_remove(b) } else { d.blocks[b].sum = sum_of(d.blocks[b].entries) }
+    } else if found {
+        d.blocks[b].entries[lo].by = by
+        d.blocks[b].sum = sum_of(d.blocks[b].entries)
+    } else if by == 0.0 {
+        return
+    } else {
+        d.blocks[b].entries.insert(lo, Entry { row, by }) ?? ()
+        let n = d.blocks[b].entries.len()
+        if n > BLOCK_MOST {
+            let right = d.blocks[b].entries.slice(n / 2, n)
+            d.blocks[b].entries.truncate(n / 2)
+            let sum = sum_of(right)
+            d.blocks.insert(b + 1, Block { entries: move right, sum }) ?? ()
+        }
+        d.blocks[b].sum = sum_of(d.blocks[b].entries)
+    }
+    deltas_sum_from(mut d, b)
+}
+
+/// Works out the running sums again from block `from` on.
+priv fn deltas_sum_from(mut d: Deltas, from: u64) {
+    if d.blocks.len() == 0 {
+        d.sums.clear()
+        return
+    }
+    let first = std.num.min(from, d.sums.len().saturating_sub(1))
+    let sum = if d.sums.len() > 0 { d.sums[first] } else { 0.0 }
+    d.sums.truncate(first)
+    d.sums.push(sum)
+    for b in first..d.blocks.len() {
+        sum += d.blocks[b].sum
+        d.sums.push(sum)
+    }
+}
+
+/// Drops the rows from `rows` on.
+priv fn deltas_truncate(mut d: Deltas, rows: u64) {
+    let keep = blocks_before(d, rows)
+    d.blocks.truncate(keep)
+    if keep > 0 {
+        let entries = d.blocks[keep - 1].entries.len()
+        while entries > 0 && d.blocks[keep - 1].entries[entries - 1].row >= rows { entries -= 1 }
+        d.blocks[keep - 1].entries.truncate(entries)
+        d.blocks[keep - 1].sum = sum_of(d.blocks[keep - 1].entries)
+    }
+    deltas_sum_from(mut d, keep.saturating_sub(1))
+}
+
+/// Replaces everything by `entries`, sorted by row. The ones of zero are left out.
+priv fn deltas_build(mut d: Deltas, entries: [Entry]) {
+    d.blocks.clear()
+    d.sums.clear()
+    let some: Vec<Entry> = []
+    for e in entries {
+        if e.by == 0.0 { continue }
+        if some.len() == BLOCK_FILL {
+            let full = std.mem.take(mut some)
+            let sum = sum_of(full)
+            d.blocks.push(Block { entries: move full, sum })
+        }
+        some.push(e)
+    }
+    if some.len() > 0 {
+        let sum = sum_of(some)
+        d.blocks.push(Block { entries: move some, sum })
+    }
+    deltas_sum_from(mut d, 0)
+}
+
+/// The last of `rows` rows of `stride` that starts at or before `y`. Row 0 when nothing does.
+priv fn deltas_find(d: Deltas, y: f64, rows: u64, stride: f64) -> u64 {
+    if rows == 0 || y.is_nan() || y < 0.0 { return 0 }
+    // The blocks that start at or before `y`.
+    let (lo, hi): (u64, u64) = (0, d.blocks.len())
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if d.blocks[mid].entries[0].row.to_f64() * stride + d.sums[mid] <= y { lo = mid + 1 } else { hi = mid }
+    }
+    let end = if lo < d.blocks.len() { d.blocks[lo].entries[0].row } else { rows }
+    if lo == 0 { return find_uniform(y, 0, end, 0.0, stride) }
+    let sum = d.sums[lo - 1]
+    let last: u64 = 0
+    for e in d.blocks[lo - 1].entries {
+        if e.row.to_f64() * stride + sum > y {
+            end = e.row
+            break
+        }
+        last = e.row
+        sum += e.by
+    }
+    let next = last + 1
+    if next >= end || next.to_f64() * stride + sum > y { return last }
+    find_uniform(y, next, end, sum, stride)
+}
+
+/// The last row in `from..to` with `row * stride + sum <= y`. The division gives a first guess and
+/// the comparison decides, so rounding cannot miss by one.
+priv fn find_uniform(y: f64, from: u64, to: u64, sum: f64, stride: f64) -> u64 {
+    let most = to - 1
+    if stride <= 0.0 { return most }
+    let guess = ((y - sum) / stride).floor()
+    let row = if guess <= from.to_f64() { from } else if guess >= most.to_f64() { most } else { guess.to_u64() }
+    while row < most && (row + 1).to_f64() * stride + sum <= y { row += 1 }
+    while row > from && row.to_f64() * stride + sum > y { row -= 1 }
+    row
+}
+
+/// Items or rows `first` to `last`, both included.
+@derive(Copy, Eq, Show) pub struct Span { pub first: u64, pub last: u64 }
+
+pub fn Span.len(s: Span) -> u64 { s.last + 1 - s.first }
+pub fn Span.contains(s: Span, i: u64) -> bool { i >= s.first && i <= s.last }
+
+/// The offsets of rows on their own, for a view that only needs to know which rows show. `List`
+/// adds recycling, anchoring and scrolling on top of the same index. Read its fields, and change
+/// them with the functions below: they hold what was measured to the rows and the estimate.
+pub struct Offsets {
+    pub rows: u64 = 0
+    /// The size of a row until it is measured.
+    pub estimated: f64 = 50.0
+    pub gap: f64 = 0.0
+    priv deltas: Deltas = Deltas {}
+}
+
+/// Rows of one size, or of about this size until they are measured.
+pub fn Offsets.new(rows: u64, estimated: f64, gap: f64) -> Offsets { Offsets { rows, estimated: some_size(estimated), gap: some_size(gap) } }
+
+/// Records what `row` measures.
+pub fn Offsets.set_size(mut o: Offsets, row: u64, size: f64) {
+    if row >= o.rows || !size.is_finite() { return }
+    deltas_set(mut o.deltas, row, size.max(0.0) - o.estimated)
+}
+
+/// The size of `row`: measured, or the estimate.
+pub fn Offsets.size(o: Offsets, row: u64) -> f64 {
+    if row >= o.rows { return 0.0 }
+    let b = blocks_before(o.deltas, row + 1)
+    if b == 0 { return o.estimated }
+    for e in o.deltas.blocks[b - 1].entries {
+        if e.row == row { return o.estimated + e.by }
+    }
+    o.estimated
+}
+
+/// Where `row` starts. A row past the end starts where the next one would.
+pub fn Offsets.start(o: Offsets, row: u64) -> f64 {
+    let r = std.num.min(row, o.rows)
+    r.to_f64() * (o.estimated + o.gap) + deltas_before(o.deltas, r)
+}
+
+/// How long all rows are, without a gap after the last one.
+pub fn Offsets.total(o: Offsets) -> f64 {
+    if o.rows == 0 { 0.0 } else { o.rows.to_f64() * (o.estimated + o.gap) + deltas_total(o.deltas) - o.gap }
+}
+
+/// The last row that starts at or before `y`, or `None` without rows.
+pub fn Offsets.row_at(o: Offsets, y: f64) -> Option<u64> {
+    if o.rows == 0 { .None } else { .Some(deltas_find(o.deltas, y, o.rows, o.estimated + o.gap)) }
+}
+
+/// The rows that overlap a viewport of `viewport` scrolled to `offset`, with `overscan` more on
+/// each side.
+pub fn Offsets.visible(o: Offsets, offset: f64, viewport: f64, overscan: f64) -> Option<Span> {
+    let (from, to) = (offset - overscan, offset + viewport + overscan)
+    if o.rows == 0 || to < 0.0 || from > o.total() { return .None }
+    let first = deltas_find(o.deltas, from, o.rows, o.estimated + o.gap)
+    // Rows of no height share their start, and the search finds the last of them.
+    while first > 0 && o.start(first - 1) == o.start(first) { first -= 1 }
+    .Some(Span { first, last: deltas_find(o.deltas, to, o.rows, o.estimated + o.gap) })
+}
+
+/// Changes the estimate. Rows measured at another size than the one before keep theirs.
+pub fn Offsets.set_estimated(mut o: Offsets, estimated: f64) {
+    let size = some_size(estimated)
+    if size == o.estimated { return }
+    let entries: Vec<Entry> = []
+    for b in o.deltas.blocks {
+        for e in b.entries { entries.push(Entry { row: e.row, by: o.estimated + e.by - size }) }
+    }
+    o.estimated = size
+    deltas_build(mut o.deltas, entries)
+}
+
+/// Changes how many rows there are. The rows past the end are forgotten.
+pub fn Offsets.set_rows(mut o: Offsets, rows: u64) {
+    if rows < o.rows { deltas_truncate(mut o.deltas, rows) }
+    o.rows = rows
+}
+
+/// Moves what was measured along with a change of the rows. New rows start with the estimate.
+pub fn Offsets.follow(mut o: Offsets, d: Diff) {
+    let old: Vec<Entry> = []
+    for b in o.deltas.blocks { old.append_copy(b.entries) }
+    let rows: Vec<u64> = [e.row for e in old]
+    let to = d.new_indices_of(rows)
+    let new: Vec<Entry> = []
+    for i in 0..old.len() {
+        if to[i] is .Some(row) { new.push(Entry { row, by: old[i].by }) }
+    }
+    new.sort_by { a, b => a.row.cmp(b.row) }
+    o.rows = d.new_len
+    deltas_build(mut o.deltas, new)
+}

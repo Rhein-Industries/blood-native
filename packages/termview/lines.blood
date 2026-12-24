@@ -1,0 +1,311 @@
+// Ported from nsh crates/nsh-base/src/term/{emulator,mod}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Lines of a terminal as runs of styled text, and where a renderer puts them.
+namespace termview
+
+/// A terminal's size in character cells.
+@derive(Copy, Eq, Show) pub struct Size { pub cols: u64 = 80, pub rows: u64 = 24 }
+
+/// The most cells a side can have.
+priv const MOST_CELLS: u64 = 4096
+
+/// `cols` by `rows`, each at least 1 and at most 4096.
+pub fn Size.new(cols: u64, rows: u64) -> Size {
+    Size { cols: std.num.clamp(cols, 1, MOST_CELLS), rows: std.num.clamp(rows, 1, MOST_CELLS) }
+}
+
+/// What one cell of the grid shows, two cells for a wide character: a character and the marks and
+/// joiners that belong to it. Its text ends at byte `end` of the run's.
+@derive(Copy, Eq, Show) pub struct Glyph { pub end: u64, pub cols: u64 }
+
+/// Cells of one style, in a line.
+@derive(Eq, Show) pub struct Run {
+    pub text: str
+    pub style: CellStyle = CellStyle {}
+    /// Empty when every byte is a cell, as in ASCII text.
+    pub glyphs: Vec<Glyph> = []
+}
+
+/// A run of text that is not on a grid yet. Every character that has a width starts a cell.
+pub fn Run.new(move text: str, look: CellStyle) -> Run {
+    if std.text.is_ascii(text) { return Run { text, style: look } }
+    let glyphs: Vec<Glyph> = []
+    let at = 0
+    while at < text.len() {
+        let d = std.text.decode_char(text, at)
+        let cols = char_cols(d.c)
+        at += std.num.max(d.len, 1)
+        let n = glyphs.len()
+        if cols == 0 && n > 0 { glyphs[n - 1].end = at } else { glyphs.push(Glyph { end: at, cols }) }
+    }
+    Run { text, style: look, glyphs }
+}
+
+/// How many cells a character takes by itself.
+priv fn char_cols(c: u32) -> u64 { std.text.char_width(std.text.Char(c)) }
+
+/// How many cells the run takes.
+pub fn Run.cols(r: Run) -> u64 {
+    if r.glyphs.is_empty() { return r.text.len() }
+    let n = 0
+    for g in r.glyphs { n += g.cols }
+    n
+}
+
+/// A link a program gave to some cells (OSC 8): columns `start` up to `end`.
+@derive(Eq, Show) pub struct LinkSpan { pub start: u64, pub end: u64, pub uri: str, pub id: str = "" }
+
+/// One line of the scrollback or the screen.
+@derive(Eq, Show) pub struct Line {
+    /// From the first column on, without a gap. Blank cells at the end are left out.
+    pub runs: Vec<Run> = []
+    /// The next line goes on where this one ends: the program's line was too long for one.
+    pub wrapped: bool = false
+    pub links: Vec<LinkSpan> = []
+}
+
+/// The line's text. It ends with the last cell a program wrote, spaces included.
+pub fn Line.text(l: Line) -> str {
+    let out = std.bytes.Bytes.new()
+    for r in l.runs { out.push_str(r.text) }
+    out.to_str() ?? ""
+}
+
+/// How many cells the runs take.
+pub fn Line.cols(l: Line) -> u64 {
+    let n = 0
+    for r in l.runs { n += r.cols() }
+    n
+}
+
+/// Line `row` of `s`, counted from the oldest of the scrollback. An empty one past the last.
+pub fn line_of(s: vt.Screen, row: u64) -> Line {
+    if row >= s.pages.total_rows { return Line {} }
+    let at = s.pages.locate(row)
+    let page = at.page_id.to_u64()
+    let meta = s.row_meta(row)
+    let out = Line { wrapped: meta.is_wrapped() }
+    let used = std.num.min(meta.used_cols.to_u64(), s.cols)
+    read_cells(s.pages.pages[page], at.cell_off, used, mut out)
+    out
+}
+
+/// A run while its cells are read. While `ascii` every byte is a cell, and `glyphs` stays empty.
+priv struct Reading { text: std.bytes.Bytes, style: CellStyle, glyphs: Vec<Glyph>, ascii: bool }
+
+priv fn read_cells(p: vt.Page, from: u64, used: u64, mut out: Line) {
+    let run = Reading { text: std.bytes.Bytes.new(), style: CellStyle {}, glyphs: [], ascii: true }
+    // Blanks in the default style are put off until something follows them.
+    let blanks: u64 = 0
+    let last: Option<u64> = .None
+    let look = CellStyle {}
+    for col in 0..used {
+        let raw = std.buf.get<u64>(p.cells, from + col)
+        let c = vt.Cell.from_raw(raw)
+        if c.has_hyperlink() { read_link(p, from + col, col, mut out.links) }
+        let wide = c.width_bits()
+        // The right half of the character before.
+        if wide == vt.WIDE_TAIL { continue }
+        let key = if c.tag_bits() >= vt.TAG_BG_PALETTE { raw } else { c.style_id().to_u64() }
+        if last != .Some(key) {
+            look = style_of(vt.resolve_cell_style(c, p.styles.get(c.style_id())))
+            last = .Some(key)
+        }
+        if c.codepoint() == 0 && c.tag_bits() == vt.TAG_CODEPOINT && look == (CellStyle {}) {
+            blanks += 1
+            continue
+        }
+        if blanks > 0 {
+            take_style(mut run, CellStyle {}, mut out.runs)
+            for _ in 0..blanks { add_blank(mut run) }
+            blanks = 0
+        }
+        take_style(mut run, look, mut out.runs)
+        add_cell(mut run, p, c, if wide == vt.WIDE_PRIMARY { 2 } else { 1 })
+    }
+    end_run(mut run, mut out.runs)
+}
+
+priv fn take_style(mut run: Reading, look: CellStyle, mut out: Vec<Run>) {
+    if run.style == look { return }
+    end_run(mut run, mut out)
+    run.style = look
+}
+
+priv fn end_run(mut run: Reading, mut out: Vec<Run>) {
+    if run.text.len() > 0 {
+        out.push(Run { text: run.text.to_str() ?? "", style: run.style, glyphs: std.mem.take(mut run.glyphs) })
+    }
+    run.text.clear()
+    run.glyphs.clear()
+    run.ascii = true
+}
+
+priv fn add_blank(mut run: Reading) {
+    run.text.push_byte(' ')
+    if !run.ascii { run.glyphs.push(Glyph { end: run.text.len(), cols: 1 }) }
+}
+
+priv fn add_cell(mut run: Reading, p: vt.Page, c: vt.Cell, cols: u64) {
+    let tag = c.tag_bits()
+    let from = run.text.len()
+    if tag == vt.TAG_GRAPHEME {
+        for x in p.graphemes.get(c.grapheme_index()) { let _ = run.text.push_scalar(x) }
+    } else if tag == vt.TAG_CODEPOINT && c.codepoint() != 0 {
+        let _ = run.text.push_scalar(c.codepoint())
+    } else {
+        run.text.push_byte(' ')
+    }
+    if run.ascii {
+        if cols == 1 && run.text.len() == from + 1 { return }
+        run.ascii = false
+        for i in 0..from { run.glyphs.push(Glyph { end: i + 1, cols: 1 }) }
+    }
+    run.glyphs.push(Glyph { end: run.text.len(), cols })
+}
+
+priv fn read_link(p: vt.Page, cell: u64, col: u64, mut out: Vec<LinkSpan>) {
+    let .Some(link) = p.links.get_for_cell(cell.to_u32()) else { return }
+    let n = out.len()
+    if n > 0 && out[n - 1].end == col && out[n - 1].uri == link.uri && out[n - 1].id == link.id {
+        out[n - 1].end = col + 1
+        return
+    }
+    out.push(LinkSpan { start: col, end: col + 1, uri: link.uri.clone(), id: link.id.clone() })
+}
+
+priv fn style_of(s: vt.Style) -> CellStyle {
+    if s.is_default() { return CellStyle {} }
+    CellStyle {
+        fg: color_of(s.fg())
+        bg: color_of(s.bg())
+        underline_color: color_of(s.underline_color())
+        underline: s.underline()
+        bold: s.has_attr(vt.ATTR_BOLD)
+        dim: s.has_attr(vt.ATTR_DIM)
+        italic: s.has_attr(vt.ATTR_ITALIC)
+        overline: s.has_attr(vt.ATTR_OVERLINE)
+        strikethrough: s.has_attr(vt.ATTR_STRIKE)
+        inverse: s.has_attr(vt.ATTR_REVERSE)
+        hidden: s.has_attr(vt.ATTR_HIDDEN)
+        blink: s.has_attr(vt.ATTR_BLINK)
+    }
+}
+
+priv fn color_of(c: vt.Color) -> Option<CellColor> {
+    match c {
+        .Default => .None
+        .Indexed(n) => .Some(.Indexed(n))
+        .Rgb { r, g, b } => .Some(.Rgb { r, g, b })
+    }
+}
+
+/// A piece of a line drawn as one text.
+@derive(Eq, Show) pub struct Segment {
+    /// Where it starts, in points from the line's start.
+    pub x: f64
+    /// Letter spacing that makes each of its characters as wide as its cells.
+    pub spacing: f64
+    pub runs: Vec<Run>
+}
+
+/// What a segment holds: text the font draws a cell wide, or characters of one other advance (in
+/// hundredths of a point, so that equal ones compare equal) that take `cells` each.
+@derive(Copy, Eq) priv enum Fit { Exact, Spaced { advance: i64, cells: u64 } }
+
+/// Splits a line into texts to draw, each placed at its column, with cells `cell` points wide.
+/// `advance` measures how wide the font draws a character.
+///
+/// A font's own advances drift off the grid: a wide character is rarely two cells, and block
+/// elements often come from another font. Text the font draws a cell wide stays together, whatever
+/// its styles. Other characters go into segments of their own, by advance, spaced to their cells
+/// and centered in them. ASCII is taken to be a cell wide. A character that ends in a zero-width
+/// joiner ends its segment, or the font could join it with the next and take its cells away.
+pub fn segments(line: Line, cell: f64, advance: str -> f64) -> Vec<Segment> {
+    let out: Vec<Segment> = []
+    let open: Option<Fit> = .None
+    let col = 0
+    for r in line.runs {
+        if r.glyphs.is_empty() {
+            if r.text.len() > 0 {
+                if open != .Some(.Exact) { out.push(Segment { x: cell * col.to_f64(), spacing: 0.0, runs: [] }) }
+                open = .Some(.Exact)
+                add_text(mut out, r.text, r.style, 0, r.text.len(), 1)
+            }
+            col += r.text.len()
+            continue
+        }
+        let from = 0
+        for g in r.glyphs {
+            let text = r.text[from..g.end].clone()
+            let fit = fit_of(text, g.cols, cell, advance)
+            if open != .Some(fit) { out.push(segment_at(fit, cell, col)) }
+            open = .Some(fit)
+            add_text(mut out, r.text, r.style, from, g.end, g.cols)
+            if fit != .Exact && text.ends_with("\u{200D}") { open = .None }
+            from = g.end
+            col += g.cols
+        }
+    }
+    out
+}
+
+priv fn fit_of(text: str, cols: u64, cell: f64, advance: str -> f64) -> Fit {
+    if cols < 2 && std.text.is_ascii(text) { return .Exact }
+    let drawn = advance(text)
+    if cols < 2 && (drawn - cell).abs() <= cell * 0.01 { return .Exact }
+    .Spaced { advance: (drawn * 100.0).round().to_i64(), cells: std.num.max(cols, 1) }
+}
+
+priv fn segment_at(fit: Fit, cell: f64, col: u64) -> Segment {
+    let x = cell * col.to_f64()
+    match fit {
+        .Exact => Segment { x, spacing: 0.0, runs: [] }
+        .Spaced { advance, cells } => {
+            let spacing = cells.to_f64() * cell - advance.to_f64() / 100.0
+            Segment { x: x + spacing / 2.0, spacing, runs: [] }
+        }
+    }
+}
+
+/// Adds bytes `from` up to `to` of a run's text to the last segment.
+priv fn add_text(mut out: Vec<Segment>, text: str, look: CellStyle, from: u64, to: u64, cols: u64) {
+    let s = out.len() - 1
+    let n = out[s].runs.len()
+    if n == 0 || out[s].runs[n - 1].style != look {
+        out[s].runs.push(Run { text: "", style: look })
+        n += 1
+    }
+    let run = std.mem.take(mut out[s].runs[n - 1].text)
+    let had = run.len()
+    run.push(text[from..to])
+    let glyphs = std.mem.take(mut out[s].runs[n - 1].glyphs)
+    let ascii = cols == 1 && std.text.is_ascii(text[from..to])
+    if !ascii && glyphs.is_empty() {
+        for i in 0..had { glyphs.push(Glyph { end: i + 1, cols: 1 }) }
+    }
+    if !ascii { glyphs.push(Glyph { end: run.len(), cols }) }
+    else if !glyphs.is_empty() {
+        for i in had..run.len() { glyphs.push(Glyph { end: i + 1, cols: 1 }) }
+    }
+    out[s].runs[n - 1].text = run
+    out[s].runs[n - 1].glyphs = glyphs
+}
+
+/// Cells of one background, columns `start` up to `end`.
+@derive(Copy, Eq) pub struct Backdrop { pub start: u64, pub end: u64, pub color: style.Color }
+
+/// The backgrounds in a line. Runs next to each other with the same one share a box.
+pub fn backgrounds(line: Line, theme: Theme) -> Vec<Backdrop> {
+    let out: Vec<Backdrop> = []
+    let col = 0
+    for r in line.runs {
+        let end = col + r.cols()
+        if theme.inks(r.style).cells is .Some(color) {
+            let n = out.len()
+            if n > 0 && out[n - 1].end == col && out[n - 1].color == color { out[n - 1].end = end }
+            else { out.push(Backdrop { start: col, end, color }) }
+        }
+        col = end
+    }
+    out
+}

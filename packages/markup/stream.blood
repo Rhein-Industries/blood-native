@@ -1,0 +1,357 @@
+// Ported from nsh crates/nsh-base/src/text_view/markdown/incremental.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Markdown that arrives in pieces, or is edited, read without reading again the blocks that can no
+/// longer change. The document is always the one that [[Parser.markdown]] makes of the whole text.
+///
+/// A block is settled once a later one starts after a blank line outside code and formulas, on a
+/// line that has ended, with no HTML element open around it. From then on only the text after it is
+/// read, however long the document gets. Three things need the whole text again: a definition of a
+/// link or a footnote that a settled block refers to, a change in the settled text, and front
+/// matter that has not ended. Texts read with containers are always read whole.
+namespace markup
+
+/// A block of a [[MarkdownStream]].
+@derive(Eq)
+pub struct StreamBlock {
+    /// Stays the same while the block does or grows. A block that turns into one of another kind
+    /// (text into a table) is a new one.
+    pub id: u64
+    /// How often its content has changed: a view that has drawn this revision is up to date.
+    pub revision: u64
+    pub block: Block
+}
+
+/// What reading a text again changed.
+@derive(Copy, Eq, Show)
+pub struct StreamChange {
+    /// How many blocks at the start are as they were.
+    pub kept: u64
+    /// Whether the footnotes are others than before.
+    pub footnotes: bool
+}
+
+/// The state of a text that is read as it grows.
+///
+///     let stream = markup.MarkdownStream.new(markup.Parser.new(markup.Options { streaming: true }, []))
+///     let _ = stream.append("Some **bo")
+///     let change = stream.append("ld** text")
+///     // stream.blocks[0] has kept its id, its revision is 1.
+pub struct MarkdownStream {
+    parser: Parser
+    /// The text so far, its line breaks as `\n`.
+    source: str = ""
+    /// Whether the text ended in a `\r`, which a `\n` may follow.
+    returned: bool = false
+    /// The blocks, in order.
+    pub blocks: Vec<StreamBlock> = []
+    /// The footnotes they refer to.
+    pub footnotes: Vec<Footnote> = []
+    /// The id of the next new block.
+    next_id: u64 = 0
+    /// How many blocks are settled, and where the text after them starts.
+    settled: u64 = 0
+    boundary: u64 = 0
+    /// The state of the conversion after the settled blocks.
+    converter: Converter
+    /// The settled text's definitions, and the footnotes among them as nodes.
+    definitions: Definitions
+    notes: Vec<Node> = []
+    /// All definitions the settled blocks have been read with, and the labels in brackets in them:
+    /// what they may refer to.
+    known: Definitions
+    labels: std.Map<str, bool>
+    /// The labels that the text after the settled blocks defined.
+    defined: Vec<str> = []
+}
+
+/// A text read with `parser`, empty so far.
+pub fn MarkdownStream.new(move parser: Parser) -> MarkdownStream {
+    let converter = Converter.new(parser.options)
+    MarkdownStream { parser: move parser, converter: move converter, definitions: Definitions.new(), known: Definitions.new(), labels: std.Map.new() }
+}
+
+/// The text so far, its line breaks as `\n`.
+pub fn MarkdownStream.source(s: MarkdownStream) -> str { s.source.clone() }
+
+/// How many blocks at the start stay as they are, whatever text follows, unless it defines a link
+/// or a footnote that they refer to.
+pub fn MarkdownStream.settled(s: MarkdownStream) -> u64 { s.settled }
+
+/// The document so far, copied: what [[Parser.markdown]] makes of the text.
+pub fn MarkdownStream.document(s: MarkdownStream) -> Document {
+    let blocks: Vec<Block> = []
+    for b in s.blocks { blocks.push(b.block.clone()) }
+    Document { blocks: move blocks, footnotes: s.footnotes.clone() }
+}
+
+/// Adds `text` to the end.
+pub fn MarkdownStream.append(mut s: MarkdownStream, text: str) -> StreamChange {
+    let more = if s.returned { text.strip_prefix("\n") ?? text } else { text }
+    if !text.is_empty() { s.returned = text.ends_with("\r") }
+    if more.is_empty() { return StreamChange { kept: s.blocks.len(), footnotes: false } }
+    s.source.push(with_plain_breaks(more))
+    s.read()
+}
+
+/// Makes `source` the whole text: the last one with more at its end, or an edited one.
+pub fn MarkdownStream.update(mut s: MarkdownStream, source: str) -> StreamChange {
+    let text = with_plain_breaks(source)
+    s.returned = source.ends_with("\r")
+    if text == s.source { return StreamChange { kept: s.blocks.len(), footnotes: false } }
+    // The settled blocks stay when nothing changed up to the end of the first line after them.
+    let line = find_byte(s.source, s.boundary, '\n')
+    let same = line < s.source.len() && common_len(text, s.source) > line
+    s.source = move text
+    if s.boundary > 0 && !same { s.forget() }
+    s.read()
+}
+
+/// The text is complete: what its end leaves open is read as written from now on, no longer as if
+/// it were closed.
+pub fn MarkdownStream.finish(mut s: MarkdownStream) -> StreamChange {
+    if !s.parser.options.streaming { return StreamChange { kept: s.blocks.len(), footnotes: false } }
+    s.parser.options.streaming = false
+    s.forget()
+    s.read()
+}
+
+/// Forgets what is settled: the next reading starts at the start of the text.
+priv fn MarkdownStream.forget(mut s: MarkdownStream) {
+    s.settled = 0
+    s.boundary = 0
+    s.converter = Converter.new(s.parser.options)
+    s.definitions = Definitions.new()
+    s.notes = []
+    s.known = Definitions.new()
+    s.labels = std.Map.new()
+    s.defined = []
+}
+
+/// Reads the text after the settled blocks.
+priv fn MarkdownStream.read(mut s: MarkdownStream) -> StreamChange {
+    if has_containers(s.parser) {
+        let document = s.parser.markdown(s.source)
+        return s.replace(0, move document.blocks, move document.footnotes)
+    }
+    let tail = cut(s.source, s.boundary, s.source.len())
+    let .Some(prepared) = prepare_tail(tail, s.parser.options, s.boundary > 0) else {
+        // The repair reaches the settled blocks.
+        s.forget()
+        return s.read()
+    }
+    let first = s.notes.len()
+    let reading = Reading { nodes: s.notes.clone(), segments: [], definitions: Definitions { links: s.definitions.links.clone(), notes: s.definitions.notes.clone() } }
+    reading.add(prepared.text, s.parser.options, s.boundary == 0)
+    let defined = defined_labels(reading, first)
+    if s.settled > 0 && s.redefines(reading.definitions, defined) {
+        s.forget()
+        return s.read()
+    }
+
+    // The blocks up to the new boundary are read for the last time.
+    let blocks: Vec<Block> = []
+    let kept = s.settled
+    let boundary = settled_end(s.parser.options, reading, first, prepared, s.boundary == 0)
+    let from = first + 1
+    if boundary is .Some((node, start)) {
+        s.converter.read_nodes(s.parser, reading, from, node, mut blocks)
+        s.settle(reading, from, node)
+        s.settled += blocks.len()
+        s.boundary += start
+        from = node
+    }
+    s.converter.slugger.mark()
+    let notes = s.converter.notes.len()
+    s.converter.read_nodes(s.parser, reading, from, reading.nodes.len(), mut blocks)
+    let footnotes = s.converter.footnotes(s.parser, reading)
+    // What follows the settled blocks is read again: its anchors and numbers are free.
+    s.converter.slugger.rewind()
+    for i in notes..s.converter.notes.len() { let _ = s.converter.numbers.remove(s.converter.notes[i]) }
+    s.converter.notes.truncate(notes)
+    s.defined = defined_labels(reading, from)
+    s.known = std.mem.replace(mut reading.definitions, Definitions.new())
+    s.replace(kept, move blocks, move footnotes)
+}
+
+// --- The text after the settled blocks ----------------------------------------
+
+/// The text after the settled blocks as it is parsed.
+priv struct Prepared {
+    text: str
+    /// The lines after a blank line where a block may be settled: each has ended, and is as it was
+    /// written. Where they start in the text as parsed and as written.
+    starts: Vec<BlankLine>
+}
+
+/// `tail` prepared for parsing, `after` settled blocks or not. `None` when the repair of its end
+/// reaches the text before it.
+priv fn prepare_tail(tail: str, options: Options, after: bool) -> Option<Prepared> {
+    let blanks: Vec<u64> = []
+    let text = tail.clone()
+    if options.streaming {
+        match repair_tail(tail, after, mut blanks) {
+            .Same => {}
+            .Text(repaired) => text = move repaired
+            .Before => return .None
+        }
+    } else {
+        blank_lines(tail, mut blanks)
+    }
+    // Up to where the repair has changed nothing.
+    let same = common_len(tail, text)
+    let starts: Vec<BlankLine> = []
+    if options.math {
+        let lines: Vec<BlankLine> = []
+        text = rewrite_tex_lines(text, mut lines)
+        // Only where both scans are outside all blocks.
+        let i: u64 = 0
+        for line in lines {
+            while i < blanks.len() && blanks[i] < line.source { i += 1 }
+            if i < blanks.len() && blanks[i] == line.source { starts.push(line) }
+        }
+    } else {
+        for at in blanks { starts.push(BlankLine { source: at, written: at }) }
+    }
+    let settled: Vec<BlankLine> = []
+    for line in starts {
+        let end = find_byte(tail, line.source, '\n')
+        // At the start of a text a byte order mark is none of it.
+        if end < same && !std.text.matches_at(tail, line.source, "\u{feff}") { settled.push(line) }
+    }
+    .Some(Prepared { text: move text, starts: move settled })
+}
+
+/// How many bytes `a` and `b` start with the same.
+priv fn common_len(a: str, b: str) -> u64 {
+    // A text that has only grown is compared in one go.
+    if a.starts_with(b) { return b.len() }
+    if b.starts_with(a) { return a.len() }
+    let len: u64 = 0
+    while len < a.len() && len < b.len() && a.byte(len) == b.byte(len) { len += 1 }
+    len
+}
+
+/// The last block at the top level before which all others are settled, and where its first line
+/// starts in the text as written. The blocks are the nodes after `document`.
+priv fn settled_end(options: Options, reading: Reading, document: u64, prepared: Prepared, first: bool) -> Option<(u64, u64)> {
+    let out: Option<(u64, u64)> = .None
+    let i = document + 1
+    if i >= reading.nodes.len() { return .None }
+    // Front matter whose end has not arrived is read as a rule and text.
+    if first && options.frontmatter && (prepared.text.starts_with("---") || prepared.text.starts_with("+++")) && reading.nodes[i].kind != .Frontmatter { return .None }
+    let tags = TagPairs.new()
+    let line: u64 = 0
+    let last = reading.nodes[i].start
+    while i < reading.nodes.len() {
+        let start = reading.nodes[i].start
+        while line < prepared.starts.len() && prepared.starts[line].written < start { line += 1 }
+        // An open tag takes the blocks up to its closing tag once that arrives.
+        if start > last && tags.open == 0 && line < prepared.starts.len() && prepared.starts[line].written == start { out = .Some((i, prepared.starts[line].source)) }
+        last = start
+        if options.html && reading.nodes[i].kind == .Html { tags.add(i, reading.nodes[i].text) }
+        i = reading.nodes[i].next
+    }
+    out
+}
+
+// --- Definitions --------------------------------------------------------------
+
+/// The labels that the nodes from `from` on define; a footnote's after a `^`.
+priv fn defined_labels(reading: Reading, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..reading.nodes.len() {
+        match reading.nodes[i].kind {
+            .Definition => out.push(reading.nodes[i].info.clone())
+            .Footnote => out.push("^${normalize_label(reading.nodes[i].info)}")
+            _ => {}
+        }
+    }
+    move out
+}
+
+/// Whether what the settled blocks refer to is another with `definitions`; `defined` are the labels
+/// defined after them.
+priv fn MarkdownStream.redefines(s: MarkdownStream, definitions: Definitions, defined: Vec<str>) -> bool {
+    for label in defined { if s.labels.contains(label) && !same_definition(label, s.known, definitions) { return true } }
+    for label in s.defined { if s.labels.contains(label) && !same_definition(label, s.known, definitions) { return true } }
+    false
+}
+
+priv fn same_definition(label: str, a: Definitions, b: Definitions) -> bool {
+    if a.links.lookup(label) != b.links.lookup(label) { return false }
+    let note: str = cut(label, std.num.min<u64>(1, label.len()), label.len())
+    !label.starts_with("^") || a.notes.contains(note) == b.notes.contains(note)
+}
+
+/// Keeps what the nodes from `from` to `to` define, and what they may refer to.
+priv fn MarkdownStream.settle(mut s: MarkdownStream, reading: Reading, from: u64, to: u64) {
+    for i in from..to {
+        let label = reading.nodes[i].info
+        match reading.nodes[i].kind {
+            .Paragraph | .Heading(_) | .Cell => s.note_labels(reading.nodes[i].text)
+            .Definition => {
+                if reading.definitions.links.lookup(label) is .Some(target) && !s.definitions.links.contains(label) { s.definitions.links.insert(label.clone(), move target) }
+            }
+            .Footnote => {
+                let name = normalize_label(label)
+                if s.definitions.notes.contains(name) { continue }
+                let place = s.notes.len()
+                s.definitions.notes.insert(move name, place)
+                for k in i..reading.nodes[i].next {
+                    let node = reading.nodes[k].clone()
+                    node.next = node.next - i + place
+                    s.notes.push(move node)
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Notes each label in brackets in `text`.
+priv fn MarkdownStream.note_labels(mut s: MarkdownStream, text: str) {
+    let at = find_byte(text, 0, '[')
+    while at < text.len() {
+        if label_end(text, at) is .Some(end) { s.labels.insert(normalize_label(text[at + 1..end - 1]), true) }
+        at = find_byte(text, at + 1, '[')
+    }
+}
+
+// --- Identity -----------------------------------------------------------------
+
+/// Makes `blocks` the blocks from `from` on. The ones equal at both ends are the same as before; of
+/// those between, each is the one that was in its place when it is of the same kind.
+priv fn MarkdownStream.replace(mut s: MarkdownStream, from: u64, move blocks: Vec<Block>, move footnotes: Vec<Footnote>) -> StreamChange {
+    let before = s.blocks.len() - from
+    let common = std.num.min<u64>(before, blocks.len())
+    let head: u64 = 0
+    while head < common && s.blocks[from + head].block == blocks[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < common - head && s.blocks[s.blocks.len() - 1 - tail].block == blocks[blocks.len() - 1 - tail] { tail += 1 }
+    // The blocks after the first ones that are equal, the last one first.
+    let old: Vec<StreamBlock> = []
+    while s.blocks.len() > from + head { if s.blocks.try_pop() is .Some(block) { old.push(move block) } }
+    let len = blocks.len()
+    let i: u64 = 0
+    for block in move blocks {
+        let place = i
+        i += 1
+        if place < head { continue }
+        if place >= len - tail {
+            let same = old[len - 1 - place]
+            s.blocks.push(StreamBlock { id: same.id, revision: same.revision, block: move block })
+            continue
+        }
+        let k = place - head
+        if k + tail < old.len() && old[old.len() - 1 - k].block.kind() == block.kind() {
+            let grown = old[old.len() - 1 - k]
+            s.blocks.push(StreamBlock { id: grown.id, revision: grown.revision + 1, block: move block })
+            continue
+        }
+        s.blocks.push(StreamBlock { id: s.next_id, revision: 0, block: move block })
+        s.next_id += 1
+    }
+    let changed = footnotes != s.footnotes
+    if changed { s.footnotes = move footnotes }
+    StreamChange { kept: from + head, footnotes: changed }
+}

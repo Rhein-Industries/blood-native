@@ -1,0 +1,139 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/model/test_schema.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A schema and builders the tests share: ProseMirror's basic schema with lists.
+namespace richtext
+
+priv const TEST_SCHEMA: str = """
+{"nodes": [
+  ["doc", {"content": "block+"}],
+  ["paragraph", {"content": "inline*", "group": "block"}],
+  ["blockquote", {"content": "block+", "group": "block", "defining": true}],
+  ["horizontal_rule", {"group": "block"}],
+  ["heading", {"content": "inline*", "group": "block", "defining": true, "attrs": {"level": {"default": 1, "validate": "number"}}}],
+  ["code_block", {"content": "text*", "marks": "", "group": "block", "code": true}],
+  ["text", {"group": "inline"}],
+  ["image", {"inline": true, "group": "inline", "attrs": {"src": {"validate": "string"}, "alt": {"default": null}}}],
+  ["hard_break", {"inline": true, "group": "inline", "selectable": false}],
+  ["bullet_list", {"content": "list_item+", "group": "block"}],
+  ["ordered_list", {"content": "list_item+", "group": "block", "attrs": {"order": {"default": 1}}}],
+  ["list_item", {"content": "paragraph block*", "defining": true}]
+], "marks": [
+  ["link", {"attrs": {"href": {}}, "inclusive": false}],
+  ["em", {}],
+  ["strong", {}],
+  ["code", {}]
+]}
+"""
+
+priv fn test_schema() -> Schema fails { Error, std.json.Bad } { Schema.from_json(std.json.Value.parse(TEST_SCHEMA)?)? }
+
+/// Which kind of error it is, in a word.
+priv fn error_kind(e: Error) -> str {
+    match e {
+        .Spec { .. } => "spec", .ContentExpr { .. } => "expression", .UnknownType { .. } => "type",
+        .Attr { .. } => "attr", .Content { .. } => "content", .Json { .. } => "json", .Position { .. } => "position",
+        .Replace { .. } => "replace", .Step { .. } => "step", .State { .. } => "state",
+    }
+}
+
+priv fn tn(s: Schema, name: str, move content: Vec<Node>) -> Node fails { Error } { s.node(name, Attrs.new(), Fragment.of(move content), [])? }
+priv fn tp(s: Schema, text: str) -> Node fails { Error } { tn(s, "paragraph", [tt(s, text)])? }
+priv fn tt(s: Schema, text: str) -> Node { s.text(text, []) }
+priv fn tm(s: Schema, text: str, mark: str) -> Node fails { Error } { s.text(text, [s.mark(mark, Attrs.new())?]) }
+priv fn tdoc(s: Schema, move content: Vec<Node>) -> Node fails { Error } { tn(s, "doc", move content)? }
+priv fn tlink(s: Schema, href: str) -> Mark fails { Error } { s.mark("link", Attrs.new().with_str("href", href))? }
+priv fn tk(s: Schema, name: str) -> NodeType fails { Error } { s.node_type(name) ?? fail .UnknownType { name: name.clone() } }
+priv fn tmk(s: Schema, name: str) -> MarkType fails { Error } { s.mark_type(name) ?? fail .UnknownType { name: name.clone() } }
+priv fn tnames(s: Schema, marks: Vec<Mark>) -> str {
+    let names: Vec<str> = marks.map({ m => m.kind.name(s).to_owned() })
+    std.text.join(names, " ")
+}
+
+/// A node written as `doc(p('he<a>llo') ul(li(p())) '<b>')`, and where the tags `<a>` and `<b>`
+/// are. Marks are written as nodes around their text.
+priv struct Tagged { doc: Node, a: Option<u64> = .None, b: Option<u64> = .None }
+
+priv struct TagReader { text: str, at: u64 = 0, pos: u64 = 0, a: Option<u64> = .None, b: Option<u64> = .None }
+
+priv fn tagged(s: Schema, text: str) -> Tagged fails { Error } {
+    let r = TagReader { text: text.clone() }
+    let nodes = read_nodes(mut r, s, [])?
+    Tagged { doc: nodes[0].clone(), a: r.a, b: r.b }
+}
+
+/// The names that tests write, for ProseMirror's schema and for the starter kit's.
+priv const SHORT_NAMES: [[str; 3]; 18] = [
+    ["p", "paragraph", "paragraph"], ["h", "heading", "heading"], ["q", "blockquote", "blockquote"], ["pre", "code_block", "codeBlock"],
+    ["hr", "horizontal_rule", "horizontalRule"], ["br", "hard_break", "hardBreak"], ["ul", "bullet_list", "bulletList"], ["ol", "ordered_list", "orderedList"],
+    ["li", "list_item", "listItem"], ["tl", "taskList", "taskList"], ["ti", "taskItem", "taskItem"], ["b", "strong", "bold"], ["i", "em", "italic"],
+    ["table", "table", "table"], ["tr", "tableRow", "tableRow"], ["td", "tableCell", "tableCell"], ["th", "tableHeader", "tableHeader"], ["u", "underline", "underline"],
+]
+
+/// A type's name and attributes from what a test writes: `h2` is a heading of level 2.
+priv fn full_name(s: Schema, name: str) -> (str, Attrs) {
+    if name.len() == 2 && name.starts_with("h") && name != "hr" { return ("heading", Attrs.new().with_u64("level", (name.byte(1) - '0').to_u64())) }
+    for short in SHORT_NAMES {
+        if short[0] != name { continue }
+        if s.node_type(short[1]) is .Some(_) || s.mark_type(short[1]) is .Some(_) { return (short[1].clone(), Attrs.new()) }
+        return (short[2].clone(), Attrs.new())
+    }
+    (name.clone(), Attrs.new())
+}
+
+priv fn read_nodes(mut r: TagReader, s: Schema, marks: Vec<Mark>) -> Vec<Node> fails { Error } {
+    let out: Vec<Node> = []
+    let bytes: [u8] = r.text
+    while r.at < bytes.len {
+        let b = bytes[r.at]
+        if b == ')' { break }
+        if b == ' ' {
+            r.at += 1
+            continue
+        }
+        if b == '\'' {
+            let end = r.at + 1
+            while bytes[end] != '\'' { end += 1 }
+            let text = read_text(mut r, r.at + 1, end)
+            if text != "" { out.push(s.text(text, marks.clone())) }
+            r.at = end + 1
+            continue
+        }
+        // Positions are counted in the outermost node.
+        let is_root = r.at == 0
+        let end = r.at
+        while end < bytes.len && bytes[end] != '(' && bytes[end] != ' ' && bytes[end] != ')' { end += 1 }
+        let (name, attrs) = full_name(s, r.text[r.at..end].clone())
+        r.at = end
+        let has_content = end < bytes.len && bytes[end] == '('
+        if has_content { r.at += 1 }
+        if s.mark_type(name) is .Some(_) {
+            let inner = s.mark(name, Attrs.new())?.add_to_set(s, marks)
+            out.append_move(read_nodes(mut r, s, inner)?)
+            r.at += 1
+            continue
+        }
+        if !is_root { r.pos += 1 }
+        if has_content {
+            let content = read_nodes(mut r, s, [])?
+            r.at += 1
+            r.pos += 1
+            out.push(s.node(name, attrs, Fragment.of(content), [])?)
+        } else {
+            out.push(s.node(name, attrs, Fragment.new(), [])?)
+        }
+    }
+    out
+}
+
+priv fn read_text(mut r: TagReader, from: u64, to: u64) -> str {
+    let part = r.text[from..to]
+    let out = ""
+    while part.len > 0 {
+        let tag = part.find("<") ?? part.len
+        out.push(part[0..tag])
+        r.pos += utf16_len(part[0..tag])
+        if tag == part.len { break }
+        if part[tag..].starts_with("<a>") { r.a = .Some(r.pos) } else { r.b = .Some(r.pos) }
+        part = part[tag + 3..]
+    }
+    out
+}

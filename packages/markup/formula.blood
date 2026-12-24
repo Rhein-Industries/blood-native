@@ -1,0 +1,299 @@
+// Ported from nsh crates/nsh-base/src/text_view/math.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+
+/// Formulas laid out: from TeX to glyphs and rules at places a view can draw. What cannot be read
+/// is shown by the view as text, see [[tex_text]].
+namespace markup
+
+/// How far the middle of a formula (TeX's math axis) is above its baseline, in ems.
+priv const AXIS: f64 = 0.25
+
+/// Room above and below a formula in ems, for round glyphs that reach past their metrics.
+priv const OVERSHOOT: f64 = 0.05
+
+/// A formula laid out: its size, and what to draw in points from its top left corner, `y` down. All
+/// of it takes the color of the text.
+@derive(Eq)
+pub struct Formula {
+    pub width: f64
+    pub height: f64
+    /// The baseline, from the top. The middle of an inline formula's height is its math axis, which
+    /// belongs at the middle of the surrounding text's small letters.
+    pub baseline: f64
+    pub marks: Vec<FormulaMark>
+}
+
+/// A thing to draw of a [[Formula]]. `x` and `y` are where the pen starts, on the glyph's own
+/// baseline.
+@derive(Eq)
+pub enum FormulaMark {
+    /// The character `code`, or the glyph `glyph` of the font the formula was laid out in when that
+    /// is not 0: a tall bracket or a part of one has no character of its own.
+    Glyph { x: f64, y: f64, size: f64, code: u32, glyph: u16 }
+    /// Words set upright (`\text{if}`).
+    Text { x: f64, y: f64, size: f64, text: str }
+    /// A bar (of a fraction, of a root), from its top left corner.
+    Rule { x: f64, y: f64, width: f64, height: f64 }
+}
+
+/// The formula `tex` at `size` points for an em; `display` for a block of its own (limits over
+/// operators, large fractions). It is measured with the proportions of a common math font, to be
+/// drawn in whatever math font the platform has. `None` for TeX that cannot be read.
+pub fn typeset_formula(tex: str, display: bool, size: f64) -> Option<Formula> {
+    place_formula(tex, display, size, math.tex.FallbackMetrics.new())
+}
+
+/// As [[typeset_formula]], measured with `font` and to be drawn in it. `math.tex.parse_font` reads
+/// one from the bytes of an OpenType font with a `MATH` table.
+pub fn typeset_formula_in(tex: str, display: bool, size: f64, font: math.tex.MathFont) -> Option<Formula> {
+    place_formula(tex, display, size, font)
+}
+
+priv fn place_formula<M: math.tex.MathMetrics>(tex: str, display: bool, size: f64, metrics: M) -> Option<Formula> {
+    let mode: math.tex.DisplayMode = if display { .Display } else { .Inline }
+    let options = math.tex.LayoutOptions { mode, font_size: size.to_f32() }
+    let laid = math.tex.typeset_with(known_tex(tex, 0), options, metrics) ?? return .None
+    let above = laid.height.to_f64() + OVERSHOOT * size
+    let below = laid.depth.to_f64() + OVERSHOOT * size
+    if !display {
+        let half = std.num.max<f64>(above - AXIS * size, below + AXIS * size)
+        above = half + AXIS * size
+        below = half - AXIS * size
+    }
+    let marks: Vec<FormulaMark> = Vec.with_capacity(laid.items.len())
+    for item in laid.items {
+        match item {
+            .Glyph { x, y, size: own, codepoint, glyph_id } => marks.push(.Glyph {
+                x: x.to_f64()
+                y: above - y.to_f64()
+                size: own.to_f64()
+                code: codepoint
+                glyph: glyph_id
+            })
+            .Text { x, y, size: own, byte_off, byte_len } => {
+                let text = laid.text_at(byte_off, byte_len) ?? return .None
+                marks.push(.Text { x: x.to_f64(), y: above - y.to_f64(), size: own.to_f64(), text })
+            }
+            .Rule { x, y, width, height } => {
+                // At least a point thick, about its own middle.
+                let thick = std.num.max<f64>(height.to_f64(), 1.0)
+                let middle = above - y.to_f64() - height.to_f64() / 2.0
+                marks.push(.Rule { x: x.to_f64(), y: middle - thick / 2.0, width: width.to_f64(), height: thick })
+            }
+        }
+    }
+    .Some(Formula { width: laid.width.to_f64(), height: above + below, baseline: above, marks: move marks })
+}
+
+/// `tex` with commands the layout does not know written with those it does: other letters
+/// (`\mathcal`, `\mathfrak`) as their Unicode characters, other names of fractions, environments and
+/// arrows by the usual ones, sizes of brackets (`\big`) left out.
+priv fn known_tex(tex: str, depth: u64) -> str {
+    let out = std.text.with_capacity(tex.len())
+    let at: u64 = 0
+    while at < tex.len() {
+        let next = find_byte(tex, at, '\\')
+        push_plain_tex(mut out, tex[at..next])
+        if next == tex.len() { break }
+        let end = command_end(tex, next)
+        let name: str = cut(tex, next + 1, end)
+        at = end
+        match name {
+            "cfrac" => out.push("\\dfrac")
+            "boldsymbol" | "bm" | "bf" | "mathbfit" => out.push("\\mathbf")
+            "operatorname" => {
+                if byte_is(tex, at, '*') { at += 1 }
+                out.push("\\mathrm")
+            }
+            "mathnormal" => out.push("\\mathit")
+            "textit" | "textbf" | "textsf" | "texttt" | "textnormal" | "mbox" | "hbox" => out.push("\\text")
+            "widehat" => out.push("\\hat")
+            "widetilde" => out.push("\\tilde")
+            "overrightarrow" => out.push("\\vec")
+            "leqslant" | "leqq" => out.push("\\le ")
+            "geqslant" | "geqq" => out.push("\\ge ")
+            "longrightarrow" => out.push("\\to ")
+            "longleftarrow" => out.push("\\gets ")
+            "longleftrightarrow" => out.push("\\leftrightarrow ")
+            "Longrightarrow" => out.push("\\Rightarrow ")
+            "Longleftarrow" | "impliedby" => out.push("\\Leftarrow ")
+            "Longleftrightarrow" => out.push("\\iff ")
+            "longmapsto" => out.push("\\mapsto ")
+            "dotsc" | "dotso" => out.push("\\ldots ")
+            "dotsb" | "dotsm" | "dotsi" => out.push("\\cdots ")
+            "degree" => out.push("{\u{b0}}")
+            "lbrace" => out.push("\\{")
+            "rbrace" => out.push("\\}")
+            "lt" => out.push("<")
+            "gt" => out.push(">")
+            "thinspace" => out.push("\\,")
+            "medspace" | ">" => out.push("\\:")
+            "thickspace" | "enspace" => out.push("\\;")
+            "big" | "Big" | "bigg" | "Bigg" | "bigl" | "Bigl" | "biggl" | "Biggl" | "bigr" | "Bigr" | "biggr" | "Biggr" | "bigm" | "Bigm" | "biggm" | "Biggm" => {}
+            "mathbin" | "mathrel" | "mathop" | "mathord" | "mathopen" | "mathclose" | "mathpunct" | "mathinner" | "nonumber" | "notag" | "hline" => {}
+            "not" => {
+                let (what, after) = tex_argument(tex, at)
+                if what == "=" {
+                    out.push("\\ne ")
+                } else if what == "\\in" {
+                    out.push("\\notin ")
+                } else {
+                    // The combining stroke through what is before it.
+                    out.push(known_tex(what, depth + 1))
+                    out.push("\u{338}")
+                }
+                at = after
+            }
+            "tag" | "label" => at = tex_argument(tex, at).1
+            "mathcal" | "mathscr" | "mathfrak" | "mathsf" | "mathtt" => {
+                let (what, after) = tex_argument(tex, at)
+                push_letters(mut out, name, what)
+                at = after
+            }
+            "binom" | "dbinom" | "tbinom" => {
+                let (upper, middle) = tex_argument(tex, at)
+                let (lower, after) = tex_argument(tex, middle)
+                // Past the depth the layout reads, the arguments no longer matter.
+                if depth < math.tex.MAX_DEPTH {
+                    out.push("\\left(\\begin{matrix}${known_tex(upper, depth + 1)}\\\\${known_tex(lower, depth + 1)}\\end{matrix}\\right)")
+                }
+                at = after
+            }
+            "substack" => {
+                let (rows, after) = tex_argument(tex, at)
+                if depth < math.tex.MAX_DEPTH { out.push("\\begin{matrix}${known_tex(rows, depth + 1)}\\end{matrix}") }
+                at = after
+            }
+            "begin" | "end" => {
+                let (what, after) = tex_argument(tex, at)
+                at = after
+                if name == "begin" && (what == "array" || what == "alignat" || what == "alignat*" || what == "alignedat") { at = tex_argument(tex, at).1 }
+                push_environment(mut out, what, name == "begin")
+            }
+            _ => {
+                out.push("\\")
+                out.push(name)
+            }
+        }
+    }
+    move out
+}
+
+/// Where the command that starts with the `\` at `at` ends: after its letters, or its one other
+/// character.
+priv fn command_end(tex: str, at: u64) -> u64 {
+    let end = at + 1
+    while end < tex.len() && is_ascii_letter(tex.byte(end)) { end += 1 }
+    if end == at + 1 && end < tex.len() { end += char_len(std.text.scalar_at(tex, end)) }
+    end
+}
+
+/// The argument that starts at `at`, without the braces around it, and where it ends.
+priv fn tex_argument(tex: str, at: u64) -> (str, u64) {
+    let start = at
+    while start < tex.len() && (byte_is(tex, start, ' ') || byte_is(tex, start, '\n')) { start += 1 }
+    if start >= tex.len() { return ("", tex.len()) }
+    if tex.byte(start) == '\\' {
+        let end = command_end(tex, start)
+        return (cut(tex, start, end), end)
+    }
+    if tex.byte(start) != '{' {
+        let end = start + char_len(std.text.scalar_at(tex, start))
+        return (cut(tex, start, end), end)
+    }
+    let level: u64 = 0
+    let end = start
+    while end < tex.len() {
+        let b = tex.byte(end)
+        if b == '\\' {
+            end = command_end(tex, end)
+            continue
+        }
+        if b == '{' { level += 1 }
+        if b == '}' {
+            level -= 1
+            if level == 0 { return (cut(tex, start + 1, end), end + 1) }
+        }
+        end += 1
+    }
+    (cut(tex, start + 1, tex.len()), tex.len())
+}
+
+/// Text between commands: `~` is a space that does not break.
+priv fn push_plain_tex(mut out: str, text: str) {
+    let at: u64 = 0
+    while at < text.len() {
+        let next = find_byte(text, at, '~')
+        out.push(text[at..next])
+        if next < text.len() { out.push("\\ ") }
+        at = next + 1
+    }
+}
+
+priv fn push_environment(mut out: str, name: str, begin: bool) {
+    let (known, open, close) = match name {
+        "align" | "align*" | "alignat" | "alignat*" | "alignedat" | "split" | "equation" | "equation*" => ("aligned", "", "")
+        "gather" | "gather*" | "gathered" | "array" | "smallmatrix" => ("matrix", "", "")
+        "dcases" => ("cases", "", "")
+        "vmatrix" => ("matrix", "\\left|", "\\right|")
+        "Vmatrix" => ("matrix", "\\left\\|", "\\right\\|")
+        "Bmatrix" => ("matrix", "\\left\\{", "\\right\\}")
+        _ => (name.clone(), "", "")
+    }
+    if begin { out.push("$open\\begin{$known}") } else { out.push("\\end{$known}$close") }
+}
+
+/// The letters and digits of `text` in the alphabet of the command `name`, commands in it as they
+/// are.
+priv fn push_letters(mut out: str, name: str, text: str) {
+    out.push("{")
+    let at: u64 = 0
+    while at < text.len() {
+        if text.byte(at) == '\\' {
+            let end = command_end(text, at)
+            out.push(text[at..end])
+            at = end
+            continue
+        }
+        let c = std.text.scalar_at(text, at)
+        out.push_scalar(math_letter(name, c))
+        at += char_len(c)
+    }
+    out.push("}")
+}
+
+/// The character `c` in the alphabet of the command `name` (Unicode's mathematical alphabets, whose
+/// gaps are letters that were there before them).
+priv fn math_letter(name: str, c: u32) -> u32 {
+    let upper = c >= 0x41 && c <= 0x5a
+    let lower = c >= 0x61 && c <= 0x7a
+    let digit = c >= 0x30 && c <= 0x39
+    if !(upper || lower || digit) { return c }
+    // Capitals first, then the small letters.
+    let place: u32 = if upper { c - 0x41 } else if lower { c - 0x61 + 26 } else { c - 0x30 }
+    match name {
+        "mathsf" => if digit { 0x1d7e2 + place } else { 0x1d5a0 + place }
+        "mathtt" => if digit { 0x1d7f6 + place } else { 0x1d670 + place }
+        "mathfrak" => match c {
+            0x43 => 0x212d
+            0x48 => 0x210c
+            0x49 => 0x2111
+            0x52 => 0x211c
+            0x5a => 0x2128
+            _ => if digit { c } else { 0x1d504 + place }
+        }
+        _ => match c {
+            0x42 => 0x212c
+            0x45 => 0x2130
+            0x46 => 0x2131
+            0x48 => 0x210b
+            0x49 => 0x2110
+            0x4c => 0x2112
+            0x4d => 0x2133
+            0x52 => 0x211b
+            0x65 => 0x212f
+            0x67 => 0x210a
+            0x6f => 0x2134
+            _ => if digit { c } else { 0x1d49c + place }
+        }
+    }
+}

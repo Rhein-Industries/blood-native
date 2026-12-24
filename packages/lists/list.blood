@@ -1,0 +1,423 @@
+// Ported from nsh crates/nsh-core/src/core/list.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A list that lays out and draws only the rows near its viewport. `List` is plain bookkeeping: it
+/// holds the sizes the rows were measured at, the scroll offset and the cells that rows are drawn
+/// in, and says which row each cell shows and where. The view around it draws, measures, scrolls and
+/// reports back once per layout (`List.update`).
+///
+/// Positions run along the list's main axis from the start of its content: padding, header, items,
+/// footer. An inverted list lays the same content out from the end of its scroll view, with item 0
+/// at the bottom.
+namespace lists
+
+/// How far beyond the viewport rows stay drawn, in viewports, and the most of it in points.
+priv const OVERSCAN: f64 = 1.0
+priv const MOST_OVERSCAN: f64 = 1000.0
+/// Offsets this close are the same. A platform rounds the one it reports to a pixel.
+priv const SLACK: f64 = 2.0
+/// The most items of a row.
+priv const MOST_COLUMNS: u64 = 4_294_967_295
+
+/// Where a list rests.
+@derive(Copy, Eq, Show) pub enum Alignment {
+    Top
+    /// Opens at the end and stays there while its content grows. Content shorter than the viewport
+    /// lies at the bottom. An inverted list ignores it.
+    Bottom
+}
+
+@derive(Copy, Eq, Show) pub struct Padding { pub top: f64 = 0.0, pub right: f64 = 0.0, pub bottom: f64 = 0.0, pub left: f64 = 0.0 }
+
+pub fn Padding.all(x: f64) -> Padding { Padding { top: x, right: x, bottom: x, left: x } }
+
+/// The space around and between the items, and how a cell narrower than its column lies in it.
+@derive(Copy, Eq) pub struct Content {
+    pub padding: Padding = Padding {}
+    pub row_gap: f64 = 0.0
+    pub column_gap: f64 = 0.0
+    pub align: layout.Align = .Stretch
+}
+
+/// When an item counts as viewable. Without a threshold, one visible pixel is enough. An item
+/// entirely in the viewport always counts.
+@derive(Copy, Eq, Show) pub struct Viewability {
+    /// The share of the viewport the item must cover, from 0 to 1. Used before `visible`.
+    pub coverage: Option<f64> = .None
+    /// The share of the item that must be visible, from 0 to 1.
+    pub visible: Option<f64> = .None
+}
+
+/// Where a list opens.
+@derive(Copy, Eq, Show) pub enum Opening { Start, Index(u64), End }
+
+/// What the app asks of a list. The defaults are a vertical list of one column.
+pub struct Options {
+    /// The size of an item along the list until it is measured. Zero, less or no finite number is ignored.
+    pub estimated: f64 = 50.0
+    pub columns: u64 = 1
+    pub horizontal: bool = false
+    /// A horizontal list shown right to left. Its offsets stay left to right.
+    pub mirrored: bool = false
+    /// Lays the items out from the end: item 0 is at the bottom, as the newest message of a chat.
+    pub inverted: bool = false
+    pub alignment: Alignment = .Top
+    /// Stays at the end while the content grows and the end is within this many points.
+    pub follow_end: Option<f64> = .None
+    /// Scrolls there instead of jumping when the end moved by a quarter of the viewport or more.
+    pub follow_end_animated: bool = false
+    pub content: Content = Content {}
+    /// Items that stick to the start of the viewport until the next one pushes them out. They need
+    /// one column and a list that is not inverted.
+    pub sticky: Vec<u64> = []
+    /// How far below the start of the viewport they stick.
+    pub sticky_offset: f64 = 0.0
+    pub viewability: Viewability = Viewability {}
+    /// How near the end the list asks for more, in viewports.
+    pub more_at_end: f64 = 1.0
+    /// The same for the start, or `None` when nothing loads there. With it, an inverted list that is
+    /// scrolled away from its start keeps the rows in view in place.
+    pub more_at_start: Option<f64> = .None
+    pub opening: Opening = .Start
+    /// Lies at its full length in a scroll view around it and follows that one's viewport. `inverted`,
+    /// `alignment` and `follow_end` need a scroll view of the list's own and are ignored.
+    pub in_page: bool = false
+    /// Leaves the rows outside the viewport to `List.take_waiting`, for a view that draws them as its
+    /// time allows. Otherwise the first layout draws the rows in view and the next one the overscan.
+    pub paced: bool = false
+}
+
+/// A header, a footer or what shows without items. Each has a cell of its own.
+@derive(Copy, Eq, Show) pub enum Extra { Header, Footer, Empty }
+
+/// A cell: one place to draw a row in, given to another row when its own is far away.
+@derive(Copy) pub struct Slot {
+    /// The item the cell belongs to now.
+    pub index: Option<u64> = .None
+    /// The item its content shows.
+    pub drawn: Option<u64> = .None
+    /// The item the view was last asked to draw in it.
+    pub asked: Option<u64> = .None
+    /// The view has a node for the cell.
+    pub made: bool = false
+    /// Its item went, and the item now at its index has another cell. New items take such a cell first.
+    priv stale: bool = false
+    /// How many views its content had when it was last laid out.
+    priv views: u64 = 0
+}
+
+/// Where a cell is in the view.
+@derive(Copy) priv struct Standing {
+    /// The item the cell was last placed for, and where. A cell placed for another item appears at
+    /// its new place, and one placed for the same item may slide there.
+    placed: Option<u64> = .None
+    frame: Option<layout.Rect> = .None
+    /// It must not show until it is placed again.
+    hidden: bool = false
+}
+
+/// A place along one axis.
+@derive(Copy, Eq, Show) pub struct Stretch { pub at: f64, pub len: f64 }
+
+/// A cell to draw item `index` in.
+@derive(Copy, Eq, Show) pub struct Bind { pub slot: u64, pub index: u64 }
+
+/// The state of a list. Keep one per list and change it through its functions.
+pub struct List {
+    /// How many items there are.
+    pub count: u64 = 0
+    pub options: Options = Options {}
+    pub slots: Vec<Slot> = []
+    /// Where each of `slots` is.
+    priv standing: Vec<Standing> = []
+    /// Where the viewport is in the content.
+    pub offset: f64 = 0.0
+    /// The size of the viewport along the list.
+    pub viewport: f64 = 0.0
+    /// The space before and after the content that the list also scrolls into.
+    pub inset: Ends = Ends {}
+    /// Something changed since the last update.
+    pub dirty: bool = true
+    /// The measured sizes of items. The others have the estimate.
+    priv sizes: std.BTreeMap<u64, f64> = std.BTreeMap.new()
+    priv deltas: Deltas = Deltas {}
+    priv header: Option<f64> = .None
+    priv footer: Option<f64> = .None
+    priv empty: Option<f64> = .None
+    /// The cell of each item that has one, and the cells of none.
+    priv by_index: Map<u64, u64> = Map.new()
+    priv free: Vec<u64> = []
+    /// Items that stay drawn wherever they are.
+    priv kept: Vec<u64> = []
+    /// Cells whose item moved: they are drawn again at its new index.
+    priv moved: Vec<Bind> = []
+    priv items_changed: bool = false
+    priv viewable: Option<Span> = .None
+    priv most_overscan: f64 = MOST_OVERSCAN
+    /// A cell was laid out since the rows were last costed.
+    priv cost_stale: bool = false
+    /// The first window draws the rows in view before the overscan.
+    priv cost_first: bool = false
+    priv windowed: bool = false
+    priv ahead: Option<Span> = .None
+    /// The count at which the list last asked for more, on each side.
+    priv more_at: Option<u64> = .None
+    priv more_at_start: Option<u64> = .None
+    /// The user or a command scrolled the list since it opened.
+    priv scrolled: bool = false
+    /// Where the end was when the offset was last tied to it.
+    priv anchored_end: Option<f64> = .None
+    priv ownership: Ownership = .Idle
+    priv now: u64 = 0
+    /// How far the measurements of this layout moved the rows in view, not yet in `offset`.
+    priv measured_scroll: f64 = 0.0
+    /// How many scrolls were sent, and those no report has counted yet.
+    priv issued: u64 = 0
+    priv pending: Vec<Sent> = []
+    /// The last step of the scroll, or a longer recent one in the same direction.
+    priv lead: f64 = 0.0
+    /// The scroll that keeps the rows in view in place after the items changed.
+    priv splice_anchor: f64 = 0.0
+    /// The item the last change kept in place, until the list scrolls.
+    priv kept_item: Option<u64> = .None
+    priv pin: Option<Pin> = .None
+    /// The item the last change of columns kept at the top.
+    priv columns_anchor: Option<u64> = .None
+    /// The next step to the end is left to an animated scroll.
+    priv animated_end: bool = false
+    priv resized: bool = false
+    /// A row grows under an animation of its own, so the list does not follow the end it moves.
+    priv revealing: bool = false
+    priv commands: Vec<Queued> = []
+    /// In a page: where the list starts in it, and the offsets the page can scroll to, counted from there.
+    priv page_start: Option<f64> = .None
+    priv limits: Ends = Ends {}
+    /// Another list around this one already keeps the row it lies in where it is.
+    priv page_anchors: bool = false
+    priv content_size: Option<layout.Size> = .None
+}
+
+/// An amount at the start and one at the end.
+@derive(Copy, Eq, Show) pub struct Ends { pub start: f64 = 0.0, pub end: f64 = 0.0 }
+
+/// A list of `count` items. It opens where `options.opening` says once it is laid out.
+pub fn List.new(count: u64, move options: Options) -> List {
+    let opening = options.opening
+    let l = List {}
+    l.configure(move options)
+    l.set_count(count)
+    match opening {
+        .Start => (),
+        .Index(i) => l.scroll_to_index(i, 0.0, 0.0, false),
+        .End => l.scroll_to_end(false),
+    }
+    l
+}
+
+/// Applies `options`, as the setters below do one by one. The rows in view stay where they are.
+pub fn List.configure(mut l: List, move options: Options) {
+    l.set_in_page(options.in_page)
+    l.set_horizontal(options.horizontal)
+    l.set_mirrored(options.mirrored)
+    l.set_inverted(options.inverted)
+    l.set_alignment(options.alignment)
+    l.set_follow_end(options.follow_end, options.follow_end_animated)
+    l.set_columns(options.columns)
+    l.set_content(options.content)
+    l.set_estimated(options.estimated)
+    l.set_sticky_offset(options.sticky_offset)
+    if l.options.viewability != options.viewability || l.options.more_at_end != options.more_at_end || l.options.more_at_start != options.more_at_start {
+        l.dirty = true
+    }
+    l.options.viewability = options.viewability
+    l.options.more_at_end = options.more_at_end
+    l.options.more_at_start = options.more_at_start
+    l.options.paced = options.paced
+    l.options.opening = options.opening
+    l.set_sticky(std.mem.take(mut options.sticky))
+}
+
+/// Changes the estimate. The first row in view stays where it is.
+pub fn List.set_estimated(mut l: List, estimated: f64) {
+    if !(estimated > 0.0 && estimated.is_finite()) || estimated == l.options.estimated { return }
+    let anchor = if inverted(l) { Option<Anchor>.None } else { visible_anchor(l) }
+    l.options.estimated = estimated
+    rebuild_offsets(mut l)
+    if anchor is .Some(a) { keep_in_place(mut l, a) }
+}
+
+/// Changes how many items share a row. The first item in view stays where it is, and all items are
+/// measured again. Returns whether the cells changed width.
+pub fn List.set_columns(mut l: List, columns: u64) -> bool {
+    let n = std.num.clamp(columns, 1, MOST_COLUMNS)
+    if n == l.options.columns { return false }
+    let anchor = if inverted(l) { Option<Anchor>.None } else { visible_anchor(l) }
+    // Changing back and forth must not drift to the first item of the row each time.
+    if anchor is .Some(a) && l.columns_anchor is .Some(kept) && kept < l.count && row_of(l, kept) == row_of(l, a.index) {
+        anchor = .Some(Anchor { index: kept, from_top: a.from_top })
+    }
+    l.columns_anchor = if anchor is .Some(a) { Option.Some(a.index) } else { .None }
+    l.options.columns = n
+    forget_sizes(mut l)
+    l.ahead = .None
+    l.dirty = true
+    if anchor is .Some(a) { keep_in_place(mut l, a) }
+    true
+}
+
+/// Changes the padding, the gaps and the alignment of cells. Returns whether the cells changed width.
+/// Space that is negative or no finite number counts as none.
+pub fn List.set_content(mut l: List, given: Content) -> bool {
+    let p = given.padding
+    let content = Content {
+        padding: Padding { top: some_size(p.top), right: some_size(p.right), bottom: some_size(p.bottom), left: some_size(p.left) },
+        row_gap: some_size(given.row_gap),
+        column_gap: some_size(given.column_gap),
+        align: given.align,
+    }
+    if content == l.options.content { return false }
+    let (padding, gap, align) = (cross_padding(l), cross_gap(l), l.options.content.align)
+    l.options.content = content
+    l.dirty = true
+    padding != cross_padding(l) || gap != cross_gap(l) || align != content.align
+}
+
+pub fn List.set_horizontal(mut l: List, horizontal: bool) {
+    if horizontal == l.options.horizontal { return }
+    l.options.horizontal = horizontal
+    forget_sizes(mut l)
+    l.dirty = true
+}
+
+pub fn List.set_mirrored(mut l: List, mirrored: bool) {
+    if mirrored == l.options.mirrored { return }
+    l.options.mirrored = mirrored
+    let p = l.options.content.padding
+    if l.options.horizontal && p.left != p.right { l.dirty = true }
+}
+
+pub fn List.set_inverted(mut l: List, on: bool) {
+    let before = inverted(l)
+    l.options.inverted = on
+    if inverted(l) != before {
+        l.anchored_end = .None
+        l.dirty = true
+    }
+    let_go(mut l)
+}
+
+/// Stays at the end while the end is within `within` points, less than zero counting as zero, or no
+/// longer with `None`.
+pub fn List.set_follow_end(mut l: List, within: Option<f64>, animated: bool) {
+    let before = follow_end(l)
+    l.options.follow_end = if within is .Some(x) { Option.Some(if x > 0.0 { x } else { 0.0 }) } else { .None }
+    l.options.follow_end_animated = animated
+    if follow_end(l) != before {
+        if !rests_at_end(l) && !inverted(l) { l.anchored_end = .None }
+        l.dirty = true
+    }
+    let_go(mut l)
+}
+
+pub fn List.set_alignment(mut l: List, alignment: Alignment) {
+    if alignment != l.options.alignment {
+        l.options.alignment = alignment
+        if !l.options.in_page {
+            l.anchored_end = .None
+            l.dirty = true
+        }
+    }
+    let_go(mut l)
+}
+
+/// Whether the list lies in a page that scrolls it. Decide this when the list is made: the position
+/// starts over.
+pub fn List.set_in_page(mut l: List, in_page: bool) {
+    if in_page == l.options.in_page { return }
+    l.options.in_page = in_page
+    l.page_start = .None
+    l.page_anchors = false
+    l.pin = .None
+    l.anchored_end = .None
+    l.ownership = .Idle
+    l.dirty = true
+}
+
+/// Items that stay drawn outside the window: the one with the focus and the ones beside it
+/// (`List.focus_rows`), one with an open menu or an end of a text selection, and the one that is
+/// dragged. A cell given to another row would lose all of that. They follow their items when the
+/// list changes.
+pub fn List.set_kept(mut l: List, move items: Vec<u64>) {
+    items.sort()
+    items.dedup()
+    if items == l.kept { return }
+    l.kept = move items
+    l.dirty = true
+}
+
+/// Item `index`, which holds the focus, and the ones on either side of it, for `List.set_kept`. Tab and
+/// Shift+Tab reach only what is drawn, so without its neighbors they would jump past the next row.
+pub fn List.focus_rows(l: List, index: u64) -> Vec<u64> {
+    if index >= l.count { return [] }
+    [i for i in index.saturating_sub(1)..std.num.min(index + 2, l.count)]
+}
+
+/// Whether a separator stands between item `index` and the next one. Draw it in the item's own cell,
+/// after the row, or before the row in an inverted list, so that it is measured and moves with it.
+/// Items side by side have none.
+pub fn List.separator_after(l: List, index: u64) -> bool { l.options.columns == 1 && index < l.count && index != l.count - 1 }
+
+pub fn List.set_sticky(mut l: List, move items: Vec<u64>) {
+    items.sort()
+    items.dedup()
+    if items == l.options.sticky { return }
+    l.options.sticky = move items
+    l.dirty = true
+}
+
+pub fn List.set_sticky_offset(mut l: List, offset: f64) {
+    let below = if offset.is_finite() { offset } else { 0.0 }
+    if below == l.options.sticky_offset { return }
+    l.options.sticky_offset = below
+    l.dirty = true
+}
+
+/// Whether the list has a header, a footer or a view for no items.
+pub fn List.set_extra(mut l: List, extra: Extra, shown: bool) {
+    let size = extra_size(l, extra)
+    if (size is .Some(_)) == shown { return }
+    set_extra_size(mut l, extra, if shown { Option.Some(0.0) } else { .None })
+    l.dirty = true
+}
+
+/// `x` as a size: nothing when it is negative or no finite number.
+priv fn some_size(x: f64) -> f64 { if x > 0.0 && x.is_finite() { x } else { 0.0 } }
+
+priv fn finite(x: f64) -> f64 { if x.is_finite() { x } else { 0.0 } }
+
+/// What a page or the app decided, as far as the list can follow it.
+priv fn inverted(l: List) -> bool { l.options.inverted && !l.options.in_page }
+
+priv fn follow_end(l: List) -> Option<f64> { if l.options.in_page { .None } else { l.options.follow_end } }
+
+/// The list rests at the end of its content and is not inverted.
+priv fn rests_at_end(l: List) -> bool { l.options.alignment is .Bottom && !l.options.inverted && !l.options.in_page }
+
+priv fn extra_size(l: List, extra: Extra) -> Option<f64> {
+    match extra {
+        .Header => l.header,
+        .Footer => l.footer,
+        .Empty => l.empty,
+    }
+}
+
+priv fn set_extra_size(mut l: List, extra: Extra, size: Option<f64>) {
+    match extra {
+        .Header => l.header = size,
+        .Footer => l.footer = size,
+        .Empty => l.empty = size,
+    }
+}
+
+priv fn forget_sizes(mut l: List) {
+    l.sizes.clear()
+    deltas_build(mut l.deltas, [])
+}

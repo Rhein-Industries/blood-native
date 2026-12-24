@@ -1,0 +1,214 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/markdown.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Markdown as documents. `markup` reads it, and what it finds becomes the nodes of a schema.
+namespace richtext
+
+/// A document of Markdown: CommonMark with GitHub's tables, tasks and strikethrough. HTML in it is read, too.
+/// What the schema has no type for comes as the text or the blocks in it. Fails when the schema cannot hold what
+/// is left, such as a quote in an item that takes only paragraphs.
+pub fn Node.from_markdown(schema: Schema, text: str, names: MarkdownNames = MarkdownNames {}) -> Node fails { Error } {
+    let extensions: Vec<markup.Extension> = []
+    // Tables written as HTML come with all that their tags say.
+    if schema.table_types() is .Some(_) { extensions.push(markup.Extension { keeps_source: true, ..markup.Extension.tag(HTML_TABLE, "table") }) }
+    // There are no formulas in the documents, so what looks like one is text.
+    let read = markup.Parser.new(markup.Options { math: false, alerts: false }, extensions).markdown(text)
+    Node.from_document(schema, read, names)?
+}
+
+/// What tables written as HTML are called until they are read.
+priv const HTML_TABLE: str = "richtext.table"
+
+/// A document of blocks that `markup` read or an app made.
+pub fn Node.from_document(schema: Schema, document: markup.Document, names: MarkdownNames = MarkdownNames {}) -> Node fails { Error } {
+    let blocks = read_blocks(document.blocks, schema, names)?
+    if !document.footnotes.is_empty() && has_node(schema, names.ordered_list) {
+        let items: Vec<Node> = []
+        for note in document.footnotes { items.push(read_item(note.children, schema, names, names.list_item, Attrs.new())?) }
+        blocks.push(schema.node(names.ordered_list, Attrs.new(), Fragment.of(items), [])?)
+    }
+    let doc = schema.node(schema.top_node_type().name(schema).to_owned(), Attrs.new(), Fragment.of(some_block(blocks, schema, names)?), [])?
+    doc.check(schema)?
+    doc
+}
+
+/// Blocks, or an empty paragraph where there are none but have to be.
+priv fn some_block(move blocks: Vec<Node>, s: Schema, t: MarkdownNames) -> Vec<Node> fails { Error } {
+    if blocks.is_empty() { blocks.push(s.node(t.paragraph, Attrs.new(), Fragment.new(), [])?) }
+    move blocks
+}
+
+priv fn read_blocks(blocks: Vec<markup.Block>, s: Schema, t: MarkdownNames) -> Vec<Node> fails { Error } {
+    let out: Vec<Node> = []
+    for block in blocks { read_block(mut out, block, s, t)? }
+    out
+}
+
+/// Whether documents can have a node: an editor may be made without some.
+priv fn has_node(s: Schema, name: str) -> bool { s.node_type(name) is .Some(_) }
+
+priv fn read_block(mut out: Vec<Node>, block: markup.Block, s: Schema, t: MarkdownNames) fails { Error } {
+    match block {
+        // What there is no node for comes as what is in it.
+        .Heading { content, .. } if !has_node(s, t.heading) => out.append_move(read_words(content, s, t, t.paragraph, Attrs.new(), [])?)
+        .Quote { children, .. } if !has_node(s, t.blockquote) => out.append_move(read_blocks(children, s, t)?)
+        .List { items, ordered, .. } if !has_node(s, t.list_item) || !has_node(s, if ordered { t.ordered_list } else { t.bullet_list }) => { for item in items { out.append_move(read_blocks(item.children, s, t)?) } }
+        .Code { code } if !has_node(s, t.code_block) => { for line in std.text.split(std.text.trim_end(code.code), "\n") { out.append_move(read_words([.Text { text: line.clone() }], s, t, t.paragraph, Attrs.new(), [])?) } }
+        .Table { table } if s.table_types() is .None => {
+            for cell in table.head { out.append_move(read_words(cell.content, s, t, t.paragraph, Attrs.new(), [])?) }
+            for row in table.rows { for cell in row { out.append_move(read_words(cell.content, s, t, t.paragraph, Attrs.new(), [])?) } }
+        }
+        .Rule if !has_node(s, t.horizontal_rule) => ()
+        .Paragraph { content, align } => out.append_move(read_words(content, s, t, t.paragraph, aligned(align), [])?)
+        .Heading { level, content, align, .. } => out.append_move(read_words(content, s, t, t.heading, aligned(align).with_u64(t.heading_level, level.to_u64()), [])?)
+        .Quote { children, .. } => out.push(s.node(t.blockquote, Attrs.new(), Fragment.of(some_block(read_blocks(children, s, t)?, s, t)?), [])?)
+        .List { ordered, start, items, .. } => {
+            let nodes: Vec<Node> = []
+            let number = start.to_u64()
+            let has_tasks = has_node(s, t.task_list) && has_node(s, t.task_item)
+            for i in 0..items.len() {
+                let is_task = has_tasks && items[i].checked is .Some(_)
+                let attrs = if is_task { Attrs.new().with_bool(t.task_checked, items[i].checked == Option.Some(true)) } else { Attrs.new() }
+                nodes.push(read_item(items[i].children, s, t, if is_task { t.task_item } else { t.list_item }, attrs)?)
+                // Tasks between other items get a list of their own.
+                if i + 1 < items.len() && (has_tasks && items[i + 1].checked is .Some(_)) == is_task { continue }
+                let name = if is_task { t.task_list } else if ordered { t.ordered_list } else { t.bullet_list }
+                let own = if ordered && !is_task { Attrs.new().with_u64(t.list_start, number) } else { Attrs.new() }
+                number += nodes.len()
+                out.push(s.node(name, own, Fragment.of(std.mem.take(mut nodes)), [])?)
+            }
+        }
+        .Code { code } => out.push(code_block(s, t, code.code, code.language ?? "")?)
+        .Math { tex } => out.push(code_block(s, t, tex, "math")?)
+        .Table { table } => {
+            let rows: Vec<Vec<Node>> = []
+            // A header without words only stands there because Markdown wants one.
+            if table.head.any({ cell => !cell.content.is_empty() }) { rows.push(read_row(table.head, table.align, s, t, true)?) }
+            for row in table.rows { if !row.is_empty() { rows.push(read_row(row, table.align, s, t, false)?) } }
+            put_table(mut out, rows, s)?
+        }
+        .Custom { node } if node.name == HTML_TABLE => for n in Node.from_html(s, node.text)?.content.nodes { out.push(n.clone()) }
+        .Rule => out.push(s.node(t.horizontal_rule, Attrs.new(), Fragment.new(), [])?)
+        .Details { summary, children, .. } => {
+            out.append_move(read_words(summary, s, t, t.paragraph, Attrs.new(), [s.mark(t.strong, Attrs.new())?])?)
+            out.append_move(read_blocks(children, s, t)?)
+        }
+        .Custom { node } => {
+            if !node.children.is_empty() { out.append_move(read_blocks(node.children, s, t)?) }
+                else if !node.content.is_empty() { out.append_move(read_words(node.content, s, t, t.paragraph, Attrs.new(), [])?) }
+                else if !node.text.is_empty() { out.push(code_block(s, t, node.text, node.name)?) }
+        }
+    }
+}
+
+priv fn aligned(align: markup.Align) -> Attrs {
+    match align { .Left => Attrs.new().with_str("textAlign", "left"), .Center => Attrs.new().with_str("textAlign", "center"), .Right => Attrs.new().with_str("textAlign", "right"), _ => Attrs.new() }
+}
+
+priv fn code_block(s: Schema, t: MarkdownNames, code: str, language: str) -> Node fails { Error } {
+    let text = if code.ends_with("\n") { code[0..code.len() - 1] } else { code[0..code.len()] }
+    let content = if text.is_empty() { Fragment.new() } else { Fragment.of([s.text(text, [])]) }
+    s.node(t.code_block, if language.is_empty() { Attrs.new() } else { Attrs.new().with_str(t.code_language, language) }, content, [])?
+}
+
+/// An item with what its type asks for before the blocks in it, such as a paragraph.
+priv fn read_item(children: Vec<markup.Block>, s: Schema, t: MarkdownNames, name: str, move attrs: Attrs) -> Node fails { Error } {
+    let blocks = Fragment.of(read_blocks(children, s, t)?)
+    let kind = s.node_type(name) ?? fail .UnknownType { name: name.clone() }
+    if kind.valid_content(s, blocks) { return kind.create_checked(s, attrs, blocks, [])? }
+    kind.create_and_fill(s, attrs, blocks.clone(), []) ?? fail .Content { message: "A $name cannot hold ${blocks.debug(s)}" }
+}
+
+/// The cells of a row.
+priv fn read_row(cells: Vec<markup.TableCell>, align: Vec<markup.Align>, s: Schema, t: MarkdownNames, is_header: bool) -> Vec<Node> fails { Error } {
+    let out: Vec<Node> = []
+    let types = s.table_types() ?? return out
+    let kind = if is_header { types.header_cell } else { types.cell }
+    let column: u64 = 0
+    for cell in cells {
+        let attrs = if align.get_view(column) is .Some(a) { aligned(a.to_owned()) } else { Attrs.new() }
+        let own = if cell.span() > 1 { Attrs.new().with_u64("colspan", cell.span()) } else { Attrs.new() }
+        out.push(kind.create(s, own, Fragment.of(some_block(read_words(cell.content, s, t, t.paragraph, attrs, [])?, s, t)?), [])?)
+        column += std.num.max<u64>(cell.span(), 1)
+    }
+    out
+}
+
+/// Adds a table of rows, if there are any.
+priv fn put_table(mut out: Vec<Node>, rows: Vec<Vec<Node>>, s: Schema) fails { Error } {
+    let types = s.table_types() ?? return
+    let nodes: Vec<Node> = []
+    for cells in rows { nodes.push(types.row.create(s, Attrs.new(), Fragment.of(cells.clone()), [])?) }
+    if !nodes.is_empty() { out.push(types.table.create(s, Attrs.new(), Fragment.of(nodes), [])?) }
+}
+
+/// Blocks of text, with the images in it as blocks between them.
+priv struct WordReader { name: str, attrs: Attrs, blocks: Vec<Node> = [], line: Vec<Node> = [] }
+
+priv fn read_words(content: Vec<markup.Inline>, s: Schema, t: MarkdownNames, name: str, move attrs: Attrs, move marks: Vec<Mark>) -> Vec<Node> fails { Error } {
+    let r = WordReader { name: name.clone(), attrs: move attrs }
+    read_inlines(mut r, content, s, t, marks)?
+    if !r.line.is_empty() || r.blocks.is_empty() { end_line(mut r, s, t)? }
+    r.blocks
+}
+
+priv fn end_line(mut r: WordReader, s: Schema, t: MarkdownNames) fails { Error } {
+    let line = std.mem.take(mut r.line)
+    r.blocks.push(s.node(r.name, r.attrs.clone(), Fragment.of(line), [])?)
+}
+
+priv fn read_inlines(mut r: WordReader, content: Vec<markup.Inline>, s: Schema, t: MarkdownNames, marks: Vec<Mark>) fails { Error } {
+    for inline in content {
+        match inline {
+            .Text { text } => put_words(mut r, s, t, std.text.replace(text, "\n", " "), marks)
+            .Strong { content: inner } => read_inlines(mut r, inner, s, t, with_mark(s, t, marks, t.strong, Attrs.new())?)?
+            .Emphasis { content: inner } => read_inlines(mut r, inner, s, t, with_mark(s, t, marks, t.emphasis, Attrs.new())?)?
+            .Strikethrough { content: inner } => read_inlines(mut r, inner, s, t, with_mark(s, t, marks, t.strike, Attrs.new())?)?
+            .Underline { content: inner } => read_inlines(mut r, inner, s, t, with_mark(s, t, marks, "underline", Attrs.new())?)?
+            .Highlight { content: inner, color } => read_inlines(mut r, inner, s, t, with_mark(s, t, marks, "highlight", color_attr(color))?)?
+            .TextStyle { content: inner, color } => if color is .None { read_inlines(mut r, inner, s, t, marks)? } else { read_inlines(mut r, inner, s, t, with_mark(s, t, marks, "textStyle", color_attr(color))?)? }
+            .Superscript { content: inner } => read_inlines(mut r, inner, s, t, with_mark(s, t, marks, "superscript", Attrs.new())?)?
+            .Subscript { content: inner } => read_inlines(mut r, inner, s, t, with_mark(s, t, marks, "subscript", Attrs.new())?)?
+            .Small { content: inner } => read_inlines(mut r, inner, s, t, marks)?
+            .SearchMatch { content: inner, .. } => read_inlines(mut r, inner, s, t, marks)?
+            .Code { code } => put_words(mut r, s, t, std.text.replace(code, "\n", " "), with_mark(s, t, marks, t.code, Attrs.new())?)
+            .Keyboard { text } => put_words(mut r, s, t, text, with_mark(s, t, marks, t.code, Attrs.new())?)
+            .Link { url, title, content: inner } => {
+                let attrs = Attrs.new().with_str("href", url)
+                if title is .Some(words) { attrs.set("title", .Str(words.clone())) }
+                if is_harmless(url) { read_inlines(mut r, inner, s, t, with_mark(s, t, marks, t.link, attrs)?)? } else { read_inlines(mut r, inner, s, t, marks)? }
+            }
+            .Image { image } if !has_node(s, t.image) => put_words(mut r, s, t, image.alt, marks)
+            .Image { image } => {
+                let attrs = Attrs.new().with_str("src", image.src)
+                if !image.alt.is_empty() { attrs.set("alt", .Str(image.alt.clone())) }
+                if image.title is .Some(title) { attrs.set("title", .Str(title.clone())) }
+                if image.width is .Some(.Points(w)) { attrs.set("width", std.json.Value.from_f64(w)) }
+                if image.height is .Some(.Points(h)) { attrs.set("height", std.json.Value.from_f64(h)) }
+                let made = s.node(t.image, attrs, Fragment.new(), [])?
+                if made.is_inline() { r.line.push(made.with_marks(marks.clone())) } else {
+                    if !r.line.is_empty() { end_line(mut r, s, t)? }
+                    r.blocks.push(made)
+                }
+            }
+            .Math { tex } => put_words(mut r, s, t, "$$$tex$$", with_mark(s, t, marks, t.code, Attrs.new())?)
+            .Break => r.line.push(s.node(t.hard_break, Attrs.new(), Fragment.new(), marks.clone())?)
+            .FootnoteReference { index, .. } => put_words(mut r, s, t, "$index", with_mark(s, t, marks, "superscript", Attrs.new())?)
+            .Custom { node } => if node.content.is_empty() { put_words(mut r, s, t, node.text, marks) } else { read_inlines(mut r, node.content, s, t, marks)? }
+        }
+    }
+}
+
+priv fn put_words(mut r: WordReader, s: Schema, t: MarkdownNames, text: str, marks: Vec<Mark>) {
+    // The space after an image starts no line.
+    let words = if r.line.is_empty() && !r.blocks.is_empty() { std.text.trim_start(text) } else { text.clone() }
+    if !words.is_empty() { r.line.push(s.text(words, marks.clone())) }
+}
+
+priv fn color_attr(color: Option<str>) -> Attrs {
+    match color { .Some(c) => Attrs.new().with_str("color", c), .None => Attrs.new() }
+}
+
+priv fn with_mark(s: Schema, t: MarkdownNames, marks: Vec<Mark>, name: str, move attrs: Attrs) -> Vec<Mark> fails { Error } {
+    if s.mark_type(name) is .None { return marks.clone() }
+    s.mark(name, move attrs)?.add_to_set(s, marks)
+}
+

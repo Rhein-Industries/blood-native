@@ -1,0 +1,277 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/formats/html/tests.rs, formats/html_out/tests.rs and tables/nodes.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace richtext
+
+priv fn whole_kit(options: StarterOptions = StarterOptions {}) -> Schema fails { Error } {
+    let all = starter_kit(options)
+    all.append_move(table_kit())
+    all.push(mention_extension())
+    Schema.new(schema_of(all)?)?
+}
+
+/// A node as `name{attribute=value}(children)`, texts with their marks before them.
+priv fn plainly(s: Schema, n: Node) -> str {
+    if n.is_text() {
+        let marks = n.marks.map({ m => m.kind.name(s).to_owned() })
+        return "${if marks.len() == 0 { "" } else { "<${std.text.join(marks, ",")}>" }}'${n.text}'"
+    }
+    let attrs: Vec<str> = []
+    for a in n.attrs.items() { if !a.value.is_null() { attrs.push("${a.name}=${std.json.encode(a.value)}") } }
+    let out = "${n.kind.name(s)}${if attrs.len() == 0 { "" } else { "{${std.text.join(attrs, ",")}}" }}"
+    if n.is_leaf() { out } else { "$out(${plainly_all(s, n.content)})" }
+}
+
+priv fn plainly_all(s: Schema, f: Fragment) -> str { std.text.join(f.nodes.map({ n => plainly(s, n) }), ", ") }
+
+/// What is in the document that HTML makes.
+priv fn parsed(html: str) -> str fails { Error } {
+    let s = whole_kit()?
+    plainly_all(s, Node.from_html(s, html)?.content)
+}
+
+/// HTML that was read and written, which has to make the same document again.
+priv fn round(html: str) -> str fails { Error } {
+    let s = whole_kit()?
+    let doc = Node.from_html(s, html)?
+    let out = doc.to_html(s)
+    if Node.from_html(s, out)? != doc { fail state_error("$out is read as something else") }
+    out
+}
+
+test "blocks" {
+    assert parsed("<p>one</p><p>two</p>")? == "paragraph('one'), paragraph('two')"
+    assert parsed("<h1>a</h1><h3>b</h3><hr><blockquote><p>q</p></blockquote>")? == "heading{level=1}('a'), heading{level=3}('b'), horizontalRule, blockquote(paragraph('q'))"
+    assert parsed("<section><article><foo>hi <span>there</span></foo></article></section>")? == "paragraph('hi there')"
+    assert parsed("<div>one</div><div>two</div>")? == "paragraph('one'), paragraph('two')"
+    assert parsed("just <b>text</b>")? == "paragraph('just ', <bold>'text')"
+    assert parsed("")? == "paragraph()"
+    assert parsed("<p>a<script>alert(1)</script><style>p{}</style>b</p>")? == "paragraph('ab')"
+    assert parsed("<p>a<br>b</p>")? == "paragraph('a', hardBreak, 'b')"
+    assert parsed("<p style=\"text-align: center\">a</p><p style=\"text-align: wild\">b</p>")? == "paragraph{textAlign=\"center\"}('a'), paragraph('b')"
+}
+
+test "marks from elements and styles" {
+    assert parsed("<p><strong>a</strong><em>b</em><code>c</code><s>d</s><u>e</u></p>")? == "paragraph(<bold>'a', <italic>'b', <code>'c', <strike>'d', <underline>'e')"
+    assert parsed("<p><b><i>both</i></b></p>")? == "paragraph(<italic,bold>'both')"
+    assert parsed("<p><span style=\"font-weight: 700\">a</span><span style=\"font-style:italic\">b</span><span style=\"text-decoration: line-through\">c</span><span style=\"font-weight:400\">d</span></p>")? == "paragraph(<bold>'a', <italic>'b', <strike>'c', 'd')"
+    // Both lines may be in one style.
+    assert parsed("<p><span style=\"text-decoration: underline line-through\">a</span></p>")? == "paragraph(<strike,underline>'a')"
+    // A plain style in a mark takes it away.
+    assert parsed("<p><em>a<span style=\"font-style: normal\">b</span></em></p>")? == "paragraph(<italic>'a', 'b')"
+    assert parsed("<p><mark style=\"background-color: #ff0\">a</mark>x<sub>1</sub><sup>2</sup></p>")? == "paragraph(<highlight>'a', 'x', <subscript>'1', <superscript>'2')"
+}
+
+test "the look of text inside of other text is added to its own" {
+    let s = whole_kit()?
+    let doc = Node.from_html(s, "<p><span style=\"color: red; font-size: 12px\">a<span style=\"color: blue\"><b>b</b></span></span><span>c</span></p>")?
+    let line = doc.child(0)
+    assert line.child(0).marks[0].attrs.get_str("color") == .Some("red")
+    let inner = line.child(1).marks.filter({ m => m.kind.name(s) == "textStyle" })
+    assert inner.len() == 1 && inner[0].attrs.get_str("color") == .Some("blue") && inner[0].attrs.get_str("fontSize") == .Some("12px")
+    assert line.child(2).marks.len() == 0
+}
+
+test "what other programs put on the clipboard" {
+    assert parsed("<meta charset=\"utf-8\"><b style=\"font-weight:normal;\" id=\"docs-internal-guid-1\"><p><span style=\"font-weight:700\">bold</span><span style=\"font-weight:400\"> plain</span></p></b>")? == "paragraph(<bold>'bold', ' plain')"
+    assert parsed("Version:0.9\r\nStartHTML:0000000105\r\n<html><body><!--StartFragment--><p><b>x</b></p><!--EndFragment--></body></html>")? == "paragraph(<bold>'x')"
+}
+
+test "white space" {
+    assert parsed("<p>  a \n  b  <em> c </em> </p>")? == "paragraph('a b ', <italic>'c')"
+    assert parsed("<p>a</p>\n   \n<p>b</p>")? == "paragraph('a'), paragraph('b')"
+    assert parsed("<pre><code class=\"language-rust\">fn  main() {\n    x\n}</code></pre>")? == "codeBlock{language=\"rust\"}('fn  main() {\n    x\n}')"
+    assert parsed("<p><span style=\"white-space: pre-wrap\">a  b\nc </span></p>")? == "paragraph('a  b', hardBreak, 'c')"
+}
+
+test "a line does not start with space, whatever is before it" {
+    assert parsed("<ul><li>a</li></ul> b <hr> c<div> d</div>")? == "bulletList(listItem(paragraph('a'))), paragraph('b'), horizontalRule, paragraph('c'), paragraph('d')"
+}
+
+test "links and images" {
+    let html = "<p><a href=\"https://x.dev\" title=\"t\">x</a> <img src=\"i.png\" alt=\"pic\"></p>"
+    assert parsed(html)? == "paragraph(<link>'x'), image{alt=\"pic\",src=\"i.png\"}"
+    let s = whole_kit(StarterOptions { is_image_inline: true })?
+    assert plainly_all(s, Node.from_html(s, html)?.content) == "paragraph(<link>'x', ' ', image{alt=\"pic\",src=\"i.png\"})"
+    assert parsed("<p><a name=\"n\">x</a><a href=\"javascript:alert(1)\">y</a></p>")? == "paragraph('xy')"
+    // The image is there itself, not after an empty paragraph, but an item starts with one.
+    assert parsed("<p><img src=\"i.png\" width=\"40\"></p><p>a<br><img src=\"i.png\"><br>b</p>")? == "image{src=\"i.png\",width=40}, paragraph('a'), image{src=\"i.png\"}, paragraph('b')"
+    assert parsed("<ul><li><h1>a</h1><p>b</p></li><li>c</li></ul>")? == "bulletList(listItem(paragraph(), heading{level=1}('a'), paragraph('b')), listItem(paragraph('c')))"
+    assert parsed("<ul><li><img src=\"i.png\"></li></ul>")? == "bulletList(listItem(paragraph(), image{src=\"i.png\"}))"
+}
+
+test "lists" {
+    assert parsed("<ol start=\"3\"><li>a</li><li><p>b</p><ul><li>c</li></ul></li></ol>")? == "orderedList{start=3}(listItem(paragraph('a')), listItem(paragraph('b'), bulletList(listItem(paragraph('c')))))"
+    // A list in a list, without an item around it.
+    assert parsed("<ul><li>a</li><ul><li>b</li></ul><li>c</li></ul>")? == "bulletList(listItem(paragraph('a'), bulletList(listItem(paragraph('b')))), listItem(paragraph('c')))"
+    assert parsed("<ul data-type=\"taskList\"><li data-type=\"taskItem\" data-checked=\"true\"><label><input type=\"checkbox\" checked><span></span></label><div><p>a</p></div></li></ul>")? == "taskList(taskItem{checked=true}(paragraph('a')))"
+}
+
+test "mentions keep who they are" {
+    let s = whole_kit()?
+    let mention = s.node("mention", Attrs.new().with_u64("id", 7).with_str("label", "Ann"), Fragment.new(), [])?
+    let doc = tdoc(s, [tn(s, "paragraph", [tt(s, "hi "), mention])?])?
+    let html = doc.to_html(s)
+    assert html == "<p>hi <span data-type=\"mention\" data-id=\"7\" data-label=\"Ann\" data-mention-suggestion-char=\"@\">@Ann</span></p>"
+    let back = Node.from_html(s, html)?.child(0).child(1)
+    assert back.attrs.get_str("label") == .Some("Ann") && back.attrs.get_str("id") == .Some("7")
+}
+
+test "every node and mark of the kit comes back from its HTML" {
+    for html in [
+        "<p>a</p>", "<h2>t</h2><h6>u</h6>", "<blockquote><p>q</p></blockquote>", "<hr>", "<p>a<br>b</p>", "<img src=\"x.png\" alt=\"X\">", "<img src=\"a.png\">",
+        "<pre><code class=\"language-rust\">fn x() {\n  1\n}</code></pre><pre><code>plain</code></pre>",
+        "<ul><li><p>a</p></li><li><p>b</p><ol start=\"3\"><li><p>c</p></li></ol></li></ul><ol><li><p>d</p></li></ol>",
+        "<p><strong>b</strong><em>i</em><s>s</s><u>u</u><code>c</code><a href=\"/x\" title=\"T\">l</a></p>",
+        "<p><em>a<strong>b</strong>c</em>d</p>",
+        "<p><a href=\"/a?b=1&amp;c=&quot;2&quot;\">&lt;tag&gt; &amp; more</a></p>",
+        "<p style=\"text-align: right;\">a</p>",
+        "<p><mark style=\"background-color: red;\">a</mark><span style=\"color: red;\">b</span><sub>c</sub><sup>d</sup></p>",
+        "<ul data-type=\"taskList\"><li data-type=\"taskItem\" data-checked=\"true\"><label><input type=\"checkbox\" checked=\"checked\"><span></span></label><div><p>a</p></div></li></ul>",
+        "<pre><code>\nstarts with a line</code></pre>",
+    ] {
+        std.test.assert_msg(round(html)? == html, html)
+    }
+    // Marks are in the order of the schema.
+    assert round("<p><strong>a<em>b</em></strong></p>")? == "<p><strong>a</strong><em><strong>b</strong></em></p>"
+}
+
+test "tables" {
+    let s = whole_kit()?
+    let doc = Node.from_html(s, "<table><colgroup><col></colgroup><tbody><tr style=\"height: 40px\"><th colspan=\"2\" data-colwidth=\"100,50\">a</th></tr><tr><td>b</td><td rowspan=\"1\">c</td></tr></tbody></table>")?
+    let table = doc.child(0)
+    assert colspan(table.child(0).child(0)) == 2
+    assert table.child(0).child(0).attrs.get_view("colwidth") is .Some(w) && std.json.encode(w) == "[100,50]"
+    assert table.child(0).attrs.get_u64("height") == .Some(40) && table.child(1).attrs.get_view("height") == .Some(std.json.Value.Null)
+    let again = Node.from_html(s, doc.to_html(s))?
+    assert again == doc
+    // Widths of columns are for cells without their own.
+    let wide = Node.from_html(s, "<table><colgroup><col width=\"64\" /><col width=\"128\" /></colgroup><tbody><tr><th colwidth=\"200\">H1</th><th>H2</th></tr><tr><td>C1</td><td align=\"RIGHT\">C2</td></tr></tbody></table>")?.child(0)
+    assert wide.child(0).child(0).attrs.get_view("colwidth") is .Some(w) && std.json.encode(w) == "[200]"
+    assert wide.child(0).child(1).attrs.get_view("colwidth") is .Some(w) && std.json.encode(w) == "[128]"
+    assert wide.child(1).child(0).attrs.get_view("colwidth") is .Some(w) && std.json.encode(w) == "[64]"
+    assert wide.child(1).child(1).attrs.get_str("align") == .Some("right")
+    // Cells of white space are empty, whatever is kept.
+    let put = Fragment.from_html(s, "<table><tr><td>   </td><td>&nbsp;</td></tr></table>").nodes[0].child(0)
+    assert put.child(0).text_content(s) == "" && put.child(1).text_content(s) == "\u{a0}"
+}
+
+test "text that says a number or a truth is one" {
+    for (text, value) in [("+1", "1"), ("-2", "-2"), (".5", "0.5"), ("-.5", "-0.5"), ("1.25", "1.25"), ("1e5", "\"1e5\""), ("1.", "\"1.\""), (" 1", "\" 1\""), ("true", "true"), ("", "\"\""), ("007", "7"), ("1.2.3", "\"1.2.3\"")] {
+        std.test.assert_msg(std.json.encode(value_in(text)) == value, text)
+    }
+}
+
+test "rules of an app" {
+    let s = Schema.from_json(json("""
+    {"nodes": [
+        ["doc", {"content": "block+"}],
+        ["para", {"content": "inline*", "group": "block", "parseDOM": [{"tag": "p"}]}],
+        ["note", {"content": "inline*", "group": "block", "attrs": {"kind": {"default": "info"}, "level": {"default": 0, "validate": "number"}},
+            "parseDOM": [{"tag": "div.note", "getAttrs": {"kind": "data-kind", "level": "data-level"}, "priority": 60}]}],
+        ["text", {"group": "inline"}]
+    ], "marks": [["strong", {"parseDOM": [{"tag": "b"}, {"style": "font-weight=bold"}]}]]}
+    """)?)?
+    let doc = Node.from_html(s, "<div class=\"note\" data-kind=\"warn\" data-level=\"2\">x <span style=\"font-weight: bold\">y</span></div><p>z</p>")?
+    assert plainly_all(s, doc.content) == "note{kind=\"warn\",level=2}('x ', <strong>'y'), para('z')"
+    let places = Schema.from_json(json(PLACES_SCHEMA)?)?
+    let note = Node.from_html(places, "<aside class=\"note\" data-tone=\"warn\" tone=\"warn\" style=\"color: red;\" data-id=\"7\" quiet=\"no\"><div>a</div></aside>")?.child(0)
+    assert note.attrs.get_str("color") == .Some("red") && note.attrs.get_u64("id") == .Some(7) && note.attrs.get_str("tone") == .Some("warn") && note.attrs.get_str("quiet") == .Some("q")
+}
+
+test "a rule for where something is" {
+    let all = starter_kit()
+    for e in mut all {
+        if e.name != "heading" { continue }
+        if e.node is .Some(spec) {
+            let own = spec.clone()
+            own.from_html.push(HtmlRule { context: "blockquote/", priority: 60, ..HtmlRule.tag("p.x") })
+            e.node = .Some(own)
+        }
+    }
+    let s = Schema.new(schema_of(all)?)?
+    assert plainly_all(s, Node.from_html(s, "<p class=\"x\">a</p><blockquote><p class=\"x\">b</p></blockquote>")?.content) == "paragraph('a'), blockquote(heading{level=1}('b'))"
+    let around: Vec<NodeType> = [tk(s, "doc")?, tk(s, "blockquote")?, tk(s, "bulletList")?, tk(s, "listItem")?]
+    for (path, fits) in [("listItem/", true), ("bulletList/listItem/", true), ("blockquote/listItem/", false), ("blockquote//listItem/", true), ("doc//", true), ("block//", true), ("list/", false), ("heading//", false), ("doc/blockquote/list/listItem", true)] {
+        std.test.assert_msg(matches_path(s, path.split("/"), around) == fits, path)
+    }
+}
+
+test "a slice is open as deep as it goes" {
+    let s = whole_kit()?
+    let words = Slice.from_html(s, "foo <b>bar</b>")
+    assert plainly_all(s, words.content) == "'foo ', <bold>'bar'" && words.open_start == 0
+    let blocks = Slice.from_html(s, "<p>a</p><p>b</p>")
+    assert blocks.open_start == 1 && blocks.open_end == 1
+}
+
+test "HTML that is pasted fits where it goes" {
+    let s = whole_kit()?
+    let doc = tagged(s, "doc(p('ab'))")?.doc
+    let at = doc.resolve(2)?
+    let words = slice_from_html(s, "<span>x <b>y</b></span>", at)
+    assert plainly_all(s, words.content) == "'x ', <bold>'y'"
+    let pasted = doc.clone()
+    pasted.replace(s, 2, 2, words)?
+    assert plainly_all(s, pasted.content) == "paragraph('ax ', <bold>'y', 'b')"
+    // A line break at the end of a block only holds it open.
+    let blocks = slice_from_html(s, "<p>one<br></p><p>two</p>", at)
+    assert plainly_all(s, blocks.content) == "paragraph('one'), paragraph('two')" && blocks.open_start == 1 && blocks.open_end == 1
+    // Items without a list get one together.
+    assert plainly_all(s, slice_from_html(s, "<li>a</li><li>b</li>", at).content) == "orderedList{start=1}(listItem(paragraph('a')), listItem(paragraph('b')))"
+    assert slice_from_html(s, "", at) == Slice.empty()
+}
+
+test "what is copied comes back with the nodes it was in" {
+    let s = whole_kit()?
+    let doc = tagged(s, "doc(q(ul(li(p('abc')))) p('x'))")?.doc
+    let slice = doc.slice(5, 6, true)?
+    assert slice.open_start == 4
+    let html = slice.to_html(s)
+    assert html == "<p data-pm-slice=\"1 1 [&quot;blockquote&quot;,null,&quot;bulletList&quot;,null,&quot;listItem&quot;,null]\">b</p>"
+    let at = doc.resolve(doc.content.size - 1)?
+    assert slice_from_html(s, html, at) == slice
+    let other = slice_from_html(s, "<p>b</p>", at)
+    assert plainly_all(s, other.content) == "paragraph('b')" && other.open_start == 1
+}
+
+test "rows are copied in a table and come back without it" {
+    let s = whole_kit()?
+    let row = tagged(s, "tr(td(p('a')) td(p('b')))")?.doc
+    let html = Slice.new(Fragment.of([row.clone()]), 0, 0).to_html(s)
+    assert html == "<table data-pm-slice=\"0 0 -2 []\"><tbody><tr><td><p>a</p></td><td><p>b</p></td></tr></tbody></table>"
+    let doc = tagged(s, "doc(table(tr(td(p('x')) td(p('y')))))")?.doc
+    let back = slice_from_html(s, html, doc.resolve(4)?)
+    assert back.content.nodes[0] == row && back.open_start == 0 && back.open_end == 0
+}
+
+test "what says how a slice was cut may be wrong" {
+    assert slice_cut("0 0 -2 []") == .Some(SliceCut { open_start: 0, open_end: 0, wrappers: 2, context: "[]" })
+    assert slice_cut("0 0 -2x []") == .Some(SliceCut { open_start: 0, open_end: 0, context: "-2x []" })
+    assert slice_cut("0 0 -2") == .Some(SliceCut { open_start: 0, open_end: 0, context: "-2" })
+    assert slice_cut("1 1 [\"a\"]\n[\"b\"]") == .Some(SliceCut { open_start: 1, open_end: 1, context: "[\"a\"]" })
+    for text in ["1 1", "a 1 []", " 1 1 []", ""] { assert slice_cut(text) is .None }
+    let s = whole_kit()?
+    let at = tagged(s, "doc(p('x'))")?.doc.resolve(1)?
+    assert plainly_all(s, slice_from_html(s, "<p data-pm-slice=\"1 1\">a  b</p>", at).content) == "paragraph('a b')"
+    assert plainly_all(s, slice_from_html(s, "<p data-pm-slice=\"x\">a  b</p><p data-pm-slice=\"1 1 []\">c</p>", at).content) == "paragraph('a b'), paragraph('c')"
+    let broken = slice_from_html(s, "<p data-pm-slice=\"1 1 [oops\">a  b</p>", at)
+    assert plainly_all(s, broken.content) == "paragraph('a  b')" && broken.open_start == 1
+    let odd = slice_from_html(s, "<p data-pm-slice=\"1 1 [&quot;x&quot;,&quot;blockquote&quot;,null]\">a</p>", at)
+    assert plainly_all(s, odd.content) == "blockquote(paragraph('a'))" && odd.open_start == 2
+    // Far more than there is, and nodes that need what is not there.
+    let far = slice_from_html(s, "<p data-pm-slice=\"99999999999999999999999 7 -9 [&quot;image&quot;,null]\">a</p>", at)
+    assert far.open_start <= 1 && far.open_end <= 1
+}
+
+test "HTML that is deep, broken or long is read all the same" {
+    let s = whole_kit()?
+    let deep = "${std.text.repeat("<div><blockquote><ul><li>", 300)}x"
+    let doc = Node.from_html(s, deep)?
+    assert doc.text_content(s) == "x"
+    assert Node.from_html(s, "${std.text.repeat("<b><i>", 2000)}x")?.text_content(s) == "x"
+    for html in ["<table><p>a</p><tr>b</table>", "</p>", "<li>", "<td>x", "<table></table>", "<ul></ul>", "<ol><p>x</p></ol>", "<table><tr></tr></table>", "<pre></pre>", "<p><table><tr><td><ul><li>", "<", "&#0;", "<h1><p>x</p></h1>", "<ul>text</ul>", "<br>", "<a href=x><p>a</p><p>b</p></a>", "<p style=\"font-weight\">x</p>", "<tr style=\"height: -5px\"><td colspan=\"0\" rowspan=\"-1\">"] {
+        let made = try Node.from_html(s, html)
+        std.test.assert_msg(made is .Ok(_), html)
+    }
+    let long = std.text.repeat("<p>one <b>two</b> three</p>\n", 3000)
+    assert Node.from_html(s, long)?.len() == 3000
+}

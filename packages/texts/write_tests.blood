@@ -1,0 +1,124 @@
+namespace texts
+
+priv fn texts_of(json: str) -> i18n.Translations { i18n.Translations.from_json(json) ?? i18n.Translations.new() }
+
+priv fn written(json: str) -> Written { write(texts_of(json), Place { inside: "app" }) }
+
+/// The part of the code from `from` up to the next empty line.
+priv fn part(code: str, from: str) -> str {
+    let at = code.find(from) ?? return "nothing with $from"
+    let rest: str = code[at..].clone()
+    rest[..rest.find("\n\n") ?? rest.len()].trim_end()
+}
+
+test "keys become variants and placeholders become fields" {
+    let w = written(r#"{
+        "en": {"hello": "Hello, %{name}!", "log-in": "Log in", "menu": {"open_file": "Open"}, "404": {"title": "Not  \n found"},
+            "files": {"one": "%{count} file in %{folderName}", "other": "%{count} files in %{folderName}"}},
+        "de": {"hello": "Hallo, %{name}!", "log-in": "Anmelden", "menu.open_file": "Öffnen", "404.title": "Nicht gefunden",
+            "files.one": "%{count} Datei in %{folderName}", "files.other": "%{count} Dateien in %{folderName}"}}"#)
+    assert std.text.join(w.problems, "\n") == ""
+    assert w.code.starts_with(MARK)
+    assert part(w.code, "/// What the app says") == """
+        /// What the app says. `v.say` and `cx.say` put it into words.
+        @derive(Eq, Show) pub enum Text {
+            /// Not found
+            N404Title
+            /// %{count} files in %{folderName}
+            Files { count: i64, folder_name: str }
+            /// Hello, %{name}!
+            Hello { name: str }
+            /// Log in
+            LogIn
+            /// Open
+            MenuOpenFile
+        }
+        """
+    assert w.code.contains(".Files { folder_name: v0, .. } => [(\"folderName\", v0.clone())]")
+    assert w.code.contains(".Files { count, .. } => .Count(count)")
+    assert w.code.contains("fn languages() -> Vec<str> { [\"en\", \"de\"] }")
+    assert part(w.code, "priv const TEXT_DE") == """
+        priv const TEXT_DE: [str; 6] = [
+            "Nicht gefunden"
+            "%{count} Datei in %{folderName}"
+            "%{count} Dateien in %{folderName}"
+            "Hallo, %{name}!"
+            "Anmelden"
+            "Öffnen"
+        ]
+        """
+}
+
+test "texts of all sorts are literals" {
+    assert quoted("a \"b\" \\ $$5 ${"$$"}{x}\n\t") == "\"a \\\"b\\\" \\\\ $$$$5 $$$${x}\\n\\t\""
+    assert quoted("1\u{a0}000\u{202f}€ \u{200f}é漢\u{1f600}") == "\"1\\u{a0}000\\u{202f}€ \\u{200f}é漢\u{1f600}\""
+    assert comment("") == "Empty."
+    assert comment("x".repeat(200)).len() == 100
+}
+
+test "forms are found by what else is in a key" {
+    // `other` beside a word that is no form is a choice of the app.
+    let w = written(r#"{"en": {"sent": {"photo": "a photo", "other": "something"}, "rank": {"one": "%{place}st", "other": "%{place}th"}, "n": "%{count} left", "day": {"one": "a day", "other": "days"}}}"#)
+    assert part(w.code, "@derive(Eq, Show)") == """
+        @derive(Eq, Show) pub enum Text {
+            /// days
+            Day { count: i64 }
+            /// %{count} left
+            N { count: i64 }
+            /// %{place}th
+            Rank { place: i64 }
+            /// something
+            SentOther
+            /// a photo
+            SentPhoto
+        }
+        """
+    // One language has a single text where the others have forms.
+    let mixed = written(r#"{"en": {"files": {"one": "a file", "other": "%{count} files"}}, "ja": {"files": "%{count}個"}}"#)
+    assert mixed.problems.is_empty()
+    assert mixed.code.contains("    Files { count: i64 }\n}")
+    // A part below a form is no form.
+    assert written(r#"{"en": {"a": {"other": "x", "one": {"b": "y"}}}}"#).code.contains("    AOneB\n")
+}
+
+test "what cannot be a name is reported and left out" {
+    let w = written(r#"{"en": {"log_in": "a", "log.in": "b", "你好": "c", "ok": "%{a-b} %{a_b}", "self": "d", "...": "e"}}"#)
+    let said = std.text.join(w.problems, "\n")
+    assert said.contains("the keys \"log.in\" and \"log_in\" would both be `LogIn`: rename one")
+    assert said.contains("the key \"你好\" cannot be a name in code")
+    assert said.contains("the key \"...\" cannot be a name in code")
+    assert said.contains("two placeholders of \"ok\" would both be the field `a_b`: rename one")
+    assert w.problems.len() == 4
+    assert w.code.contains("    Ok { a_b: str }\n") && w.code.contains("    SelfText\n")
+}
+
+test "names of fields that code has other uses for are escaped" {
+    for (name, field) in [("name", "name"), ("firstName", "first_name"), ("first-name", "first_name"), ("URL", "url"), ("0", "n0"), ("match", "r#match"), ("_", "value"), ("a__b_", "a_b")] {
+        assert field_of(name) == field
+    }
+}
+
+test "gaps are told with the code" {
+    let w = written(r#"{"en": {"a": "A", "files": {"one": "%{count} file", "other": "%{count} files"}, "hi": "Hi %{name}"}, "pl": {"files.other": "%{count} pliku", "hi": "Hej %{imie}"}}"#)
+    assert std.text.join(w.problems, "\n") == """
+        locales: `pl` key "hi" has placeholders `%{imie}` (expected `%{name}` from `en`)
+        locales: `pl` is missing 1 key: "a"
+        `pl` has no `files.one` and no `files.few` and no `files.many`: it shows `files.other`
+        """
+    // What a language lacks is marked in its list.
+    assert part(w.code, "priv const TEXT_PL").contains("    \"\\u{0}\"\n")
+}
+
+test "without english the first language is the measure" {
+    let w = written(r#"{"fr": {"a": "A"}, "de": {"a": "B"}}"#)
+    assert w.code.contains("[\"de\", \"fr\"]") && w.code.contains("/// B\n")
+    assert written("{}").code.is_empty()
+    assert written(r#"{"en": {}}"#).problems == ["there are no texts yet"]
+    // `en-US` is English too.
+    assert written(r#"{"en-US": {"a": "A"}, "de": {"a": "B"}}"#).code.contains("/// A\n")
+}
+
+test "zones are code too" {
+    let code = write_zones([("Asia/Kolkata", "19800=IST ||IST-5:30")], "app")
+    assert code.starts_with(MARK) && code.contains("pub const ZONES: [(str, str); 1] = [\n    (\"Asia/Kolkata\", \"19800=IST ||IST-5:30\")\n]")
+}

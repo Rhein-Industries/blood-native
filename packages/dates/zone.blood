@@ -1,9 +1,10 @@
 // Ported from nsh crates/nsh-i18n/src/zones.rs, crates/nsh-js/src/web/format/zone.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /// Time zones: their offsets from UTC, from compiled zone files (TZif) and POSIX rules.
 ///
-/// nsh bundles the IANA database and an app names the zones it ships. Here an app ships zone files
-/// itself and reads them with [`Zone.from_tzif`], reads the machine's with [`Zone.load`], or writes
-/// a zone's present rule with [`Zone.from_rule`].
+/// [`Zone.load`] reads a zone of the machine. Windows and phones have no such files, so an app names the
+/// zones it needs to the package `texts`, which writes them into its code as short texts
+/// ([`Zone.packed`]), and `Zone.unpack` reads those. [`Zone.from_tzif`] reads a file that an app has from
+/// elsewhere, and [`Zone.from_rule`] makes a zone of its present rule alone.
 namespace dates
 
 /// Where most systems keep their zone files.
@@ -53,6 +54,8 @@ pub struct Zone {
     priv kinds: Vec<ZoneOffset>
     priv changes: Vec<ZoneChange>
     priv rule: Option<ZoneRule>
+    /// The rule as it was written.
+    priv rule_text: str = ""
 }
 
 /// A local date and time and the zone it was read in.
@@ -99,7 +102,7 @@ pub fn Zone.fixed(minutes: i64) -> Zone {
 pub fn Zone.from_rule(name: str, rule: str) -> Option<Zone> {
     let .Some(parsed) = parse_rule(rule) else { return .None }
     let kinds: Vec<ZoneOffset> = [parsed.standard.clone()]
-    .Some(Zone { name: name.clone(), kinds, changes: [], rule: .Some(parsed) })
+    .Some(Zone { name: name.clone(), kinds, changes: [], rule: .Some(parsed), rule_text: rule.clone() })
 }
 
 /// Reads a compiled zone file (TZif, RFC 8536) of version 2 or later.
@@ -152,7 +155,81 @@ pub fn Zone.from_tzif(name: str, data: [u8]) -> Zone fails { ZoneError } {
             fail ZoneError.BadRule
         }
     }
-    Zone { name: name.clone(), kinds, changes, rule }
+    Zone { name: name.clone(), kinds, changes, rule, rule_text: text }
+}
+
+/// The zone as a text that [`Zone.unpack`] reads, for a program to bring along: under two kilobytes for
+/// most, without the name. Changes that the rule after them gives too are left out.
+pub fn Zone.packed(z: Zone) -> str {
+    let out = ""
+    for k in z.kinds { out.push("${k.seconds}=${k.abbreviation} ") }
+    out.push("|")
+    let last = z.changes.len()
+    if z.rule is .Some(rule) {
+        while last > 0 {
+            let c = z.changes[last - 1]
+            // The rule holds from this change on, and right before it.
+            let early = if last > 1 { z.kinds[z.changes[last - 2].kind].clone() } else { z.kinds[0].clone() }
+            if rule.offset_at(c.at) != z.kinds[c.kind] || rule.offset_at(c.at - 1) != early { break }
+            last -= 1
+        }
+        // One stays, to say since when the rule holds.
+        if last < z.changes.len() { last += 1 }
+    }
+    let before: i64 = 0
+    for i in 0..last {
+        let c = z.changes[i]
+        out.push("${c.at - before}")
+        out.push_scalar('a' + c.kind.to_u32())
+        before = c.at
+    }
+    out.push("|${z.rule_text}")
+    out
+}
+
+/// The zone `name` of a text that [`Zone.packed`] wrote. `.None` for any other text.
+pub fn Zone.unpack(name: str, text: str) -> Option<Zone> {
+    let parts = text.split("|")
+    if parts.len() != 3 { return .None }
+    let kinds: Vec<ZoneOffset> = []
+    for part in parts[0].split(" ") {
+        if part.is_empty() { continue }
+        let .Some(pair) = (try part.split_once("=")).ok() else { return .None }
+        let read: Option<i64> = try std.num.parse_i64(pair.before)
+        let .Some(seconds) = read else { return .None }
+        if seconds <= -172_800 || seconds >= 172_800 { return .None }
+        kinds.push(ZoneOffset { seconds, abbreviation: pair.after.clone() })
+    }
+    if kinds.is_empty() { return .None }
+    let changes: Vec<ZoneChange> = []
+    let at: i64 = 0
+    let start: u64 = 0
+    for i in 0..parts[1].len() {
+        let b = parts[1].byte(i)
+        if b == '-' || std.text.is_ascii_digit(b) { continue }
+        let kind = if b >= 'a' { (b - 'a').to_u64() } else { kinds.len() }
+        let read: Option<i64> = try std.num.parse_i64(parts[1][start..i])
+        let .Some(more) = read else { return .None }
+        at = std.i64.saturating_add(at, more)
+        if kind >= kinds.len() { return .None }
+        changes.push(ZoneChange { at, kind })
+        start = i + 1
+    }
+    if start != parts[1].len() { return .None }
+    let rule: Option<ZoneRule> = .None
+    if !parts[2].is_empty() {
+        rule = parse_rule(parts[2])
+        if rule is .None { return .None }
+    }
+    .Some(Zone { name: name.clone(), kinds, changes, rule, rule_text: parts[2].clone() })
+}
+
+/// The zone `name`, in any case, of a list of names and packed zones, as the package `texts` writes one.
+pub fn Zone.packed_in(zones: [(str, str)], name: str) -> Option<Zone> {
+    for (own, text) in zones {
+        if std.text.eq_ignore_ascii_case(own, name) { return Zone.unpack(own, text) }
+    }
+    .None
 }
 
 /// Reads the zone `name` from the system's zone files. See [`Zone.load_from`].
@@ -237,6 +314,16 @@ pub fn Zone.at(z: Zone, t: std.time.Timestamp) -> ZonedTime {
     let offset = z.offset_at(floor_div(t.ns, 1_000_000_000))
     let local = DateTime.from_std(std.time.at_offset(t, offset.seconds))
     ZonedTime { local, offset, utc: z.is_utc() }
+}
+
+/// `t` on the clocks of the zone, for the formats of the package `i18n`:
+/// `formats.date_time(zone.moment(t), .Medium, .Full)`.
+pub fn Zone.moment(z: Zone, t: std.time.Timestamp) -> i18n.Moment {
+    let offset = z.offset_at(floor_div(t.ns, 1_000_000_000))
+    if z.is_utc() { return i18n.Moment.utc(t) }
+    // A fixed zone has no name but its offset.
+    if z.changes.is_empty() && z.rule is .None && offset.abbreviation.is_empty() { return i18n.Moment.at_offset(t, floor_div(offset.seconds, 60)) }
+    i18n.Moment.in_zone(t, z.name, offset.seconds, offset.abbreviation)
 }
 
 /// The moments at which the zone's clocks show `local`.

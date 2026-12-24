@@ -19,41 +19,9 @@
 @interface BNHolder : BN_LAYERED_VIEW
 @end
 
-/* How far one key moves the end of a selection. */
-typedef enum { BN_BY_LETTER, BN_BY_WORD, BN_BY_LINE_END, BN_BY_LINE, BN_BY_PARAGRAPH, BN_BY_ALL } BnStep;
-
-/* The text of one node, laid out once and drawn as it was measured. */
-@interface BNText : NSObject {
-@public
-    BnText head;
-    NSString *plain;  /* as the app gave it */
-    BOOL has_links, cut; /* `cut`: it ends in an ellipsis for lack of room */
-    double w, h, baseline;
-}
-- (instancetype)initWithText:(BnIn *)in;
-- (instancetype)initWithString:(NSString *)s style:(BnTextStyle)t align:(uint8_t)align;
-/* Breaks the lines; a width below 0 leaves them as long as they are. Sizes are rounded to pixels
- * after measuring: with a little `slack` the lines break as they did then. */
-- (void)layOut:(double)width slack:(double)slack;
-- (NSUInteger)lines;
-/* How far ink may reach beyond the box of the lines. */
-- (double)overhang;
-/* Draws the lines that reach into `part`. */
-- (void)drawAt:(NSPoint)p selected:(NSRange)range in:(NSRect)part;
-- (NSUInteger)indexAt:(NSPoint)p;
-- (NSString *)linkAt:(NSPoint)p;      /* nil where there is none */
-- (void)eachLink:(void (^)(NSString *link, NSString *words))use;
-/* The links and what is between them, in order. `range` is of what is shown, and empty for what was
- * cut away; `link` is nil between them. */
-- (void)eachPart:(void (^)(NSString *link, NSString *words, NSRange range))use;
-- (NSRect)boxOf:(NSRange)range;       /* around all of it, over several lines too */
-- (NSRange)wordAt:(NSUInteger)i clicks:(NSInteger)clicks;
-/* Where the end of a selection goes from `at`. `x` is how far across a movement from line to line
- * began, or below 0. */
-- (NSUInteger)from:(NSUInteger)at by:(BnStep)step back:(BOOL)back across:(double *)x;
-- (BOOL)rightToLeft:(NSUInteger)at;   /* the paragraph there */
-- (NSString *)shown;
-@end
+#define BN_FONT NSFont
+#define BN_COLOR NSColor
+#include "appkit_shared.h"
 
 /* The view behind every node. Layers of its own draw its look, below and above those of its
  * children; `inner` is AppKit's own view where the node is one. */
@@ -173,26 +141,6 @@ NSRect bn_inside(BNView *v);          /* within border and padding */
 BOOL bn_is_bent(BNView *v);           /* AppKit does not know where it is on screen: it is scaled or turned */
 void bn_quietly(void (^change)(void)); /* without Core Animation's own animations */
 
-/* appkit_look.m */
-@interface BNLook : NSObject
-- (instancetype)initOn:(CALayer *)host;
-- (void)show:(const BnLook *)l width:(double)w height:(double)h;
-@end
-CGColorRef bn_color(uint32_t c) CF_RETURNS_RETAINED;
-NSColor *bn_ns_color(uint32_t c);
-/* The outline of a view, `grow` larger on every side. */
-CGMutablePathRef bn_outline(const BnLook *l, double w, double h, double grow) CF_RETURNS_RETAINED;
-/* Rounds and clips `layer`, which has the size of the view less `inset` on every side. */
-void bn_clip(CALayer *layer, const BnLook *l, double w, double h, BnSides inset);
-BnStop *bn_unroll(const BnGradient *g, double reach, int *n);
-
-/* appkit_text.m */
-NSFont *bn_font(BnTextStyle t);
-double bn_line_height(NSFont *f);
-void bn_forget_fonts(void);           /* others may be there now */
-NSString *bn_cased(NSString *s, uint8_t text_case, BOOL *inside_word);
-void bn_with_appkit(CGContextRef c, void (^draw)(void));
-
 /* appkit_field.m */
 void bn_set_field(BNView *v, BnIn *in);
 void bn_set_control(BNView *v, BnIn *in);
@@ -267,12 +215,6 @@ void bn_ask_for_key(BNView *v, NSString *name); /* assistive tools ask for more 
 /* appkit_hint.m */
 void bn_hint_for(BNView *v);          /* the pointer is on it now, or on nothing with nil */
 void bn_hint_gone(BNView *v);         /* it is gone or shows something else; with nil whatever it is */
-
-/* appkit_canvas.m */
-/* `up`: the context itself counts upwards, below the transform that turns it. */
-void bn_canvas_paint(CGContextRef c, BnIn *in, NSColor *ink, BOOL up);
-CGImageRef bn_load_image(NSString *uri) CF_RETURNS_NOT_RETAINED; /* a file or a data: address */
-void bn_forget_images(void);          /* those that nothing shows */
 
 /* appkit_access.m */
 void bn_view_set_access(BNView *v, BnAccess a);

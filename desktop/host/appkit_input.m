@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-platform-macos/src/{input,keyboard,window,popup,file_drop,cursor,text_input}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-platform-macos/src/{input,keyboard,window,popup,file_drop,text_input}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* Pointer, keys, focus, overlays and drops. AppKit finds views by their frames and knows neither
  * transforms nor what a node lets through, so the stage takes every event of its nodes, finds the
  * node itself and goes up from it. AppKit's own controls get theirs directly. */

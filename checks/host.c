@@ -936,7 +936,7 @@ static void frame(uint64_t id, float x, float y, float w, float h) { u8(BN_OP_FR
 static uint32_t seen(int x, int y) {
     GdkPaintable *window = gtk_widget_paintable_new(GTK_WIDGET(bn_stage));
     GtkSnapshot *snap = gtk_snapshot_new();
-    gdk_paintable_snapshot(window, snap, 500, 400);
+    gdk_paintable_snapshot(window, snap, gtk_widget_get_width(GTK_WIDGET(bn_stage)), gtk_widget_get_height(GTK_WIDGET(bn_stage)));
     GskRenderNode *node = gtk_snapshot_free_to_node(snap);
     paper = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, SIDE, SIDE);
     cairo_t *cr = cairo_create(paper);
@@ -969,6 +969,30 @@ static void more_room(void) {
     begin(); remove_it(1); end();
 }
 
+/* The rows of a long list lie in one view, millions of points down. */
+static void far_down(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0);
+    u8(BN_OP_CONTENT); u64(1); u32(3); u8(0); u8(1); u8(1);
+    u8(BN_OP_EXTENT); u64(1); f32(60); f32(6e6f);
+    frame(1, 0, 0, 60, 40);
+    create(2, 1, 0, BN_KIND_VIEW, 0);
+    frame(2, 0, 0, 60, 6e6f);
+    for (uint64_t row = 3; row < 6; row++) {
+        create(row, 2, row > 3 ? row - 1 : 0, BN_KIND_VIEW, 0);
+        frame(row, 0, row == 3 ? 0 : row == 4 ? 2.8e6f : 5.5e6f, 60, 20);
+        u8(BN_OP_LOOK); u64(row); u32(1); u32(BLUE);
+    }
+    shown_after();
+    gboolean first = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
+    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(2.8e6f); u8(0); shown_after();
+    gboolean second = about(seen(10, 10), BLUE) && !about(seen(10, 30), BLUE);
+    begin(); u8(BN_OP_SCROLL_TO); u64(1); f32(0); f32(5.5e6f - 20); u8(0); shown_after();
+    gboolean third = !about(seen(10, 10), BLUE) && about(seen(10, 30), BLUE);
+    check(first && second && third, "a list shows its rows however far down they are");
+    begin(); remove_it(1); end();
+}
+
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "all";
     uint32_t seeds = argc > 2 ? (uint32_t)atoi(argv[2]) : 60;
@@ -994,6 +1018,7 @@ int main(int argc, char **argv) {
         steps_inside(TRUE);
         posts_of_threads();
         more_room();
+        far_down();
         extremes();
         cut_short();
         broken_bytes(100 * seeds);
@@ -1008,6 +1033,7 @@ int main(int argc, char **argv) {
         sides();
     } else if (!strcmp(mode, "room")) {
         more_room();
+        far_down();
     } else if (!strcmp(mode, "speed")) {
         speed();
     } else if (!strcmp(mode, "extremes")) {

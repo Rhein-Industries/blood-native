@@ -11,6 +11,7 @@ base            components, made of nodes
 work            jobs on other threads, files, programs
 native          the tree, events, keys, layout, the comparison    pure Blood, no platform code
 desktop         runs an app in a window
+system          asks the desktop: dialogs, notifications, a tray icon         answers on Linux only so far
 host            real views: GTK 4, AppKit, Win32                  C, behind one small interface
 ```
 

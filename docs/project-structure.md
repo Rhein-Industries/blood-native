@@ -56,6 +56,7 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 | `native` | The view, its widgets, events, `cx` |
 | `desktop` | Running an app in a window |
 | `console` | Running an app in a terminal |
+| `system` | What an app asks of the desktop: dialogs for files, notifications, a tray icon. Answers on Linux only so far. |
 | `base` | Components |
 | `work` | Jobs on other threads, files, programs, values that load |
 | `style`, `layout` | Looks, and the types behind sizes and places |

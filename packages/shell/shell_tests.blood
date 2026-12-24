@@ -1,0 +1,146 @@
+namespace shell
+
+priv fn sh(script: str) -> Command { Command { program: "/bin/sh", args: ["-c", script.clone()] } }
+
+/// What a program wrote, and how it ended if it did.
+priv struct Heard { bytes: Vec<u8> = [], ended: Option<pty.ExitStatus> = .None }
+
+/// Listens to `program` until its output contains `wanted`, until it ended if that is empty, or for ten seconds.
+priv fn listen(program: Program, wanted: str = "") -> Heard needs { Programs, Watch } {
+    let h = Heard {}
+    let since = std.perf.now_ns()
+    while std.perf.now_ns() - since < 10000000000 {
+        for n in move Programs.news() {
+            if n.program != program { continue }
+            match n.what {
+                .Output(bytes) => { assert h.ended.is_none(); h.bytes.append_copy(bytes) }
+                .Ended(status) => { assert h.ended.is_none(); h.ended = .Some(status) }
+            }
+        }
+        if h.ended is .Some(_) || (!wanted.is_empty() && h.text().contains(wanted)) { break }
+        let _ = Watch.wait(1000.0)
+    }
+    h
+}
+
+priv fn Heard.text(h: Heard) -> str { std.text.from_utf8_lossy(h.bytes.view_of()) }
+
+test "a program runs in a terminal and ends" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("echo \"$$TERM\"; stty size; tty >/dev/null && echo yes; exit 3"), 30, 5)?
+        let h = listen(p)
+        assert h.text() == "xterm-256color\r\n5 30\r\nyes\r\n"
+        assert h.ended is .Some(s) && s.code() == .Some(3)
+    }
+}
+
+test "input, a new size and a signal reach the program" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("trap 'stty size' WINCH; trap 'echo bye; exit 0' TERM; echo ready; read line; echo \"got $$line\"; while :; do sleep 0.02; done"), 30, 5)?
+        let _ = listen(p, "ready")
+        Programs.write(p, std.bytes.of_str("hi 中\r"))
+        let typed = listen(p, "got hi 中")
+        assert typed.text().contains("got hi 中")
+        Programs.resize(p, 41, 7)
+        let sized = listen(p, "7 41")
+        assert sized.text().contains("7 41")
+        Programs.signal(p, .Terminate)
+        let h = listen(p)
+        assert h.text().contains("bye")
+        assert h.ended is .Some(s) && s.is_success()
+    }
+}
+
+test "all of a long output comes, in order, before the end" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("stty -opost; seq 1 200000"), 80, 24)?
+        let h = listen(p)
+        assert h.ended is .Some(_)
+        let text = h.text()
+        assert text.len() == 1288895
+        assert text.starts_with("1\n2\n3\n")
+        assert text.ends_with("\n199999\n200000\n")
+    }
+}
+
+test "input that the program does not read yet waits for it" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("stty raw -echo; echo ready; sleep 0.3; head -c 300000 | wc -c"), 80, 24)?
+        let _ = listen(p, "ready")
+        // Far more than a terminal's buffer holds.
+        Programs.write(p, std.bytes.of_str("0123456789".repeat(30000)))
+        let h = listen(p)
+        assert h.text().contains("300000")
+    }
+}
+
+test "a program ends even if something it started keeps the terminal" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("trap '' HUP; sleep 30 & echo $$!"), 80, 24)?
+        let since = std.perf.now_ns()
+        let h = listen(p)
+        assert h.ended is .Some(_)
+        assert std.perf.now_ns() - since < 9000000000
+        // It would go on for a while after this test.
+        let _ = listen(Programs.start(sh("kill ${h.text().trim()}"), 80, 24)?)
+    }
+}
+
+test "nothing more is heard of a closed program, and it hangs up" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("echo ready; while :; do echo on; sleep 0.01; done"), 80, 24)?
+        let _ = listen(p, "ready")
+        let other = Programs.start(sh("cat"), 80, 24)?
+        assert other != p
+        Programs.close(p)
+        Programs.write(p, std.bytes.of_str("x"))
+        for _i in 0..5u64 {
+            let _ = Watch.wait(20.0)
+            for n in move Programs.news() { assert n.program == other }
+        }
+        // The other one still works.
+        Programs.write(other, std.bytes.of_str("here\r"))
+        let h = listen(other, "here\r\nhere")
+        assert h.text() == "here\r\nhere\r\n"
+    }
+}
+
+test "a quiet program wakes nobody" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("echo ready; read line"), 80, 24)?
+        let _ = listen(p, "ready")
+        let _ = Programs.news()
+        while Watch.wait(50.0) != 0 { let _ = Programs.news() }
+        let since = std.perf.now_ns()
+        assert Watch.wait(100.0) == 0
+        assert std.perf.now_ns() - since >= 90000000
+    }
+}
+
+test "programs hear that the app is gone" {
+    let mark = "/tmp/blood-shell-test-${std.perf.now_ns()}"
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let p = Programs.start(sh("trap 'echo saved > $mark; exit' HUP; echo ready; while :; do sleep 0.01; done"), 80, 24)?
+        let _ = listen(p, "ready")
+    }
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let h = listen(Programs.start(sh("cat $mark && rm $mark"), 80, 24)?)
+        assert h.text() == "saved\r\n"
+    }
+}
+
+test "a program that is not there is an error" {
+    provide { Programs.Live, pty.PtySys, std.os.Libc, Watch } {
+        let found = try { let _ = Programs.start(Command { program: "/nowhere/no-such-program" }, 80, 24)?; true } catch {
+            std.sys.IoError { kind: .NotFound, .. } => false
+            _ => ?
+        }
+        assert !found
+    }
+}
+
+test "the user's own shell" {
+    let own = std.sys.EnvMap.from([("SHELL", "/bin/some")])?
+    provide { std.sys.Env.Fixed(move own) } { assert login().program == "/bin/some" }
+    provide { std.sys.Env.Empty } { assert login().program == "/bin/sh" }
+}

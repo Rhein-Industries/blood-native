@@ -117,6 +117,10 @@ def names_in(text, known):
     return {n for n in re.findall(r"(?<![\w.])([a-z_]\w*)\.", text) if n in known}
 
 
+# What an app grants: `base` brings the terminal, whose packages have C code and read the environment.
+GRANTS = {"base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true"}
+
+
 def sample_package(page, known):
     """The package made from the samples of a page: its name and its files, or None without samples."""
     parts = parts_of(page)
@@ -173,7 +177,7 @@ def sample_package(page, known):
         if code:
             for missing in sorted(used - deps.keys()): problem(page, line, f"the samples use `{missing}`, which this manifest lacks")
     if not out: return None
-    for n in used: needs.setdefault(n, f'Dep {{ name: "{n}"{", allow_ffi: true" if n in ("desktop", "net") else ""} }}')
+    for n in used: needs.setdefault(n, f'Dep {{ name: "{n}"{GRANTS.get(n, "")} }}')
     deps = ", ".join(needs[n] for n in sorted(needs))
     # What reaches for C itself has to say so.
     ffi = "    ffi: Ffi {}\n" if "std.os.Libc" in "\n".join(out) else ""

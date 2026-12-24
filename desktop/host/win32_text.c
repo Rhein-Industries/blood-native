@@ -455,7 +455,7 @@ static void find_lines(BnPara *p) {
     UINT32 n = 0, c = 0;
     p->layout->v->GetLineMetrics(p->layout, NULL, 0, &n);
     p->layout->v->GetClusterMetrics(p->layout, NULL, 0, &c);
-    BnLine *m = bn_alloc((size_t)(n + 1) * sizeof *m);
+    BnTextLine *m = bn_alloc((size_t)(n + 1) * sizeof *m);
     BnCluster *k = bn_alloc((size_t)(c + 1) * sizeof *k);
     if (FAILED(p->layout->v->GetLineMetrics(p->layout, m, n, &n))) n = 0;
     if (FAILED(p->layout->v->GetClusterMetrics(p->layout, k, c, &c))) c = 0;

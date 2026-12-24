@@ -1,0 +1,250 @@
+/// Programs on pseudo-terminals, for terminals in an app. nsh leaves this to its apps.
+namespace shell
+
+/// The program to run, usually a shell.
+pub struct Command {
+    /// A path, or a name that is looked up in `PATH`.
+    pub program: str
+    pub args: Vec<str> = []
+    /// Where it works. Empty: where the app does.
+    pub directory: str = ""
+    /// Variables on top of the app's own. `TERM` and `COLORTERM` are set unless they are here.
+    pub env: Vec<(str, str)> = []
+}
+
+/// The user's own shell, as `SHELL` names it, or `/bin/sh`.
+pub fn login() -> Command needs { std.sys.Env } {
+    let own = std.sys.Env.var("SHELL") ?? ""
+    Command { program: if own.is_empty() { "/bin/sh" } else { move own } }
+}
+
+/// A program that was started. It stays the same number after the program ended, and no other gets it.
+@derive(Copy, Eq, Show) pub struct Program { priv id: u64 }
+
+@derive(Eq, Show) pub enum What {
+    /// It wrote this. A character or an escape sequence can go on in the next piece.
+    Output(Vec<u8>)
+    /// It ended, and this is the last that is heard of it.
+    Ended(pty.ExitStatus)
+}
+
+@derive(Eq, Show) pub struct News { pub program: Program, pub what: What }
+
+/// Whose post it is that tells of news.
+pub const POST: str = "shell"
+
+/// Runs programs without waiting for them. Whenever one wrote something or ended, the app gets an empty post
+/// of `POST`. It asks for `news` then, or it hears nothing more of that program. So look for the post at the
+/// start of `draw`, whatever the window shows:
+///
+///     if v.post(shell.POST).is_some() { v.send(.Programs); v.stop() }
+///
+/// and in `on`:
+///
+///     .Programs => for n in shell.Programs.news() { .. }
+///
+/// An app without a window waits with `Watch.wait`.
+///
+/// Whatever goes wrong with a program that runs shows as its end.
+pub service Programs {
+    /// Starts a program in a terminal of `cols` by `rows` cells. Many draw for the size they start with,
+    /// so wait until the view knows its own.
+    fn start(command: Command, cols: u64, rows: u64) -> Program fails { std.sys.IoError }
+    /// Hands a program input. What it does not read now it gets later.
+    fn write(program: Program, bytes: [u8])
+    /// Tells a program that its terminal has another size.
+    fn resize(program: Program, cols: u64, rows: u64)
+    /// Sends a signal to a program and to what it started.
+    fn signal(program: Program, signal: pty.Signal)
+    /// Takes a program its terminal away and forgets it: it hears `Hangup`, and `news` tells nothing more
+    /// about it. One that stays all the same ends with the app.
+    fn close(program: Program)
+    /// What the programs did since the last call.
+    fn news() -> Vec<News>
+}
+
+/// Wakes the app's main loop, see `watch.c`.
+pub extern service Watch {
+    fn output(fd: i32, writes: u32) -> i32 = "bn_watch"
+    fn forget(fd: i32) = "bn_watch_forget"
+    fn end(pid: i32) -> i32 = "bn_watch_end"
+    /// For an app without a window: waits up to `ms` milliseconds for news. Nonzero when there are some.
+    fn wait(ms: f64) -> u32 = "bn_watch_wait"
+}
+
+/// How much is read of one program for one `news`, so that one that writes without end leaves time to draw.
+priv const MOST: u64 = 262144
+/// How long programs get to end by themselves when the app does, in milliseconds. Shells save their history then.
+priv const FAREWELL: u64 = 300
+
+priv linear struct Running {
+    program: Program
+    pty: pty.Pty
+    /// Input that waits. The program took the first `sent` bytes of it.
+    input: Vec<u8>
+    sent: u64
+    /// The app closed it.
+    closed: bool
+    /// Its terminal is gone.
+    done: bool
+}
+
+priv linear struct Table { all: Vec<Running>, last: u64 }
+
+/// Programs of this system. They end with the block that provides this.
+pub layer Programs.Live: Programs needs { pty.PtySys, std.os.Libc, Watch } {
+    let table: std.sync.Shared<std.sync.Mutex<Table>> = std.sync.Shared.new_mutex<Table>(Table { all: Vec.new_linear<Running>(), last: 0 })
+    defer end_all(move table)
+
+    fn start(command: Command, cols: u64, rows: u64) -> Program fails { std.sys.IoError } {
+        let p = spawn(command, cols, rows)?
+        std.sync.Shared.with_mutex(table) { mut t => t.add(move p) }
+    }
+    fn write(program: Program, bytes: [u8]) {
+        std.sync.Shared.with_mutex(table) { mut t =>
+            if t.find(program) is .Some(i) {
+                t.all[i].input.append_copy(bytes.to_vec())
+                t.all[i].send()
+                t.all[i].watch()
+            }
+        }
+    }
+    fn resize(program: Program, cols: u64, rows: u64) {
+        std.sync.Shared.with_mutex(table) { mut t => if t.find(program) is .Some(i) { t.all[i].pty.resize(cells(cols, rows)) ?? () } }
+    }
+    fn signal(program: Program, signal: pty.Signal) {
+        std.sync.Shared.with_mutex(table) { mut t => if t.find(program) is .Some(i) { t.all[i].pty.signal(signal) ?? () } }
+    }
+    fn close(program: Program) {
+        std.sync.Shared.with_mutex(table) { mut t =>
+            if t.find(program) is .Some(i) {
+                t.all[i].closed = true
+                t.all[i].input = []
+                t.all[i].sent = 0
+                t.all[i].pty.signal(.Hangup) ?? ()
+            }
+        }
+    }
+    fn news() -> Vec<News> { std.sync.Shared.with_mutex(table) { mut t => t.news() } }
+}
+
+/// `Programs.Live` with all that it needs, for the `provide` of an app.
+pub layer Live = { Programs.Live, pty.PtySys, std.os.Libc, Watch }
+
+priv fn cells(cols: u64, rows: u64) -> pty.WinSize {
+    pty.WinSize.new(std.num.clamp(rows, 1, 65535).to_u16(), std.num.clamp(cols, 1, 65535).to_u16())
+}
+
+priv fn spawn(command: Command, cols: u64, rows: u64) -> pty.Pty needs { pty.PtySys, std.os.Libc, Watch } fails { std.sys.IoError } {
+    let env: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor")]
+    for e in command.env { env.push(e.clone()) }
+    let p = pty.Pty.spawn(command.program, command.args, pty.SpawnOptions { cwd: command.directory.clone(), env: .Overlay(env), size: cells(cols, rows) })?
+    let trouble = 0i32
+    if p.wait_handle().as_raw_fd() is .Some(fd) {
+        std.os.fcntl_nonblocking(fd, true) ?? ()
+        trouble = Watch.output(fd, 0)
+    }
+    if trouble == 0 { trouble = Watch.end(p.process_id().raw().to_i32()) }
+    if trouble != 0 {
+        // Nobody would hear of it.
+        if p.wait_handle().as_raw_fd() is .Some(fd) { Watch.forget(fd) }
+        let _ = pty.Pty.kill_and_close(move p)
+        fail std.sys.io_of(trouble, command.program)
+    }
+    p
+}
+
+/// The place of a program that the app did not close.
+priv fn Table.find(t: Table, program: Program) -> Option<u64> {
+    for i in 0..t.all.len() { if t.all[i].program == program && !t.all[i].closed { return .Some(i) } }
+    .None
+}
+
+priv fn Table.add(mut t: Table, move p: pty.Pty) -> Program {
+    t.last += 1
+    let program = Program { id: t.last }
+    t.all.push_linear(Running { program, pty: move p, input: [], sent: 0, closed: false, done: false })
+    program
+}
+
+/// Asks to be told when there is something to read, or room for the input that waits.
+priv fn Running.watch(r: Running) needs { Watch } {
+    if r.done { return }
+    if r.pty.wait_handle().as_raw_fd() is .Some(fd) { let _ = Watch.output(fd, if r.input.is_empty() { 0 } else { 1 }) }
+}
+
+/// Writes as much input as the program takes now.
+priv fn Running.send(mut r: Running) needs { pty.PtySys, std.os.Libc } {
+    while r.sent < r.input.len() && !r.done {
+        let n = try { r.pty.write_some(r.input[r.sent..r.input.len()])? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            // It is gone, or about to be. What it wrote can still be read.
+            std.sys.IoError { .. } => r.input.len() - r.sent
+        }
+        if n == 0 { break }
+        r.sent += n
+    }
+    // Moving the rest to the front costs its length, so not for every few bytes the program takes.
+    if r.sent * 2 >= r.input.len() {
+        r.input = r.input[r.sent..r.input.len()].to_vec()
+        r.sent = 0
+    }
+}
+
+/// Reads what is there, up to `MOST` bytes.
+priv fn Running.read(mut r: Running) -> Vec<u8> needs { pty.PtySys, std.os.Libc } {
+    let out = std.bytes.Bytes.new()
+    while out.len() < MOST && !r.done {
+        let n = try { r.pty.read_some(mut out)? } catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => break
+            std.sys.IoError { .. } => { r.done = true; 0 }
+        }
+        if n == 0 { r.done = true }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn Table.news(mut t: Table) -> Vec<News> needs { pty.PtySys, std.os.Libc, Watch } {
+    let out: Vec<News> = []
+    let i = 0
+    while i < t.all.len() {
+        // Asked first, for what it wrote before it ended has to come before that.
+        let ended = t.all[i].pty.try_wait()
+        let program = t.all[i].program
+        let heard = !t.all[i].closed
+        let bytes = t.all[i].read()
+        let more = bytes.len() >= MOST
+        if heard && !bytes.is_empty() { out.push(News { program, what: .Output(move bytes) }) }
+        if ended is .Some(status) && !more && t.all.try_remove(i) is .Some(r) {
+            let _ = drop_running(move r)
+            if heard { out.push(News { program, what: .Ended(status) }) }
+            continue
+        }
+        t.all[i].send()
+        if t.all[i].done && t.all[i].pty.wait_handle().as_raw_fd() is .Some(fd) { Watch.forget(fd) } else { t.all[i].watch() }
+        i += 1
+    }
+    out
+}
+
+/// Lets go of a program that has ended.
+priv fn drop_running(move r: Running) -> pty.ExitStatus needs { pty.PtySys, std.os.Libc, Watch } {
+    let Running { pty: p, .. } = move r
+    if p.wait_handle().as_raw_fd() is .Some(fd) { Watch.forget(fd) }
+    pty.Pty.kill_and_close(move p)
+}
+
+priv fn end_all(move table: std.sync.Shared<std.sync.Mutex<Table>>) needs { pty.PtySys, std.os.Libc, Watch } {
+    std.sync.Shared.release_mutex_with(move table) { move t =>
+        let Table { all, .. } = move t
+        for r in mut all { r.pty.signal(.Hangup) ?? () }
+        let since = std.perf.now_ns()
+        while !all.is_empty() {
+            let left: u64 = 0
+            for r in mut all { if r.pty.try_wait().is_none() { let _ = r.read(); left += 1 } }
+            if left == 0 || std.perf.now_ns() - since > FAREWELL * 1000000 { break }
+            let _ = Watch.wait(10.0)
+        }
+        Vec.drain_with(move all) { move r => { let _ = drop_running(move r) } }
+    }
+}

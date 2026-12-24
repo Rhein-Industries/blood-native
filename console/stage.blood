@@ -10,11 +10,6 @@ priv const WHEEL_COLS: i64 = 6
 /// Presses this close together, in milliseconds, count as a double click.
 priv const CLICK_MS: f64 = 500.0
 
-// What `answer` puts among the commands to say that the app had a use for a key: it sent a message,
-// or it stopped the key on its way. Neither does anything by itself.
-const SENT: u64 = 0
-const STOPPED: u64 = native.ROOT
-
 /// What the mouse did, at a cell.
 @derive(Copy, Eq, Show) pub enum Act { Down, Up, Move, WheelUp, WheelDown, WheelLeft, WheelRight, Leave }
 
@@ -37,17 +32,31 @@ const STOPPED: u64 = native.ROOT
 priv enum Done { Key(native.Key), Mouse(Mouse, f64), Paste(str) }
 
 /// What the terminal has to do besides showing the screen.
-pub enum Errand { Title(str), Copy(str), Open(str) }
+pub enum Errand {
+    Title(str)
+    Copy(str)
+    Open(str)
+    /// Ask for what another program put into the clipboard and give it to `Stage.hand`.
+    Fetch(u64)
+    /// For what is around the app: see `native.Outside`.
+    Post(native.Post)
+}
 
 pub struct Stage {
     pub cols: i64
     pub rows: i64
     pub theme: Theme
+    /// Points to a cell.
+    pub cell: layout.Size = layout.Size { w: CELL_W, h: CELL_H }
+    /// The system under the terminal, for the app.
+    pub os: native.Os = .Linux
     pub pic: Picture
     pub paper: Paper
     pub errands: Vec<Errand> = []
     /// The screen has to be painted again.
     pub stale: bool = true
+    /// The user asked for the messages that programs left on standard error and in the log.
+    pub shows_log: bool = false
     pub desk: Desk = Desk {}
     /// Whether the terminal has the keyboard.
     pub active: bool = true
@@ -58,6 +67,12 @@ pub struct Stage {
     offsets: Map<u64, Offset>
     /// The scroll positions the app knows, in points.
     priv told: Map<u64, layout.Point>
+    /// What each field with `WANTS_SELECT` was last heard to have selected.
+    priv selected: Map<u64, (u64, u64)>
+    /// The pictures whose loading was told, by the nodes that want to know.
+    priv loaded: Map<u64, str>
+    /// Where the caret is that a node with `WANTS_TEXT` draws itself, in points from its corner.
+    priv types_at: Option<(u64, layout.Rect)> = .None
     /// The values of sliders: what the app declared, and where the user has it.
     priv levels: Map<u64, Level>
     // The keyboard.
@@ -101,7 +116,7 @@ pub struct Stage {
 pub fn Stage.new(cols: i64, rows: i64, theme: Theme) -> Stage {
     let s = Stage {
         cols, rows, theme, pic: Picture.new(), paper: Paper.new(cols, rows, theme)
-        offsets: Map.new(), told: Map.new(), levels: Map.new()
+        offsets: Map.new(), told: Map.new(), levels: Map.new(), selected: Map.new(), loaded: Map.new()
     }
     s.push_env()
     move s
@@ -114,7 +129,7 @@ priv fn replaces(a: native.Signal, b: native.Signal) -> bool {
         (.Env(_), .Env(_)) => true
         (.Input(x), .Input(y)) => x.id == y.id && match (x.input, y.input) {
             (.Pointer(p), .Pointer(q)) => p.phase == q.phase && p.button == q.button && (p.phase == .Move || p.phase == .Hover)
-            (.Scroll(_), .Scroll(_)) | (.Text(_), .Text(_)) | (.Number(_), .Number(_)) => true
+            (.Scroll(_), .Scroll(_)) | (.Text(_), .Text(_)) | (.Number(_), .Number(_)) | (.Select { .. }, .Select { .. }) => true
             _ => false
         }
         _ => false
@@ -172,9 +187,18 @@ pub fn Stage.next(mut s: Stage) -> Option<native.Signal> {
 
 /// Tells the app the colors and the size of the terminal, which has it draw everything again.
 pub fn Stage.push_env(mut s: Stage) {
-    // A terminal shows steps, not motion, so animations end at once.
-    s.push(.Env(native.Env { width: s.cols.to_f64() * CELL_W, height: s.rows.to_f64() * CELL_H, dark: s.theme.dark, reduced_motion: true, rtl: s.rtl, active: s.active, os: .Terminal }))
+    let cells = s.cells()
+    s.push(.Env(native.Env {
+        width: s.cols.to_f64() * cells.size.w, height: s.rows.to_f64() * cells.size.h, cell: cells.size, os: s.os, dark: s.theme.dark
+        // A terminal shows steps, not motion, so animations end at once.
+        reduced_motion: true, high_contrast: s.theme.depth == .Mono, rtl: s.rtl, active: s.active
+        // Whatever texts are measured with has changed if this has.
+        fonts: cells.how().to_u32()
+    }))
 }
+
+/// What the layout depends on besides the tree.
+pub fn Stage.cells(s: Stage) -> Cells { Cells { size: s.cell, method: s.pic.method, few: s.theme.depth == .Mono || s.theme.depth == .C16 } }
 
 pub fn Stage.resize(mut s: Stage, cols: i64, rows: i64) {
     if cols == s.cols && rows == s.rows { return }
@@ -186,7 +210,7 @@ pub fn Stage.resize(mut s: Stage, cols: i64, rows: i64) {
 
 pub fn Stage.recolor(mut s: Stage, theme: Theme) {
     if theme == s.theme { return }
-    let told = theme.dark != s.theme.dark
+    let told = theme.dark != s.theme.dark || theme.depth != s.theme.depth
     s.theme = theme
     s.stale = true
     if told { s.push_env() }
@@ -252,29 +276,23 @@ pub fn Stage.show(mut s: Stage, nodes: Vec<native.Node>, u: native.Update) {
     let sized = s.paper.cols != s.cols || s.paper.rows != s.rows
     if fresh || sized {
         s.sync(nodes)
-        s.pic.sheet.arrange(nodes, s.cols, s.rows, s.pic.method, s.theme.depth == .Mono || s.theme.depth == .C16, s.pic.images)
+        s.pic.sheet.arrange(nodes, s.cells())
         s.settle(nodes)
         s.stale = true
     }
-    let used = false
     let moves = false
-    for c in u.commands {
-        match c {
-            // A container may only watch the keys on their way, so for Tab a message is not enough.
-            .Reveal(id) => if id == STOPPED || (id == SENT && !(s.spare is .Some(k) && k.key == "Tab")) { used = true }
-            .Focus(_) | .Blur => moves = true
-            _ => {}
-        }
-    }
-    if std.mem.replace(mut s.spare, .None) is .Some(k) && !used && !moves { s.fall_back(nodes, k) }
+    for c in u.commands { if c is .Focus(_) | .Blur { moves = true } }
+    if std.mem.replace(mut s.spare, .None) is .Some(k) && !u.used && !moves { s.fall_back(nodes, k) }
     // What is under the pointer now is found out with the next frame, not at once: a box that
     // moves away from the pointer when it is hovered would keep the app busy without end.
     if fresh {
         s.follow_focus(nodes, moves)
         s.forget(nodes)
+        s.tell_loaded(nodes)
         s.shifted = true
     }
     for c in u.commands { s.obey(nodes, c) }
+    if s.keyed { s.tell_selection(nodes) }
 }
 
 /// Lets go of what the pointer held or marked, if that is gone.
@@ -315,39 +333,50 @@ priv fn Stage.sync(mut s: Stage, nodes: Vec<native.Node>) {
     for id in s.levels.keys_view() { if !live.contains(id) { gone.push(id) } }
     for id in s.offsets.keys_view() { if !live.contains(id) { gone.push(id) } }
     for id in s.told.keys_view() { if !live.contains(id) { gone.push(id) } }
-    for id in gone { let _ = s.pic.fields.remove(id); let _ = s.levels.remove(id); let _ = s.offsets.remove(id); let _ = s.told.remove(id) }
+    for id in gone { let _ = s.pic.fields.remove(id); let _ = s.selected.remove(id); let _ = s.levels.remove(id); let _ = s.offsets.remove(id); let _ = s.told.remove(id) }
+}
+
+/// Tells the nodes that want to know what came of loading their pictures.
+priv fn Stage.tell_loaded(mut s: Stage, nodes: Vec<native.Node>) {
+    let live: Set<u64> = Set.new()
+    for n in nodes {
+        let .Image(i) = n.content else { continue }
+        if (n.wants & native.WANTS_LOAD) == 0 || i.uri.is_empty() { continue }
+        let _ = live.insert(n.id)
+        if !s.pic.images.knows(i.uri) || s.loaded.get_view(n.id) is .Some(u) && u == i.uri { continue }
+        s.loaded.insert(n.id, i.uri.clone())
+        s.send(n.id, .Loaded(s.pic.images.size(i.uri).0 > 0))
+    }
+    let old: Vec<u64> = [id for id in s.loaded.keys_view() if !live.contains(id)]
+    for id in old { let _ = s.loaded.remove(id) }
+}
+
+/// Tells the field with the focus where its cursor stands now and what it selects, if it wants to know.
+priv fn Stage.tell_selection(mut s: Stage, nodes: Vec<native.Node>) {
+    let id = s.pic.touch.focus
+    let .Some(i) = s.index(id) else { return }
+    if (nodes[i].wants & native.WANTS_SELECT) == 0 { return }
+    let .Some(e) = s.pic.fields.get_view(id) else { return }
+    let now = e.range()
+    if s.selected.lookup(id) == .Some(now) { return }
+    s.selected.insert(id, now)
+    s.send(id, .Select { from: now.0, to: now.1 })
 }
 
 /// Works out the places again after scrolling, and tells the app about positions that changed.
 fn Stage.settle(mut s: Stage, nodes: Vec<native.Node>) {
-    s.pic.sheet.settle(nodes, mut s.offsets, s.told, s.cols, s.rows)
+    s.pic.sheet.settle(nodes, mut s.offsets, s.cols, s.rows)
     for i in 0..nodes.len() {
         if !(nodes[i].content is .Scroll(_)) { continue }
         let id = nodes[i].id
-        let now = s.in_points(nodes, i)
-        let was = s.told.lookup(id) ?? layout.Point {}
-        if (now.x - was.x).abs() < 0.5 && (now.y - was.y).abs() < 0.5 { continue }
+        let at = s.place(i).offset
+        let now = layout.Point { x: at.x.to_f64() * s.cell.w, y: at.y.to_f64() * s.cell.h }
+        if now == (s.told.lookup(id) ?? layout.Point {}) { continue }
         s.told.insert(id, now)
         s.send(id, .Scroll(now))
     }
     s.stale = true
 }
-
-/// How far a node can be scrolled in points, as the app sees it.
-priv fn reach_of(n: native.Node) -> layout.Point {
-    layout.Point {
-        x: std.f64.max(n.extent.w - (n.frame.w - n.border.left - n.border.right), 0.0)
-        y: std.f64.max(n.extent.h - (n.frame.h - n.border.top - n.border.bottom), 0.0)
-    }
-}
-
-/// The scroll position in points: the same share of the way as in cells.
-priv fn Stage.in_points(s: Stage, nodes: Vec<native.Node>, i: u64) -> layout.Point {
-    let p = s.place(i)
-    let most = reach_of(nodes[i])
-    layout.Point { x: matched(p.offset.x, p.range_x, most.x, CELL_W), y: matched(p.offset.y, p.range_y, most.y, CELL_H) }
-}
-priv fn matched(at: i64, range: i64, most: f64, unit: f64) -> f64 { if range > 0 && most > 0.0 { at.to_f64() * most / range.to_f64() } else { at.to_f64() * unit } }
 
 /// Scrolls a node to a cell. Returns whether it moved.
 priv fn Stage.scroll_to(mut s: Stage, nodes: Vec<native.Node>, i: u64, to: Offset) -> bool {
@@ -396,23 +425,33 @@ priv fn Stage.obey(mut s: Stage, nodes: Vec<native.Node>, c: native.Command) {
         .Blur => s.focus_on(nodes, 0, false)
         .Reveal(id) => if s.index(id) is .Some(i) { s.reveal(nodes, i) }
         .ScrollTo { id, to, .. } => if s.index(id) is .Some(i) {
-            let p = s.place(i)
-            let most = reach_of(nodes[i])
-            let x = if most.x > 0.0 && p.range_x > 0 { to.x * p.range_x.to_f64() / most.x } else { to.x / CELL_W }
-            let y = if most.y > 0.0 && p.range_y > 0 { to.y * p.range_y.to_f64() / most.y } else { to.y / CELL_H }
-            let _ = s.scroll_to(nodes, i, Offset { x: nearest(x).to_i64(), y: nearest(y).to_i64() })
+            // Between two rows it goes on to the next, so that what was asked for is in sight.
+            let _ = s.scroll_to(nodes, i, Offset { x: edge(to.x / s.cell.w), y: edge(to.y / s.cell.h) })
         }
         .Select { id, from, to } => {
-            if s.pic.fields.contains(id) { let e = s.pic.fields.remove(id) ?? Entry {}; e.select(from, to); s.pic.fields.insert(id, move e); s.stale = true }
+            if s.pic.fields.contains(id) {
+                let e = s.pic.fields.remove(id) ?? Entry {}
+                e.select(from, to)
+                // The app knows what it asked for.
+                s.selected.insert(id, e.range())
+                s.pic.fields.insert(id, move e)
+                s.stale = true
+            }
         }
         .Title(t) => s.errands.push(.Title(t.clone()))
         .Copy(t) => s.copy_out(t)
+        .Paste(id) => if s.desk.clip.is_empty() { s.errands.push(.Fetch(id)) } else { s.hand(id, s.desk.clip) }
+        .TypeAt { id, at } => { s.types_at = .Some((id, at)); s.stale = true }
+        .Post(p) => s.errands.push(.Post(p.clone()))
         .OpenUrl(u) => s.errands.push(.Open(u.clone()))
         // The window belongs to the terminal.
         .Resize { .. } | .Minimize | .Maximize | .Fullscreen(_) => {}
         .Quit => {}
     }
 }
+
+/// Gives a node the text it asked for with `Command.Paste`.
+pub fn Stage.hand(mut s: Stage, id: u64, text: str) { s.send(id, .Paste(text.clone())) }
 
 /// Opens what a link in a text leads to. One into the app itself is not the system's to open.
 priv fn Stage.follow_link(mut s: Stage, url: str) { if address_of(url) is .Some(a) { s.errands.push(.Open(move a)) } }
@@ -429,6 +468,21 @@ pub fn Stage.focused(s: Stage) -> u64 { s.pic.touch.focus }
 
 /// Whether a field is being edited.
 pub fn Stage.edits(s: Stage) -> bool { s.pic.fields.contains(s.pic.touch.focus) }
+
+/// The node with the focus if text is typed into it that it draws itself.
+priv fn Stage.typed_into(s: Stage, nodes: Vec<native.Node>) -> Option<u64> {
+    match s.index(s.pic.touch.focus) { .Some(i) if (nodes[i].wants & native.WANTS_TEXT) != 0 && !(nodes[i].content is .Field(_)) => .Some(i), _ => .None }
+}
+
+/// Where the cursor of the terminal goes for that. Input methods show there what they compose.
+priv fn Stage.caret(s: Stage, nodes: Vec<native.Node>) -> Option<Mark> {
+    let .Some(i) = s.typed_into(nodes) else { return .None }
+    let .Some(t) = s.types_at else { return .None }
+    if t.0 != nodes[i].id { return .None }
+    let p = s.place(i)
+    let at = Mark { x: p.rect.left + cell_of(t.1.x / s.cell.w + 0.01), y: p.rect.top + cell_of((t.1.y + t.1.h / 2.0) / s.cell.h) }
+    if p.shown && p.seen().has(at.x, at.y) { .Some(at) } else { .None }
+}
 
 /// Whether the focus is shown, as after a key.
 fn Stage.focus_seen(s: Stage) -> bool { s.pic.touch.visible }
@@ -628,13 +682,13 @@ priv fn Stage.go(mut s: Stage, nodes: Vec<native.Node>, i: u64, keyed: bool, who
 // ---- keys ----
 
 /// What a key does here if the app has no use for it.
-@derive(Copy, Eq, Show) priv enum Move { Next, Previous, Up, Down, Left, Right, PageUp, PageDown, Start, End, Back, Find, FindBack }
+@derive(Copy, Eq, Show) priv enum Move { Next, Previous, Up, Down, Left, Right, PageUp, PageDown, Start, End, Back, Find, FindBack, Leave }
 
 priv fn move_of(k: native.Key) -> Option<Move> {
     if k.mods == native.CTRL {
         return match k.key {
             "n" => .Some(.Next), "p" => .Some(.Previous), "f" => .Some(.Right), "b" => .Some(.Left)
-            "g" => .Some(.Back), "v" => .Some(.PageDown), "s" => .Some(.Find), "r" => .Some(.FindBack)
+            "g" => .Some(.Back), "v" => .Some(.PageDown), "s" => .Some(.Find), "r" => .Some(.FindBack), "c" | "C" => .Some(.Leave)
             _ => .None
         }
     }
@@ -663,6 +717,11 @@ priv fn Stage.top_overlay(s: Stage, nodes: Vec<native.Node>) -> Option<u64> {
 /// A key went down, repeats, or was let go.
 pub fn Stage.key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if nodes.len() == 0 { return }
+    s.take_key(nodes, k)
+    s.tell_selection(nodes)
+}
+
+priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if s.unsettled() { s.later.push(.Key(k.clone())); return }
     if !k.down {
         // Terminals that tell of it tell of every key, and few nodes care.
@@ -678,10 +737,8 @@ pub fn Stage.key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
         if nodes[i].content is .Field(f) && s.type_into(nodes, i, f, k) { return }
         if nodes[i].content is .Control(c) && !off_at(s, nodes, i) && s.turn(nodes[i].id, c, k) { return }
     }
-    // The way out of every app, unless something is selected.
     let marked = s.marked_text(nodes)
     if copies(k) && marked is .Some(t) { s.copy_out(t); return }
-    if k.key.lower() == "c" && k.mods == native.CTRL { s.push(.Close); return }
     if s.pic.touch.marked != 0 && !alone {
         if k.key.lower() == "a" && k.mods == native.CTRL { s.mark_all(nodes); return }
         // Any other key ends the selection, and Escape does nothing else.
@@ -691,6 +748,11 @@ pub fn Stage.key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     }
     if k.key == "Escape" && k.mods == 0 {
         if s.top_overlay(nodes) is .Some(top) { s.send(nodes[top].id, .Dismiss {}); return }
+    }
+    // What it types goes to a node that draws its text itself as text, and all else as a key.
+    if s.typed_into(nodes) is .Some(i) && !k.text.is_empty() && (k.mods & (native.CTRL | native.ALT | native.SUPER)) == 0 {
+        s.send(nodes[i].id, .Typed(k.text.clone()))
+        return
     }
     if focus is .Some(i) {
         let n = nodes[i]
@@ -806,6 +868,8 @@ priv fn Stage.fall_back(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
         .Left | .Right => if s.beside(nodes, to == .Right) is .Some(i) { s.go_to(nodes, i) }
         .PageUp | .PageDown | .Start | .End => s.page(nodes, to)
         .Back => s.back(nodes)
+        // The way out of every app that has no other use for it.
+        .Leave => s.push(.Close)
         .Find | .FindBack => s.begin_search(nodes, to == .Find)
     }
 }
@@ -977,6 +1041,11 @@ priv fn Stage.scroller(s: Stage, nodes: Vec<native.Node>, focus: Option<u64>) ->
 /// Text from the clipboard or from an input method.
 pub fn Stage.paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     if nodes.len() == 0 { return }
+    s.take_paste(nodes, text)
+    s.tell_selection(nodes)
+}
+
+priv fn Stage.take_paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     if s.unsettled() { s.later.push(.Paste(text.clone())); return }
     s.keyed = true
     if s.search_paste(nodes, text) { return }
@@ -992,12 +1061,13 @@ pub fn Stage.paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
         s.stale = true
         return
     }
+    if s.typed_into(nodes) is .Some(i) { s.hand(nodes[i].id, text); return }
     // Terminals type the paths of files that are dropped on them.
     let .Some(at) = s.at else { return }
     let .Some(i) = s.hit(nodes, at.x, at.y) else { return }
     let .Some(to) = s.wanting(nodes, i, native.WANTS_DROP) else { return }
     let files = dropped(text)
-    s.send(nodes[to].id, .Drop(if files.len() > 0 { .Files(move files) } else { .Text(text.clone()) }))
+    s.send(nodes[to].id, .Drop { what: if files.len() > 0 { .Files(move files) } else { .Text(text.clone()) }, at: s.local(nodes, to, at.x, at.y) })
 }
 
 /// The paths in a text that is nothing but paths, as a shell would read them.
@@ -1076,15 +1146,17 @@ priv fn Stage.wanting(s: Stage, nodes: Vec<native.Node>, i: u64, want: u32) -> O
 /// Where the pointer is in points of a node, as the app has it laid out.
 priv fn Stage.local(s: Stage, nodes: Vec<native.Node>, i: u64, x: i64, y: i64) -> layout.Point {
     let r = s.place(i).rect
-    let f = nodes[i].frame
-    let w = std.num.max(r.width(), 1).to_f64()
-    let h = std.num.max(r.height(), 1).to_f64()
-    layout.Point { x: ((x - r.left).to_f64() + s.part.x) * f.w / w, y: ((y - r.top).to_f64() + s.part.y) * f.h / h }
+    layout.Point { x: ((x - r.left).to_f64() + s.part.x) * s.cell.w, y: ((y - r.top).to_f64() + s.part.y) * s.cell.h }
 }
 
 /// The mouse did something. `now` counts milliseconds.
 pub fn Stage.mouse(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64) {
     if nodes.len() == 0 { return }
+    s.take_mouse(nodes, m, now)
+    s.tell_selection(nodes)
+}
+
+priv fn Stage.take_mouse(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64) {
     if s.unsettled() { s.later.push(.Mouse(m, now)); return }
     let part = layout.Point { x: m.part_x, y: m.part_y }
     let within = part.x != s.part.x || part.y != s.part.y
@@ -1576,6 +1648,7 @@ pub fn Stage.paint(mut s: Stage, nodes: Vec<native.Node>) {
     for id in s.levels.keys_view() { if s.levels.lookup(id) is .Some(l) { s.pic.levels.insert(id, l.now) } }
     s.pic.images.hang(nodes, s.pic.sheet, s.theme.depth)
     s.pic.paint(nodes, mut s.paper)
+    if s.caret(nodes) is .Some(at) { s.paper.cursor = .Some(at) }
     s.paint_search(nodes)
     if !s.active { s.paper.cursor = .None }
     s.stale = false

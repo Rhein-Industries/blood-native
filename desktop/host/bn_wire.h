@@ -617,6 +617,8 @@ typedef struct {
     float zoom_min, zoom_max; /* the user may zoom between these, both 1 if not */
     uint8_t drag_keyboard; /* a drag: 0 leaves the keyboard on the screen, 1 puts it away, 2 takes it along */
     uint8_t tap_keyboard;  /* a tap: 0 as the platform does, 1 puts it away, 2 only if nothing is pressed, 3 leaves it */
+    float snap, snap_from; /* a finger lets it rest only at `snap_from` and multiples of `snap` behind it, one by one; 0 if anywhere.
+                            * Along x if it scrolls only that way, or else along y. The app looks after hosts that leave it out */
 } BnScroll;
 static inline BnScroll bn_scroll(BnIn *in) {
     BnScroll s;
@@ -624,6 +626,8 @@ static inline BnScroll bn_scroll(BnIn *in) {
     s.wheel = bn_f32(in); s.fling = bn_f32(in);
     s.bar_inset.top = bn_f32(in); s.bar_inset.right = bn_f32(in); s.bar_inset.bottom = bn_f32(in); s.bar_inset.left = bn_f32(in);
     s.zoom_min = bn_f32(in); s.zoom_max = bn_f32(in); s.drag_keyboard = bn_u8(in); s.tap_keyboard = bn_u8(in);
+    s.snap = s.snap_from = 0;
+    if (bn_more(in)) { s.snap = bn_f32(in); s.snap_from = bn_f32(in); }
     return s;
 }
 
@@ -638,12 +642,14 @@ typedef struct {
     uint8_t leaves;  /* BN_WAY_*: with `for_good`, a finger that goes there scrolls what is around the node after all */
     float long_ms;   /* holding it so long is a long press, 0 if it is none */
     uint8_t finds;   /* BN_FINDS_* */
+    uint8_t first;   /* a finger that goes one of its `ways` is not for what scrolls inside of it, even if that could */
 } BnTouch;
 static inline BnTouch bn_touch(BnIn *in) {
     BnTouch t;
     t.slop.top = bn_f32(in); t.slop.right = bn_f32(in); t.slop.bottom = bn_f32(in); t.slop.left = bn_f32(in);
     uint8_t w = bn_u8(in);
     t.ways = w & 15; t.leaves = w >> 4; t.for_good = bn_u8(in); t.long_ms = bn_f32(in); t.finds = bn_u8(in);
+    t.first = bn_more(in) ? bn_u8(in) : 0;
     return t;
 }
 

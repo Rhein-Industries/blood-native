@@ -188,6 +188,11 @@ static GVariant *layout_of(Menu *m, uint32_t number, const Entry *e, int depth) 
     return g_variant_new("(i@a{sv}av)", (gint32)number, properties_of(e), &children);
 }
 
+static gboolean role_later(gpointer role) {
+    carry_out_role(role);
+    return G_SOURCE_REMOVE;
+}
+
 static void on_choice(Menu *m, int number, const char *what) {
     Entry *e = entry_at(m, number);
     if (strcmp(what, "clicked") || !e || e->kind != ACTION || e->disabled) return;
@@ -195,6 +200,8 @@ static void on_choice(Menu *m, int number, const char *what) {
     out_text(o, e->id);
     out_text(o, e->role);
     tell(o);
+    /* The system does what the role says, as AppKit does on macOS. The app hears of the choice before that. */
+    if (*e->role) g_timeout_add_full(G_PRIORITY_DEFAULT_IDLE, 20, role_later, g_strdup(e->role), g_free);
 }
 
 /* Says to a panel that is about to open a menu whether it has to ask for it again. */
@@ -443,7 +450,9 @@ static GVariant *on_item_property(GDBusConnection *bus, const char *sender, cons
     if (!strcmp(name, "IconPixmap")) return t->pixels ? g_variant_ref(t->pixels) : no_pixels();
     if (!strcmp(name, "ToolTip")) return g_variant_new("(s@a(iiay)ss)", "", no_pixels(), tooltip, "");
     if (!strcmp(name, "ItemIsMenu")) return g_variant_new_boolean(!t->takes_clicks);
-    if (!strcmp(name, "XAyatanaLabel") || !strcmp(name, "XAyatanaLabelGuide")) return g_variant_new_string(t->title);
+    if (!strcmp(name, "XAyatanaLabel")) return g_variant_new_string(t->title);
+    /* A guide is the widest the label gets, for its room in the panel. A title has none. */
+    if (!strcmp(name, "XAyatanaLabelGuide")) return g_variant_new_string("");
     return g_variant_new_object_path(t->menu->entries->len ? MENU_PATH : "/NO_DBUSMENU");
 }
 
@@ -647,7 +656,7 @@ static void tray_ask(const char *tag, In *in) {
     }
     if (new_icon) tray_signal(t, "NewIcon", NULL);
     if (new_tooltip) tray_signal(t, "NewToolTip", NULL);
-    if (new_title) tray_signal(t, "XAyatanaNewLabel", g_variant_new("(ss)", t->title, t->title));
+    if (new_title) tray_signal(t, "XAyatanaNewLabel", g_variant_new("(ss)", t->title, ""));
     if (had_menu != (t->menu->entries->len > 0)) tray_signal(t, "NewMenu", NULL);
     if (new_clicks) {
         /* There is no signal of its own for this one. */

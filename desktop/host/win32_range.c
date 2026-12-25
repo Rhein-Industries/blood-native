@@ -1,9 +1,11 @@
 /* Ported from nsh crates/nsh-platform-windows/src/access/uia/text.rs (Apache-2.0, Copyright 2026
  * Longbridge), changed.
  *
- * The text of a field for screen readers: what is selected, where the letters are, and moving through
- * them by characters, words and lines. */
+ * The text of a field, or of an editor that a view draws itself, for screen readers: what is selected, where the
+ * letters are, and moving through them by characters, words and lines. Of a drawn text only the places of the
+ * lines are known, so those of the letters in one are taken to be evenly wide. */
 #include "win32_access.h"
+#include <math.h>
 #include <stddef.h>
 
 enum { IS_READONLY = 40015 };
@@ -17,6 +19,73 @@ static const GUID id_range = {0x5347ad7b, 0xc355, 0x46f8, {0xaf, 0xf5, 0x90, 0x9
 
 static ITextRangeProvider *make_range(BnProvider *of, int from, int to);
 
+/* ---- the two kinds of text ---- */
+
+static WCHAR *plain(BnView *v, int *len) {
+    const BnDrawnText *d = v->drawn_text;
+    if (v->edit) return bn_edit_plain(v, len);
+    WCHAR *t = bn_alloc(((size_t)d->len + 1) * sizeof *t);
+    memcpy(t, d->text, (size_t)d->len * sizeof *t);
+    *len = d->len;
+    return t;
+}
+static BOOL has_text(const BnView *v) { return v && (v->edit || v->drawn_text); }
+static BOOL is_readonly(const BnView *v) { return v->edit ? bn_edit_readonly(v) : v->read_only || !(v->wants & BN_WANTS_TEXT); }
+
+/* The line of a drawn text around a place, or the last one before it. */
+static const BnDrawnLine *drawn_line(const BnView *v, int at) {
+    const BnDrawnText *d = v->drawn_text;
+    const BnDrawnLine *l = NULL;
+    for (int i = 0; i < d->n && (!l || d->lines[i].from <= at); i++) l = &d->lines[i];
+    return l;
+}
+static BOOL line_of(BnView *v, int at, int *from, int *to) {
+    if (v->edit) return bn_edit_line(v, at, from, to);
+    const BnDrawnText *d = v->drawn_text;
+    const BnDrawnLine *l = drawn_line(v, at);
+    if (!l) return FALSE;
+    *from = l->from;
+    *to = l + 1 < d->lines + d->n ? l[1].from : d->len; /* with the break */
+    return TRUE;
+}
+/* The left edge of a letter. */
+static BOOL spot_of(BnView *v, int at, BnBox *out) {
+    if (v->edit) return bn_edit_spot(v, at, out);
+    const BnDrawnLine *l = drawn_line(v, at);
+    if (!l) return FALSE;
+    float part = l->to > l->from ? min((float)(at - l->from) / (float)(l->to - l->from), 1) : 0;
+    *out = l->box;
+    out->left = out->right = l->box.left + (l->box.right - l->box.left) * part;
+    return TRUE;
+}
+static int near_to(BnView *v, float x, float y) {
+    if (v->edit) return bn_edit_near(v, x, y);
+    const BnDrawnText *d = v->drawn_text;
+    const BnDrawnLine *l = d->n ? d->lines : NULL;
+    for (int i = 1; i < d->n && d->lines[i].box.top <= y; i++) l = &d->lines[i];
+    if (!l) return 0;
+    float wide = l->box.right - l->box.left, part = wide > 0 ? min(max((x - l->box.left) / wide, 0), 1) : 0;
+    return l->from + (int)lroundf(part * (float)(l->to - l->from));
+}
+static void selected(BnView *v, int *from, int *to) {
+    if (v->edit) { bn_edit_selection(v, from, to); return; }
+    *from = v->drawn_text->from;
+    *to = v->drawn_text->to;
+}
+static void go_to(BnView *v, int from, int to) {
+    if (v->edit) { bn_edit_set_selection(v, from, to); return; }
+    /* The app hears of it in bytes and selects it. */
+    const WCHAR *t = v->drawn_text->text;
+    BnEvent e = {.kind = BN_EV_SELECT, .id = v->id, .a = from ? WideCharToMultiByte(CP_UTF8, 0, t, from, NULL, 0, NULL, NULL) : 0, .b = to ? WideCharToMultiByte(CP_UTF8, 0, t, to, NULL, 0, NULL, NULL) : 0};
+    bn_push(e);
+}
+static BnBox room_of(const BnView *v) {
+    if (v->edit) return bn_view_inside(v);
+    BnRect f = bn_view_frame(v);
+    BnBox all = {0, 0, f.w, f.h};
+    return all;
+}
+
 /* ---- units ----
  *
  * A place is a number of UTF-16 units from the start. */
@@ -25,7 +94,7 @@ static BOOL ends_line(WCHAR c) { return c == L'\n'; }
 
 /* The line on the screen around a place. */
 static void line_at(BnView *v, int len, int at, int *from, int *to) {
-    if (!bn_edit_line(v, at, from, to)) { *from = 0; *to = len; }
+    if (!line_of(v, at, from, to)) { *from = 0; *to = len; }
     *from = min(max(*from, 0), len);
     *to = min(max(*to, *from), len);
 }
@@ -73,8 +142,8 @@ static int move_by(enum TextUnit unit, BnView *v, const WCHAR *t, int len, int a
 
 #define RANGE Range *r = (Range *)(void *)i
 /* The field and its text, and the ends brought back into it. */
-#define FIELD_TEXT RANGE; BnView *v = bn_element_view(r->of); int len; if (!v || !v->edit) return BN_E_NOT_AVAILABLE; \
-    WCHAR *t = bn_edit_plain(v, &len); r->from = min(r->from, len); r->to = min(max(r->to, r->from), len)
+#define FIELD_TEXT RANGE; BnView *v = bn_element_view(r->of); int len; if (!v || !has_text(v)) return BN_E_NOT_AVAILABLE; \
+    WCHAR *t = plain(v, &len); r->from = min(r->from, len); r->to = min(max(r->to, r->from), len)
 
 static HRESULT STDMETHODCALLTYPE range_query(ITextRangeProvider *i, REFIID id, void **out) {
     if (!out) return E_POINTER;
@@ -124,9 +193,9 @@ static HRESULT STDMETHODCALLTYPE range_attribute(ITextRangeProvider *i, TEXTATTR
     BnView *v = bn_element_view(r->of);
     (void)back;
     *out = NULL;
-    if (!v || !v->edit) return BN_E_NOT_AVAILABLE;
+    if (!v || !has_text(v)) return BN_E_NOT_AVAILABLE;
     /* All of the text has the same. */
-    if (id == IS_READONLY && V_VT(&value) == VT_BOOL && (V_BOOL(&value) != VARIANT_FALSE) == bn_edit_readonly(v)) *out = make_range(r->of, r->from, r->to);
+    if (id == IS_READONLY && V_VT(&value) == VT_BOOL && (V_BOOL(&value) != VARIANT_FALSE) == is_readonly(v)) *out = make_range(r->of, r->from, r->to);
     return S_OK;
 }
 
@@ -148,10 +217,10 @@ static HRESULT STDMETHODCALLTYPE range_value(ITextRangeProvider *i, TEXTATTRIBUT
     RANGE;
     BnView *v = bn_element_view(r->of);
     VariantInit(out);
-    if (!v || !v->edit) return BN_E_NOT_AVAILABLE;
+    if (!v || !has_text(v)) return BN_E_NOT_AVAILABLE;
     if (id == IS_READONLY) {
         V_VT(out) = VT_BOOL;
-        V_BOOL(out) = bn_edit_readonly(v) ? VARIANT_TRUE : VARIANT_FALSE;
+        V_BOOL(out) = is_readonly(v) ? VARIANT_TRUE : VARIANT_FALSE;
         return S_OK;
     }
     IUnknown *none = NULL;
@@ -166,7 +235,7 @@ static HRESULT STDMETHODCALLTYPE range_boxes(ITextRangeProvider *i, SAFEARRAY **
     FIELD_TEXT;
     free(t);
     BnMatrix world = bn_view_world(v);
-    BnBox room = bn_view_inside(v);
+    BnBox room = room_of(v);
     POINT o = {0, 0};
     double *all = NULL;
     ULONG n = 0;
@@ -177,7 +246,7 @@ static HRESULT STDMETHODCALLTYPE range_boxes(ITextRangeProvider *i, SAFEARRAY **
         line_at(v, len, at, &from, &to);
         to = max(min(to, r->to), at + 1);
         /* The break itself stands at the end of its line. */
-        if (bn_edit_spot(v, at, &a) && bn_edit_spot(v, to == r->to ? to : to - 1, &b)) {
+        if (spot_of(v, at, &a) && spot_of(v, to == r->to ? to : to - 1, &b)) {
             if (b.top != a.top) b.left = b.right = room.right; /* it is on the next line */
             BnBox box = {min(a.left, b.left), a.top, max(a.left, b.left), a.bottom};
             box = bn_overlap(box, room);
@@ -204,7 +273,7 @@ static HRESULT STDMETHODCALLTYPE range_element(ITextRangeProvider *i, IRawElemen
 static HRESULT STDMETHODCALLTYPE range_text(ITextRangeProvider *i, int most, BSTR *out) {
     *out = NULL;
     FIELD_TEXT;
-    int from = r->from, to = most >= 0 ? min(r->to, from + most) : r->to;
+    int from = r->from, to = most >= 0 && most < r->to - from ? from + most : r->to;
     /* Half a character is not text. */
     if (from < to && !starts(TextUnit_Character, v, t, len, from)) from++;
     if (from < to && !starts(TextUnit_Character, v, t, len, to)) to--;
@@ -254,7 +323,7 @@ static HRESULT STDMETHODCALLTYPE range_put_end(ITextRangeProvider *i, enum TextP
 static HRESULT STDMETHODCALLTYPE range_select(ITextRangeProvider *i) {
     FIELD_TEXT;
     free(t);
-    bn_edit_set_selection(v, r->from, r->to);
+    go_to(v, r->from, r->to);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE range_no(ITextRangeProvider *i) { (void)i; return BN_E_NOT_SUPPORTED; }
@@ -262,8 +331,9 @@ static HRESULT STDMETHODCALLTYPE range_reveal(ITextRangeProvider *i, BOOL top) {
     FIELD_TEXT;
     free(t);
     (void)top;
-    bn_reveal(v);
-    bn_edit_show(v, r->from);
+    if (v->edit) { bn_reveal(v); bn_edit_show(v, r->from); return S_OK; }
+    BnBox at;
+    if (spot_of(v, r->from, &at)) bn_reveal_part(v, at); else bn_reveal(v);
     return S_OK;
 }
 static HRESULT STDMETHODCALLTYPE range_children(ITextRangeProvider *i, SAFEARRAY **out) { (void)i; *out = SafeArrayCreateVector(VT_UNKNOWN, 0, 0); return *out ? S_OK : E_OUTOFMEMORY; }
@@ -298,7 +368,7 @@ static ULONG STDMETHODCALLTYPE text_release(ITextProvider *i) {
     return (ULONG)n;
 }
 
-#define FIELD BnProvider *of = ((Text *)(void *)i)->of; BnView *v = bn_element_view(of); if (!v || !v->edit) return BN_E_NOT_AVAILABLE
+#define FIELD BnProvider *of = ((Text *)(void *)i)->of; BnView *v = bn_element_view(of); if (!v || !has_text(v)) return BN_E_NOT_AVAILABLE
 
 static HRESULT one_range(BnProvider *of, int from, int to, SAFEARRAY **out) {
     LONG at = 0;
@@ -313,16 +383,16 @@ static HRESULT STDMETHODCALLTYPE text_selection(ITextProvider *i, SAFEARRAY **ou
     *out = NULL;
     FIELD;
     int from, to;
-    bn_edit_selection(v, &from, &to);
+    selected(v, &from, &to);
     return one_range(of, from, to, out);
 }
 static HRESULT STDMETHODCALLTYPE text_visible(ITextProvider *i, SAFEARRAY **out) {
     *out = NULL;
     FIELD;
-    BnBox in = bn_view_inside(v);
-    int len, from, to, last = bn_edit_near(v, in.right - 1, in.bottom - 1);
-    free(bn_edit_plain(v, &len));
-    line_at(v, len, bn_edit_near(v, in.left, in.top + 1), &from, &to);
+    BnBox in = room_of(v);
+    int len, from, to, last = near_to(v, in.right - 1, in.bottom - 1);
+    free(plain(v, &len));
+    line_at(v, len, near_to(v, in.left, in.top + 1), &from, &to);
     return one_range(of, from, max(last, from), out);
 }
 static HRESULT STDMETHODCALLTYPE text_child(ITextProvider *i, IRawElementProviderSimple *child, ITextRangeProvider **out) { (void)i; (void)child; *out = NULL; return E_INVALIDARG; }
@@ -333,7 +403,7 @@ static HRESULT STDMETHODCALLTYPE text_near(ITextProvider *i, struct UiaPoint at,
     BnPoint p;
     ClientToScreen(bn_host.window, &o);
     if (!bn_to_view(v, (float)(at.x - o.x) / bn_host.scale, (float)(at.y - o.y) / bn_host.scale, &p)) return E_INVALIDARG;
-    int n = bn_edit_near(v, p.x, p.y);
+    int n = near_to(v, p.x, p.y);
     *out = make_range(of, n, n);
     return S_OK;
 }
@@ -341,7 +411,7 @@ static HRESULT STDMETHODCALLTYPE text_all(ITextProvider *i, ITextRangeProvider *
     *out = NULL;
     FIELD;
     int len;
-    free(bn_edit_plain(v, &len));
+    free(plain(v, &len));
     *out = make_range(of, 0, len);
     return S_OK;
 }

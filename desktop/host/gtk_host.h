@@ -40,6 +40,9 @@ struct _BnView {
     double played_ms;
     guint play;
     GskTransform *placed; /* where it was put in the view around it */
+    float scaled;       /* by how much that makes it larger */
+    gboolean tilted;    /* whether it is not upright there */
+    gboolean cuts_alone; /* it cuts off what is in it without GTK's help, which would cut its shadow, too */
 
     /* How many views, from this one on inwards, need what is drawn behind them, and are held in sight. */
     guint behind, stuck;
@@ -47,6 +50,7 @@ struct _BnView {
     uint8_t *content;
     size_t content_len;
     PangoLayout *layout, *hint;
+    float letters;      /* the size of the largest in a text, a field or a control */
     gboolean drawn_over; /* the view draws the letters itself over a widget that lets them be selected */
     GArray *links;      /* of BnLink; NULL if there are none */
     char *uri;
@@ -143,6 +147,9 @@ void bn_session_answer(uint8_t what);
 /* The window has the keyboard again. */
 void bn_session_active(void);
 
+/* Whether things may move, by all that the user can set. */
+gboolean bn_moves(void);
+
 /* gtk_language.c */
 gboolean bn_system_rtl(void); /* the system's language is written from the right; GTK's direction is that of the app's */
 PangoLanguage *bn_language_of(const char *tag);
@@ -202,10 +209,18 @@ uint32_t bn_window_state(void); /* of BN_ENV_* */
 void bn_window_options(uint8_t flags, float w, float h);
 /* Gives the content this size, without the title bar. The window has to be realized. */
 void bn_set_size(double w, double h);
+int bn_bar_height(void);
 void bn_maximize(void);
 void bn_restore(void);
 
 /* gtk_look.c */
+/* GTK's first GL renderer, which is still there up to 4.16 for old graphics, turns everything along a path into a
+ * picture and ends the program if that gets too large. While this is set a box is too large for that there: its
+ * lines are solid, its corners plain, nothing cuts it, and it has neither shadows nor filters. */
+extern gboolean bn_rough;
+/* Set while Cairo draws something that is turned or slanted: it would draw the shadow of a box upright. */
+extern gboolean bn_tilted;
+gboolean bn_is_old_renderer(void);
 /* Where something that goes on by itself is: a turn in degrees, a scale, an opacity, and a move by a share of
  * the height. */
 typedef struct { float turn, scale, opacity, lift; } BnPlay;
@@ -245,10 +260,14 @@ BnRare *bn_copy_rare(const BnRare *from);
 gboolean bn_play(const BnRare *r, double ms, BnPlay *out);
 
 /* gtk_view.c */
+/* How many times larger what is drawn right now comes out on the screen, by the scales of the views around it. */
+extern float bn_zoomed;
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
 void bn_view_set_look(BnView *v, BnLook look);
 void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick);
 void bn_view_look_again(BnView *v);
+/* Begins again with what goes on by itself, or ends it, after bn_moves changed. */
+void bn_view_replay(BnView *v);
 /* Whether the pointer finds the view, by its look, by what it wants and by what is around it. */
 void bn_view_aim(BnView *v);
 /* Tells the views around one that is about to go what they need not count any more. */
@@ -304,12 +323,21 @@ GdkRGBA bn_rgba(uint32_t color);
 char *bn_dup(BnStr s);
 /* Points as Pango counts them. */
 int bn_units(double points);
+/* Larger letters, as they come out on the screen, are more than the font library can make, and Cairo then draws
+ * nothing of the window from there on. */
+#define BN_MOST_LETTERS 2000.f
+/* So are letters this many times wider than high, or the other way. */
+#define BN_MOST_FLAT 40.f
+/* The size of the largest letters in the content of a text, a field or a control; 0 for others. */
+float bn_largest_letters(const uint8_t *bytes, size_t len, uint32_t kind);
 PangoAttrList *bn_text_attrs(BnTextStyle t, guint from, guint to, PangoAttrList *into);
 /* Reads the content of a text node. `width` below 0 leaves the lines as long as they are. The
  * links go to `links` if there are any. */
 PangoLayout *bn_text_layout(BnIn *in, BnText *head, double width, GArray **links);
 /* Breaks the lines for a box and says where they start in it. Drawing and looking for a letter begin with this. */
 graphene_point_t bn_text_fit(PangoLayout *l, graphene_rect_t inside);
+/* Whether what is `y` points down in the text shows, and is not on a line that was cut off. */
+gboolean bn_is_line_shown(PangoLayout *l, double y);
 /* Draws a text with all that Pango has no idea of: shadows, lines of any form, lines that are cut off. */
 void bn_add_text(GtkSnapshot *snap, PangoLayout *l, graphene_point_t at, graphene_rect_t inside, const GdkRGBA *ink);
 /* The letters alone and all of them opaque, as a mask. */
@@ -322,7 +350,10 @@ uint32_t bn_selection_of(PangoLayout *l);
 float bn_text_at(PangoLayout *l);
 PangoContext *bn_pango(void);
 void bn_pango_reset(void);
+/* Whether there is a font in the file that was not added yet. It is there after bn_load_fonts, which is to be called
+ * again when the system's fonts change. */
 gboolean bn_add_font(const char *path);
+gboolean bn_load_fonts(void);
 /* The style sheet has something for the window, too, and is made for the first text field otherwise. */
 void bn_need_sheet(void);
 /* The style sheet's rules for a text widget with this style, for a label with this color behind what is

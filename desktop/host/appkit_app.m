@@ -65,7 +65,14 @@ static BOOL is_out_of_sight(void) {
 #endif
 }
 
-static void tell_life(void) { tell_facts(@{@"background": is_out_of_sight() ? @"1" : @"0"}); }
+static void tell_life(void) {
+    static BOOL was_away;
+    BOOL away = is_out_of_sight();
+    /* Once for each time out of sight what was decoded from pictures goes. It is made again when it is drawn. */
+    if (away && !was_away) bn_forget_images();
+    was_away = away;
+    tell_facts(@{@"background": away ? @"1" : @"0"});
+}
 
 static NSInteger minutes_ahead(void) { return NSTimeZone.localTimeZone.secondsFromGMT / 60; }
 
@@ -144,11 +151,11 @@ void bn_tell_surroundings(void) {
     tell_customs();
     tell_clock();
 #ifdef GNUSTEP
-    tell_facts(@{@"can": @"hide", @"device": @"desktop"});
+    tell_facts(@{@"can": @"hide stick", @"device": @"desktop"});
 #else
     NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
     tell_facts(@{
-        @"can": @"hide haptics announce tray",
+        @"can": @"hide haptics announce tray stick",
         @"device": @"desktop",
         @"version": [NSString stringWithFormat:@"%ld.%ld.%ld", (long)v.majorVersion, (long)v.minorVersion, (long)v.patchVersion],
         @"screen_reader": NSWorkspace.sharedWorkspace.isVoiceOverEnabled ? @"1" : @"0",
@@ -168,8 +175,13 @@ void bn_tell_look(void) { if (told) tell_facts(@{@"accent": accent()}); }
 static BOOL turning;
 static void (^afterwards)(void);
 static BOOL fills_when_shown;
+/* The window is to go away once it is still. Kept apart from `afterwards`, so that a mode wanted meanwhile
+ * does not take its place. */
+static BOOL hides;
 
 static void when_still(void (^what)(void)) { if (turning) afterwards = what; else what(); }
+
+BOOL bn_is_turning(void) { return turning; }
 
 static BOOL is_full(void) { return (bn_window.styleMask & NSWindowStyleMaskFullScreen) != 0; }
 
@@ -179,11 +191,23 @@ static void turn_full(void) {
 #endif
 }
 
+static void go_away(void) {
+    if (!is_full()) { [bn_window orderOut:nil]; tell_life(); return; }
+    /* A window that goes away while it fills the screen leaves a black one behind. */
+    hides = fills_when_shown = YES;
+    turn_full();
+}
+
 void bn_window_turns(BOOL now) {
     turning = now;
-    if (now || !afterwards) return;
-    void (^next)(void) = afterwards;
+    if (now || (!afterwards && !hides)) return;
+    void (^held)(void) = afterwards;
     afterwards = nil;
+    void (^next)(void) = ^{
+        if (held) held();
+        /* What was held may have begun another turn. It goes after that one. */
+        if (hides && !turning) { hides = NO; go_away(); }
+    };
     /* AppKit is not through with it before this call returns. */
     [NSObject cancelPreviousPerformRequestsWithTarget:app selector:@selector(goOn:) object:nil];
     [app performSelector:@selector(goOn:) withObject:next afterDelay:0 inModes:@[NSRunLoopCommonModes]];
@@ -213,15 +237,11 @@ static void leave_full(void) {
 
 void bn_show_window(BOOL on) {
     if (!on) {
-        when_still(^{
-            if (!is_full()) { [bn_window orderOut:nil]; tell_life(); return; }
-            /* A window that goes away while it fills the screen leaves a black one behind. */
-            afterwards = ^{ [bn_window orderOut:nil]; fills_when_shown = YES; tell_life(); };
-            turn_full();
-        });
+        if (turning) hides = YES; else go_away();
         return;
     }
     afterwards = nil;
+    hides = NO;
     if (NSApp.isHidden) [NSApp unhide:nil];
     [NSApp activateIgnoringOtherApps:YES];
     if (bn_window.isMiniaturized) [bn_window deminiaturize:nil];

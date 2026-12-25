@@ -55,6 +55,7 @@ struct BnView {
     BnView *hash_next;
     BnRect frame;
     BnSides pad;
+    BnStick stick;      /* what holds it in sight, for a view with `sides` in it */
     BnLook look;
 
     /* While something changes over time: where it started and when. */
@@ -162,6 +163,7 @@ enum { BN_MSG_NETWORK = WM_APP + 0x62 };
 void bn_facts_start(HWND w);
 void bn_facts_stop(void);
 void bn_facts_settings(BOOL always); /* reads what the user set again; `always`: tells the language even so */
+DWORD bn_build(void); /* the number of this Windows: 19045, or 0 */
 BOOL bn_facts_message(UINT msg, WPARAM w, LPARAM l); /* whether the message was one of these */
 void bn_life_changed(void);          /* the window came or went */
 void bn_session_ends(BOOL on);
@@ -304,7 +306,7 @@ extern BOOL bn_canvas_exact; /* for tests: never leave the mixing of colors to D
 BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role);
 void bn_view_free(BnView *v);
 void bn_view_set_look(BnView *v, BnLook look);
-void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad);
+void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick);
 void bn_tell_loaded(const BnView *v); /* of its picture, or that there is none to be shown */
 void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len);
 BnRect bn_view_frame(const BnView *v);   /* at this moment */

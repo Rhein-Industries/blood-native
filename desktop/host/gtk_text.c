@@ -1,3 +1,4 @@
+// Ported in part from nsh crates/nsh-platform-linux/src/text.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* Text and pictures for the GTK host: fonts, attributes, layouts, sizes, and the style sheet of
  * text fields. */
 #include "gtk_host.h"
@@ -29,12 +30,34 @@ PangoContext *bn_pango(void) {
 
 void bn_pango_reset(void) { g_clear_object(&pango); g_clear_object(&pango_ways[0]); g_clear_object(&pango_ways[1]); }
 
-gboolean bn_add_font(const char *path) {
-    /* For this program alone. What is there already is not added again. */
-    if (!FcConfigAppFontAddFile(NULL, (const FcChar8 *)path)) { g_warning("there is no font in %s", path); return FALSE; }
+static GPtrArray *own_fonts; /* the files that the app added, in order */
+
+/* Gives GTK the system's fonts of now and the app's. The set of fonts in use is never changed, as Pango looks for fonts
+ * in it on threads of its own; and GTK starts over with a new one when a font is installed, without the app's. */
+gboolean bn_load_fonts(void) {
     PangoFontMap *all = pango_cairo_font_map_get_default();
-    if (PANGO_IS_FC_FONT_MAP(all)) pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(all));
+    if (!own_fonts || !own_fonts->len || !PANGO_IS_FC_FONT_MAP(all)) return FALSE;
+    FcConfig *now = FcInitLoadConfigAndFonts();
+    if (!now) return FALSE;
+    for (guint i = 0; i < own_fonts->len; i++) FcConfigAppFontAddFile(now, own_fonts->pdata[i]);
+    pango_fc_font_map_set_config(PANGO_FC_FONT_MAP(all), now);
+    FcConfigDestroy(now);
     return TRUE;
+}
+
+gboolean bn_add_font(const char *path) {
+    char *whole = g_canonicalize_filename(path, NULL);
+    if (!own_fonts) own_fonts = g_ptr_array_new_with_free_func(g_free);
+    gboolean known = g_ptr_array_find_with_equal_func(own_fonts, whole, g_str_equal, NULL), good = FALSE;
+    if (!known && g_file_test(whole, G_FILE_TEST_IS_REGULAR)) {
+        FcFontSet *in = FcFontSetCreate();
+        good = in && FcFileScan(in, NULL, NULL, NULL, (const FcChar8 *)whole, FcFalse) && in->nfont > 0;
+        if (in) FcFontSetDestroy(in);
+    }
+    if (good) { g_ptr_array_add(own_fonts, whole); return TRUE; }
+    if (!known) g_warning("there is no font in %s", path);
+    g_free(whole);
+    return FALSE;
 }
 
 static void add(PangoAttrList *list, PangoAttribute *a, guint from, guint to) {
@@ -59,7 +82,7 @@ static PangoFontDescription *font_of(BnTextStyle t) {
         pango_font_description_set_family(font, family);
         g_free(family);
     }
-    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, 10000)));
+    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, BN_MOST_LETTERS)));
     else if (bn_text_scale() != 1) pango_font_description_set_absolute_size(font, bn_units((double)size_of(t)));
     if (t.weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(t.weight, 1, 1000));
     if (t.italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
@@ -366,6 +389,17 @@ static void set_width(PangoLayout *l, int width) {
     }
 }
 
+float bn_largest_letters(const uint8_t *bytes, size_t len, uint32_t kind) {
+    BnIn in = {bytes, bytes + len, 0};
+    float most = 0;
+    if (kind == BN_KIND_CONTROL) most = size_of((BnTextStyle){0});
+    if (kind == BN_KIND_INPUT) most = size_of(bn_field(&in).style);
+    BnText t = {0};
+    if (kind == BN_KIND_TEXT) t = bn_text(&in);
+    for (uint32_t i = 0; i < t.spans && !in.bad; i++) { float one = size_of(bn_span(&in).style); most = MAX(most, one); }
+    return MIN(most, BN_MOST_LETTERS);
+}
+
 PangoLayout *bn_text_layout(BnIn *in, BnText *head, double width, GArray **links) {
     BnText t = bn_text(in);
     if (head) *head = t;
@@ -466,6 +500,8 @@ static double height_of(PangoLayout *l) {
     pango_layout_get_extents(l, NULL, &r);
     return (double)r.height / PANGO_SCALE;
 }
+
+gboolean bn_is_line_shown(PangoLayout *l, double y) { return y < height_of(l); }
 
 graphene_point_t bn_text_fit(PangoLayout *l, graphene_rect_t inside) {
     if (pango_layout_get_width(l) >= 0) set_width(l, bn_units((double)inside.size.width + BN_HAIR));
@@ -711,7 +747,7 @@ static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {
     if (t.color) g_string_append_printf(css, "color: #%08x; ", t.color);
     if (l->caret || t.color) g_string_append_printf(css, "caret-color: #%08x; ", l->caret ? l->caret : t.color | 0xff);
     if (t.family.len) add_families(css, t.family);
-    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", MIN(size_of(t), 10000));
+    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", MIN(size_of(t), BN_MOST_LETTERS));
     if (t.weight) g_string_append_printf(css, "font-weight: %d; ", CLAMP(t.weight, 1, 1000));
     if (t.italic) g_string_append(css, "font-style: italic; ");
     if (t.line_height > 0) add_px(css, "line-height", MIN(t.line_height, 100000));

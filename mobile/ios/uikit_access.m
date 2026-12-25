@@ -91,7 +91,8 @@ static Words words(void) {
     static const Words ko = {
         @"선택됨", @"선택 안 됨", @"일부 선택됨", @"펼쳐짐", @"접힘", @"잘못된 데이터",
         {@"현재", @"현재 페이지", @"현재 단계", @"현재 위치", @"현재 날짜", @"현재 시간"}};
-    NSString *language = NSLocale.preferredLanguages.firstObject;
+    /* The one of the app's own languages (CFBundleLocalizations) that the user has it in, as for UIKit's words. */
+    NSString *language = NSBundle.mainBundle.preferredLocalizations.firstObject;
     NSArray<NSString *> *tag = [language.lowercaseString ?: @"en" componentsSeparatedByString:@"-"];
     if ([tag[0] isEqual:@"ja"]) return ja;
     if ([tag[0] isEqual:@"ko"]) return ko;

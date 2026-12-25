@@ -265,8 +265,9 @@ static LRESULT CALLBACK helper_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(w, wp);
         if (wp == TIMER_REST) window_rests();
         if (wp == TIMER_DISPLAYS) tell_displays();
+        if (wp == TIMER_TRAY) tray_retry();
         return 0;
-    case WM_SETTINGCHANGE: case WM_THEMECHANGED: tray_colors(); break;
+    case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_DISPLAYCHANGE: case WM_DPICHANGED: tray_colors(); break;
     /* A menu runs a loop of its own. The app's window knows how to let the app go on meanwhile. */
     case WM_ENTERMENULOOP: case WM_EXITMENULOOP: if (bn_window()) SendMessageW(bn_window(), msg, wp, lp); break;
     /* The session ends with the app's window, which is asked. */

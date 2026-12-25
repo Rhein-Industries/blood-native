@@ -4,13 +4,18 @@
  *   gnome     the end of the session as GNOME's session manager has it
  *   portal    the same as the desktop portal has it
  *   term      SIGTERM once, and twice
+ *   unseen    on Wayland under GNOME's compositor: a window that is put away, which is only told as suspended there
  *   reader    shows views for checks/reader.py, which looks at them through AT-SPI
  * checks/host.sh builds this with the sanitizers and runs all of them. */
 #define _GNU_SOURCE
 #include "drive.h"
 #include <locale.h>
 #include <signal.h>
+#include <sys/syscall.h>
+#include <sys/timerfd.h>
 #include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 
 #define PORTAL "org.freedesktop.portal.Desktop"
 #define PORTAL_AT "/org/freedesktop/portal/desktop"
@@ -60,6 +65,8 @@ static void is(const char *name, const char *want, const char *what) {
 
 static GDBusConnection *desk; /* the connection of the stand-ins, not that of the host */
 static GString *calls;        /* what they were asked */
+static enum { AT_ONCE, LATER, NEVER } inhibits; /* when the manager answers an app that holds the end up; the last is an error */
+static GDBusMethodInvocation *open_call;
 
 static GVariant *settings_now(void) {
     return g_variant_new_parsed("({'org.freedesktop.appearance': {'color-scheme': <uint32 1>, 'accent-color': <(1.0, 0.5, 0.0)>, 'contrast': <uint32 0>},"
@@ -77,6 +84,11 @@ static void on_call(GDBusConnection *c, const char *from, const char *path, cons
         if (strcmp(method, "RegisterClient") == 0) answer = g_variant_new("(o)", CLIENT_AT);
         else if (strcmp(method, "CreateMonitor") == 0) answer = g_variant_new("(o)", PORTAL_AT "/request/1");
         else if (strcmp(method, "Inhibit") == 0) answer = strcmp(iface, MANAGER) == 0 ? g_variant_new("(u)", 42) : g_variant_new("(o)", PORTAL_AT "/request/2");
+    }
+    if (inhibits && strcmp(method, "Inhibit") == 0) {
+        g_variant_unref(g_variant_ref_sink(answer));
+        if (inhibits == LATER) open_call = call; else g_dbus_method_invocation_return_error(call, G_DBUS_ERROR, G_DBUS_ERROR_ACCESS_DENIED, "no");
+        return;
     }
     g_dbus_method_invocation_return_value(call, answer);
 }
@@ -149,7 +161,42 @@ static gboolean open_it(void) {
     if (!bn_open((const uint8_t *)"Around", 6, 500, 400)) { fprintf(stderr, "no display\n"); return FALSE; }
     return TRUE;
 }
-static gboolean gtk_is_dark(void) { gboolean is; g_object_get(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", &is, NULL); return is; }
+/* What GTK's own widgets look like, which newer ones have two settings for. */
+static gboolean gtk_is_dark(void) {
+    GtkSettings *s = gtk_settings_get_default();
+    gboolean is;
+    g_object_get(s, "gtk-application-prefer-dark-theme", &is, NULL);
+    GParamSpec *p = g_object_class_find_property(G_OBJECT_GET_CLASS(s), "gtk-interface-color-scheme");
+    if (p) {
+        int now;
+        g_object_get(s, "gtk-interface-color-scheme", &now, NULL);
+        GEnumValue *is_now = g_enum_get_value(G_PARAM_SPEC_ENUM(p)->enum_class, now);
+        gboolean too = is_now && strcmp(is_now->value_nick, "dark") == 0;
+        if (too != is) check(FALSE, "both settings of GTK agree on light and dark");
+        return too;
+    }
+    return is;
+}
+
+/* The clock of this computer is not ours to set. So the alarm for its next change goes off soon when a check wants
+ * that, and the time it was set to can be looked at. */
+static gint64 alarm_at;
+static gboolean alarm_now;
+int timerfd_settime(int fd, int flags, const struct itimerspec *to, struct itimerspec *old) {
+    struct itimerspec at = *to;
+    alarm_at = to->it_value.tv_sec;
+    if (alarm_now) at.it_value.tv_sec = time(NULL) + 2;
+    alarm_now = FALSE;
+    return (int)syscall(SYS_timerfd_settime, fd, flags, &at, old);
+}
+static void in_zone(const char *tz) {
+    g_setenv("TZ", tz, TRUE);
+    tzset();
+    emit("/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "(false,)");
+    hear(150);
+}
+/* How many minutes the clock that was told is ahead. */
+static int ahead_of(void) { int n = -9999; if (value("clock")) sscanf(value("clock"), "%*lf %d", &n); return n; }
 
 /* ---- settings ---- */
 
@@ -308,6 +355,14 @@ static int settings(void) {
     begin(); tell(BN_OP_APPEARANCE); u8(0); end();
     g_object_set(gtk_settings_get_default(), "gtk-theme-name", "Default", NULL);
     hear(150);
+    setting("org.freedesktop.appearance", "color-scheme", "uint32 0");
+    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", TRUE, NULL);
+    hear(150);
+    check(dark, "GTK's own setting counts where the desktop has none");
+    setting("org.freedesktop.appearance", "color-scheme", "uint32 2");
+    check(!dark, "and gives way to it");
+    g_object_set(gtk_settings_get_default(), "gtk-application-prefer-dark-theme", FALSE, NULL);
+    hear(150);
 
     begin();
     create(2, 1, 0, BN_KIND_INPUT, 0); field(2, FALSE, "Text");
@@ -332,7 +387,24 @@ static int settings(void) {
     emit("/org/freedesktop/login1", "org.freedesktop.login1.Manager", "PrepareForSleep", "(false,)");
     hear(150);
     check(value("woke") && value("clock"), "that it woke is, with the time by then");
+    in_zone("<+08>-8");
+    check(ahead_of() == 480, "a rule instead of a zone has its own time");
+    in_zone("NPT-5:45");
+    check(ahead_of() == 345, "also with minutes");
+    in_zone("EST5EDT");
+    is("time_zone", "EST5EDT", "a zone may be called like a rule");
+    in_zone("Europe/Berlin");
+    gboolean summer = ahead_of() == 120;
+    GDateTime *change = g_date_time_new_from_unix_utc(alarm_at);
+    check((summer || ahead_of() == 60) && alarm_at > time(NULL) && g_date_time_get_hour(change) == 1 && g_date_time_get_day_of_week(change) == 7 && g_date_time_get_month(change) == (summer ? 10 : 3), "the host waits for the hour in which the clock changes next");
+    g_date_time_unref(change);
+    alarm_now = TRUE;
+    in_zone("Asia/Tokyo");
+    g_setenv("TZ", "Asia/Kolkata", TRUE);
+    hear(2300);
+    check(ahead_of() == 330 && !value("woke"), "and tells the time when it comes");
     g_unsetenv("TZ");
+    tzset();
     emit("/org/freedesktop/timedate1", PROPERTIES, "PropertiesChanged", "('org.freedesktop.timedate1', {'Timezone': <'America/St_Johns'>}, @as [])");
     hear(150);
     is("time_zone", "America/St_Johns", "a user who travels is followed");
@@ -431,6 +503,42 @@ static int gnome(void) {
     client_says("QueryEndSession");
     hear(1000);
     called("Uninhibit(42,)", "an app that has saved by the next time lets go");
+
+    inhibits = LATER;
+    client_says("QueryEndSession");
+    hear(1000);
+    say(BN_WAIT);
+    called("Inhibit(", "a manager may take its time");
+    client_says("CancelEndSession");
+    hear(150);
+    check(!strstr(calls->str, "Uninhibit"), "what is not there yet cannot be let go");
+    g_dbus_method_invocation_return_value(open_call, g_variant_new("(u)", 43));
+    called("Uninhibit(43,)", "but is as soon as it is");
+    inhibits = NEVER;
+    client_says("QueryEndSession");
+    hear(1000);
+    int before = complaints;
+    say(BN_WAIT);
+    called("EndSessionResponse(false, 'Finishing before it quits')", "a manager that holds nothing up is told no");
+    complaints = before;
+    client_says("CancelEndSession");
+    hear(100);
+    inhibits = AT_ONCE;
+    g_string_truncate(calls, 0);
+    guint asked = 0;
+    for (int i = 0; i < 300; i++) {
+        client_says("QueryEndSession");
+        hear(1000);
+        asked += value("close") != NULL;
+        say(i % 3 ? BN_WAIT : BN_STAY);
+        client_says("CancelEndSession");
+        hear(i < 299 ? 1 : 300);
+    }
+    guint held = 0, freed = 0;
+    for (const char *c = calls->str; (c = strstr(c, "nhibit(")); c++) if (c[-1] == 'I') held++; else freed++;
+    check(asked == 300 && held == freed && held > 0, "whoever changes their mind again and again leaves nothing behind");
+    is("background", "0", "and nobody in the background");
+    g_string_truncate(calls, 0);
 
     client_says("EndSession");
     hear(1000);
@@ -533,13 +641,36 @@ static int term(void) {
     return 0;
 }
 
+/* ---- what nobody sees ---- */
+
+static int unseen(void) {
+    if (!open_it()) return 2;
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
+    hear(1500);
+    is("background", "0", "a window that opens is not in the background");
+    hear(7500);
+    is("background", NULL, "nor is one that has nothing to do");
+    begin(); tell(BN_OP_MINIMIZE); end();
+    /* It says so some seconds later. */
+    for (int i = 0; i < 100 && g_strcmp0(value("background"), "1") != 0; i++) hear(100);
+    is("background", "1", "one that is put away is");
+    hear(3000);
+    is("background", NULL, "and stays there");
+    /* Without a user at work the compositor brings nothing to the front, but it shows what opens anew. */
+    begin(); tell(BN_OP_SHOW); u8(0); tell(BN_OP_SHOW); u8(1); end();
+    for (int i = 0; i < 30 && !value("background"); i++) hear(100);
+    is("background", "0", "until it is back");
+    bn_close();
+    return 0;
+}
+
 #include "reader.h"
 
 int main(int argc, char **argv) {
     const char *mode = argc > 1 ? argv[1] : "settings";
     out = g_byte_array_new();
     g_log_set_writer_func(on_log, NULL, NULL);
-    int r = !strcmp(mode, "gnome") ? gnome() : !strcmp(mode, "portal") ? portal() : !strcmp(mode, "term") ? term() : !strcmp(mode, "reader") ? reader_views() : settings();
+    int r = !strcmp(mode, "gnome") ? gnome() : !strcmp(mode, "portal") ? portal() : !strcmp(mode, "term") ? term() : !strcmp(mode, "unseen") ? unseen() : !strcmp(mode, "reader") ? reader_views() : settings();
     if (r) return r;
     check(complaints == 0, "GTK had nothing to complain about");
     fprintf(stderr, "%d passed, %d failed\n", passed, failed);

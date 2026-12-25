@@ -78,15 +78,15 @@ static NSData *as_png(NSData *data) {
 static void add_picture(BNGoods *g, NSData *data, int which, NSString *name, double most) {
     if (most > 0 && data.length > most) { [g addFile:name ?: @"" path:@"" mime:pictures[which][MIME] size:(double)data.length flags:@"b"]; return; }
     NSString *ending = pictures[which][ENDING];
-    /* Hardly anything but a Mac reads that one. */
-    if ([ending isEqual:@"tiff"]) { NSData *png = as_png(data); if (png) { data = png; ending = @"png"; } }
+    /* Few programs read these two. */
+    if ([ending isEqual:@"tiff"] || [ending isEqual:@"bmp"]) { NSData *png = as_png(data); if (png) { data = png; ending = @"png"; } }
     NSString *path = [new_folder() stringByAppendingPathComponent:[name.stringByDeletingPathExtension.length ? name.stringByDeletingPathExtension : @"image" stringByAppendingPathExtension:ending]];
     if (path && [data writeToFile:path atomically:NO]) [g addPath:path most:0 flags:@"t"];
 }
 
-/* The first kind of picture there is, or -1. */
-static int picture_in(NSArray *types) {
-    for (int i = 0; i < PICTURES; i++) if ([types containsObject:pictures[i][KIND]]) return i;
+/* The first kind of picture there is from `i` on, or -1. */
+static int picture_in(NSArray *types, int i) {
+    for (; i < PICTURES; i++) if ([types containsObject:pictures[i][KIND]]) return i;
     return -1;
 }
 
@@ -101,6 +101,11 @@ static NSString *mime_of(NSString *type) {
 }
 #endif
 
+/* What a picture is that a program offers so, once it is in a file. */
+static NSString *mime_as_given(int which) { return which == PICTURES - 1 || [pictures[which][ENDING] isEqual:@"bmp"] ? @"image/png" : pictures[which][MIME]; }
+
+enum { LONG = 10000 };
+
 /* All that is in it. While it is only dragged (`offer`) nothing is written, and pictures and promised files have no path. What
  * was promised comes later, by `promises`. */
 static BNGoods *read_board(NSPasteboard *board, double most, BOOL offer, NSArray *__strong *promises) {
@@ -108,8 +113,8 @@ static BNGoods *read_board(NSPasteboard *board, double most, BOOL offer, NSArray
 #ifdef GNUSTEP
     (void)promises;
     for (NSString *path in [board propertyListForType:NSFilenamesPboardType]) [g addPath:path most:most flags:@""];
-    int which = g->files.count ? -1 : picture_in(board.types);
-    if (which >= 0 && offer) [g addFile:@"" path:@"" mime:pictures[which][MIME] size:-1 flags:@""];
+    int which = g->files.count ? -1 : picture_in(board.types, 0);
+    if (which >= 0 && offer) [g addFile:@"" path:@"" mime:mime_as_given(which) size:-1 flags:@""];
     else if (which >= 0) add_picture(g, [board dataForType:pictures[which][KIND]], which, nil, most);
     if ([board.types containsObject:NSURLPboardType]) [g addLink:[NSURL URLFromPasteboard:board].absoluteString];
 #else
@@ -117,14 +122,16 @@ static BNGoods *read_board(NSPasteboard *board, double most, BOOL offer, NSArray
     for (NSPasteboardItem *i in board.pasteboardItems) {
         NSString *url = [i stringForType:NSPasteboardTypeFileURL];
         NSString *path = url ? [NSURL URLWithString:url].filePathURL.path : nil;
-        int which = picture_in(i.types);
+        int which = picture_in(i.types, 0);
         /* The Finder adds the file's icon. Others may name a file of their own that nobody else can read. */
         BOOL ours = path && (which < 0 || [i.types containsObject:@"com.apple.finder.node"] || [i.types containsObject:@"com.apple.finder.noderef"] || access(path.fileSystemRepresentation, R_OK) == 0);
         if (ours) { [g addPath:path most:most flags:@""]; continue; }
         if (which >= 0 && !promised.count) {
-            if (offer) [g addFile:path.lastPathComponent ?: @"" path:@"" mime:pictures[which][MIME] size:-1 flags:@""];
+            if (offer) [g addFile:path.lastPathComponent ?: @"" path:@"" mime:mime_as_given(which) size:-1 flags:@""];
             else {
-                NSData *data = [i dataForType:pictures[which][KIND]];
+                /* A program may offer a kind that it then has nothing of. */
+                NSData *data = nil;
+                for (; which >= 0 && !data.length; which = data.length ? which : picture_in(i.types, which + 1)) data = [i dataForType:pictures[which][KIND]];
                 if (data.length) add_picture(g, data, which, path.lastPathComponent, most);
             }
         } else if (path && !promised.count) [g addPath:path most:most flags:@""];
@@ -139,8 +146,12 @@ static BNGoods *read_board(NSPasteboard *board, double most, BOOL offer, NSArray
     g->text = [board stringForType:NSPasteboardTypeString];
     g->html = [board stringForType:NSPasteboardTypeHTML];
     if (offer) {
-        if (g->text.length) [g addKind:@"text/plain"];
-        if (g->html.length) [g addKind:@"text/html"];
+        /* It is told again with every movement. What is long is only named, and all of it comes with the drop. */
+        BOOL has_text = g->text.length > 0, has_html = g->html.length > 0;
+        if (g->text.length > LONG) g->text = nil;
+        if (g->html.length > LONG) g->html = nil;
+        if (has_text) [g addKind:@"text/plain"];
+        if (has_html) [g addKind:@"text/html"];
         if (g->links.count) [g addKind:@"text/uri-list"];
     }
     return g;
@@ -191,10 +202,10 @@ static BNView *drop_target(id<NSDraggingInfo> info) {
     return v;
 }
 
-/* A copy, or whatever else the other program allows. Never a move: it would take away what it dragged. */
+/* A copy, or what stands for no operation of its own. Never a move, which would take away what was dragged, or a link. */
 static NSDragOperation operation(id<NSDraggingInfo> info) {
     NSDragOperation all = info.draggingSourceOperationMask;
-    return all & NSDragOperationCopy ? NSDragOperationCopy : all & NSDragOperationGeneric ? NSDragOperationGeneric : all & NSDragOperationLink ? NSDragOperationLink : NSDragOperationNone;
+    return all & NSDragOperationCopy ? NSDragOperationCopy : all & NSDragOperationGeneric ? NSDragOperationGeneric : NSDragOperationNone;
 }
 
 NSDragOperation bn_drag(id<NSDraggingInfo> info, BOOL over) {

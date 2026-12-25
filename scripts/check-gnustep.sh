@@ -51,6 +51,7 @@ if [ "${1:-}" = --build ]; then
 fi
 
 root=${GNUSTEP_ROOT:?build a GNUstep with "$0 --build DIR" and set GNUSTEP_ROOT to DIR}
+root=$(realpath "$root") # what follows works in other folders
 if [ "${1:-}" = --types ]; then
     cd "$(dirname "$0")/../desktop/host"
     export PATH=$root/bin:$PATH

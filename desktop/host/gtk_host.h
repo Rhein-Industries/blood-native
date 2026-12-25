@@ -82,6 +82,7 @@ struct _BnView {
     gboolean composing; /* an input method is at work in `edit` */
     char *preedit;      /* on this, which is no part of the text yet */
     guint caret_due;
+    graphene_rect_t told_caret; /* an app that makes room for it must not hear of the same place again */
     char *held;         /* the text the app wants in `edit` once it is done */
     guint settling;
     guint pulse;        /* moves a progress bar without an end */
@@ -289,6 +290,7 @@ gboolean bn_field_sends(BnView *v, uint32_t mods);
 void bn_field_submit(BnView *v);
 void bn_field_typed(BnView *v, const char *key);
 void bn_field_caret(BnView *v); /* it may have moved */
+void bn_field_caret_anew(BnView *v); /* and is told in any case */
 void bn_field_select(BnView *v, uint64_t from, uint64_t to);
 void bn_field_select_all(BnView *v);
 void bn_field_insert(BnView *v, const char *text);

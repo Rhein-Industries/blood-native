@@ -358,6 +358,10 @@ static void tells(gboolean many) {
     choose(0, 0);
     while ((g = next(80)).kind) if (g.kind == BN_EV_CARET) then = g;
     check(at.a > then.a + 5 && at.d > 8 && at.b >= 0 && then.a >= 0 && then.a < 5, "a field tells where its caret stands");
+    begin(); place(1, 10, 10, 260, 90); end();
+    int again = 0;
+    while ((g = next(80)).kind) again += g.kind == BN_EV_CARET;
+    check(!again, "but not again while it stands there, so that an app can make room for it");
     type(GDK_KEY_x, 0);
     expect("1 types x, 1 text xab", "each key that goes to it, before its text");
     type(GDK_KEY_BackSpace, 0); type(GDK_KEY_BackSpace, 0);
@@ -523,6 +527,11 @@ static void held_down(void) {
     }
     XChangeKeyboardMapping(screen, (int)code, 1, &was, 1); XSync(screen, False); spin(300);
     check(all, "one that types nothing by itself is a key as well");
+    unsigned left = XKeysymToKeycode(screen, GDK_KEY_Shift_L), right = XKeysymToKeycode(screen, GDK_KEY_Shift_R);
+    x_key(screen, left, 1, 0); x_key(screen, right, 1, 0); x_key(screen, left, 0, 0); x_key(screen, right, 0, 0); XSync(screen, False);
+    uint32_t after[2] = {9, 9};
+    for (int i = 0; (g = next(150)).kind;) if (g.kind == BN_EV_KEY && !g.a && i < 2) after[i++] = g.mods;
+    check(after[0] == BN_SHIFT && after[1] == 0, "Shift is held until both of its keys are up");
     clear();
     one_field(FALSE, "", (Ways){0});
     type(GDK_KEY_a, 0);

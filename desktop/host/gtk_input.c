@@ -155,7 +155,7 @@ void bn_focus_moved(void) {
     told_ring = by_key || (v && v->edit);
     if (v && v->wants & BN_WANTS_FOCUS) bn_push((BnEvent){.kind = BN_EV_FOCUS, .id = v->id, .a = 1, .b = told_ring});
     if (!v || !v->edit) return;
-    bn_field_caret(v);
+    bn_field_caret_anew(v);
     if (v->typing.select_on_focus && bn_is_pressing()) fills = (Asked){v->id, v->born};
 }
 
@@ -781,10 +781,33 @@ static gboolean is_modifier(const char *name) {
     return !strcmp(name, "Shift") || !strcmp(name, "Control") || !strcmp(name, "Alt") || !strcmp(name, "Meta") || !strcmp(name, "AltGraph") || !strcmp(name, "CapsLock");
 }
 
+static uint32_t own_mod(const char *name) { return !strcmp(name, "Shift") ? BN_SHIFT : !strcmp(name, "Control") ? BN_CTRL : !strcmp(name, "Alt") ? BN_ALT : !strcmp(name, "Meta") ? BN_SUPER : 0; }
+
+/* The keys that are down, by their place, and what the app was told of each: nothing if it had no use for it. */
+typedef struct { guint code; uint32_t own; gboolean told; uint64_t id; uint32_t mods; char text[64]; } Down;
+static GArray *down_keys;
+
+static Down *down_key(guint code) {
+    for (guint i = 0; down_keys && i < down_keys->len; i++) if (g_array_index(down_keys, Down, i).code == code) return &g_array_index(down_keys, Down, i);
+    return NULL;
+}
+
+/* Returns whether it was down already, as it is while it repeats. */
+static gboolean goes_down(guint code, uint32_t own) {
+    if (down_key(code)) return TRUE;
+    if (!down_keys) down_keys = g_array_new(FALSE, FALSE, sizeof(Down));
+    Down d = {.code = code, .own = own};
+    g_array_append_val(down_keys, d);
+    return FALSE;
+}
+
 /* What is held once a key went down or up. GTK tells what was held before. */
 static uint32_t mods_after(const char *name, GdkModifierType state, gboolean down) {
-    uint32_t own = !strcmp(name, "Shift") ? BN_SHIFT : !strcmp(name, "Control") ? BN_CTRL : !strcmp(name, "Alt") ? BN_ALT : !strcmp(name, "Meta") ? BN_SUPER : 0;
-    return down ? bn_mods_from(state) | own : bn_mods_from(state) & ~own;
+    uint32_t own = own_mod(name);
+    if (down) return bn_mods_from(state) | own;
+    /* One of two that do the same may still be down. */
+    for (guint i = 0; own && down_keys && i < down_keys->len; i++) if (g_array_index(down_keys, Down, i).own == own) own = 0;
+    return bn_mods_from(state) & ~own;
 }
 
 static gboolean is_plain_tab(const char *name, uint32_t mods) { return !strcmp(name, "Tab") && !(mods & ~(uint32_t)BN_SHIFT); }
@@ -803,24 +826,6 @@ static gboolean open_context(BnView *v) {
     gboolean rtl = gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL;
     bn_push((BnEvent){.kind = BN_EV_CONTEXT, .id = v->id, .a = rtl ? v->frame.w : 0, .b = v->frame.h});
     return TRUE;
-}
-
-/* The keys that are down, by their place, and what the app was told of each: nothing if it had no use for it. */
-typedef struct { guint code; gboolean told; uint64_t id; uint32_t mods; char text[64]; } Down;
-static GArray *down_keys;
-
-static Down *down_key(guint code) {
-    for (guint i = 0; down_keys && i < down_keys->len; i++) if (g_array_index(down_keys, Down, i).code == code) return &g_array_index(down_keys, Down, i);
-    return NULL;
-}
-
-/* Returns whether it was down already, as it is while it repeats. */
-static gboolean goes_down(guint code) {
-    if (down_key(code)) return TRUE;
-    if (!down_keys) down_keys = g_array_new(FALSE, FALSE, sizeof(Down));
-    Down d = {.code = code};
-    g_array_append_val(down_keys, d);
-    return FALSE;
 }
 
 /* `how`: c of BN_EV_KEY. */
@@ -1058,7 +1063,7 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
     BnView *v = focus_view();
     const char *name = key_name(latin(key, code, state), buf);
     uint32_t mods = name ? mods_after(name, state, TRUE) : bn_mods_from(state);
-    if (!answered) repeats = goes_down(code);
+    if (!answered) repeats = goes_down(code, name ? own_mod(name) : 0);
     gboolean writes = v && (v->edit || v == typed_into), composes = v && (v->composing || (v == typed_into && composed));
     if (writes && name && !answered && !composes && !v->typing.secret && !is_modifier(name) && !is_nameless(name) && is_taken(k, code, name, mods)) {
         note_key(name, mods);

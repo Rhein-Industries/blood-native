@@ -59,13 +59,22 @@ static gboolean on_caret_due(gpointer data) {
         r = GRAPHENE_RECT_INIT((float)x, (float)y, (float)box.width, (float)box.height);
     }
     graphene_point_t p;
-    if (gtk_widget_compute_point(v->edit, GTK_WIDGET(v), &r.origin, &p)) bn_push((BnEvent){.kind = BN_EV_CARET, .id = v->id, .a = (double)p.x, .b = (double)p.y, .c = (double)r.size.width, .d = (double)r.size.height});
+    if (!gtk_widget_compute_point(v->edit, GTK_WIDGET(v), &r.origin, &p)) return G_SOURCE_REMOVE;
+    r.origin = p;
+    if (graphene_rect_equal(&r, &v->told_caret)) return G_SOURCE_REMOVE;
+    v->told_caret = r;
+    bn_push((BnEvent){.kind = BN_EV_CARET, .id = v->id, .a = (double)p.x, .b = (double)p.y, .c = (double)r.size.width, .d = (double)r.size.height});
     return G_SOURCE_REMOVE;
 }
 
 /* The place is known once GTK has laid the text out. */
 void bn_field_caret(BnView *v) {
     if (v->edit && v->typing.tells & BN_TELLS_CARET && !v->caret_due) v->caret_due = g_idle_add_full(GDK_PRIORITY_REDRAW + 5, on_caret_due, v, NULL);
+}
+
+void bn_field_caret_anew(BnView *v) {
+    v->told_caret = GRAPHENE_RECT_INIT(-1, -1, -1, -1);
+    bn_field_caret(v);
 }
 
 static void on_text(gpointer source, gpointer data) {
@@ -492,6 +501,7 @@ static void set_ways(BnView *v, BnField f) {
         gtk_editable_set_alignment(GTK_EDITABLE(t), f.align == BN_ALIGN_CENTER ? 0.5f : f.align == BN_ALIGN_END ? 1 : 0);
     }
     g_free(hint);
+    bn_field_caret(v);
 }
 
 void bn_field_set(BnView *v, BnIn *in) {

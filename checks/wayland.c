@@ -155,7 +155,7 @@ static void on_painted(GdkFrameClock *c, gpointer data) {
     (void)c, (void)data;
     BnView *v = bn_find(1);
     frames++;
-    if (v && ((int)v->frame.w != gtk_widget_get_width(GTK_WIDGET(bn_stage)) || (int)v->frame.h != gtk_widget_get_height(GTK_WIDGET(bn_stage)))) late++;
+    if (v && bn_stage && ((int)v->frame.w != gtk_widget_get_width(GTK_WIDGET(bn_stage)) || (int)v->frame.h != gtk_widget_get_height(GTK_WIDGET(bn_stage)))) late++;
 }
 
 static void command(uint8_t op, int with) { begin(); tell(op); if (with >= 0) u8((uint8_t)with); end(); live(500); }

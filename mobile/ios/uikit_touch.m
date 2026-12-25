@@ -301,10 +301,12 @@ static BOOL is_asked_about(BNView *v) {
     return NO;
 }
 
-/* The one that is being typed into and stands behind the keyboard on the screen, if a finger on `hit` is not for it. */
-static BNView *typed_beside(BNView *hit) {
+/* Whether somebody types with the keyboard on the screen, and a finger on `hit` is neither for that text nor for another one. */
+static BOOL is_beside_text(BNView *hit) {
     BNView *v = bn_keyboard() > 0 ? bn_focused() : nil;
-    return v && (v->edit || v->typer) && !is_inside(hit, v) ? v : nil;
+    if (!v || !(v->edit || v->typer)) return NO;
+    for (BNView *at = hit; at; at = bn_parent(at)) if (at->edit || at->typer) return NO;
+    return YES;
 }
 
 /* What the scroll view around `v` says of a tap while the keyboard is on the screen. */
@@ -382,7 +384,7 @@ static void finger_down(BNFinger *f, UITouch *t, UIEvent *e) {
         if (v && f->button == 2) bn_say(v, (BnEvent){.kind = BN_EV_CONTEXT, .a = at.x, .b = at.y});
         return;
     }
-    uint8_t rule = typed_beside(hit) ? tap_rule(hit) : 0;
+    uint8_t rule = is_beside_text(hit) ? tap_rule(hit) : 0;
     f->stays = rule == TAP_STAYS;
     if (rule == TAP_HIDES) {
         f->dismisses = YES;
@@ -724,7 +726,7 @@ static BOOL backs; /* the app has something to go back to; it says so once, what
     }
     if (!v || outside(v, NO)) return self;
     /* A tap that only puts the keyboard away is none on a button, while a drag still scrolls. */
-    if (by_fingers && !v->holder && typed_beside(v) && tap_rule(v) == TAP_HIDES) while (v && !v->holder) v = bn_parent(v);
+    if (by_fingers && !v->holder && is_beside_text(v) && tap_rule(v) == TAP_HIDES) while (v && !v->holder) v = bn_parent(v);
     /* The gestures of a scroll view hear of what is inside it. */
     if (v->holder) return v->holder;
     if (v->inner && bn_enabled(v)) return [v->inner hitTest:[v->inner convertPoint:p fromView:self] withEvent:e] ?: v;
@@ -812,6 +814,11 @@ static BOOL backs; /* the app has something to go back to; it says so once, what
     if (g == gate) return by_fingers && other == ((UIScrollView *)other.view).panGestureRecognizer;
     if (g == _pinch) return !by_fingers && [other.view isKindOfClass:[BNScroll class]] && other == ((UIScrollView *)other.view).pinchGestureRecognizer;
     return (g == _wheel || (backs && g == _back[bn_is_rtl()])) && [other.view isKindOfClass:[BNScroll class]];
+}
+
+/* The way back from the edge of the screen goes before what the app drags there. */
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRequireFailureOfGestureRecognizer:(UIGestureRecognizer *)other {
+    return g == gate && backs && other == _back[bn_is_rtl()];
 }
 
 /* ---- going back ---- */

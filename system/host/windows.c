@@ -408,7 +408,8 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
     case BN_ASK_OPEN: case BN_ASK_SAVE: case BN_ASK_OPEN_PATH: case BN_ASK_REVEAL: case BN_ASK_TRASH: case BN_ASK_OPEN_URL:
         on_thread(files_job, kind, tag, &in);
         break;
-    case BN_ASK_ALERT: on_thread(alert_job, kind, tag, &in); break;
+    case BN_ASK_ALERT: alert_start(kind, tag, &in); break;
+    case BN_ASK_CLOSE_ALERT: alert_close(tag); break;
     case BN_ASK_COPY: case BN_ASK_COPY_IMAGE: case BN_ASK_COPY_FILES: case BN_ASK_PASTE: case BN_ASK_PASTE_IMAGE:
     case BN_ASK_PASTE_FILES: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE: case BN_ASK_COPY_DATA: case BN_ASK_PASTE_DATA:
         clipboard_ask(kind, tag, &in);

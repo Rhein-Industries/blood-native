@@ -1022,8 +1022,10 @@ void bn_gnustep_with_context(CGContextRef c, void (^draw)(void)) {
 }
 @end
 
+NSMutableArray<NSString *> *bn_heard;
 void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSDictionary *info) {
     (void)element;
+    if (info[NSAccessibilityAnnouncementKey]) [bn_heard addObject:info[NSAccessibilityAnnouncementKey]];
     fprintf(stderr, "%s: %s\n", name.UTF8String, [info description].UTF8String);
 }
 
@@ -1068,19 +1070,39 @@ void bn_gnustep_settings(BnSettings s) {
 @end
 
 @implementation NSTextView (BnGNUstep)
-- (BOOL)automaticQuoteSubstitutionEnabled { return NO; }
-- (void)setAutomaticQuoteSubstitutionEnabled:(BOOL)on { (void)on; }
-- (BOOL)automaticDashSubstitutionEnabled { return NO; }
-- (void)setAutomaticDashSubstitutionEnabled:(BOOL)on { (void)on; }
-- (BOOL)automaticTextReplacementEnabled { return NO; }
-- (void)setAutomaticTextReplacementEnabled:(BOOL)on { (void)on; }
+/* Kept, and of no effect. */
+static const char quotes_key, dashes_key, replacement_key;
+- (BOOL)automaticQuoteSubstitutionEnabled { return [objc_getAssociatedObject(self, &quotes_key) boolValue]; }
+- (void)setAutomaticQuoteSubstitutionEnabled:(BOOL)on { objc_setAssociatedObject(self, &quotes_key, @(on), OBJC_ASSOCIATION_RETAIN); }
+- (BOOL)automaticDashSubstitutionEnabled { return [objc_getAssociatedObject(self, &dashes_key) boolValue]; }
+- (void)setAutomaticDashSubstitutionEnabled:(BOOL)on { objc_setAssociatedObject(self, &dashes_key, @(on), OBJC_ASSOCIATION_RETAIN); }
+- (BOOL)automaticTextReplacementEnabled { return [objc_getAssociatedObject(self, &replacement_key) boolValue]; }
+- (void)setAutomaticTextReplacementEnabled:(BOOL)on { objc_setAssociatedObject(self, &replacement_key, @(on), OBJC_ASSOCIATION_RETAIN); }
 - (NSUInteger)characterIndexForInsertionAtPoint:(NSPoint)p {
     NSPoint from = self.textContainerOrigin;
     CGFloat part = 0;
     NSUInteger g = [self.layoutManager glyphIndexForPoint:NSMakePoint(p.x - from.x, p.y - from.y) inTextContainer:self.textContainer fractionOfDistanceThroughGlyph:&part];
     return MIN([self.layoutManager characterIndexForGlyphAtIndex:g] + (part > 0.5), self.string.length);
 }
-- (void)insertText:(id)s replacementRange:(NSRange)r { if (r.location != NSNotFound) self.selectedRange = r; [self insertText:s]; }
+- (void)insertText:(id)s replacementRange:(NSRange)r {
+    if (self.hasMarkedText) { r = self.markedRange; [self forgetMarked]; }
+    if (r.location != NSNotFound) self.selectedRange = r;
+    [self insertText:s];
+}
+/* It has these only as names. Like AppKit's they tell nobody of what they change. */
+static const char marked_key;
+- (void)forgetMarked { objc_setAssociatedObject(self, &marked_key, nil, OBJC_ASSOCIATION_RETAIN); }
+- (NSRange)markedRange { NSValue *r = objc_getAssociatedObject(self, &marked_key); return r ? r.rangeValue : NSMakeRange(NSNotFound, 0); }
+- (BOOL)hasMarkedText { return objc_getAssociatedObject(self, &marked_key) != nil; }
+- (void)unmarkText { [self forgetMarked]; }
+- (void)setMarkedText:(id)s selectedRange:(NSRange)part {
+    NSString *t = [s isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)s string] : s;
+    NSRange at = self.hasMarkedText ? self.markedRange : self.selectedRange;
+    if (![self shouldChangeTextInRange:at replacementString:t]) return;
+    [self.textStorage replaceCharactersInRange:at withString:t];
+    objc_setAssociatedObject(self, &marked_key, t.length ? [NSValue valueWithRange:NSMakeRange(at.location, t.length)] : nil, OBJC_ASSOCIATION_RETAIN);
+    self.selectedRange = NSMakeRange(at.location + part.location, part.length);
+}
 @end
 
 @implementation NSTextContainer (BnGNUstep)

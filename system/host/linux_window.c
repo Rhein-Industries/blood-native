@@ -11,6 +11,13 @@
 
 enum { NORMAL, MAXIMIZED, FULL_SCREEN };
 
+#define PLACES "this desktop puts windows where it wants"
+
+/* The package `desktop` has these, in desktop/host/gtk_window.c: the height of the title bar that GTK puts into the
+ * window, which GTK counts in the window's size and an app does not, and the size without it. */
+int bn_bar_height(void);
+void bn_set_size(double w, double h);
+
 /* What BN_TELL_WINDOW says. */
 typedef struct {
     double width, height, x, y; /* in the normal mode; x and y NaN if unknown */
@@ -24,10 +31,16 @@ typedef struct {
 static GtkWindow *window;
 static State told = {.x = NAN, .y = NAN, .display = ""};
 static guint resting, telling; /* the timer for a window that moves, and the one for the displays */
-static gboolean putting;       /* the placement `put` waits until the window has its normal mode */
-static guint put_soon;
+/* What the app wants of the window in its normal mode, while it has another one or is on its way out of it. A
+ * window manager gives a window its old size and place as it leaves the other mode, and that comes a little
+ * later than the mode, so `put` waits for both. Its mode is the one
+ * to end in. */
 static State put;
+static enum { PUT_DONE, PUT_WAITS, PUT_SETTLES } putting;
+static guint put_soon;
 static double wanted_x = NAN, wanted_y; /* where it goes as it shows */
+static double normal_x = NAN, normal_y = NAN; /* its place in the normal mode, as far as known */
+static gint64 covers_from; /* until when a mode that covers the screen is on its way */
 
 GtkWindow *app_window(void) { return window; }
 
@@ -252,6 +265,20 @@ static gboolean move_to(double x, double y) {
 #endif
 }
 
+/* Hyprland says of every window that it is maximized, whatever it does with it, so there that means nothing. */
+static gboolean is_maximized(void) {
+    static int lies = -1;
+    if (lies < 0) lies = g_getenv("HYPRLAND_INSTANCE_SIGNATURE") != NULL;
+    return !lies && gtk_window_is_maximized(window);
+}
+
+static gboolean covers_now(void) { return window && (is_maximized() || gtk_window_is_fullscreen(window)); }
+/* Also while the window manager is still at it. */
+static gboolean covers_screen(void) { return covers_now() || g_get_monotonic_time() < covers_from; }
+
+/* The frame it had in its last normal mode. Many window managers take it off in the others. */
+static double normal_edges[4];
+
 static gboolean same_number(double a, double b) { return a == b || (isnan(a) && isnan(b)); }
 
 static State state_now(void) {
@@ -264,11 +291,16 @@ static State state_now(void) {
     int width, height;
     /* The size it goes back to, not the one it has while it fills the screen. */
     gtk_window_get_default_size(window, &width, &height);
+    height -= bn_bar_height();
     if (width > 0 && height > 0) s.width = width, s.height = height;
-    s.mode = gtk_window_is_fullscreen(window) ? FULL_SCREEN : gtk_window_is_maximized(window) ? MAXIMIZED : NORMAL;
-    s.minimized = surface && GDK_IS_TOPLEVEL(surface) && gdk_toplevel_get_state(GDK_TOPLEVEL(surface)) & GDK_TOPLEVEL_STATE_MINIMIZED;
-    s.visible = gtk_widget_get_mapped(GTK_WIDGET(window)) && !s.minimized;
-    s.focused = gtk_window_is_active(window);
+    s.mode = gtk_window_is_fullscreen(window) ? FULL_SCREEN : is_maximized() ? MAXIMIZED : NORMAL;
+    GdkToplevelState state = surface && GDK_IS_TOPLEVEL(surface) ? gdk_toplevel_get_state(GDK_TOPLEVEL(surface)) : 0;
+    s.minimized = (state & GDK_TOPLEVEL_STATE_MINIMIZED) != 0;
+    /* Wayland suspends a window on another workspace, or one that nothing can be seen of. */
+    s.x = normal_x, s.y = normal_y;
+    s.visible = gtk_widget_get_mapped(GTK_WIDGET(window)) && !(state & (GDK_TOPLEVEL_STATE_MINIMIZED | GDK_TOPLEVEL_STATE_SUSPENDED));
+    /* GTK says it of a window that hides, too. */
+    s.focused = s.visible && gtk_window_is_active(window);
     s.scale = surface ? gdk_surface_get_scale(surface) : 1;
     s.at_x = s.at_y = s.at_width = s.at_height = NAN;
     /* A window that just came has no size yet. */
@@ -313,6 +345,12 @@ static gboolean on_rest(gpointer data) {
     (void)data;
     resting = 0;
     State s = state_now();
+    /* Not at every look: on its way into another mode or out of it the window has the place and the frame of the
+     * one with the mode of the other. */
+    if (!covers_screen() && !isnan(s.at_x)) {
+        normal_x = s.at_x, normal_y = s.at_y;
+        frame_edges(normal_edges);
+    }
     if (!same_place(&s, &told)) tell_window(s);
     return G_SOURCE_REMOVE;
 }
@@ -327,7 +365,8 @@ static void put_now(void);
 
 static void look_again(void) {
     State s = state_now();
-    if (putting && !put_soon && s.mode == NORMAL) put_now();
+    if (covers_now()) covers_from = 0;
+    if (putting == PUT_WAITS && !covers_screen()) put_now();
     if (s.mode != told.mode || s.minimized != told.minimized || s.visible != told.visible || s.focused != told.focused ||
         s.display != told.display || s.scale != told.scale) {
         gboolean rests = same_place(&s, &told);
@@ -395,6 +434,7 @@ static void set_mode(uint8_t mode) {
     if (mode == NORMAL) gtk_window_unmaximize(window);
     if (mode == MAXIMIZED) gtk_window_maximize(window);
     if (mode == FULL_SCREEN) gtk_window_fullscreen(window);
+    covers_from = mode == NORMAL ? 0 : g_get_monotonic_time() + 2 * G_TIME_SPAN_SECOND;
 }
 
 void bn_sys_opened(const double *place, size_t len) {
@@ -404,8 +444,10 @@ void bn_sys_opened(const double *place, size_t len) {
     window = opened;
     g_object_weak_ref(G_OBJECT(window), on_window_gone, NULL);
     GdkDisplay *display = gtk_widget_get_display(GTK_WIDGET(window));
-    set_mode(len > 0 ? (uint8_t)place[0] : NORMAL);
-    if (len > 2 && !isnan(place[1]) && !isnan(place[2]) && move_to(place[1], place[2])) told.x = place[1], told.y = place[2];
+    uint8_t mode = len > 0 ? (uint8_t)place[0] : NORMAL;
+    /* Kept before that was known of Hyprland. */
+    set_mode(mode == MAXIMIZED && g_getenv("HYPRLAND_INSTANCE_SIGNATURE") ? NORMAL : mode);
+    if (len > 2 && !isnan(place[1]) && !isnan(place[2]) && move_to(place[1], place[2])) normal_x = place[1], normal_y = place[2];
     static const char *const changes[] = {"default-width", "default-height", "maximized", "fullscreened", "is-active", "visible"};
     for (size_t i = 0; i < G_N_ELEMENTS(changes); i++) {
         g_autofree char *name = g_strconcat("notify::", changes[i], NULL);
@@ -450,22 +492,26 @@ void window_stop(void) {
     g_clear_handle_id(&resting, g_source_remove);
     g_clear_handle_id(&telling, g_source_remove);
     g_clear_handle_id(&put_soon, g_source_remove);
-    putting = FALSE;
+    putting = PUT_DONE;
 }
 
 /* --- What the app wants of it --- */
 
+/* It stands for what the person just did, so it does not last. */
+#define TOKEN_LASTS (30 * G_USEC_PER_SEC)
 static char *token;
+static gint64 token_came;
 
 void keep_token(const char *next) {
     if (!next || !*next) return;
     g_free(token);
     token = g_strdup(next);
+    token_came = g_get_monotonic_time();
 }
 
 void present(void) {
     if (!window) return;
-    if (token) gtk_window_set_startup_id(window, token);
+    if (token && g_get_monotonic_time() - token_came <= TOKEN_LASTS) gtk_window_set_startup_id(window, token);
     g_clear_pointer(&token, g_free);
     gtk_window_present(window);
 }
@@ -473,30 +519,70 @@ void present(void) {
 static void set_size(double width, double height) {
     int old_width, old_height;
     gtk_window_get_default_size(window, &old_width, &old_height);
-    gtk_window_set_default_size(window, isnan(width) ? old_width : (int)CLAMP(round(width), 1, 30000),
-                                isnan(height) ? old_height : (int)CLAMP(round(height), 1, 30000));
+    bn_set_size(isnan(width) ? old_width : MAX(round(width), 1), isnan(height) ? old_height - bn_bar_height() : MAX(round(height), 1));
 }
 
 /* Size and place, then the mode that covers them. */
 static gboolean do_put(gpointer data) {
     (void)data;
     put_soon = 0;
-    putting = FALSE;
+    putting = PUT_DONE;
     if (!window) return G_SOURCE_REMOVE;
     set_size(put.width, put.height);
     /* Known now, for a mode that covers it at once. */
-    if (!isnan(put.x) && !isnan(put.y) && move_to(put.x, put.y)) told.x = put.x, told.y = put.y;
+    if (!isnan(put.x) && !isnan(put.y) && move_to(put.x, put.y)) normal_x = put.x, normal_y = put.y;
     if (put.mode != NORMAL) set_mode(put.mode);
     return G_SOURCE_REMOVE;
 }
 
-/* The window manager gives a window its old size as it leaves another mode, and that comes a little later. */
-static void put_now(void) { put_soon = g_timeout_add(60, do_put, NULL); }
+static void put_in(guint ms) {
+    g_clear_handle_id(&put_soon, g_source_remove);
+    put_soon = g_timeout_add(ms, do_put, NULL);
+}
 
-/* Puts it into the middle of the display `id`, or of the one it is on. */
-static gboolean center(const char *id) {
+static void put_now(void) {
+    putting = PUT_SETTLES;
+    put_in(60);
+}
+
+/* Gives the window the normal mode and in it what is not NaN of these, now or once it has that. Returns whether the
+ * desktop lets it say a place. */
+static gboolean put_bounds(double width, double height, double x, double y) {
+    if (!putting && !(covers_screen() && gtk_widget_get_mapped(GTK_WIDGET(window)))) {
+        if (!isnan(width) || !isnan(height)) set_size(width, height);
+        if (isnan(x) && isnan(y)) return TRUE;
+        double at_x = 0, at_y = 0;
+        if (!place_now(&at_x, &at_y) && !isnan(normal_x)) at_x = normal_x, at_y = normal_y;
+        if (!move_to(isnan(x) ? at_x : x, isnan(y) ? at_y : y)) return FALSE;
+        normal_x = isnan(x) ? at_x : x, normal_y = isnan(y) ? at_y : y;
+        /* Nothing else says so of a window that does not show. */
+        look_again();
+        return TRUE;
+    }
+    if (!putting) {
+        put = state_now();
+        set_mode(NORMAL);
+        putting = PUT_WAITS;
+        /* Some window managers never let it have the normal mode. */
+        put_in(1000);
+    }
+    put.mode = NORMAL;
+    if (!isnan(width)) put.width = width;
+    if (!isnan(height)) put.height = height;
+    if (isnan(x) && isnan(y)) return TRUE;
+    if (!x11_surface()) return FALSE;
+    put.x = isnan(x) ? isnan(put.x) ? 0 : put.x : x;
+    put.y = isnan(y) ? isnan(put.y) ? 0 : put.y : y;
+    return TRUE;
+}
+
+/* Puts it into the middle of the display `id`, or of the one it is on. Fails with why not. */
+static void center(const char *tag, const char *id) {
     GdkSurface *surface = x11_surface();
-    if (!surface) return FALSE;
+    if (!surface) {
+        failed(tag, BN_NO_UNAVAILABLE, PLACES);
+        return;
+    }
     GdkDisplay *display = gdk_surface_get_display(surface);
     GListModel *monitors = gdk_display_get_monitors(display);
     g_autoptr(GdkMonitor) on = NULL;
@@ -504,25 +590,38 @@ static gboolean center(const char *id) {
         g_autoptr(GdkMonitor) m = g_list_model_get_item(monitors, i);
         if (!strcmp(monitor_id(m), id)) on = g_steal_pointer(&m);
     }
-    if (!on && (on = gdk_display_get_monitor_at_surface(display, surface))) g_object_ref(on);
-    if (!on) on = g_list_model_get_item(monitors, 0);
-    if (!on) return FALSE;
+    if (!on && !*id && (on = gdk_display_get_monitor_at_surface(display, surface))) g_object_ref(on);
+    if (!on && !*id) on = g_list_model_get_item(monitors, 0);
+    if (!on) {
+        failed(tag, BN_NO_MISSING, "there is no such display");
+        return;
+    }
     GdkRectangle whole, work;
     monitor_areas(on, &whole, &work);
     State s = state_now();
-    double width = isnan(s.at_width) ? s.width : s.at_width, height = isnan(s.at_height) ? s.height : s.at_height;
-    return move_to(work.x + (work.width - width) / 2, work.y + MAX((work.height - height) / 2, 0));
+    double width = s.at_width, height = s.at_height;
+    if (putting || isnan(width) || covers_screen()) {
+        /* Not the size it has now, but the one it goes back to. */
+        width = (putting ? put.width : s.width) + normal_edges[0] + normal_edges[1];
+        height = (putting ? put.height : s.height) + bn_bar_height() + normal_edges[2] + normal_edges[3];
+    }
+    put_bounds(NAN, NAN, round(work.x + (work.width - width) / 2), round(work.y + MAX((work.height - height) / 2, 0)));
+    done(tag);
 }
 
 static double in_place(In *in) { return in_u8(in) ? in_f64(in) : NAN; }
-
-#define PLACES "this desktop puts windows where it wants"
 
 static void change_window(const char *tag, In *in) {
     enum { MODE, MINIMIZE, RESTORE, BOUNDS, PLACEMENT, CENTER };
     gboolean placed = TRUE;
     switch (in_u8(in)) {
-    case MODE: set_mode(in_u8(in)); break;
+    case MODE: {
+        uint8_t mode = in_u8(in);
+        /* A place is on its way: it ends in this mode instead. */
+        if (putting) put.mode = mode;
+        else set_mode(mode);
+        break;
+    }
     case MINIMIZE: gtk_window_minimize(window); break;
     case RESTORE:
         gtk_window_unminimize(window);
@@ -530,27 +629,29 @@ static void change_window(const char *tag, In *in) {
         break;
     case BOUNDS: {
         double x = in_place(in), y = in_place(in), width = in_place(in), height = in_place(in);
-        if (!isnan(width) || !isnan(height)) set_size(width, height);
-        if (isnan(x) && isnan(y)) break;
-        double at_x = 0, at_y = 0;
-        if (!place_now(&at_x, &at_y) && !isnan(told.x)) at_x = told.x, at_y = told.y;
-        placed = move_to(isnan(x) ? at_x : x, isnan(y) ? at_y : y);
+        placed = put_bounds(width, height, x, y);
         break;
     }
     case PLACEMENT: {
         put.mode = in_u8(in);
         put.width = in_f64(in), put.height = in_f64(in), put.x = in_place(in), put.y = in_place(in);
         /* A size counts for the normal mode, so that comes first. A window that does not show has none yet. */
-        gboolean covers = gtk_window_is_maximized(window) || gtk_window_is_fullscreen(window);
+        gboolean covers = covers_screen() && gtk_widget_get_mapped(GTK_WIDGET(window));
+        if (putting == PUT_SETTLES) break;
         set_mode(NORMAL);
-        putting = covers && gtk_widget_get_mapped(GTK_WIDGET(window));
-        if (!putting) do_put(NULL);
+        if (covers) {
+            putting = PUT_WAITS;
+            put_in(1000);
+        } else {
+            g_clear_handle_id(&put_soon, g_source_remove);
+            do_put(NULL);
+        }
         break;
     }
     case CENTER: {
         g_autofree char *id = in_text(in);
-        placed = center(id);
-        break;
+        center(tag, id);
+        return;
     }
     default: failed(tag, BN_NO_UNAVAILABLE, "this version of the package cannot do that with a window"); return;
     }

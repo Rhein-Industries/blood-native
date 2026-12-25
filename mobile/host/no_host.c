@@ -11,6 +11,9 @@
 #pragma weak bn_wait
 #pragma weak bn_turn
 #pragma weak bn_turning
+#pragma weak bn_ending
+#pragma weak bn_start_hidden
+#pragma weak bn_starts_hidden
 #include "../../desktop/host/post.c"
 
 OTHERWISE uint32_t bn_apply(const uint8_t *bytes, size_t len) { (void)bytes, (void)len; return 1; }

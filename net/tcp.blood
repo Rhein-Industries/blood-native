@@ -56,23 +56,32 @@ pub fn Tcp.open(c: Tcp) -> Stream needs { Net } fails { Failure } {
 /// negative, and fails with `.TimedOut` after that. `.None`: the other side has said all.
 pub fn Stream.read(mut s: Stream, ms: f64 = -1.0) -> Option<Vec<u8>> needs { Net } fails { Failure } {
     if !s.early.is_empty() { return .Some(s.early.remove(0) ?? []) }
-    if !s.over && !s.wait(ms)? { fail s.failed(.TimedOut(.Answer)) }
+    let until = if ms < 0.0 { std.f64.INFINITY } else { now_ms() + ms }
+    // `wait` also ends when something went out, which says nothing about the other side.
+    while s.early.is_empty() && !s.over {
+        if !s.wait(if ms < 0.0 { -1.0 } else { std.f64.max(until - now_ms(), 0.0) })? { fail s.failed(.TimedOut(.Answer)) }
+    }
     if !s.early.is_empty() { return .Some(s.early.remove(0) ?? []) }
     if s.broken is .Some(why) { fail s.failed(why.clone()) }
     .None
 }
 
-/// Sends bytes. Returns once the system has them all, so nothing piles up behind a slow server.
+/// Sends bytes. Returns once the system has them all, so nothing piles up behind a slow server. Fails if
+/// the server takes none of them for 30 seconds, or has ended the connection.
 pub fn Stream.write(mut s: Stream, bytes: [u8]) needs { Net } fails { Failure } {
     let until = now_ms() + 30000.0
     let waiting = if s.over { 1 } else { Net.write(s.id, bytes, .Bytes) }
     while waiting > 0 {
+        // It is over, and the events say why.
+        while waiting == CALL_OVER && !s.over { let _ = s.wait(1000.0)? }
         if s.over { fail s.failed(if s.broken is .Some(why) { why.clone() } else { .Dropped("") }) }
         if now_ms() >= until { fail s.failed(.TimedOut(.Whole)) }
         // What comes is kept. If that is a lot, only a look now and then is left.
         if s.early.len() < 64 { let _ = s.wait(1000.0)? } else { let _ = std.sync.WaitFlag.new().wait_timeout(5_000_000) }
         if std.tasks.scope_cancelled() { fail s.failed(.Cancelled) }
-        waiting = Net.write(s.id, [], .Bytes)
+        let now = Net.write(s.id, [], .Bytes)
+        if now < waiting { until = now_ms() + 30000.0 }
+        waiting = now
     }
 }
 
@@ -156,7 +165,7 @@ priv fn pour(ears: work.Ears, id: u64) needs { Net } {
         match ears.heard() {
             .Bytes(bytes) => {
                 let waiting = Net.write(id, bytes, .Bytes)
-                while waiting > MOST_WAITING {
+                while waiting > MOST_WAITING && waiting != CALL_OVER {
                     let _ = std.sync.WaitFlag.new().wait_timeout(5_000_000)
                     if std.tasks.scope_cancelled() { return }
                     waiting = Net.write(id, [], .Bytes)

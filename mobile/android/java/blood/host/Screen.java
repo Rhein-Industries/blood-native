@@ -30,6 +30,29 @@ public interface Screen {
     /** Whether the app draws behind the bars of the system and hears how much they cover, or stays clear of them. */
     void behindBars(boolean on);
 
+    /** Which way everything reads that the system draws for the app: 0 as the user's language does, 1 from the left, 2 from the right. */
+    default void reads(int way) {}
+
+    /** The application, for code in the app that calls Java itself. */
+    default android.content.Context context() {
+        return null;
+    }
+
+    /** The activity that shows the app, or null. */
+    default android.app.Activity activity() {
+        return null;
+    }
+
+    /** The view that stands for a node, or null. */
+    default android.view.View viewOf(long id) {
+        return null;
+    }
+
+    /** An object that has these interfaces, given by their names, and tells the app of each call. */
+    default Object listener(String tag, String[] interfaces) throws ClassNotFoundException {
+        return null;
+    }
+
     /** The app is done. */
     void quit();
 }

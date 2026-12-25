@@ -1,11 +1,12 @@
 // Between Java and Blood. `blood.host.NativeProgram` calls the functions below; they call the app's
-// exports (`bn_app_*`), which call back through `bn_apply` and the like into `blood.host.Screen`.
+// exports (`bn_app_*`), which call back through `bn_android_apply` and the like into `blood.host.Screen`.
 // All of it happens on the thread Java called from, before the first call returns.
 #define _GNU_SOURCE /* for setenv */
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include "log.h"
+#include "bn_android.h"
 #if defined(__ANDROID__) || __has_include(<jni.h>)
 #include <jni.h>
 #elif __has_include(<default-java/include/jni.h>)
@@ -23,17 +24,25 @@
 #ifndef JNI_VERSION_1_6
 
 // A computer without a JDK has no Java to call, and only runs the tests that need none.
-uint32_t bn_apply(const uint8_t *bytes, size_t len) { (void)bytes; (void)len; return 0; }
-void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap) {
+uint32_t bn_android_apply(const uint8_t *bytes, size_t len) { (void)bytes; (void)len; return 0; }
+void bn_android_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap) {
     (void)kind; (void)bytes; (void)len; (void)w; (void)h; (void)room_w; (void)out; (void)cap;
 }
-void bn_want_frame(void) {}
-void bn_used(void) {}
-void bn_post_out(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) { (void)of; (void)of_len; (void)bytes; (void)len; }
-void bn_behind_bars(uint32_t on) { (void)on; }
-void bn_quit(void) {}
-void bn_keep(const uint8_t *bytes, size_t len) { (void)bytes; (void)len; }
+void bn_android_want_frame(void) {}
+void bn_android_used(void) {}
+void bn_android_send(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) { (void)of; (void)of_len; (void)bytes; (void)len; }
+void bn_android_behind_bars(uint32_t on) { (void)on; }
+void bn_android_quit(void) {}
+void bn_android_keep(const uint8_t *bytes, size_t len) { (void)bytes; (void)len; }
 int32_t bn_jni_load(void *vm) { (void)vm; return -1; }
+void bn_android_reads(uint32_t way) { (void)way; }
+void *bn_java_vm(void) { return NULL; }
+void *bn_java_env(void) { return NULL; }
+void *bn_java_context(void) { return NULL; }
+void *bn_java_activity(void) { return NULL; }
+void *bn_java_view(uint64_t id) { (void)id; return NULL; }
+void *bn_java_listener(const uint8_t *tag, size_t tag_len, const uint8_t *types, size_t len) { (void)tag; (void)tag_len; (void)types; (void)len; return NULL; }
+void bn_android_post(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) { (void)of; (void)of_len; (void)bytes; (void)len; }
 
 #else
 
@@ -49,9 +58,13 @@ WEAK void bn_app_stop(uint64_t app);
 WEAK int32_t blood_last_trap_code(void);
 WEAK const char *blood_last_trap_msg(void);
 
-static struct { jmethodID apply, measure, want_frame, used, post, behind_bars, quit; } methods;
+static struct { jmethodID apply, measure, want_frame, used, post, behind_bars, quit, reads, context, activity, view_of, listener, tell_all; } methods;
 
-// Whom to call back while Java waits. `kept` is what `bn_keep` handed over.
+// From the start of the library to the end of the process. The class is `blood.host.AppView`.
+static JavaVM *machine;
+static jclass app_view;
+
+// Whom to call back while Java waits. `kept` is what `bn_android_keep` handed over.
 typedef struct { JNIEnv *env; jobject screen; jbyteArray kept; } Now;
 static _Thread_local Now now;
 
@@ -65,7 +78,7 @@ static jbyteArray to_java(JNIEnv *env, const uint8_t *bytes, size_t len) {
     return out;
 }
 
-uint32_t bn_apply(const uint8_t *bytes, size_t len) {
+uint32_t bn_android_apply(const uint8_t *bytes, size_t len) {
     if (!reachable()) return 0;
     JNIEnv *env = now.env;
     jbyteArray buffer = to_java(env, bytes, len);
@@ -75,7 +88,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
     return reachable() && all;
 }
 
-void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap) {
+void bn_android_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, double h, double room_w, double *out, size_t cap) {
     if (!reachable()) return;
     JNIEnv *env = now.env;
     jbyteArray content = to_java(env, bytes, len);
@@ -86,28 +99,87 @@ void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, doubl
     (*env)->DeleteLocalRef(env, content);
 }
 
-void bn_want_frame(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.want_frame); }
-void bn_used(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.used); }
-void bn_behind_bars(uint32_t on) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.behind_bars, (jboolean)(on != 0)); }
+void bn_android_want_frame(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.want_frame); }
+void bn_android_used(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.used); }
+void bn_android_behind_bars(uint32_t on) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.behind_bars, (jboolean)(on != 0)); }
 
-// The name is ASCII: what Java takes as UTF-8 is not quite that.
-void bn_post_out(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) {
+void bn_android_reads(uint32_t way) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.reads, (jint)way); }
+
+// Only ASCII: what Java takes as UTF-8 is not quite that.
+static jstring to_text(JNIEnv *env, const uint8_t *text, size_t len) {
+    char *name = malloc(len + 1);
+    if (!name) return NULL;
+    for (size_t i = 0; i < len; i++) name[i] = text[i] && text[i] < 128 ? (char)text[i] : '?';
+    name[len] = 0;
+    jstring out = (*env)->NewStringUTF(env, name);
+    free(name);
+    return out;
+}
+
+void bn_android_send(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) {
     if (!reachable()) return;
     JNIEnv *env = now.env;
-    char *name = malloc(of_len + 1);
-    if (!name) return;
-    for (size_t i = 0; i < of_len; i++) name[i] = of[i] && of[i] < 128 ? (char)of[i] : '?';
-    name[of_len] = 0;
-    jstring to = (*env)->NewStringUTF(env, name);
-    free(name);
+    jstring to = to_text(env, of, of_len);
     jbyteArray all = to ? to_java(env, bytes, len) : NULL;
     if (all) (*env)->CallVoidMethod(env, now.screen, methods.post, to, all);
     if (all) (*env)->DeleteLocalRef(env, all);
     if (to) (*env)->DeleteLocalRef(env, to);
 }
 
-void bn_quit(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.quit); }
-void bn_keep(const uint8_t *bytes, size_t len) { if (now.env && !(*now.env)->ExceptionCheck(now.env)) now.kept = to_java(now.env, bytes, len); }
+// ---- for code of the app that calls Java itself ----
+
+void *bn_java_vm(void) { return machine; }
+void *bn_java_env(void) { return now.env; }
+
+static jobject ask(jmethodID m) { return reachable() ? (*now.env)->CallObjectMethod(now.env, now.screen, m) : NULL; }
+void *bn_java_context(void) { return ask(methods.context); }
+void *bn_java_activity(void) { return ask(methods.activity); }
+void *bn_java_view(uint64_t id) { return reachable() ? (*now.env)->CallObjectMethod(now.env, now.screen, methods.view_of, (jlong)id) : NULL; }
+
+void *bn_java_listener(const uint8_t *tag, size_t tag_len, const uint8_t *types, size_t len) {
+    if (!reachable()) return NULL;
+    JNIEnv *env = now.env;
+    jsize n = 0;
+    for (size_t i = 0; i < len; i++) n += types[i] == '\n';
+    jclass text = (*env)->FindClass(env, "java/lang/String");
+    jstring name = to_text(env, tag, tag_len);
+    jobjectArray all = text && name ? (*env)->NewObjectArray(env, n, text, NULL) : NULL;
+    size_t from = 0;
+    for (jsize k = 0; all && k < n; k++) {
+        size_t to = from;
+        while (types[to] != '\n') to++;
+        jstring one = to_text(env, types + from, to - from);
+        if (one) (*env)->SetObjectArrayElement(env, all, k, one);
+        (*env)->DeleteLocalRef(env, one);
+        from = to + 1;
+    }
+    return all ? (*env)->CallObjectMethod(env, now.screen, methods.listener, name, all) : NULL;
+}
+
+// A thread that Java does not know joins it for the moment.
+void bn_android_post(const uint8_t *of, size_t of_len, const uint8_t *bytes, size_t len) {
+    if (!machine) return;
+    JNIEnv *env = NULL;
+    int joined = (*machine)->GetEnv(machine, (void **)&env, JNI_VERSION_1_6) == JNI_EDETACHED;
+#ifdef __ANDROID__
+    if (joined && (*machine)->AttachCurrentThread(machine, &env, NULL) != JNI_OK) return;
+#else
+    if (joined && (*machine)->AttachCurrentThread(machine, (void **)&env, NULL) != JNI_OK) return;
+#endif
+    if (!env) return;
+    // In the middle of a call that went wrong nothing else can be called.
+    if (!(*env)->ExceptionCheck(env)) {
+        jstring to = to_text(env, of, of_len);
+        jbyteArray all = to ? to_java(env, bytes, len) : NULL;
+        if (all) (*env)->CallStaticVoidMethod(env, app_view, methods.tell_all, to, all);
+        if (all) (*env)->DeleteLocalRef(env, all);
+        if (to) (*env)->DeleteLocalRef(env, to);
+    }
+    if (joined) (*machine)->DetachCurrentThread(machine);
+}
+
+void bn_android_quit(void) { if (reachable()) (*now.env)->CallVoidMethod(now.env, now.screen, methods.quit); }
+void bn_android_keep(const uint8_t *bytes, size_t len) { if (now.env && !(*now.env)->ExceptionCheck(now.env)) now.kept = to_java(now.env, bytes, len); }
 
 static void fail(JNIEnv *env, const char *text) {
     jclass type = (*env)->FindClass(env, "blood/host/Trap");
@@ -195,7 +267,17 @@ jint bn_jni_load(JavaVM *vm) {
     methods.post = (*env)->GetMethodID(env, screen, "post", "(Ljava/lang/String;[B)V");
     methods.behind_bars = (*env)->GetMethodID(env, screen, "behindBars", "(Z)V");
     methods.quit = (*env)->GetMethodID(env, screen, "quit", "()V");
-    if ((*env)->ExceptionCheck(env)) return JNI_ERR;
+    methods.reads = (*env)->GetMethodID(env, screen, "reads", "(I)V");
+    methods.context = (*env)->GetMethodID(env, screen, "context", "()Landroid/content/Context;");
+    methods.activity = (*env)->GetMethodID(env, screen, "activity", "()Landroid/app/Activity;");
+    methods.view_of = (*env)->GetMethodID(env, screen, "viewOf", "(J)Landroid/view/View;");
+    methods.listener = (*env)->GetMethodID(env, screen, "listener", "(Ljava/lang/String;[Ljava/lang/String;)Ljava/lang/Object;");
+    jclass view = (*env)->ExceptionCheck(env) ? NULL : (*env)->FindClass(env, "blood/host/AppView");
+    if (!view) return JNI_ERR;
+    methods.tell_all = (*env)->GetStaticMethodID(env, view, "tellAll", "(Ljava/lang/String;[B)V");
+    app_view = (*env)->NewGlobalRef(env, view);
+    if ((*env)->ExceptionCheck(env) || !app_view) return JNI_ERR;
+    machine = vm;
     static const JNINativeMethod natives[] = {
         {"setEnvironment", "([Ljava/lang/String;)V", (void *)set_environment},
         {"start", "([B)J", (void *)start},

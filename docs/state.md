@@ -189,7 +189,8 @@ These are declared in `draw` and send a message when their time has come:
 | `v.on_quit(msg)` | when the app is about to end: the last moment to save |
 | `v.on_env_change { env => msg }` | when the size of the window, light or dark or the like changed |
 
-On Linux, the close button and Ctrl+Q ask the app. `SIGTERM` still ends it at once and without a word.
+On Linux, the close button, Ctrl+Q, the end of the session and `SIGTERM` all ask the app; `why` tells them apart. A logout
+waits for the answer where the desktop has GNOME's session manager or a portal. A second `SIGTERM` ends the app at once.
 
 <!-- blood: new ending -->
 ```blood

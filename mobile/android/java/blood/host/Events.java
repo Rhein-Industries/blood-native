@@ -33,7 +33,7 @@ final class Events {
 
     private static final int HEAD = 61;
 
-    private static final class Event {
+    static final class Event {
         final int kind, code;
         final long id;
         /** The number of a finger. */
@@ -93,5 +93,16 @@ final class Events {
 
     void clear() {
         queue.clear();
+    }
+
+    /** Takes all that waits out of here. */
+    java.util.List<Event> take() {
+        java.util.List<Event> all = new java.util.ArrayList<>(queue);
+        queue.clear();
+        return all;
+    }
+
+    void add(java.util.List<Event> later) {
+        queue.addAll(later);
     }
 }

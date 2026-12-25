@@ -180,13 +180,48 @@ class Proxy(http.server.BaseHTTPRequestHandler):
 
     def carry(self, far):
         self.close_connection = True
-        near = self.connection
-        while True:
-            for s in select.select([near, far], [], [])[0]:
-                data = s.recv(65536)
-                if not data:
-                    return far.close()
-                (far if s is near else near).sendall(data)
+        carry(self.connection, far)
+
+
+def carry(near, far):
+    while True:
+        for s in select.select([near, far], [], [])[0]:
+            data = s.recv(65536)
+            if not data:
+                return far.close()
+            (far if s is near else near).sendall(data)
+
+
+class Socks(socketserver.StreamRequestHandler):
+    """SOCKS 5, which looks for the names itself. It wants the user `ada` with `p@w`."""
+    rbufsize = 0
+
+    def handle(self):
+        ways = self.rfile.read(self.rfile.read(2)[1])
+        if 2 not in ways:
+            return self.wfile.write(b"\x05\xff")
+        self.wfile.write(b"\x05\x02")
+        self.rfile.read(1)
+        user = self.rfile.read(self.rfile.read(1)[0])
+        word = self.rfile.read(self.rfile.read(1)[0])
+        if (user, word) != (b"ada", b"p@w"):
+            return self.wfile.write(b"\x01\x01")
+        self.wfile.write(b"\x01\x00")
+        # Only a name, `5h`, and no address.
+        if self.rfile.read(4) != b"\x05\x01\x00\x03":
+            return self.wfile.write(b"\x05\x08\x00\x01" + bytes(6))
+        self.rfile.read(self.rfile.read(1)[0])
+        port = int.from_bytes(self.rfile.read(2), "big")
+        far = socket.create_connection(("127.0.0.1", port))
+        self.wfile.write(b"\x05\x00\x00\x01" + bytes(6))
+        carry(self.connection, far)
+
+
+class Modern(Web):
+    """As most servers on the web: it would rather speak HTTP/2. Here that ends the talk."""
+    def handle(self):
+        if self.connection.selected_alpn_protocol() != "h2":
+            super().handle()
 
 
 class Lines(socketserver.StreamRequestHandler):
@@ -210,11 +245,13 @@ class Server6(Server):
     address_family = socket.AF_INET6
 
 
-def serve(what, cert=None, most=None, kind=Server, host="127.0.0.1"):
+def serve(what, cert=None, most=None, kind=Server, host="127.0.0.1", speaks=None):
     s = kind((host, 0), what)
     if cert:
         c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         c.load_cert_chain(f"{folder}/{cert}.pem", f"{folder}/{cert}.key")
+        if speaks:
+            c.set_alpn_protocols(speaks)
         if most:
             c.maximum_version = most
         s.socket = c.wrap_socket(s.socket, server_side=True, do_handshake_on_connect=False)
@@ -225,7 +262,8 @@ def serve(what, cert=None, most=None, kind=Server, host="127.0.0.1"):
 certificates()
 ports = {
     "HTTP": serve(Web), "TLS": serve(Web, "good"),
-    "TLS12": serve(Web, "good", ssl.TLSVersion.TLSv1_2), "WRONG": serve(Web, "other"), "PROXY": serve(Proxy), "LINES": serve(Lines),
+    "TLS12": serve(Web, "good", ssl.TLSVersion.TLSv1_2), "WRONG": serve(Web, "other"), "PROXY": serve(Proxy), "SOCKS": serve(Socks), "LINES": serve(Lines),
+    "MODERN": serve(Modern, "good", speaks=["h2", "http/1.1"]),
 }
 try:
     ports["HTTP6"] = serve(Web, kind=Server6, host="::1")

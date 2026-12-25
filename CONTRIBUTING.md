@@ -75,7 +75,8 @@ A `skipped` or `refused` test counts as a failure. Do not run two `blood` comman
 - **Docs.** If a page describes what you changed, change the page. After that run `scripts/docs.py` and commit `docs/samples/`.
 - **Honest words.** Say what you ran and where, and what you only compiled. Leave no stub that pretends to work.
 - **Files that scripts write** stay in step: `scripts/gallery.py` after a new page of the gallery, `blood pkg lock` after a change
-  of dependencies.
+  of dependencies, and `blood run writer.main` after one of what `blood-native new` or its programs for the platforms contain.
+  It writes them to `packages/cli/made`, where `blood check` finds out when new apps would not compile any more.
 
 Follow the style of the code around it. `blood guide naming` and `blood guide style` say what is usual in Blood.
 

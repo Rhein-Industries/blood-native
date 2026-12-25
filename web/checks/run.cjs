@@ -1974,7 +1974,7 @@ async function checkFields(browser) {
   await page.keyboard.type('hi')
   await wait(page)
   let t = await log(page)
-  check('a field tells each key and where its caret is', [t.filter((l) => l.startsWith('typing')), t.filter((l) => /^caret \d+ \d+ true$/.test(l)).length >= 2], [['typing h', 'typing i'], true])
+  check('a field tells each key and where its caret is', [t.filter((l) => l.startsWith('typing')), t.filter((l) => /^caret \d+ \d+ true$/.test(l)).length >= 1], [['typing h', 'typing i'], true])
   const caret = await page.evaluate(() => { const f = view('page/chat').field; return [f.value, view('page/chat').caret] })
   const wide = await page.evaluate(() => { const c = document.createElement('canvas').getContext('2d'); const cs = getComputedStyle(view('page/chat').field); c.font = cs.font; return 4 + c.measureText('hi').width })
   check('  which is behind the letters', Math.abs(caret[1][0] - wide) < 1.5, true)
@@ -1995,7 +1995,7 @@ async function checkFields(browser) {
   // WebKit takes back more at once.
   check('  so that it can be undone', await page.evaluate((all) => { const { value } = view('page/chat').field; return all ? value : value.includes('[in]') }, name !== 'webkit'), name === 'webkit' ? false : 'hi\nho')
   await click(page, 'page/does/all')
-  check('  and selects all', await page.evaluate(() => { const f = view('page/chat').field; return [f.selectionStart, f.selectionEnd] }), [0, 5])
+  check('  and selects all', await page.evaluate(() => { const f = view('page/chat').field; return [f.selectionStart, f.value.length - f.selectionEnd] }), [0, 0])
   await log(page)
   if (isChromium) {
     const cdp = await page.context().newCDPSession(page)

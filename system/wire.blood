@@ -218,7 +218,12 @@ priv fn reason_of(n: u8) -> Refusal {
 
 priv fn encode_ask(a: Ask) -> Vec<u8> {
     match a {
-        .Files { tag, request } => encode_files(tag, request)
+        .Files { tag, request, tell_where } => {
+            let bytes = encode_files(tag, request)
+            // Last, so that a host that knows nothing of it reads the path as before.
+            if request is .MoveToTrash { .. } { bytes.push(if tell_where { 1 } else { 0 }) }
+            bytes
+        }
         .OpenUrl { tag, url } => { let o = begin(ASK_OPEN_URL, tag); o.text(url); finish(move o) }
         .Alert { tag, alert } => {
             let o = begin(ASK_ALERT, tag)
@@ -435,7 +440,7 @@ priv fn decode_ask(bytes: Vec<u8>) -> Option<Ask> {
         ASK_SAVE => .Some(.Files { tag, request: .Save { dialog: i.dialog() } })
         ASK_OPEN_PATH => .Some(.Files { tag, request: .OpenPath { path: i.text() } })
         ASK_REVEAL => .Some(.Files { tag, request: .RevealPath { path: i.text() } })
-        ASK_TRASH => .Some(.Files { tag, request: .MoveToTrash { path: i.text() } })
+        ASK_TRASH => .Some(.Files { tag, request: .MoveToTrash { path: i.text() }, tell_where: i.flag() })
         ASK_OPEN_URL => .Some(.OpenUrl { tag, url: i.text() })
         ASK_SHARE => .Some(.Share { tag, share: Share { title: i.text(), text: i.text(), url: i.text(), files: i.texts(), at: i.maybe_rect() } })
         _ => .None
@@ -596,7 +601,7 @@ priv fn encode_event(e: Event) -> Vec<u8> {
         .StartedBy(why) => { let o = begin(EVENT_STARTED_BY, ""); o.text(why); finish(move o) }
         .Has { tag, has } => { let o = begin(EVENT_HAS, tag); o.flag(has); finish(move o) }
         .MayNotify { tag, permission } => { let o = begin(EVENT_MAY_NOTIFY, tag); o.text(permission.name()); finish(move o) }
-        .Autostart { tag, on } => { let o = begin(EVENT_AUTOSTART, tag); o.flag(on); finish(move o) }
+        .Autostart { tag, on, needs_approval } => { let o = begin(EVENT_AUTOSTART, tag); o.flag(on); o.flag(needs_approval); finish(move o) }
         .Recent { tag, files } => {
             let o = begin(EVENT_RECENT, tag)
             o.u32(files.len().to_u32())
@@ -693,7 +698,8 @@ priv fn decode_event(bytes: Vec<u8>) -> Option<Event> {
         EVENT_STARTED_BY => .StartedBy(i.text())
         EVENT_HAS => .Has { tag, has: i.flag() }
         EVENT_MAY_NOTIFY => .MayNotify { tag, permission: appdata.NotificationPermission.of(i.text()) }
-        EVENT_AUTOSTART => .Autostart { tag, on: i.flag() }
+        // A host that writes no more than the first flag says no to the second.
+        EVENT_AUTOSTART => .Autostart { tag, on: i.flag(), needs_approval: i.flag() }
         EVENT_RECENT => {
             let files: Vec<RecentFile> = []
             let left = i.u32()
@@ -818,7 +824,7 @@ test "every event comes back as it was" {
     let png: [u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x03"
     let image = appdata.ClipboardImage.of(std.slice.to_vec(png))?
     let all: Vec<Event> = [
-        .Done { tag: "a" }, .Failed { tag: "a", why: "no \"dad\"" }, .Files { tag: "", paths: ["/a b", "/ü"] }, .Files { tag: "a", paths: [] }
+        .Done { tag: "a" }, .Autostart { tag: "a", on: false, needs_approval: true }, .Failed { tag: "a", why: "no \"dad\"" }, .Files { tag: "", paths: ["/a b", "/ü"] }, .Files { tag: "a", paths: [] }
         .Chosen { tag: "a", button: .Some(0) }, .Chosen { tag: "a", button: .None }, .Chosen { tag: "a", button: .Some(1), text: "Ann" }
         .Pictures { tag: "a", pictures: [] }, .Pictures { tag: "a", pictures: [Picture { path: "/a.jpg", name: "a.jpg", mime_type: "image/jpeg", width: 40, height: 30 }, Picture { path: "/b" }] }
         .Data { tag: "a", kind: "application/x-cards", bytes: .Some([0, 255, 7]) }, .Data { tag: "a", kind: "x/y", bytes: .None }, .Data { tag: "a", kind: "x/y", bytes: .Some([]) }
@@ -859,6 +865,21 @@ test "an event that is cut off or unknown harms nobody" {
     assert decode_event([EVENT_SHARED, 0, 0, 0, 0]) == .None
     let all = Event.Displays([Display { id: "a", bounds: layout.Rect {}, work: layout.Rect {}, cutouts: [layout.Rect {}] }]).post().bytes
     for n in 0..all.len() { let _ = decode_event(std.slice.to_vec(all[..n])) }
+}
+
+test "a login item that says no more than whether it is on waits for nothing" {
+    let o = begin(EVENT_AUTOSTART, "a")
+    o.flag(true)
+    assert decode_event(finish(move o)) == .Some(.Autostart { tag: "a", on: true })
+}
+
+test "moving to the trash says whether the app wants to know where to" {
+    for tell_where in [false, true] {
+        let ask = Ask.Files { tag: "t", request: .MoveToTrash { path: "/a" }, tell_where }
+        let i = In { b: encode_ask(ask) }
+        assert i.u8() == ASK_TRASH && i.text() == "t" && i.text() == "/a" && i.flag() == tell_where && i.at == i.b.len()
+        assert Ask.of(ask.post()) is .Some(.Files { tell_where: said, .. }) && said == tell_where
+    }
 }
 
 test "an image that is none becomes a failure" {

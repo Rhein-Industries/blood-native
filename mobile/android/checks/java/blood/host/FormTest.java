@@ -371,6 +371,29 @@ public class FormTest {
         Stage.show(s.picture(), "night");
     }
 
+    @Test public void typedTextSurvivesAnotherSizeOfText() {
+        FieldBox old = s.find("Name").field;
+        old.requestFocus();
+        s.type(KeyEvent.KEYCODE_A);
+        s.type(KeyEvent.KEYCODE_B);
+        s.type(KeyEvent.KEYCODE_DPAD_LEFT);
+        Configuration c = new Configuration(s.activity().getResources().getConfiguration());
+        c.fontScale = 2;
+        s.controller.get().getResources().updateConfiguration(c, null);
+        s.view.dispatchConfigurationChanged(c);
+        Stage.idle();
+        s.layout();
+        FieldBox f = s.find("Name").field;
+        assertTrue(f != old);
+        assertEquals("ab", f.getText().toString());
+        assertEquals("ab", app(NAME));
+        assertTrue(f.isFocused());
+        assertEquals(1, f.getSelectionStart());
+        s.type(KeyEvent.KEYCODE_C);
+        assertEquals("acb", f.getText().toString());
+        assertEquals("acb", app(NAME));
+    }
+
     @Config(sdk = 36)
     @Test public void whoWantsBoldTextGetsIt() {
         double plain = s.view.measure(Wire.TEXT, Script.text("Card 0", 14, false).part(), -1, -1, 1e9)[0];

@@ -42,6 +42,7 @@ final class Touch {
     private long lastUp = -AGAIN_MS;
     private float lastX, lastY;
     private int clicks;
+    private int turns;
 
     Touch(AppView app) {
         this.app = app;
@@ -101,6 +102,8 @@ final class Touch {
         boolean held;
         /** The scrolling node that it moves. */
         NodeView scrolls;
+        /** Goes up with each finger that begins to scroll. */
+        private int turn;
         VelocityTracker speed;
         /** The press is not shown yet, as the touch may become a scroll. */
         private boolean waits;
@@ -281,6 +284,7 @@ final class Touch {
 
         /** The finger moves what scrolls. At the end of that, something around or in it may go on. */
         private void follow(MotionEvent e, int i, float dx, float dy) {
+            if (another(true)) return;
             if (Math.abs(x - x0) > slop || Math.abs(y - y0) > slop) {
                 boolean along = across ? dx != 0 : dy != 0;
                 if (along && !can(scrolls, dx, dy)) {
@@ -370,8 +374,18 @@ final class Touch {
             return Math.signum(way) * Math.max(0, Math.abs(way) - slop);
         }
 
+        /** Whether another finger scrolls the same node, or one that came {@code later}: of several the last one moves it, as elsewhere on Android. */
+        private boolean another(boolean later) {
+            for (int k = 0; k < gestures.size(); k++) {
+                Gesture g = gestures.valueAt(k);
+                if (g != this && g.scrolls == scrolls && (!later || g.turn > turn)) return true;
+            }
+            return false;
+        }
+
         private void takeOver(NodeView s) {
             scrolls = s;
+            turn = ++turns;
             keep();
             speed = VelocityTracker.obtain();
         }
@@ -401,7 +415,7 @@ final class Touch {
                 track(e, i);
                 speed.computeCurrentVelocity(1000, fastest);
                 float vx = -speed.getXVelocity(pointer), vy = -speed.getYVelocity(pointer);
-                scrolls.scrolling.release(Math.abs(vx) > slowest ? vx : 0, Math.abs(vy) > slowest ? vy : 0);
+                if (!another(false)) scrolls.scrolling.release(Math.abs(vx) > slowest ? vx : 0, Math.abs(vy) > slowest ? vy : 0);
                 end();
                 return;
             }

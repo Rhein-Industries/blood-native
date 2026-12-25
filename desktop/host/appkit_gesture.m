@@ -15,7 +15,7 @@ static BOOL slides; /* its momentum was taken over by the view itself */
 @end
 @implementation BNRest
 + (void)now:(BNView *)v { if (v->moved_by == BN_SCROLL_DRAG) bn_moved_by(v, BN_SCROLL_REST); }
-+ (void)soon:(BNView *)v { [self performSelector:@selector(now:) withObject:v afterDelay:0.05 inModes:@[NSRunLoopCommonModes]]; }
++ (void)soon:(BNView *)v { [self performSelector:@selector(now:) withObject:v afterDelay:0.1 inModes:@[NSRunLoopCommonModes]]; }
 + (void)never:(BNView *)v { [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(now:) object:v]; }
 @end
 
@@ -23,6 +23,13 @@ static BOOL begins(NSEventPhase p) { return (p & (NSEventPhaseBegan | NSEventPha
 static BOOL is_over(NSEventPhase p) { return (p & (NSEventPhaseEnded | NSEventPhaseCancelled)) != 0; }
 
 static BOOL zooms(BNView *v) { return v->holder && v->scroll.by_user && v->scroll.zoom_max > v->scroll.zoom_min; }
+
+/* Steps of a wheel that come so soon after each other, in ms, are one movement: a view that slides under the pointer does not
+ * take it over, and one that has come to its end does not hand the rest on. */
+enum { ONE_MOVEMENT = 200 };
+static __weak BNView *stepped;
+static BOOL stepped_across;
+static double stepped_at;
 
 /* Whether it can be pulled in the way of a movement although nothing has a way to go. */
 static BOOL bounces(BNView *v, double dx, double dy) {
@@ -69,17 +76,29 @@ void bn_wheel(BnTurn t) {
     static BOOL busy;
     if (busy) return; /* a scrolling view hands back what it cannot use */
     BOOL gesture = t.phase != NSEventPhaseNone || t.momentum != NSEventPhaseNone, fresh = begins(t.phase) || !gesture;
+    BOOL across = fabs(t.dx) > fabs(t.dy);
     BNView *to = fresh ? nil : wheeled;
+    if (gesture) stepped = nil;
+    else if (t.dx == 0 && t.dy == 0) return;
+    else if (!(t.mods & NSEventModifierFlagControl) && across == stepped_across && bn_now() - stepped_at < ONE_MOVEMENT) to = stepped;
+    if (to && !bn_enabled(to)) to = nil;
     if (!to && (fresh || t.phase != NSEventPhaseNone)) {
         BNView *from = bn_usable(bn_hit(t.at));
         if (turn_zooms(from, t)) return;
         to = turned(from, 0 - t.dx, 0 - t.dy);
+        stepped = !gesture && to && (to->wants & BN_WANTS_WHEEL || bn_scrolls(to, 0 - t.dx, 0 - t.dy)) ? to : nil;
         slides = NO;
         if (to != wheeled && wheeled) bn_moved_by(wheeled, BN_SCROLL_REST);
     }
     wheeled = gesture ? to : nil;
+    if (stepped) { stepped_across = across; stepped_at = bn_now(); }
     if (!to) return;
     if (to->wants & BN_WANTS_WHEEL) { say_wheel(to, t); return; }
+    /* What only goes sideways goes with a wheel that has one way to turn, if nothing around it goes up and down. */
+    if (!gesture && !across && t.dx == 0 && to->scroll_x && !to->scroll_y) {
+        if (t.precise) bn_scroll_by(to, 0 - t.dy, 0); else bn_wheel_by(to, 0 - t.dy, 0);
+        return;
+    }
     if (!gesture && !t.precise && (to->scroll.smooth_wheel || to->scroll.wheel > 0 || !t.event)) { bn_wheel_by(to, 0 - t.dx, 0 - t.dy); return; }
     if (t.momentum != NSEventPhaseNone && to->scroll.fling > 0) {
         /* The system would slow it down in its own way. */
@@ -167,6 +186,7 @@ void bn_smart_zoom(NSPoint at) {
 
 void bn_gesture_forget(BNView *v) {
     if (wheeled == v) wheeled = nil;
+    if (stepped == v) stepped = nil;
     if (pinch.on == v) pinch.on = nil;
     if (v->holder) [BNRest never:v];
 }
@@ -175,8 +195,11 @@ void bn_gesture_forget(BNView *v) {
 
 BnPen bn_pen(NSEvent *e) {
     static BOOL erases;
+    static BnPen last = {BN_POINTS_MOUSE, 0.5, 0, 0};
     BnPen p = {BN_POINTS_MOUSE, 0.5, 0, 0};
-    if (!e || e.type == NSEventTypeScrollWheel) return p;
+    /* Taken away without an event of its own: from what was there last. */
+    if (!e) { p = last; p.pressure = 0; return p; }
+    if (e.type == NSEventTypeScrollWheel) return p;
     BOOL near = e.type == NSEventTypeTabletProximity, draws = e.type == NSEventTypeTabletPoint;
     if (!near && !draws) {
         /* A mouse's own events carry a pen's, too. */
@@ -186,12 +209,13 @@ BnPen bn_pen(NSEvent *e) {
     }
     /* Which end of the pen it is only this one tells. */
     if (near) erases = e.isEnteringProximity && e.pointingDeviceType == NSPointingDeviceTypeEraser;
-    if (!draws) return p;
+    if (!draws) { if (!near) last = p; return p; }
     NSPoint leans = e.tilt;
     p.what = erases ? BN_POINTS_ERASER : BN_POINTS_PEN;
     p.pressure = MAX(0, MIN((double)e.pressure, 1));
     /* From -1 to 1, upwards on the tablet being below 0. */
     p.tilt_x = leans.x * 90;
     p.tilt_y = leans.y * 90;
+    last = p;
     return p;
 }

@@ -278,14 +278,15 @@ void autostart_ask(const char *tag, In *in) {
     /* One that starts another copy of the app stays. */
     if (set == OFF && starts_this(now)) s = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, app_id);
     if (s) { failed_with(tag, HRESULT_FROM_WIN32((DWORD)s)); goto end; }
-    BOOL on = set == ON || (set == ASK && starts_this(now));
+    BOOL on = set == ON || (set == ASK && starts_this(now)), waits = FALSE;
     /* Windows' settings leave the command and note here that the user switched it off: only they can take that back. */
     if (on && RegGetValueW(HKEY_CURRENT_USER, APPROVED, app_id, RRF_RT_REG_BINARY, NULL, mark, &size) == ERROR_SUCCESS && size && mark[0] & 1) {
-        on = FALSE;
+        on = FALSE, waits = TRUE;
         if (set == ON) { failed(tag, BN_NO_DENIED, "the user switched this off in the settings of Windows, under Startup apps"); goto end; }
     }
     Out o = event(8, tag); /* Autostart in system/wire.blood */
     out_u8(&o, on);
+    out_u8(&o, waits);
     tell(&o);
 end:
     free(command), free(now);

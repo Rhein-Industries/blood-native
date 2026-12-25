@@ -100,6 +100,10 @@ extern NSPasteboardReadingOptionKey const NSPasteboardURLReadingFileURLsOnlyKey;
 @interface NSTextView (BnApple)
 + (instancetype)textViewUsingTextLayoutManager:(BOOL)yes;
 - (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRangePointer)actual;
+- (void)setMarkedText:(id)string selectedRange:(NSRange)selected replacementRange:(NSRange)replaced;
+@end
+@interface NSLayoutManager (BnApple)
+- (NSUInteger)getGlyphsInRange:(NSRange)range glyphs:(CGGlyph *)glyphs properties:(NSInteger *)properties characterIndexes:(NSUInteger *)indexes bidiLevels:(unsigned char *)levels;
 @end
 @interface NSTextField (BnApple)
 @property (getter=isAutomaticTextCompletionEnabled) BOOL automaticTextCompletionEnabled;

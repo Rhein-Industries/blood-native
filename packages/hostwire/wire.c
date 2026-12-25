@@ -1,5 +1,6 @@
 /* A host that shows nothing: it says what it would have to show. */
 #define BN_KNOWS_RARE
+#define BN_KNOWS_MOTION
 #include "../../desktop/host/bn_wire.h"
 #include "../../desktop/host/element.c"
 #include <stdarg.h>
@@ -192,6 +193,29 @@ static void say_value(Out *o, BnValue v) {
     }
 }
 
+/* ---- what moves ---- */
+
+static void say_moves(Out *o, const char *name, const BnMoveStop *s, int n, int colored) {
+    say(o, " %s=(", name);
+    for (int i = 0; i < n; i++) {
+        say(o, "%s%g:", i ? " " : "", s[i].at);
+        if (colored) say(o, "#%08x", s[i].color); else say(o, "%g", s[i].value);
+    }
+    say(o, ")");
+}
+static void say_track(Out *o, const BnTrack *t) {
+    say(o, " slot=%u prop=%u", t->slot, t->prop);
+    if (t->name && *t->name) say(o, " name=\"%s\"", t->name);
+    say_f(o, "fps", t->fps);
+    if (t->repeats) say(o, " again=%g", t->again);
+    if (t->follows) say(o, " %s", t->what == BN_SCROLLED_X ? "across" : t->what == BN_SCROLLED_Y ? "down" : t->what == BN_PULLED_X ? "pulled-across" : "pulled-down");
+    if (t->within) say(o, " within=(%g %g now %g)", t->lo, t->hi, t->held);
+    if (t->n) say_moves(o, "stops", t->stops, t->n, t->colored && !t->follows);
+    say_f(o, "before", t->before);
+    say_f(o, "behind", t->behind);
+    if (t->n_colors) say_moves(o, "colors", t->colors, t->n_colors, 1);
+}
+
 /* The kinds of the nodes of one buffer, as only they say what a content is. */
 enum { MOST = 256 };
 typedef struct { uint64_t id; uint8_t kind; BnElement *element; BnPlace at; } Seen;
@@ -233,6 +257,12 @@ size_t bn_say_changes(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap
         else if (code == BN_OP_ATTRS) {
             say(&o, "attrs");
             for (int i = bn_u16(&op); i > 0 && !op.bad; i--) { BnStr k = bn_str(&op); say(&o, " %.*s=", (int)k.len, k.p); say_value(&o, bn_value(&op)); }
+        }
+        else if (code == BN_OP_ANIMATE || code == BN_OP_DRIVE) {
+            BnTrack t = bn_track(&op, code);
+            say(&o, code == BN_OP_ANIMATE ? "animate" : "drive");
+            say_track(&o, &t);
+            bn_track_free(&t);
         }
         else if (code == BN_OP_TELL) { BnStr k = bn_str(&op); say(&o, "tell %.*s ", (int)k.len, k.p); say_value(&o, bn_fields(&op)); }
         else if (code == BN_OP_SNAPSHOT) say(&o, "snapshot of=%s scale=%g", of ? "a node" : "nothing", bn_f32(&op));
@@ -338,5 +368,70 @@ size_t bn_play_elements(const uint8_t *bytes, size_t len, uint8_t *out, size_t c
         bn_element_place(of->element, &of->at);
     }
     played = NULL;
+    return o.len;
+}
+
+/* A host that keeps the tracks of its nodes from one buffer to the next. */
+static struct { uint64_t id; BnTracks tracks; } movers[MOST];
+static int n_movers;
+static double scrolled;
+
+static double scrolled_by(void *data, uint64_t of, uint8_t what) {
+    (void)data; (void)of;
+    return what == BN_SCROLLED_Y ? scrolled : what == BN_PULLED_Y && scrolled < 0 ? -scrolled : 0;
+}
+
+/* Takes in the tracks of a buffer, or forgets all if it is empty. */
+void bn_keep_tracks(const uint8_t *bytes, size_t len) {
+    BnIn in = {bytes, bytes + len, 0}, op;
+    if (!len) { while (n_movers) bn_tracks_clear(&movers[--n_movers].tracks); return; }
+    bn_u32(&in);
+    for (uint8_t code; (code = bn_next_op(&in, &op)) != BN_OP_END;) {
+        if (code != BN_OP_ANIMATE && code != BN_OP_DRIVE && code != BN_OP_REMOVE) continue;
+        uint64_t id = bn_u64(&op);
+        int i = 0;
+        while (i < n_movers && movers[i].id != id) i++;
+        if (code == BN_OP_REMOVE) {
+            if (i == n_movers) continue;
+            bn_tracks_clear(&movers[i].tracks);
+            movers[i] = movers[--n_movers];
+            continue;
+        }
+        if (i == MOST) continue;
+        if (i == n_movers) { n_movers++; movers[i].id = id; memset(&movers[i].tracks, 0, sizeof movers[i].tracks); }
+        BnTrack t = bn_track(&op, code);
+        if (!op.bad) bn_tracks_put(&movers[i].tracks, t);
+    }
+}
+
+/* What they say at the time `now` with everything scrolled down to `y`: a line for each node. */
+size_t bn_say_moved(double now, double y, uint8_t *out, size_t cap) {
+    Out o = {(char *)out, 0, cap};
+    scrolled = y;
+    for (int i = 0; i < n_movers; i++) {
+        BnMoved m;
+        int moving = bn_tracks_at(&movers[i].tracks, now, scrolled_by, NULL, &m);
+        say(&o, "%s", moving ? "moves" : "rests");
+        if (m.fps > 0) say(&o, " fps=%g", m.fps);
+        const char *names[] = {"opacity", "x", "y", "rotate", "rotate-x", "rotate-y"};
+        const float values[] = {m.opacity, m.x, m.y, m.rotate, m.rotate_x, m.rotate_y};
+        for (int k = 0; k < 6; k++) if (m.has >> k & 1) say(&o, " %s=%.3f", names[k], values[k]);
+        if (m.has & (1 << BN_PROP_SCALE | 1 << BN_PROP_SCALE_X | 1 << BN_PROP_SCALE_Y)) say(&o, " scale=%.3f,%.3f", m.scale_x, m.scale_y);
+        if (m.has >> BN_PROP_BACKGROUND & 1) say(&o, " bg=#%08x", m.background);
+        if (m.has >> BN_PROP_BORDER_COLOR & 1) say(&o, " border=#%08x", m.border);
+        if (m.has >> BN_PROP_COLOR & 1) say(&o, " color=#%08x", m.color);
+        if (m.has >> BN_PROP_RADIUS_TL & 15) say(&o, " radius=%.3f,%.3f,%.3f,%.3f", m.radius[0], m.radius[1], m.radius[2], m.radius[3]);
+        if (m.has >> BN_PROP_LEFT & 15) say(&o, " box=%.3f,%.3f,%.3f,%.3f", m.left, m.top, m.width, m.height);
+        if (m.has >> BN_PROP_STICKY_TOP & 3) say(&o, " sticky=%.3f,%.3f", m.sticky_top, m.sticky_left);
+        for (int k = 0; k < movers[i].tracks.n; k++) {
+            BnTrack *t = &movers[i].tracks.all[k];
+            uint32_t c = 0;
+            int goes = 0;
+            if (t->prop != BN_PROP_ATTR) continue;
+            double v = bn_track_at(t, now, scrolled_by, NULL, &c, &goes);
+            if (t->colored) say(&o, " %s=#%08x", t->name, c); else say(&o, " %s=%.3f", t->name, v);
+        }
+        say(&o, "\n");
+    }
     return o.len;
 }

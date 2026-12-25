@@ -106,6 +106,10 @@ def t_steward():
     order([{'who':'A','since':0},B()]); end(q,0); assert 'two.blood' in files() and listed()==['B'],listed()
     os.utime(W+'/s/land.py'); until(lambda: open(W+'/s/steward.log').read().count('at work')==2); order([]); end(land(W+'/s/wt-one'),0); assert 'one.blood' in files() and listed()==[]
     s.terminate(); assert s.wait(5)==143
+def t_third():
+    "third in the list: no rehearsal yet; second: it begins"
+    REH(); C={**B(),'who':'C'}; order([B(),C]); p=land(branch('one',{'one.blood':'1'})); time.sleep(4); assert not tests() and listed()==['B','C','A']
+    order([C,{'who':'A','since':0}]); until(lambda:'proved on' in log()); assert tests()==[True]; order([{'who':'A','since':0}]); end(p,0)
 def t_killed():
     "stopped in a rehearsal: nothing goes on in the folder, the next one can go"
     REH(); order([B()]); w=branch('one',{'one.blood':'1'}); p=land(w,SECS='30'); until(tests); p.terminate(); p.wait(10); time.sleep(0.5); assert not subprocess.run(['pgrep','-f',W+'/s/bb'],capture_output=True).stdout

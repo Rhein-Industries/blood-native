@@ -6,8 +6,8 @@ same trunk. On each machine one landing runs at a time, in one permanent folder 
 still knows what the last landing compiled and proved. It takes all branches that wait here together: merges them onto
 the newest trunk, writes the generated files, type-checks and runs ALL tests once, and pushes. If that fails, each
 branch is tried alone, so nobody pays for somebody else's fault. The machines take turns (see `Order`), so that none
-overtakes another. A machine with a file $S/rehearse uses the time until then: it merges, checks and tests once what
-waits, with less priority than a landing, so that whoever breaks a test hears it before the turn begins. When the turn
+overtakes another. A machine with a file $S/rehearse uses the last turn before its own: it merges, checks and tests
+once what waits, with less priority than a landing, so that whoever breaks a test hears it before the turn begins. When the turn
 comes, what was proved on the trunk as it is then goes out right away, and a run on it goes on with full priority. If
 another machine landed in between, all tests run again on the new trunk, but then most is compiled.
 After it says landed: `git merge nsh-port` before you go on in your worktree.
@@ -185,7 +185,7 @@ class Order:
     # Machines that may push to the trunk only read the list. Machine A keeps turns for them there, see turns.py: such a
     # turn lasts 30 minutes or until they landed, and they begin while there is time for a whole run.
     writes = os.environ.get('LAND_WRITES', 'A').split()
-    mine = broken = told = False
+    mine = broken = told = next = False
     start = time.time()
     proved = None    # what passed all tests here on the trunk `base`: base, head, taken, counts, time
     seen = set()    # what turn_down has looked at
@@ -274,8 +274,9 @@ class Order:
                 o.start = now
             o.mine = not l or (l[0]['who'] == o.me and (o.proved or now - l[0].get('go', now) < LONG - NEED)) or now - o.start > FREE
             o.mine = bool(o.mine)
+        names = [e['who'] for e in l]
+        o.next = names[1:2] == [o.me]
         if not o.mine and not o.told:
-            names = [e['who'] for e in l]
             note(o.me, 'waiting for the turn after ' + ', '.join(names[:names.index(o.me)] if o.me in names else names))
             o.told = True
         return o.mine
@@ -357,8 +358,9 @@ def land(order):
     if p and (p['base'] != base or not all(os.path.exists(r['file']) and alive(r['pid']) for r in p['taken'])):
         p = order.proved = None
     if not order.poll():
-        # A rehearsal: all together, then those that have to be tried alone. Each set of commits once.
-        reqs = waiting() if os.path.exists(S + '/rehearse') else []
+        # A rehearsal while the machine before this one is at work, not earlier: it takes a third of what this machine
+        # can compile. All together, then those that have to be tried alone. Each set of commits once.
+        reqs = waiting() if order.next and os.path.exists(S + '/rehearse') else []
         groups = [[r for r in reqs if not r.get('alone')][:MOST]] + [[r] for r in reqs if r.get('alone')]
         group = next((g for g in groups if not {r['commit'] for r in g} <= order.tried), None)
         if not group:

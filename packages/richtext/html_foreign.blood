@@ -1,0 +1,138 @@
+/// What other programs put on the clipboard in ways of their own, made into the HTML that it stands for: the lists of
+/// Word, which are paragraphs, the `font` elements of mail programs and LibreOffice, and the colors of plain text, which
+/// would be black on black where it is pasted into a dark window.
+namespace richtext
+
+/// Changes a tree of HTML that no editor of this kind has made.
+priv fn tidy_foreign(mut tree: markup.HtmlTree) {
+    let count = tree.nodes.len()
+    let has_word_lists = false
+    for i in 0..count {
+        let n: view markup.HtmlNode = tree.nodes[i]
+        if n.name == "" { continue }
+        if n.name == "font" {
+            let style = std.text.join([("$property: $value") for (property, value) in font_styles(n)], "; ")
+            tree.nodes[i].name = "span"
+            tree.nodes[i].attributes = if style == "" { [] } else { [markup.Attribute { name: "style", value: style }] }
+        } else if n.name == "o:p" {
+            // Word's empty lines have a space in them.
+            let text = ""
+            html_text_of(tree, i, mut text)
+            if is_blank_marker(text) { tree.nodes[i].children = [] }
+        }
+        let styles = html_styles(tree.nodes[i])
+        if styles.is_empty() { continue }
+        has_word_lists = has_word_lists || styles.any({ s => s.0 == "mso-list" })
+        let kept = styles.filter({ s => !says_nothing(s.0, s.1) })
+        let ends = false
+        for one in mut kept {
+            if one.0 == "text-align" && std.text.lower(one.1) == "end" {
+                one.1 = if reads_rtl_in(tree, i) { "left" } else { "right" }
+                ends = true
+            }
+        }
+        if ends || kept.len() < styles.len() { set_style(mut tree.nodes[i], kept) }
+    }
+    if !has_word_lists { return }
+    for i in 0..count { gather_word_lists(mut tree, i) }
+}
+
+priv fn font_styles(n: markup.HtmlNode) -> Vec<(str, str)> {
+    let out = html_styles(n)
+    if html_attr(n, "color") is .Some(color) && !out.any({ s => s.0 == "color" }) { out.push(("color", color.trim().clone())) }
+    if html_attr(n, "face") is .Some(face) && !out.any({ s => s.0 == "font-family" }) { out.push(("font-family", face.trim().clone())) }
+    out
+}
+
+priv fn set_style(mut n: markup.HtmlNode, styles: Vec<(str, str)>) {
+    n.attributes = n.attributes.filter({ a => !a.name.eq_ignore_ascii_case("style") })
+    if !styles.is_empty() { n.attributes.push(markup.Attribute { name: "style", value: std.text.join([("${s.0}: ${s.1}") for s in styles], "; ") }) }
+}
+
+/// Whether an element says that it reads from right to left, or the nearest one around it that says how.
+priv fn reads_rtl_in(tree: markup.HtmlTree, at: u64) -> bool {
+    let i = at
+    for _ in 0..tree.nodes.len() {
+        if html_attr(tree.nodes[i], "dir") is .Some(way) { return way.eq_ignore_ascii_case("rtl") }
+        if tree.nodes[i].parent == i { break }
+        i = tree.nodes[i].parent
+    }
+    false
+}
+
+/// Whether a color is the one that text or the page behind it has anyway.
+priv fn says_nothing(property: str, value: str) -> bool {
+    let plain = std.text.lower(value).replace(" ", "")
+    match property {
+        "color" => match plain { "black" | "windowtext" | "#000" | "#000000" | "rgb(0,0,0)" | "initial" | "inherit" | "currentcolor" => true, _ => false }
+        "background-color" => match plain { "white" | "window" | "#fff" | "#ffffff" | "rgb(255,255,255)" | "transparent" | "rgba(0,0,0,0)" | "initial" | "inherit" => true, _ => false }
+        _ => false
+    }
+}
+
+/// Nothing but white space, also such that does not break.
+priv fn is_blank_marker(text: str) -> bool { !has_more_than_space(text.replace("\u{a0}", " ")) }
+
+/// A paragraph that Word shows as an item: the list that it is of and how deep in it.
+priv fn word_item(n: markup.HtmlNode) -> Option<(str, u64)> {
+    if n.name != "p" { return .None }
+    let words = std.text.lower(html_style(n, "mso-list") ?? return .None).split_whitespace()
+    for w in words { if w.starts_with("level") && whole_number_in(w[5..w.len()]) is .Some(level) { return .Some((words[0].clone(), level)) } }
+    .None
+}
+
+priv fn whole_number_in(text: str) -> Option<u64> { if leading_number(text) is .Some((n, rest)) && rest == "" { .Some(n) } else { .None } }
+
+/// Takes the bullet or number out of an item, where Word has it as a text, and tells it.
+priv fn take_word_marker(mut tree: markup.HtmlTree, at: u64) -> str {
+    let children = tree.nodes[at].children.clone()
+    for i in 0..children.len() {
+        let c = children[i]
+        if tree.nodes[c].name == "" { continue }
+        if std.text.lower(html_style(tree.nodes[c], "mso-list") ?? "") == "ignore" {
+            let text = ""
+            html_text_of(tree, c, mut text)
+            let _ = tree.nodes[at].children.try_remove(i)
+            return text.replace("\u{a0}", " ").trim().clone()
+        }
+        let found = take_word_marker(mut tree, c)
+        if found != "" { return found }
+    }
+    ""
+}
+
+/// Puts the items that follow each other in an element into lists, deeper ones into the item before them.
+priv fn gather_word_lists(mut tree: markup.HtmlTree, parent: u64) {
+    let children = tree.nodes[parent].children.clone()
+    if !children.any({ c => word_item(tree.nodes[c]) is .Some(_) }) { return }
+    let kept: Vec<u64> = []
+    // The lists that are open: how deep each is, its element, and its last item.
+    let open: Vec<(str, u64, u64, u64)> = []
+    for c in children {
+        let .Some((list, level)) = word_item(tree.nodes[c]) else {
+            if tree.nodes[c].name != "" || has_more_than_space(tree.nodes[c].text) { open.clear() }
+            kept.push(c)
+            continue
+        }
+        while !open.is_empty() && (open[open.len() - 1].1 > level || (open[open.len() - 1].1 == level && open[open.len() - 1].0 != list)) { let _ = open.try_pop() }
+        let marker = take_word_marker(mut tree, c)
+        if open.is_empty() || open[open.len() - 1].1 < level {
+            let into = if open.is_empty() { parent } else { open[open.len() - 1].3 }
+            let number = leading_number(marker)
+            let is_ordered = number is .Some(_) || (marker.len() > 1 && (marker.ends_with(".") || marker.ends_with(")")))
+            let made = markup.HtmlNode { name: if is_ordered { "ol" } else { "ul" }, parent: into }
+            if number is .Some((first, _)) && first != 1 { made.attributes.push(markup.Attribute { name: "start", value: "$first" }) }
+            let at = tree.nodes.len()
+            tree.nodes.push(move made)
+            if open.is_empty() { kept.push(at) } else { tree.nodes[into].children.push(at) }
+            open.push((list, level, at, at))
+        }
+        let top = open.len() - 1
+        let item = tree.nodes.len()
+        tree.nodes.push(markup.HtmlNode { name: "li", parent: open[top].2, children: [c] })
+        tree.nodes[open[top].2].children.push(item)
+        tree.nodes[c].parent = item
+        open[top].3 = item
+    }
+    tree.nodes[parent].children = kept
+}

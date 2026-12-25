@@ -1220,8 +1220,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   them multiplied by the core before they get here.
  *
  * What came later without another version, since a host goes past what it does not know. A host that lacks some of it shows
- * the rest as before. The GTK host has all of it but BnMore, the blur of a picture, `lang`, `bg_*` and `copies` of letters, and
- * `href` and `html` of BnAccess, which no host has yet:
+ * the rest as before. The GTK host has all of it but BnMore, the blur of a picture, `bg_*` and `copies` of letters, and `href`
+ * and `html` of BnAccess, which no host has yet:
  *
  * - BnRare, for hosts that define BN_KNOWS_RARE before they include this file: filters, what is behind a box, cuts,
  *   masks, turns in space, motion that goes on by itself and times of their own for some of what changes. BN_ANIMATE_FILTER and its like tell what eases of it.

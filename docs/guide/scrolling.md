@@ -47,10 +47,19 @@ that is left.
 | `drag_keyboard` | `.Stays` | what a finger that scrolls does with the keyboard on the screen: `.Hides`, `.Follows` |
 | `tap_keyboard` | `.Auto` | what a tap beside the focused field does: `.Hides`, `.HidesUnlessPressed`, `.Stays` |
 
-The GTK, Windows and Android hosts read only `x`, `y` and `bars`; there the rest does what the platform does. So
-`by_user: false` does not stop the user from scrolling on those three. The web host reads all of them but `fling`, as a browser flings as it does. The macOS host also reads `by_user`, `bounce`,
-`wheel`, `smooth_wheel`, `fling`, `bar_inset` and the zoom, and the iOS host `by_user`, `bounce`, `fling`, `bar_inset`
-and `drag_keyboard`. Neither of the two was run on its system.
+The hosts read different parts of this. What a host does not read, it does as the platform does.
+
+| Host | Reads besides `x`, `y` and `bars` |
+|---|---|
+| Linux, GTK | `by_user`, `bar_inset`, the zoom |
+| Windows | `by_user`, the zoom |
+| macOS | `by_user`, `bounce`, `wheel`, `smooth_wheel`, `fling`, `bar_inset`, the zoom |
+| iOS | `by_user`, `bounce`, `fling`, `bar_inset`, `drag_keyboard` |
+| Web | all but `fling`; only it reads `snap` and `tap_keyboard` |
+| Android | nothing |
+
+So `by_user: false` does not stop the user from scrolling on Android. Of these hosts only the GTK one was run on its own
+system, and the web one in browsers on Linux.
 
 ```blood
 pub fn wide(mut v: native.View<Msg>) {
@@ -81,16 +90,16 @@ While you draw:
 
 ## How it is scrolled
 
-The core also has `v.scroll_state(key)` (at rest, dragged or gliding, and how far it is pulled past an edge),
-`v.on_scrolling(key)` and `v.on_pull(key, far, msg)` for a pull that loads anew. They work in a test with `rig`. Of
-the hosts only the web one and the macOS one report how a view is scrolled, and the latter was never run on a Mac. **On the
-other systems they stay silent**. For a pull to refresh everywhere, use `base.scroll_area`, which follows the pointer
-itself. In a browser a touchpad only glides, as no browser says when fingers rest on it.
+`v.scroll_state(key)` tells whether a view is at rest, dragged or gliding, and how far it is pulled past an edge.
+`v.on_scrolling(key)` sends a message when that changes, and `v.on_pull(key, far, msg)` is for a pull that loads anew.
+The GTK, Windows, macOS and web hosts report this, and so does `rig`. The hosts for phones do not yet, so there
+these stay silent. In a browser a touchpad only glides, as no browser says when fingers rest on it. `base.scroll_area`
+has a pull to refresh of its own, which follows the pointer.
 
 ## Zoom
 
-`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. Of the hosts the web
-one zooms a scroll view, and the macOS one, which was never run on a Mac. To zoom what you draw yourself, use
+`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. The GTK, Windows,
+macOS and web hosts zoom a scroll view; the others do not yet. To zoom what you draw yourself, use
 [`v.on_pinch`](gestures.md#pinch).
 
 ## Scroll area of the components

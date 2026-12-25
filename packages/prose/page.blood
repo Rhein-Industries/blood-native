@@ -106,6 +106,9 @@ pub struct Page {
     pub height: f64
     /// The room that the view leaves around it. The places that a page tells do not have it in them.
     pub pad: f64 = 0.0
+    /// Room above the first block and below the last one, which is part of the page. The next update makes it.
+    pub lead: f64 = 0.0
+    pub trail: f64 = 0.0
     pub sections: Vec<Section>
     pub widths: Widths
     /// How large the images are by themselves, as far as that is known.
@@ -174,7 +177,7 @@ pub fn Page.update(mut p: Page, doc: richtext.Node, s: richtext.Schema, theme: T
     let gone = old.len() - head - tail
     // Taken from the end, so that the first comes first.
     old.reverse()
-    let (pos, y): (u64, f64) = (0, 0.0)
+    let (pos, y): (u64, f64) = (0, p.lead)
     for i in 0..blocks.len {
         if i == head { for _ in 0..gone { let _ = old.try_pop() } }
         let known: Option<Section> = if i < head || i >= blocks.len - tail { old.try_pop() } else { .None }
@@ -185,7 +188,7 @@ pub fn Page.update(mut p: Page, doc: richtext.Node, s: richtext.Schema, theme: T
         pos += blocks[i].size()
         p.sections.push(move section)
     }
-    p.height = std.num.max<f64>(y - p.theme.gap, 0.0)
+    p.height = std.num.max<f64>(y - p.theme.gap, p.lead) + p.trail
 }
 
 priv fn section_of(mut p: Page, node: richtext.Node, s: richtext.Schema, pos: u64) -> Section {
@@ -217,7 +220,7 @@ priv fn place_block(mut p: Page, mut parts: Vec<Part>, n: richtext.Node, s: rich
         let base = p.theme.block_text(n, s, around.is_quoted)
         let is_code = n.kind().is_code()
         let pad = if is_code { p.theme.pad } else { 0.0 }
-        let is_rtl = !is_code && (first_reads_rtl(n.text_content(s)) ?? p.is_rtl)
+        let is_rtl = block_reads_rtl(n, s, p.is_rtl)
         let room = std.num.max<f64>(w - 2.0 * pad, 20.0)
         let theme = p.theme.clone()
         let lines = lines_of(n, s, theme, base, room, is_rtl, mut p.widths)
@@ -228,16 +231,8 @@ priv fn place_block(mut p: Page, mut parts: Vec<Part>, n: richtext.Node, s: rich
             panel.h = h + 2.0 * pad
             parts.push(panel)
         }
-        // `right` and `left` are sides of the page, `end` is where a line ends.
-        let side: Align = match str_attr(n.attrs(), "textAlign") {
-            "center" => .Center
-            "end" => .End
-            "right" => if is_rtl { .Start } else { .End }
-            "left" => if is_rtl { .End } else { .Start }
-            _ => .Start
-        }
         let level = if is_a(n, s, "heading") { std.num.clamp<u64>(number_attr(n.attrs(), "level", 1), 1, 6) } else { 0 }
-        parts.push(Part { kind: .Text { block: TextBlock { lines, align: side, is_rtl, is_code, level, base } }, from: pos + 1, to: pos + 1 + n.content().size(), x: x + pad, y: y + pad, w: room, h, ..whole })
+        parts.push(Part { kind: .Text { block: TextBlock { lines, align: block_align(n, is_rtl), is_rtl, is_code, level, base } }, from: pos + 1, to: pos + 1 + n.content().size(), x: x + pad, y: y + pad, w: room, h, ..whole })
         return h + 2.0 * pad
     }
     let name = n.name(s)
@@ -519,6 +514,11 @@ pub fn Page.selected(p: Page, from: u64, to: u64, top: f64, bottom: f64, measure
     out
 }
 
+/// Whether a point is on what is between two positions, not beside it.
+pub fn Page.is_on(p: Page, from: u64, to: u64, x: f64, y: f64, measure: |str, style.TextStyle| -> f64) -> bool {
+    p.selected(from, to, y, y, measure).any { r => x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+}
+
 /// How wide a selected end of a line shows.
 priv const NEWLINE: f64 = 5.0
 
@@ -564,7 +564,40 @@ pub fn Page.gap(p: Page, pos: u64) -> Option<layout.Rect> {
     for part in section.parts {
         if section.pos + part.to == pos && !(part.kind is .Text { .. }) { return .Some(layout.Rect { x: part.x, y: section.y + part.y + part.h + half, w: 24.0, h: 0.0 }) }
     }
-    if pos >= p.sections[last].pos { .Some(layout.Rect { x: 0.0, y: p.height + half, w: 24.0, h: 0.0 }) } else { .None }
+    if pos >= p.sections[last].pos { .Some(layout.Rect { x: 0.0, y: p.height - p.trail + half, w: 24.0, h: 0.0 }) } else { .None }
+}
+
+/// Where a block that is put between two others would go: a line as wide as they are, in the middle of the room between
+/// them. None where `pos` is in a text.
+pub fn Page.seam(p: Page, pos: u64) -> Option<layout.Rect> {
+    if p.caret(pos, .Downstream, { _, _ => 0.0 }).is_some() { return .None }
+    // The nearest on both sides, and how much deeper than `pos` each of them is.
+    let (above, below): (Option<(layout.Rect, u64)>, Option<(layout.Rect, u64)>) = (.None, .None)
+    for section in p.sections {
+        for part in section.parts {
+            if !part.is_stop() { continue }
+            // The place of a text is inside of its block.
+            let edge: u64 = if part.kind is .Text { .. } { 1 } else { 0 }
+            let (from, to) = (section.pos + part.from - edge, section.pos + part.to + edge)
+            let at = layout.Rect { x: part.x, y: section.y + part.y, w: part.w, h: part.h }
+            if to <= pos { above = .Some((at, pos - to)) }
+            if from >= pos && below is .None { below = .Some((at, from - pos)) }
+        }
+        if below is .Some(_) { break }
+    }
+    let half = p.theme.gap / 2.0
+    match (above, below) {
+        (.Some((a, far_a)), .Some((b, far_b))) => {
+            // As far from both, it is in the one that is deeper, as before the first item of a list.
+            let level = if far_a < far_b { a } else if far_b < far_a { b } else if a.w < b.w { a } else { b }
+            // Cells of a table can stand beside each other.
+            let y = if b.y >= a.y + a.h { (a.y + a.h + b.y) / 2.0 } else { b.y - half }
+            .Some(layout.Rect { x: level.x, y, w: level.w, h: 0.0 })
+        }
+        (.Some((a, _)), .None) => .Some(layout.Rect { x: a.x, y: a.y + a.h + half, w: a.w, h: 0.0 }),
+        (.None, .Some((b, _))) => .Some(layout.Rect { x: b.x, y: b.y - half, w: b.w, h: 0.0 }),
+        _ => .None,
+    }
 }
 
 /// What a point of the page belongs to.

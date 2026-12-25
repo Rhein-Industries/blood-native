@@ -72,33 +72,20 @@ An app can offer its own setting with `cx.text_scale`, and zoom the whole window
 
 ## Your own fonts
 
-How a font file reaches the app differs by platform:
+`cx.keep_font` takes a font from a file or from bytes, for this app alone, and `cx.add_font(path)` a file: see
+[Pictures and fonts](../pictures-and-fonts.md#fonts). Name the family in the style, with a fallback after it:
+`style.new().family("Inter, sans-serif")`.
 
-| Platform | How |
+| Platform | How a font file reaches the app |
 |---|---|
-| Linux | `cx.add_font(path)`, then name the family |
+| Linux | `cx.keep_font` or `cx.add_font` |
 | Android | put `fonts/<family>.ttf` or `.otf` among the assets of the app, and name the family |
 | Browser | load it with `@font-face` in your page's CSS |
-| macOS, Windows, iOS | `cx.add_font` does nothing so far; only installed fonts are found |
+| macOS, Windows, iOS | neither call does anything so far; only installed fonts are found |
 
-```blood
-@derive(Copy) pub struct State {}
-@derive(Copy) pub enum Msg { Load }
-
-pub fn draw(_s: State, mut v: native.View<Msg>) {
-    v.on_start(.Load)
-    v.text("quote", "Set in its own font", style.new().family("Inter, sans-serif"))
-}
-
-pub fn on(mut _s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
-    match msg { .Load => cx.add_font("assets/Inter.ttf") }
-}
-```
-
-A relative path is read from the folder in which the app was started, which is often not the folder of the program.
-When a font cannot be read, the app goes on with another one, and GTK prints a warning. Name a fallback after your
-family. In a terminal the terminal's own font is
-shown, whatever you name.
+A relative path is read from the folder in which the app was started, which is often not the folder of the program. When
+a font cannot be read, the app goes on with another one, and `v.font_state(name)` says why. In a terminal the
+terminal's own font is shown, whatever you name.
 
 ## Measure a text
 

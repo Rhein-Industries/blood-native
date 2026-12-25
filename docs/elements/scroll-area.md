@@ -29,7 +29,7 @@ The node that scrolls is called `view` inside the area, so `cx.scroll_to(["log",
 | Option | Default | What it does |
 |---|---|---|
 | `vertical`, `horizontal` | `true`, `false` | Which ways it scrolls |
-| `bars` | `.Hover` | `base.ScrollBars`: `.Hover`, `.Scrolling`, `.Always`, `.Platform` or `.None`. None shows while all fits |
+| `bars` | `.Scrolling` | `base.ScrollBars`: `.Hover`, `.Scrolling`, `.Always`, `.Platform` or `.None`. None shows while all fits |
 | `gutter` | `false` | Keeps the content clear of the bars |
 | `fades`, `fade_color` | none | A `scrolling.Fading`: how far in the content fades at an edge it goes on beyond |
 | `to_top`, `to_top_label` | `false`, `"Scroll to top"` | A button that shows once the top is a view away |

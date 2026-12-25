@@ -1,7 +1,8 @@
 # Testing and debugging
 
-The package `rig` runs an app without a window and does what a user does: press, type, drag and wait. Tests run with
-`blood test`, without a display and without real time.
+Two packages run an app without a window. `rig` is small and sends events straight to nodes, which suits components.
+`testing` uses the app as a person would and refuses what a window would refuse. Tests run with `blood test`, without a
+display and without real time.
 
 ## A first test
 
@@ -69,6 +70,68 @@ without fonts, so tests do not depend on the machine.
 
 `rig.start(state, native.Env { width: 390.0, height: 844.0, touch: true })` starts in a window of another size, or with
 fingers.
+
+## As a user would
+
+The package `testing` is stricter. You name nodes with a selector, and a step that a window would not let a user take
+fails: a press on something disabled, hidden or covered, or typing where nothing can be typed. The message says why and
+shows the views around the place. This tests the same app:
+
+<!-- blood: needs Dep { name: "testing" } -->
+```blood
+test "the app greets a user by name" {
+    let d = testing.open(State {}, draw, on, width: 460.0, height: 420.0)
+    d.expect_disabled("id:greet")
+    d.type_text("id:name", "Ada")
+    d.press("role:button[Greet]")
+    d.expect_text("id:greeting", "Hello, Ada")
+    assert d.state().name == "Ada"
+}
+```
+
+What an app asks of the system goes out as a post. `answer` plays the person or the system on the other side:
+
+<!-- blood: needs Dep { name: "system", allow_ffi: true } -->
+```blood
+pub enum Ask { Delete, Told(system.Event) }
+
+pub struct Notes { pub left: u64 = 3 }
+
+pub fn notes(s: Notes, mut v: native.View<Ask>) {
+    system.listen(mut v) { move e => Ask.Told(e) }
+    v.view("page", style.new()) { mut v =>
+        v.button("delete", "Delete all", .Delete)
+        v.text("left", "${s.left} notes")
+    }
+}
+
+pub fn on_ask(mut s: Notes, move msg: Ask, mut cx: native.Cx<Ask>) {
+    match move msg {
+        .Delete => system.ask(mut cx, .Alert { tag: "delete", alert: system.Alert { title: "Delete all?", buttons: ["Cancel", "Delete"] } })
+        .Told(.Chosen { tag: "delete", button: .Some(1) }) => s.left = 0
+        .Told(_) => {}
+    }
+}
+
+/// Presses the second button of every message box.
+fn agrees(p: native.Post) -> Vec<native.Post> {
+    match system.Ask.of(p) {
+        .Some(.Alert { tag, .. }) => [system.Event.Chosen { tag: tag.clone(), button: .Some(1) }.post()]
+        _ => []
+    }
+}
+
+test "deleting asks first" {
+    let d = testing.open(Notes {}, notes, on_ask, answer: .Some(agrees))
+    d.press("id:delete")
+    assert d.asked("system").len() == 1
+    d.expect_text("id:left", "0 notes")
+}
+```
+
+`testing/package.blood` lists all there is: keys that stay down, composing with an input method, pasting pictures and
+files, menus, the clock, the tree that a screen reader meets. For the whole message of a failure, and for the steps before
+a trap in the app, pass `print: .Some(say)` with `fn say(text: str) { let _ = dbg(text.clone()) }`.
 
 ## Jobs, the network and the desktop
 

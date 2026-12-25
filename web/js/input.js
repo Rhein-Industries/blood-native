@@ -104,7 +104,7 @@ export class Input {
   /** Runs `f`, and does not take what the elements report meanwhile for the user's doing. */
   quietly(f) {
     this.quiet++
-    try { f() } finally { this.quiet-- }
+    try { return f() } finally { this.quiet-- }
   }
 
   send(e) { if (!this.quiet) this.host.post(e) }

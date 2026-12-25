@@ -263,6 +263,7 @@ static gboolean on_close(GtkWindow *w, gpointer data) {
 
 /* The desktop finds an app's icon, and screen readers its name, by the name of the program. */
 static void name_program(const char *title) {
+    if (bn_app_id()) g_set_prgname(bn_app_id());
     char *path = g_get_prgname() ? NULL : g_file_read_link("/proc/self/exe", NULL), *name = path ? g_path_get_basename(path) : NULL;
     if (name) g_set_prgname(name);
     g_free(name);
@@ -535,7 +536,7 @@ static void apply(BnIn *in, uint8_t op) {
     BnView *v = NULL;
     /* Every operation up to the choice of a text names its node first. */
     if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT || op == BN_OP_PASTE_SELECTED || op == BN_OP_ZOOM_TO || op == BN_OP_TELL || op == BN_OP_FOCUS_INTO || op == BN_OP_SNAPSHOT) v = bn_find(bn_u64(in));
-    if (!v || v != fresh || op < BN_OP_FRAME || op > BN_OP_CARRY) place_fresh();
+    if (!v || v != fresh || op < BN_OP_FRAME || op > BN_OP_ATTRS) place_fresh();
     switch (op) {
     case BN_OP_CREATE: create(in); break;
     case BN_OP_REMOVE: remove_view(v); break;

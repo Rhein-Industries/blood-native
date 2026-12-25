@@ -66,7 +66,7 @@ With `opens: true` rows can also be opened: with Enter or a double press, and wi
 | `wraps` | `false` | The arrow keys go on at the other end |
 | `disabled_rows` | `[]` | Keys of rows that cannot be chosen |
 | `row_size` | none | The height of every row, or the width in a horizontal list. Without it each row is measured. Rows to choose from are at least 44 points on a touch screen |
-| `estimated` | `40` | What a row counts as until it is measured |
+| `estimated` | `50` | What a row counts as until it is measured |
 | `columns` | `1` | More than 1 makes a grid |
 | `gap`, `column_gap`, `padding` | `0`, `0`, none | Space between and around the rows |
 | `lines` | `false` | A line between rows. A grid has none |
@@ -74,7 +74,7 @@ With `opens: true` rows can also be opened: with Enter or a double press, and wi
 | `headers` | `[]` | Places of rows that head a section. They cannot be chosen |
 | `sticky`, `sticky_offset` | `true`, `0` | Headers stay at the top while their section is in view. Not in a grid or an inverted list |
 | `header`, `footer` | `false` | Calls the row function with `base.LIST_HEADER` or `base.LIST_FOOTER`, for what comes before and after the rows |
-| `empty` | `"Nothing here"` | The text of a list without rows |
+| `empty` | `""` | The text of a list without rows. Without it, nothing |
 | `draws_empty` | `false` | Calls the row function with `base.LIST_EMPTY` instead of showing that text |
 | `loading` | `false` | A spinner below the last row |
 | `in_page` | `false` | The list lies at its full length in the scroll view around it, which scrolls it. It is vertical then |

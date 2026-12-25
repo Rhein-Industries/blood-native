@@ -276,7 +276,8 @@ export class App {
     this.leaving = on ? new AbortController() : null
     if (!on) return
     window.addEventListener('beforeunload', (e) => {
-      this.mayEnd = true
+      // An app that cannot be asked, as it is in the middle of something, has not said that it may.
+      this.mayEnd = false
       this.post({ kind: Ev.LEAVING })
       if (this.mayEnd) return
       e.preventDefault()
@@ -544,11 +545,11 @@ export class App {
     done?.catch((error) => console.warn(`native: ${error.message}`))
   }
 
-  /** Files dropped on the app get an address it can show an image from. The name is behind the `#`. */
-  keepFile(file) {
+  /** Files dropped on the app get an address it can show an image from. The `name` is behind the `#`. */
+  keepFile(file, name = file.name) {
     const url = URL.createObjectURL(file)
     this.files.set(url, file)
-    return `${url}#${encodeURIComponent(file.name)}`
+    return `${url}#${encodeURIComponent(name.toWellFormed?.() ?? name.replace(/\p{Surrogate}/gu, '\ufffd'))}`
   }
 
   /** The file behind an address the app got from `keepFile`. */

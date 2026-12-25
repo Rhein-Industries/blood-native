@@ -113,6 +113,15 @@ def t_third():
 def t_quiet():
     "third in the list, but nothing else to do: rehearsal at once"
     REH(); C={**B(),'who':'C'}; order([B(),C]); p=land(branch('one',{'one.blood':'1'})); until(lambda:'proved on' in log()); assert listed()==['B','C','A'] and tests()==[True]; order([{'who':'A','since':0}]); end(p,0)
+def t_versions():
+    "three commits of one branch: only the newest is tried, all three hear that they landed"
+    order([B()]); w=branch('one',{'one.blood':'1'}); ps=[land(w)]
+    for i in '23': time.sleep(0.5); open(w+'/one.blood','w').write(i); sh('git commit -qam more',w); ps.append(land(w))
+    time.sleep(0.5); order([{'who':'A','since':0}]); [end(p,0) for p in ps]; assert tests()==[False] and sh('git show nsh-port:one.blood',W+'/hub.git')=='3',tests()
+def t_versions_bad():
+    "the newest one is broken: the older one still lands"
+    order([B()]); w=branch('one',{'one.blood':'1'}); p=land(w); time.sleep(0.5); open(w+'/one.blood','w').write('BROKEN'); sh('git commit -qam more',w); q=land(w)
+    time.sleep(0.5); order([{'who':'A','since':0}]); end(q,6); end(p,0); assert sh('git show nsh-port:one.blood',W+'/hub.git')=='1'
 def t_killed():
     "stopped in a rehearsal: nothing goes on in the folder, the next one can go"
     REH(); order([B()]); w=branch('one',{'one.blood':'1'}); p=land(w,SECS='30'); until(tests); p.terminate(); p.wait(10); time.sleep(0.5); assert not subprocess.run(['pgrep','-f',W+'/s/bb'],capture_output=True).stdout

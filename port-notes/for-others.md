@@ -179,3 +179,12 @@ Still open there:
 
 ## From machine A, 24 December 22:25 UTC
 - (every host) A change of fonts, scale or system settings must not put the stored content of a field back: the core sends a field only when the app's text differs from what the user typed, so the stored copy is older than what stands there. GTK and Win32 have this fault now (B repairs it), the web host does not; check AppKit, iOS and Android.
+
+## From machine A, 25 December 01:30 UTC: which alignment a rich document stores (for the rich editor packages)
+Machine C found that "Align at the end" stores `textAlign: "end"`, which nsh and the default kit of packages/richtext refuse. Decision, so that saved documents stay interchangeable with nsh (kit.rs:976, allowed: left, center, right, justify):
+- prose writes `right` for `Align.End` in a paragraph that reads from the left, `left` in one that reads from the right, and nothing for `Start`. It no longer adds "end" to the kit's list (packages/prose/editor.blood:80).
+- Reading (status.blood:44, page.blood:232): `right` in a paragraph from the right is Start, `left` there is End. A stored "end" from earlier documents is still understood.
+- The toolbar shows the key that does it for the paragraph's direction: mod+shift+r from the left, mod+shift+l from the right (base/rich_toolbar.blood:63).
+- A test for each: write, read back, both directions, and a document with the result passes the default kit.
+Also: packages/richtext/table_command_tests.blood compares two run times and can fail by chance under load. Compare counts of steps instead, or drop the comparison of times.
+Whoever has the rich editor open does this (branch w-rich-editor-commands-clipboard-suggestio, or the package "rich editor: tables, blocks, own nodes" if that one is done).

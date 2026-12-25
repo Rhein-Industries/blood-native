@@ -125,6 +125,13 @@ def waiting():
     return reqs
 
 
+def newest():
+    """The requests that wait, without those that a later one of the same branch contains."""
+    reqs = waiting()
+    return [r for i, r in enumerate(reqs) if not any(
+        n['branch'] == r['branch'] and git('merge-base', '--is-ancestor', r['commit'], n['commit']).returncode == 0 for n in reqs[i + 1:])]
+
+
 def mark(reqs, **how):
     """Remembers something about requests that still wait."""
     for r in reqs:
@@ -137,7 +144,7 @@ def mark(reqs, **how):
 
 def pick():
     """What lands next on this machine: one that has to be tried alone, or all others together."""
-    reqs = waiting()
+    reqs = newest()
     return reqs[:1] if reqs and reqs[0].get('alone') else [r for r in reqs if not r.get('alone')][:MOST]
 
 
@@ -157,6 +164,9 @@ def turn_down(seen):
         if (trunk, r['commit']) in seen:
             continue
         seen.add((trunk, r['commit']))
+        if git('merge-base', '--is-ancestor', r['commit'], trunk).returncode == 0:
+            finish(r, 0, f'landed before, it is in {trunk[:7]}')
+            continue
         m = git('merge-tree', '--write-tree', '--name-only', '--no-messages', f'refs/remotes/origin/{TRUNK}', r['commit'])
         files = set(m.stdout.split()[1:]) - GENERATED
         if MEMBERS in files and members(f'refs/remotes/origin/{TRUNK}', r['commit']):
@@ -371,7 +381,7 @@ def land(order):
         # A rehearsal while the machine before this one is at work, or earlier if nothing waits for the compiler here: it
         # takes a third of what this machine can do. All together, then those that have to be tried alone. Each set of
         # commits once.
-        reqs = waiting() if os.path.exists(S + '/rehearse') and (order.next or idle()) else []
+        reqs = newest() if os.path.exists(S + '/rehearse') and (order.next or idle()) else []
         groups = [[r for r in reqs if not r.get('alone')][:MOST]] + [[r] for r in reqs if r.get('alone')]
         group = next((g for g in groups if not {r['commit'] for r in g} <= order.tried), None)
         if not group:

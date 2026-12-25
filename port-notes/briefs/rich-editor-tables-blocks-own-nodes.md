@@ -189,3 +189,7 @@ Two readers saw each of these in the code (state of 24 December 22:05 UTC); nobo
 
 - **Block images that do not fit where the split puts them are not moved on** (marginal, missing). With a node type that holds exactly fixed textblocks (nsh's details summary, or an app's own), JSON with an image in that textblock: ours gets .None from create_and_fill and leaves the node unsplit, so the image stays inside the text and the document fails the check. nsh's moved_on puts the image in the next place that takes it. The built-in kit has no such node yet.
   nsh: crates/nsh-base/src/rich_editor/formats/block_image.rs:99. Ours: packages/richtext/block_image.blood:47.
+
+### Decided on 25 December 01:30 UTC
+
+Which alignment a document stores: see the entry of that time in for-others.md. If the branch before yours has not done it, it is yours.

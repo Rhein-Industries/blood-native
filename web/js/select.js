@@ -68,6 +68,13 @@ export function boxOf(stage, found, scale) {
   return l > r ? [0, 0, 0, 0] : [l - at.left, t - at.top, r - l, b - t].map((x) => x / scale)
 }
 
+/** The element around the start of what is selected in `el`, or null. */
+export function selectionIn(el) {
+  const from = rangeAt(el) && selectionAt(el).anchorNode
+  if (!from || !el.contains(from)) return null
+  return from.nodeType === 1 ? from : from.parentElement
+}
+
 /** Selects all text in `el`. */
 export function selectAll(el) { selectionAt(el).selectAllChildren(el) }
 

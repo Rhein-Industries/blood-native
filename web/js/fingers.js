@@ -57,6 +57,8 @@ export class Fingers {
     this.hold = null
     this.held = null
     this.pinching = null
+    /** What the user pointed with last, 'touch' or 'pointer', once that is known. */
+    this.hand = ''
   }
 
   start() {
@@ -99,6 +101,9 @@ export class Fingers {
     const at = views.of(e.target)
     const kind = kindOf(e)
     const main = e.button === 0
+    // A computer with a mouse may have a screen for fingers, too.
+    const hand = kind === Points.MOUSE ? 'pointer' : 'touch'
+    if (hand !== this.hand) this.host.post({ kind: Ev.FACTS, text: `last_input\x1f${this.hand = hand}` })
     // Two fingers neither hold nor count.
     for (const f of this.all.values()) f.alone = false
     if (e.isPrimary) this.pressed = null

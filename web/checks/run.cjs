@@ -1278,7 +1278,13 @@ async function checkTouch(browser) {
     for (let i = 1; i <= 6; i++) await touch('touchMove', x, y - i * 20)
     await touch('touchEnd')
     await page.waitForTimeout(300)
-    return page.evaluate(() => { const y = scrollY; scrollTo(0, 0); return y > 40 })
+    // A page that glides on would take the next swipe for one that moved it.
+    return page.evaluate(async () => {
+      let y = -1
+      while (y !== scrollY) { y = scrollY; await new Promise((done) => setTimeout(done, 150)) }
+      scrollTo({ top: 0, behavior: 'instant' })
+      return y > 40
+    })
   }
   await page.evaluate(() => { document.body.style.height = '2000px' })
   const moved = await swipe(300, 480)

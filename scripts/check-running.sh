@@ -35,8 +35,7 @@ for what in "$@"; do
             ;;
         terminal)
             "$tool" build "$work/keeper" --target terminal
-            program=$(find "$work/keeper/build" -path "$work/keeper/build/platforms" -prune -o -type f -name '*terminal*' -perm -u+x -print | head -1)
-            timeout 100 python3 "$root/scripts/running/terminal.py" "$program" "$work/home-terminal"
+            timeout 100 python3 "$root/scripts/running/terminal.py" "$work/keeper/build/terminal/keeper" "$work/home-terminal"
             ;;
         web)
             "$tool" build "$work/keeper" --target web

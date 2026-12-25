@@ -35,9 +35,11 @@ static NSString *allowed(NSString *old, NSRange range, NSString *s, uint32_t mos
     return [t isEqualToString:s] ? nil : t;
 }
 
+static BOOL marking; /* an input method shows something, which no limit cuts: it would end the composing */
+
 static BOOL may_change(NSTextView *t, NSRange range, NSString *s, uint32_t most, BOOL one_line) {
     /* An input method is still at work: what it ends with is looked at then. */
-    if (!s || t.hasMarkedText) return YES;
+    if (!s || marking || t.hasMarkedText) return YES;
     NSString *part = allowed(t.string, range, s, most, one_line);
     if (!part) return YES;
     if (part.length && [t shouldChangeTextInRange:range replacementString:part]) {
@@ -57,7 +59,8 @@ static BOOL same(id a, id b) { return a == b || [a isEqual:b]; }
 - (void)textViewDidChangeSelection:(NSNotification *)note;
 @end
 static void selection_changed(BNView *v);
-static void select_all_if_asked(BNView *v, BOOL had);
+static void select_all_if_asked(BNView *v, NSEvent *e, BOOL had);
+static void as_the_user(BNView *v, void (^what)(void));
 
 #ifdef GNUSTEP
 /* It puts the editor into a gray view. */
@@ -90,7 +93,7 @@ static void select_all_if_asked(BNView *v, BOOL had);
         BNView *v = bn_owner(self); \
         BOOL had = v && v->focused; \
         [super mouseDown:e]; \
-        select_all_if_asked(v, had); \
+        select_all_if_asked(v, e, had); \
     }
 
 @interface BNField : NSTextField
@@ -127,16 +130,54 @@ static BOOL inserting; /* a text is on its way in that was told, or that the app
     BNView *v = bn_owner(self);
     BOOL had = v && v->focused;
     [super mouseDown:e];
-    select_all_if_asked(v, had);
+    select_all_if_asked(v, e, had);
 }
 /* What is typed goes through these, from a key or an input method, before the text changes. */
 - (void)typed:(id)s by:(void (^)(void))insert {
     BNView *v = bn_owner(self);
     BOOL was = inserting;
     if (!inserting && v && !v->silent) bn_say_typing(v, [s isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)s string] : s);
+    BOOL composed = self.hasMarkedText;
     inserting = YES;
     insert();
     inserting = was;
+    if (composed) [self marked];
+}
+/* AppKit says nothing of a text that an input method only shows, nor of one that it leaves as it is. */
+- (void)marked {
+    BNView *v = bn_owner(self);
+    if (v && !inserting) bn_edited(v);
+}
+- (void)marks:(void (^)(void))change {
+    BOOL was = inserting;
+    inserting = marking = YES;
+    change();
+    inserting = was;
+    marking = NO;
+    [self marked];
+}
+#ifdef GNUSTEP
+- (void)setMarkedText:(id)s selectedRange:(NSRange)part { [self marks:^{ [super setMarkedText:s selectedRange:part]; }]; }
+#else
+- (void)setMarkedText:(id)s selectedRange:(NSRange)part replacementRange:(NSRange)r { [self marks:^{ [super setMarkedText:s selectedRange:part replacementRange:r]; }]; }
+#endif
+- (void)unmarkText {
+    BOOL composed = self.hasMarkedText;
+    [super unmarkText];
+    if (composed) [self marked];
+}
+/* What is being composed when the focus goes stays as it is. */
+- (BOOL)resignFirstResponder {
+    BNView *v = bn_owner(self);
+    if (v && !v->silent && self.hasMarkedText) {
+        as_the_user(v, ^{
+            [self unmarkText];
+#ifndef GNUSTEP
+            [self.inputContext discardMarkedText];
+#endif
+        });
+    }
+    return [super resignFirstResponder];
 }
 - (void)insertText:(id)s replacementRange:(NSRange)r { [self typed:s by:^{ [super insertText:s replacementRange:r]; }]; }
 #ifdef GNUSTEP
@@ -296,6 +337,7 @@ static void selection_changed(BNView *v) {
 }
 
 void bn_say_typing(BNView *v, NSString *what) {
+    if ([what isEqual:@"\n"] || [what isEqual:@"\r"]) what = @"Enter";
     if (v->typing.tells & BN_TELLS_TYPING && what.length) bn_say(v, (BnEvent){.kind = BN_EV_TYPING, .text = what});
 }
 
@@ -307,19 +349,35 @@ static void say_composing(BNView *v, NSString *s) {
 
 static NSString *composed(NSTextView *t) { return t.hasMarkedText && NSMaxRange(t.markedRange) <= t.string.length ? [t.string substringWithRange:t.markedRange] : @""; }
 
-/* Where the caret stands in the space of the view. */
+/* Whether the letter there goes on to the left. */
+static BOOL runs_left(NSLayoutManager *m, NSUInteger glyph) {
+#ifdef GNUSTEP
+    (void)m, (void)glyph;
+    return NO; /* it writes everything from the left */
+#else
+    unsigned char level = 0;
+    [m getGlyphsInRange:NSMakeRange(glyph, 1) glyphs:NULL properties:NULL characterIndexes:NULL bidiLevels:&level];
+    return level & 1;
+#endif
+}
+
+/* Where the caret stands in the space of the view: at the end of what is selected, as on every host. */
 static NSRect caret_in(BNView *v, NSTextView *t) {
     NSLayoutManager *m = t.layoutManager;
-    NSUInteger at = t.selectedRange.location, all = t.string.length;
+    NSUInteger at = NSMaxRange(t.selectedRange), all = t.string.length;
     NSPoint from = t.textContainerOrigin;
     double high = bn_line_height(t.font ?: [NSFont systemFontOfSize:0]);
     NSRect r = NSMakeRect(0, 0, 0, high);
     [m ensureLayoutForTextContainer:t.textContainer];
     if (at < all) {
-        r = [m boundingRectForGlyphRange:[m glyphRangeForCharacterRange:NSMakeRange(at, 1) actualCharacterRange:NULL] inTextContainer:t.textContainer];
+        NSRange g = [m glyphRangeForCharacterRange:NSMakeRange(at, 1) actualCharacterRange:NULL];
+        r = [m boundingRectForGlyphRange:g inTextContainer:t.textContainer];
+        /* What is written from the right begins there. */
+        if (g.length && runs_left(m, g.location)) r.origin.x = NSMaxX(r);
     } else if (all && [t.string characterAtIndex:all - 1] != '\n') {
-        r = [m boundingRectForGlyphRange:[m glyphRangeForCharacterRange:NSMakeRange(all - 1, 1) actualCharacterRange:NULL] inTextContainer:t.textContainer];
-        r.origin.x = NSMaxX(r);
+        NSRange g = [m glyphRangeForCharacterRange:NSMakeRange(all - 1, 1) actualCharacterRange:NULL];
+        r = [m boundingRectForGlyphRange:g inTextContainer:t.textContainer];
+        if (!g.length || !runs_left(m, g.location)) r.origin.x = NSMaxX(r);
     } else if (!NSIsEmptyRect(m.extraLineFragmentRect)) {
         r = m.extraLineFragmentRect;
         r.size.height = MAX(r.size.height, 1);
@@ -342,8 +400,9 @@ static void say_caret(void) {
     bn_say(v, (BnEvent){.kind = BN_EV_CARET, .a = r.origin.x, .b = r.origin.y, .c = r.size.width, .d = r.size.height});
 }
 
-static void select_all_if_asked(BNView *v, BOOL had) {
-    NSTextView *t = v && !had && v->typing.select_on_focus ? editor_of(v) : nil;
+static void select_all_if_asked(BNView *v, NSEvent *e, BOOL had) {
+    BOOL plain = e.clickCount == 1 && !(e.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl));
+    NSTextView *t = v && !had && plain && v->typing.select_on_focus ? editor_of(v) : nil;
     /* Who has selected something with the first press means that. */
     if (t && !t.selectedRange.length) t.selectedRange = NSMakeRange(0, t.string.length);
 }
@@ -366,16 +425,17 @@ void bn_edited(BNView *v) {
     NSTextView *t = editor_of(v);
     if (!v->edit || v->silent) return;
     if (v->hint) bn_view_change(v, YES);
-    say_composing(v, composed(t));
-    if (t.hasMarkedText) return;
+    if (t.hasMarkedText) { say_composing(v, composed(t)); return; }
     if (t) keep_length(v, t);
     if (t) v->caret = t.selectedRange;
     NSString *s = bn_field_text(v);
-    if ([s isEqual:v->known]) return;
+    /* Its end comes after the text that it leaves, as in a browser. */
+    if ([s isEqual:v->known]) { say_composing(v, nil); return; }
     v->known = s;
     /* What the app wanted before it hears of this is out of date. */
     v->held = nil;
     bn_say(v, (BnEvent){.kind = BN_EV_TEXT, .text = s});
+    say_composing(v, nil);
     say_selection(v);
 }
 
@@ -720,7 +780,7 @@ static void as_the_user(BNView *v, void (^what)(void)) {
 
 void bn_insert(BNView *v, NSString *s) {
     if (!v || !s.length || !bn_enabled(v)) return;
-    if (bn_types(v)) { [(id<NSTextInputClient>)v insertText:s replacementRange:NSMakeRange(NSNotFound, 0)]; return; }
+    if (bn_types(v)) { bn_end_composing(v); [(id<NSTextInputClient>)v insertText:s replacementRange:NSMakeRange(NSNotFound, 0)]; return; }
     if (!v->edit || v->read_only) return;
     as_the_user(v, ^{
         NSTextView *t = editor_of(v);
@@ -739,7 +799,14 @@ void bn_insert(BNView *v, NSString *s) {
 
 void bn_end_composing(BNView *v) {
     if (!v) return;
-    if (bn_types(v)) { [(id<NSTextInputClient>)v unmarkText]; return; }
+    if (bn_types(v)) {
+        if (!v->marked) return;
+        [(id<NSTextInputClient>)v unmarkText];
+#ifndef GNUSTEP
+        [v.inputContext discardMarkedText]; /* its window goes */
+#endif
+        return;
+    }
     NSTextView *t = v->edit ? editor_of(v) : nil;
     if (!t.hasMarkedText) return;
     as_the_user(v, ^{
@@ -772,8 +839,8 @@ void bn_select(BNView *v, NSUInteger from, NSUInteger to) {
  * app gives the focus, the user goes on typing at the end. */
 void bn_edit_begins(BNView *v, BOOL tabbed) {
     NSString *s = bn_field_text(v);
-    if (v->typing.select_on_focus) editor_of(v).selectedRange = NSMakeRange(0, s.length);
-    else if (v->chosen) editor_of(v).selectedRange = within(v->caret, s);
+    if (v->chosen) editor_of(v).selectedRange = within(v->caret, s);
+    else if (v->typing.select_on_focus) editor_of(v).selectedRange = NSMakeRange(0, s.length);
     else if (!tabbed && field_of(v)) editor_of(v).selectedRange = NSMakeRange(s.length, 0);
     v->chosen = NO;
     dress_editor(v);

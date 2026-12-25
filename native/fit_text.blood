@@ -1,6 +1,6 @@
 // Ported in part from nsh crates/nsh-core/src/core/{layout,text_measure,cut_text}.rs (Apache-2.0, Copyright 2026 Longbridge),
 // changed.
-/// What becomes of a text once its box is known: it is cut at its start or in its middle, gets smaller until it
+/// What becomes of a text once its box is known: it keeps to the lines that fit a set height, is cut at its start or in its middle, gets smaller until it
 /// fits, breaks its lines earlier for a word that would be alone, or sits lower in a high box. The host is told
 /// only the outcome, so it is the same on every platform. All of it is worked out from the sizes that the
 /// platform measures, and only for texts that ask for it.
@@ -15,6 +15,8 @@ namespace native
     cut: Option<(u64, u64)> = .None
     /// How far it starts below the top.
     top: f64 = 0.0
+    /// The lines it keeps to, as more do not fit, `0` if it may have what it may anyway.
+    lines: u32 = 0
 }
 
 /// A text as the app gave it, where the host is told of another one.
@@ -69,6 +71,17 @@ priv fn Trial.fits(r: Trial, t: Text) -> bool needs { Gauge } {
     let own = r.size(t, 0, .Some(r.w))
     if own.w > r.w + SLACK || own.h > r.h + SLACK { return false }
     t.lines == 0 || own.h <= r.size(t, t.lines, .Some(r.w)).h + SLACK
+}
+
+/// How many lines of a text broken at `width` fit the height, at least one: `0` if all that it may have do.
+priv fn Trial.lines_that_fit(r: Trial, t: Text, width: f64) -> u32 needs { Gauge } {
+    let all = r.size(t, t.lines, .Some(width)).h
+    if all <= r.h + SLACK { return 0 }
+    let one = r.size(t, 1, .Some(width)).h
+    // As many as the first line's height goes into it, and fewer where later ones are higher.
+    let k = std.num.max<u64>(((r.h + SLACK) / one.max(1.0)).floor().to_u64(), 1).to_u32()
+    while k > 1 && r.size(t, k, .Some(width)).h > r.h + SLACK { k -= 1 }
+    k
 }
 
 /// The largest share of its size, down to `least`, that the text fits at, in steps of a 64th.
@@ -173,27 +186,34 @@ priv fn Trial.pretty_width(r: Trial, t: Text, stamp: u64, sizes: Sizes) -> f64 n
 /// Fits the text of the node at `at`, whose frame is known.
 fn Scene.fit_text(mut s: Scene, mut nodes: Vec<Node>, at: u64) needs { Gauge } {
     let .Text(given) = nodes[at].content else { return }
-    if !given.needs_fit() { return }
+    // Lines can be too many only where the height is set.
+    let set = given.wrap && (nodes[at].box.height != .Auto || nodes[at].box.max_height != .Auto)
+    if !given.needs_fit() && !set { return }
     // The host is told of a text that has nothing of this left, for one that can do it as well not to do it again.
     let t = given.clone()
-    nodes[at].content = .Text(t.settled_down())
+    if t.needs_fit() { nodes[at].content = .Text(t.settled_down()) }
     let n = nodes[at]
     if n.stamp == 0 { return }
     let w = n.frame.w - n.border.left - n.border.right - n.pad.left - n.pad.right
     let h = n.frame.h - n.border.top - n.border.bottom - n.pad.top - n.pad.bottom
     if w <= 0.0 || h <= 0.0 || n.look.hidden { return }
     let how: u64 = match t.cut { .End => 0, .Start => 1, .Middle => 2, .Clip => 3 }
-    let key = mix(mix(mix(mix(mix(n.stamp, s.sizes.seed), w.to_bits()), h.to_bits()), t.shrink_to.to_bits()), how * 2 + if t.is_pretty() { 1 } else { 0 })
+    let key = mix(mix(mix(mix(mix(n.stamp, s.sizes.seed), w.to_bits()), h.to_bits()), t.shrink_to.to_bits()), how * 4 + (if t.is_pretty() { 1 } else { 0 }) + (if set { 2 } else { 0 }))
     let known = s.fits.known.lookup(mix(key, t.at.to_bits()))
-    let f = known ?? find_fit(t, n.stamp, w, h, s.mem.env.zoom, s.sizes)
+    let f = known ?? find_fit(t, n.stamp, w, h, set, s.mem.env.zoom, s.sizes)
     if known.is_none() {
         if s.fits.known.len() >= MOST_FITS { s.fits.known.clear() }
         s.fits.known.insert(mix(key, t.at.to_bits()), f)
     }
     let align = t.align
-    if f.scale != 1.0 || f.cut.is_some() {
+    if f.scale != 1.0 || f.cut.is_some() || f.lines != 0 {
         let shown = t.settled_down().smaller(f.scale)
         if f.cut is .Some(c) { shown = shown.without(c.0, c.1) }
+        if f.lines != 0 {
+            shown.lines = f.lines
+            // Only the end of the last line can give way.
+            if shown.cut is .Start | .Middle { shown.cut = .End }
+        }
         let whole = Whole { text: t.clone(), stamp: n.stamp, cut: f.cut }
         nodes[at].content = .Text(move shown)
         nodes[at].whole = .Some(Box.new(move whole))
@@ -214,7 +234,7 @@ fn Scene.fit_text(mut s: Scene, mut nodes: Vec<Node>, at: u64) needs { Gauge } {
     }
 }
 
-priv fn find_fit(given: Text, stamp: u64, w: f64, h: f64, zoom: f64, sizes: Sizes) -> TextFit needs { Gauge } {
+priv fn find_fit(given: Text, stamp: u64, w: f64, h: f64, set: bool, zoom: f64, sizes: Sizes) -> TextFit needs { Gauge } {
     let f = TextFit { width: w }
     let bare = given.settled_down()
     let r = Trial { text: bare, w, h, zoom }
@@ -224,6 +244,8 @@ priv fn find_fit(given: Text, stamp: u64, w: f64, h: f64, zoom: f64, sizes: Size
     if f.cut is .Some(c) { t = t.without(c.0, c.1) }
     // The parts of a text of another size are not those that were measured under its stamp.
     if given.is_pretty() { f.width = r.pretty_width(t, mix(mix(stamp, f.scale.to_bits()), match f.cut { .Some(c) => mix(c.0, c.1), .None => 0 }), sizes) }
+    if set { f.lines = r.lines_that_fit(t, f.width) }
+    // By all of it: one that is higher than its box keeps to the top.
     if given.at != 0.0 {
         let high = r.size(t, t.lines, if t.wrap { .Some(f.width) } else { .None }).h
         f.top = pixels_down((h - high).max(0.0) * given.at.clamp(0.0, 1.0), sizes.scale)

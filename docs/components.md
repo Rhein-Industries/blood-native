@@ -1,7 +1,8 @@
 # Components
 
 A component is a function that declares nodes. There is no class and nothing to register. The package `base` has
-more than sixty of them; this page shows how to use them and how to write your own.
+more than sixty of them; this page shows how to use them and how to write your own. Each one has
+[a page of its own](elements/README.md).
 
 ## Using the components of `base`
 

@@ -2,7 +2,8 @@
 /* Tables as VoiceOver goes through them: rows, columns, cells and headers. All of it is read from the
  * roles in the tree when somebody asks, so it follows whatever the app does. An app that has only the
  * rows in view says with `position` and `count` which they are of how many, and rows and cells are
- * counted by that. */
+ * counted by that. What stands before those and says nothing, such as the row of headers or a cell with the row's
+ * number, comes first and moves the others on. */
 #import "appkit_host.h"
 
 static BOOL is_table(BNView *v) { return v->access.role == BN_ROLE_TABLE || v->access.role == BN_ROLE_GRID; }
@@ -30,32 +31,57 @@ static BNView *around(BNView *v, BOOL (*wanted)(BNView *)) {
     return nil;
 }
 
-/* Where a view is among those like it, from 0. */
-static NSUInteger place_of(BNView *v, NSArray<BNView *> *among) { return v->access.position ? v->access.position - 1 : [among indexOfObjectIdenticalTo:v]; }
-
-static NSUInteger count_of(NSArray<BNView *> *all) {
+/* How many come before the first that says which one it is, or 0 if none says so. */
+static NSUInteger ahead_in(NSArray<BNView *> *all) {
+    for (NSUInteger i = 0; i < all.count; i++) if (all[i]->access.position) return i;
+    return 0;
+}
+/* The same for the cells of a table: what its rows have in front, which that of the headers may lack. */
+static NSUInteger ahead_in_rows(BNView *table) {
     NSUInteger n = 0;
-    for (NSUInteger i = 0; i < all.count; i++) n = MAX(n, MAX((NSUInteger)all[i]->access.count, all[i]->access.position ? (NSUInteger)all[i]->access.position : i + 1));
+    for (BNView *row in rows_of(table)) {
+        NSArray<BNView *> *cells = cells_of(row);
+        if (cells.count && !is_header(cells.firstObject)) n = MAX(n, ahead_in(cells));
+    }
     return n;
 }
 
-static BNView *at_place(NSArray<BNView *> *all, NSInteger place) {
-    for (BNView *v in all) if ((NSInteger)place_of(v, all) == place) return v;
+/* Where a view is among those like it, from 0. A header over several others is nowhere. */
+static NSUInteger place_of(BNView *v, NSArray<BNView *> *among, NSUInteger ahead) {
+    if (v->access.position) return v->access.position - 1 + ahead;
+    NSUInteger i = [among indexOfObjectIdenticalTo:v];
+    for (BNView *one in among) if (one->access.position && (i >= ahead || is_header(v))) return NSNotFound;
+    return i;
+}
+
+static NSUInteger count_of(NSArray<BNView *> *all, NSUInteger ahead) {
+    NSUInteger n = 0;
+    for (BNView *v in all) {
+        NSUInteger at = place_of(v, all, ahead);
+        n = MAX(n, MAX(v->access.count ? v->access.count + ahead : 0, at == NSNotFound ? 0 : at + 1));
+    }
+    return n;
+}
+
+static BNView *at_place(NSArray<BNView *> *all, NSInteger place, NSUInteger ahead) {
+    if (place < 0) return nil;
+    for (BNView *v in all) if (place_of(v, all, ahead) == (NSUInteger)place) return v;
     return nil;
 }
 
 static NSUInteger columns_of(BNView *table) {
-    NSUInteger n = 0;
-    for (BNView *row in rows_of(table)) n = MAX(n, count_of(cells_of(row)));
+    NSUInteger n = 0, ahead = ahead_in_rows(table);
+    for (BNView *row in rows_of(table)) n = MAX(n, count_of(cells_of(row), ahead));
     return n;
 }
 
 /* The headers of a column, or of all with -1. */
 static NSArray *headers_of(BNView *table, NSInteger column) {
     NSMutableArray *out = [NSMutableArray array];
+    NSUInteger ahead = ahead_in_rows(table);
     for (BNView *row in rows_of(table)) {
         NSArray<BNView *> *cells = cells_of(row);
-        for (BNView *c in cells) if (is_header(c) && (column < 0 || (NSInteger)place_of(c, cells) == column)) [out addObject:c];
+        for (BNView *c in cells) if (is_header(c) && (column < 0 || place_of(c, cells, ahead) == (NSUInteger)column)) [out addObject:c];
     }
     return out;
 }
@@ -81,8 +107,9 @@ static NSArray<BNView *> *shown_of(NSArray<BNView *> *all) { return those(all, ^
     NSMutableArray *out = [NSMutableArray array];
     BNView *t = table;
     if (!t || !is_table(t)) return out;
+    NSUInteger ahead = ahead_in_rows(t);
     for (BNView *row in rows_of(t)) {
-        BNView *c = at_place(cells_of(row), number);
+        BNView *c = at_place(cells_of(row), number, ahead);
         if (c) [out addObject:c];
     }
     return out;
@@ -132,6 +159,7 @@ int bn_table_allows(BNView *v, SEL s) {
 }
 
 static const NSRange nowhere = {NSNotFound, 0};
+static NSRange at_most_one(NSUInteger place) { return place == NSNotFound ? nowhere : NSMakeRange(place, 1); }
 
 @implementation BNView (Table)
 - (NSArray *)accessibilityRows { return is_table(self) ? rows_of(self) : nil; }
@@ -143,11 +171,11 @@ static const NSRange nowhere = {NSNotFound, 0};
 - (NSArray *)accessibilityVisibleColumns {
     return is_table(self) ? those(column_elements(self), ^BOOL(BNColumn *c) { return c.accessibilityVisibleRows.count > 0; }) : nil;
 }
-- (NSInteger)accessibilityRowCount { return is_table(self) ? (NSInteger)count_of(rows_of(self)) : 0; }
+- (NSInteger)accessibilityRowCount { return is_table(self) ? (NSInteger)count_of(rows_of(self), ahead_in(rows_of(self))) : 0; }
 - (NSInteger)accessibilityColumnCount { return is_table(self) ? (NSInteger)columns_of(self) : 0; }
 - (id)accessibilityCellForColumn:(NSInteger)column row:(NSInteger)row {
-    BNView *r = is_table(self) ? at_place(rows_of(self), row) : nil;
-    return r ? at_place(cells_of(r), column) : nil;
+    BNView *r = is_table(self) ? at_place(rows_of(self), row, ahead_in(rows_of(self))) : nil;
+    return r ? at_place(cells_of(r), column, ahead_in_rows(self)) : nil;
 }
 /* The first row with column headers in it. */
 - (id)accessibilityHeader {
@@ -164,18 +192,19 @@ static const NSRange nowhere = {NSNotFound, 0};
 - (NSArray *)accessibilityColumnHeaderUIElements {
     if (is_table(self)) return headers_of(self, -1);
     BNView *row = is_cell(self) ? around(self, is_row) : nil, *t = row ? around(row, is_table) : nil;
-    return t ? headers_of(t, (NSInteger)place_of(self, cells_of(row))) : nil;
+    NSUInteger at = t ? place_of(self, cells_of(row), ahead_in_rows(t)) : NSNotFound;
+    return at == NSNotFound ? nil : headers_of(t, (NSInteger)at);
 }
 - (NSInteger)accessibilityIndex {
     BNView *t = is_row(self) ? around(self, is_table) : nil;
-    return t ? (NSInteger)place_of(self, rows_of(t)) : 0;
+    return t ? (NSInteger)place_of(self, rows_of(t), ahead_in(rows_of(t))) : 0;
 }
 - (NSRange)accessibilityRowIndexRange {
     BNView *row = is_cell(self) ? around(self, is_row) : nil, *t = row ? around(row, is_table) : nil;
-    return t ? NSMakeRange(place_of(row, rows_of(t)), 1) : nowhere;
+    return t ? at_most_one(place_of(row, rows_of(t), ahead_in(rows_of(t)))) : nowhere;
 }
 - (NSRange)accessibilityColumnIndexRange {
-    BNView *row = is_cell(self) ? around(self, is_row) : nil;
-    return row && around(row, is_table) ? NSMakeRange(place_of(self, cells_of(row)), 1) : nowhere;
+    BNView *row = is_cell(self) ? around(self, is_row) : nil, *t = row ? around(row, is_table) : nil;
+    return t ? at_most_one(place_of(self, cells_of(row), ahead_in_rows(t))) : nowhere;
 }
 @end

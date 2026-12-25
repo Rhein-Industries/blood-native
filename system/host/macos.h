@@ -14,6 +14,7 @@ extern NSWindow *bn_window; /* nil while there is none */
 extern id<NSApplicationDelegate> bn_companion;
 enum { BN_MODE_NORMAL, BN_MODE_ZOOMED, BN_MODE_FULL }; /* as in a placement */
 void bn_set_mode(uint8_t mode);
+BOOL bn_is_turning(void);
 void bn_show_window(BOOL on);
 BOOL bn_is_shown(void);
 void bn_set_menu_bar(NSMenu *bar, NSMenu *window);
@@ -49,6 +50,7 @@ NSString *sys_action_of(NSString *role); /* what an item with this role sends to
 void sys_files(uint8_t kind, NSString *tag, In *in);
 void sys_pictures(NSString *tag, In *in);
 void sys_recent(NSString *tag, In *in);
+void sys_files_stop(void);
 /* macos_alert.m */
 void sys_alert(NSString *tag, In *in);
 void sys_alert_stop(void);
@@ -57,6 +59,7 @@ void sys_clipboard(uint8_t kind, NSString *tag, In *in);
 /* macos_dock.m */
 void sys_dock(uint8_t kind, NSString *tag, In *in);
 void sys_awake(uint8_t kind, NSString *tag, In *in);
+void sys_dock_stop(void);
 void sys_autostart(NSString *tag, In *in);
 /* macos_keys.m */
 void sys_keys(uint8_t kind, NSString *tag, In *in);

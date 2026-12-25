@@ -148,7 +148,7 @@ enum {
 /* A menu is a count and so many entries, each after the submenu it is in:
  *   u32 number, which an entry keeps from one menu to the next; u32 number of its submenu or 0;
  *   u8 kind: 0 action, 1 submenu, 2 separator, 3 heading;
- *   text label, id, role; flag disabled; u8 0 without a check mark, 1 off, 2 on; flag radio;
+ *   text label, in which the host puts the app's name for "%{app}" if there is a role; text id, role; flag disabled; u8 0 without a check mark, 1 off, 2 on; flag radio;
  *   text icon, text name of a symbol of Apple's, text second line; keys.
  * Keys are u8 modifiers, 1 Control, 2 Alt, 4 Shift, 8 Super or Command, and a text: the character the key
  * types without Shift, or enter, escape, tab, backspace, delete, insert, space, up, down, left, right,

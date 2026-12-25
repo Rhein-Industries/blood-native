@@ -1,6 +1,7 @@
 # Pictures
 
-`v.image` shows a picture from a file or from a `data:` URL.
+`v.image` shows a picture from a file or from a `data:` URL. [Pictures and fonts](../pictures-and-fonts.md) shows pictures
+that the app has in memory, how loading is told, and a picture of what shows.
 
 ```blood
 pub fn portrait(mut v: native.View<bool>) {
@@ -41,6 +42,7 @@ room of its own, so give it a size if the layout must hold.
 |---|---|---|
 | `fit`, `density` | as above | all hosts |
 | `tint` | paints the shape of the picture in one color, for icons | all hosts |
+| `size` | how large it is by itself, where you know that before it is loaded | |
 | `at` | which part shows of a picture that is larger than its box | GTK; the others center it |
 | `hard_pixels` | keeps the pixels of a small picture square | GTK |
 | `blur` | meant to blur the picture inside its box | no host yet; `style.new().blur(4.0)` blurs the whole node |

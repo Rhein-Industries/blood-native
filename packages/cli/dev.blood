@@ -1,0 +1,240 @@
+// Ported from nsh crates/nsh-cli/src/dev.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// `blood-native dev`: runs the app, and builds and starts it again after each change to its sources.
+///
+/// The app runs on while the new program is built and is only replaced by one that builds and differs, so a
+/// mistake, a comment or a test closes no window.
+namespace blood_native
+
+/// How long the changes of one save are gathered, in milliseconds.
+const DEBOUNCE: u64 = 40
+
+/// What a changed file means for the running app.
+@derive(Copy, Eq, Show)
+pub enum Effect {
+    /// It is not part of the app.
+    Nothing
+    /// The program may be another one now.
+    Code
+    /// The app reads it when it starts.
+    Asset
+}
+
+/// The files that belong to the app.
+pub struct Sources {
+    /// The folder that is watched: the workspace's, or the app's own.
+    pub root: str
+    /// Files and folders to leave out, absolute.
+    pub ignored: Vec<str>
+}
+
+/// A running session.
+priv struct Session {
+    p: Project
+    speed: Speed
+    /// Arguments for the app.
+    args: Vec<str>
+    sources: Sources
+    /// The program that runs, and the file the next one is built into.
+    program: str
+    next: str
+    child: Option<std.sys.IoChild>
+    /// `package.lock` after the last build, which may have written it.
+    lock: str
+    /// The last build failed.
+    broken: bool
+    /// The app ran at least once.
+    ran: bool
+}
+
+/// Runs the session until the app or the user ends it and returns the code to end with.
+pub fn dev_app(v: Voice, o: DevOptions, args: Vec<str>) -> u8 needs { Shell, std.os.Libc, std.sys.Clock } fails { Problem } {
+    refuse_target("dev", o.target)?
+    let p = open_project(v, o.app)?
+    let folder = "${p.output()}/dev"
+    let file = p.program(host_os())
+    let sources = sources_of(p, o.ignore)?
+    let signals = watch_signals()?
+    let s = Session {
+        speed: if o.release { .Release } else { .Dev }, args: args.clone(), sources: move sources,
+        program: "$folder/$file", next: "$folder/next/$file", child: .None, lock: "", broken: false, ran: false, p: move p,
+    }
+    let done = try {
+        let w = open_watch(s.p.root)?
+        let ended = try { s.serve(v, mut w, signals)? }
+        watch.Watch.close(move w)
+        ended?
+    }
+    end_session(move s)
+    unwatch(move signals)
+    done?
+}
+
+/// What to watch for the app: `ignore` from its `app.toml` is relative to the app, that from the command line
+/// to the current folder.
+priv fn sources_of(p: Project, ignore: Vec<str>) -> Sources needs { std.sys.Fs } fails { Problem } {
+    let ignored: Vec<str> = []
+    // The system names what changed without the links on the way there.
+    for i in p.ignore { ignored.push(absolute(std.path.join(p.folder, i))?) }
+    for i in ignore { ignored.push(absolute(i)?) }
+    Sources { root: p.root.clone(), ignored }
+}
+
+priv fn open_watch(root: str) -> watch.Watch needs { std.sys.Fs } fails { Problem } {
+    let config = watch.Config { ignore: [".git", ".blood", "node_modules"], coalesce_ms: DEBOUNCE, gitignore: false }
+    let w = watch.Watch.open(move config) catch { std.sys.IoError { kind, .. } => fail Problem { message: "cannot watch files: $kind" } }
+    if w.attach(root) is .None {
+        watch.Watch.close(move w)
+        fail Problem { message: "cannot watch $root. On Linux the limit may be reached: sudo sysctl fs.inotify.max_user_watches=524288 raises it" }
+    }
+    move w
+}
+
+/// Builds, runs and watches.
+pub fn Session.serve(mut s: Session, v: Voice, mut w: watch.Watch, signals: std.sys.SignalWatcher) -> u8 needs {
+    std.os.Libc, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio
+} fails { Problem } {
+    // A path of the last change waits here while files keep changing.
+    let changed = ""
+    let effect: Effect = .Code
+    loop {
+        if effect != .Nothing {
+            let renewed = try s.renew(v, changed, effect)
+            // The terminal's Ctrl-C reaches the compiler and the app as well: their end is the user's wish then.
+            if signal_of(signals) is .Some(n) { return signal_code(n) }
+            if renewed is .Err(e) {
+                if e.is_stop() { return e.code }
+                v.report(e)
+                if s.child is .None { v.note("waiting for a change") } else { v.note("${s.p.app.name} runs on as it was") }
+            }
+            effect = .Nothing
+        }
+        let batch: Vec<watch.Event> = []
+        let _ = w.next_batch(mut batch, TICK / 1_000_000) catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "cannot watch files any more: $kind" },
+        }
+        if signal_of(signals) is .Some(n) { return signal_code(n) }
+        if s.app_ended() is .Some(exit) {
+            if exit is .Signal { number: 2 | 15 } { return exit_code(exit) }
+            if succeeded(exit) { return 0 }
+            if exit is .Code { code } { v.error("${s.p.app.name} ended with code $code") }
+            let _ = v.report_app(s.p.app.name, .Ended(exit))
+            v.note("waiting for a change")
+        }
+        for e in batch {
+            let one = s.effect(e.path)
+            if one == .Nothing || effect == .Asset { continue }
+            effect = one
+            changed = e.path.clone()
+        }
+        // The system lost some changes: anything may be new.
+        let lost: Vec<watch.Overflow> = []
+        w.take_overflow(mut lost)
+        if !lost.is_empty() && effect == .Nothing { effect = .Code; changed = "" }
+    }
+}
+
+/// Whether a change of the file matters. `package.lock` only does with another text.
+pub fn Session.effect(s: Session, path: str) -> Effect needs { std.sys.Fs } {
+    if path == "${s.sources.root}/package.lock" && (std.sys.Fs.read_text(path) ?? "") == s.lock { return .Nothing }
+    s.sources.effect(path)
+}
+
+/// Builds the app after a change and puts the new program in place of the running one, if it is another.
+pub fn Session.renew(mut s: Session, v: Voice, changed: str, effect: Effect) needs { Shell, std.sys.Clock } fails { Problem } {
+    let was_broken = s.broken
+    let began = std.sys.Clock.now()
+    s.broken = true
+    // Its packages, entry and name may have changed.
+    let p = find_project(s.p.folder)?
+    for w in p.warnings { if !s.p.warnings.any({ o => o.text == w.text }) { v.warn(warning_text(w)) } }
+    p.check_version()?
+    s.p = move p
+    let built = try {
+        s.p.build(v, s.speed, Target { os: host_os() }, "", s.next)?
+        s.p.write_settings(std.path.parent(s.program) ?? s.p.output())?
+    }
+    // Also after a failure, or a lock that helped nothing would start the next build.
+    s.lock = std.sys.Fs.read_text("${s.p.root}/package.lock") ?? ""
+    built?
+    s.broken = false
+    let took = v.dim(" (${time_text((std.sys.Clock.now() - began) / 1_000_000)})")
+    let same = same_bytes(s.program, s.next)
+    let name = if changed.is_empty() { "" } else { std.path.relative(s.p.folder, changed) }
+    if same && effect == .Code && s.child is .Some(_) {
+        if was_broken {
+            v.done("${s.p.app.name} builds again, and is the one that runs$took")
+        } else { v.debug("$name changed nothing in the program") }
+        return
+    }
+    s.stop_app()
+    if !same {
+        std.sys.Fs.rename(s.next, s.program) catch {
+            std.sys.IoError { kind, .. } => fail Problem { message: "cannot write ${s.program}: $kind" },
+        }
+    }
+    let c = call(s.program, s.args)
+    v.debug(command_line(c))
+    s.keep(start(c)?)
+    let app = s.p.app.name.clone()
+    let first = !std.mem.replace(mut s.ran, true)
+    v.done(if first { "$app runs$took" } else if name.is_empty() { "$app runs again$took" } else { "$app runs again after a change in $name$took" })
+}
+
+/// How the app ended, once, if it did since the last look.
+pub fn Session.app_ended(mut s: Session) -> Option<std.sys.Exit> needs { std.sys.Process } {
+    let .Some(child) = std.mem.replace(mut s.child, .None) else { return .None }
+    let exit = child.try_wait() ?? .Some(.Unknown)
+    if exit is .None { s.keep(move child) } else { child.abort() }
+    exit
+}
+
+/// Makes `child` the running app, in place of one that still runs.
+fn Session.keep(mut s: Session, move child: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace(mut s.child, .Some(move child)) is .Some(old) { stop(move old) }
+}
+
+/// Stops the app, if it runs.
+pub fn Session.stop_app(mut s: Session) needs { std.sys.Process } {
+    if std.mem.replace(mut s.child, .None) is .Some(child) { stop(move child) }
+}
+
+priv fn end_session(move s: Session) needs { std.sys.Process } {
+    let Session { child, .. } = move s
+    if move child is .Some(c) { stop(move c) }
+}
+
+priv fn same_bytes(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let .Ok(x) = try std.sys.Fs.read(a) else { return false }
+    let .Ok(y) = try std.sys.Fs.read(b) else { return false }
+    x == y
+}
+
+/// The files that an app loads while it runs: pictures, sounds, videos and fonts.
+const ASSET_ENDINGS: [str; 19] = [
+    "png", "jpg", "jpeg", "gif", "webp", "heic", "svg", "wav", "m4a", "aac", "mp3", "mp4", "mov", "m4v", "webm", "ttf", "otf", "woff", "woff2",
+]
+
+/// What a change of the file at `path`, which may be gone, means for the app.
+pub fn Sources.effect(s: Sources, path: str) -> Effect needs { std.sys.Fs } {
+    let .Some(rest) = after(path, if s.root == "/" { "/" } else { "${s.root}/" }) else { return .Nothing }
+    for i in s.ignored { if path == i || path.starts_with("$i/") { return .Nothing } }
+    let parts = rest.split("/")
+    let folder = s.root.clone()
+    for i in 0..parts.len() {
+        // Hidden files are the tools' own: git's, Blood's, those of editors and of the system.
+        if parts[i].starts_with(".") || parts[i] == "node_modules" { return .Nothing }
+        // What this tool and Blood build, for this app or another of the workspace.
+        if parts[i] == "build" && (exists("$folder/package.blood") || exists("$folder/workspace.blood")) { return .Nothing }
+        if i + 1 == parts.len() { break }
+        folder.push("/${parts[i]}")
+        // A checkout inside the app, such as a worktree of git, is another project.
+        if exists("$folder/.git") { return .Nothing }
+    }
+    let name = parts[parts.len() - 1]
+    // Files that editors write next to the real one, and tests, which are not in the program.
+    if name.ends_with("~") || name.starts_with("#") || name == "4913" || name.ends_with(".swp") || name.ends_with(".tmp") { return .Nothing }
+    if name.ends_with("_tests.blood") || name.ends_with("_spec.blood") || name == "tests.blood" { return .Nothing }
+    let words = name.lower().split(".")
+    for e in ASSET_ENDINGS { if words.len() > 1 && words[words.len() - 1] == e { return .Asset } }
+    .Code
+}

@@ -1,0 +1,315 @@
+// Ported from nsh crates/nsh-cli/src/{package,apple,android,web,updater}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The parts of `app.toml` about windows, phones, the web and updates.
+namespace bundler
+
+/// Whose title bar the window has.
+@derive(Copy, Eq, Show) pub enum TitleBar {
+    System
+    /// The app draws its own.
+    Hidden
+}
+
+/// The first window on a desktop, in points. A `0` leaves that side to the system.
+@derive(Eq) pub struct Window {
+    /// Empty for the app's name.
+    pub title: str = ""
+    pub width: f64 = 800.0
+    pub height: f64 = 600.0
+    pub min_width: f64 = 0.0
+    pub min_height: f64 = 0.0
+    pub max_width: f64 = 0.0
+    pub max_height: f64 = 0.0
+    pub resizable: bool = true
+    /// Opens in the middle of the screen.
+    pub centered: bool = false
+    pub title_bar: TitleBar = .System
+}
+
+/// When the app ends by itself.
+@derive(Copy, Eq, Show) pub enum QuitMode {
+    /// With its last window, but on macOS only when the user quits it.
+    Platform
+    /// With its last window, on macOS too.
+    LastWindow
+    /// Only when its code or the user quits it.
+    Explicit
+}
+
+/// The letters of the status bar on a phone.
+@derive(Copy, Eq, Show) pub enum BarText { Auto, Light, Dark }
+
+/// The status bar on a phone.
+@derive(Copy, Eq) pub struct StatusBar { pub text: BarText = .Auto, pub hidden: bool = false }
+
+/// A color as `#rrggbb` or `#rrggbbaa`, or the path of a picture, for each appearance.
+@derive(Eq) pub struct Shades { pub light: str = "", pub dark: str = "" }
+
+/// What a phone shows until the app has drawn. Empty texts leave it to the system.
+@derive(Eq) pub struct LaunchScreen {
+    pub background: Shades = Shades {}
+    /// PNG files, drawn for screens with three pixels to a point.
+    pub image: Shades = Shades {}
+}
+
+/// An address of a manifest, by the name of its channel.
+@derive(Eq) pub struct Channel { pub name: str, pub url: str }
+
+/// Where the app gets its updates. Without `github` and `url` it has none.
+@derive(Eq) pub struct Updater {
+    /// `owner/repo`: from its releases on GitHub.
+    pub github: str = ""
+    /// The manifest on a host of the app's own.
+    pub url: str = ""
+    /// The Ed25519 key that signs the manifest.
+    pub public_key: str = ""
+    /// Other manifests that the app may ask instead.
+    pub channels: Vec<Channel> = []
+}
+
+/// What the web page of the app adds.
+@derive(Eq) pub struct Web {
+    pub assets: Vec<str> = []
+    /// The path that the site is served under, such as `/apps/orders/`. Empty: the page's own folder.
+    pub base: str = ""
+    /// The language of the page. Empty for the first of the app's `locales`.
+    pub language: str = ""
+}
+
+/// What iOS packages add.
+@derive(Eq) pub struct Ios {
+    pub assets: Vec<str> = []
+    pub info: Dict = Dict { entries: [] }
+    pub info_texts: Vec<InfoTexts> = []
+    pub entitlements: Dict = Dict { entries: [] }
+}
+
+/// What Android packages set.
+@derive(Eq) pub struct Android {
+    pub assets: Vec<str> = []
+    /// The API level the app is written for.
+    pub target_sdk: u32 = 36
+    /// The oldest API level it runs on. The host needs 28.
+    pub min_sdk: u32 = 28
+    /// As `android:screenOrientation` has it, such as `portrait`. Empty: any.
+    pub orientation: str = ""
+    /// Requests over plain `http://` are allowed.
+    pub cleartext: bool = false
+    /// The app's data goes into backups and to a new phone.
+    pub backup: bool = true
+    /// Such as `android.permission.CAMERA`.
+    pub permissions: Vec<str> = []
+}
+
+/// The oldest Android that the host runs on.
+const OLDEST_SDK: u32 = 28
+
+priv fn read_window(mut x: Window, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "window", v) {
+        let at = "window.${e.key}"
+        match e.key {
+            "title" => x.title = text(mut w, at, e.value)
+            "width" => x.width = length(mut w, at, e.value, x.width)
+            "height" => x.height = length(mut w, at, e.value, x.height)
+            "min_width" => x.min_width = length(mut w, at, e.value, 0.0)
+            "min_height" => x.min_height = length(mut w, at, e.value, 0.0)
+            "max_width" => x.max_width = length(mut w, at, e.value, 0.0)
+            "max_height" => x.max_height = length(mut w, at, e.value, 0.0)
+            "resizable" => x.resizable = flag(mut w, at, e.value)
+            "centered" => x.centered = flag(mut w, at, e.value)
+            "title_bar" => x.title_bar = if one_of(mut w, at, e.value, ["system", "hidden"]) == "hidden" { .Hidden } else { .System }
+            _ => w.push("unknown key `$at`")
+        }
+    }
+    if x.max_width > 0.0 && x.max_width < x.min_width { w.push("window.max_width: it is less than `min_width`"); x.max_width = 0.0 }
+    if x.max_height > 0.0 && x.max_height < x.min_height { w.push("window.max_height: it is less than `min_height`"); x.max_height = 0.0 }
+}
+
+/// A side of a window in points.
+priv fn length(mut w: Vec<str>, path: str, v: toml.Value, other: f64) -> f64 {
+    let n: f64 = match v { .Int { v: whole } => whole.to_f64(), .Float { v: x } => x, _ => 0.0 }
+    if n.is_finite() && n >= 1.0 && n <= 100000.0 { return n }
+    w.push("$path: ${show(v)} is not a length in points")
+    other
+}
+
+/// One of the words `known`; the first, with a warning, for anything else.
+priv fn one_of(mut w: Vec<str>, path: str, v: toml.Value, known: Vec<str>) -> str {
+    let t = text(mut w, path, v)
+    if known.contains(t) { return t }
+    if v is .Str { .. } {
+        let all = known[..known.len() - 1].to_vec().map { k => "`$k`" }
+        w.push("$path: \"$t\" is not ${std.text.join(all, ", ")} or `${known[known.len() - 1]}`")
+    }
+    known[0].clone()
+}
+
+priv fn read_status_bar(mut w: Vec<str>, v: toml.Value) -> StatusBar {
+    let out = StatusBar {}
+    for e in members(mut w, "status_bar", v) {
+        let at = "status_bar.${e.key}"
+        match e.key {
+            "text" => out.text = match one_of(mut w, at, e.value, ["auto", "light", "dark"]) { "light" => .Light, "dark" => .Dark, _ => .Auto }
+            "hidden" => out.hidden = flag(mut w, at, e.value)
+            _ => w.push("unknown key `$at`")
+        }
+    }
+    out
+}
+
+priv fn read_launch_screen(mut w: Vec<str>, v: toml.Value) -> LaunchScreen {
+    let out = LaunchScreen {}
+    for e in members(mut w, "launch_screen", v) {
+        let at = "launch_screen.${e.key}"
+        match e.key {
+            "background" => out.background = read_shades(mut w, at, e.value, "a color such as #1c2128") { t => is_color(t) }
+            "image" => out.image = read_shades(mut w, at, e.value, "a PNG file inside the app") { t => asset_path(t) is .Some(_) && t.lower().ends_with(".png") }
+            _ => w.push("unknown key `$at`")
+        }
+    }
+    out
+}
+
+/// One text for both appearances, or a table with `light` and `dark`. Half a pair is none.
+priv fn read_shades(mut w: Vec<str>, path: str, v: toml.Value, what: str, ok: (str) -> bool) -> Shades {
+    let out = Shades {}
+    if v is .Table { entries } {
+        for e in entries {
+            let t = if e.key == "light" || e.key == "dark" { text(mut w, "$path.${e.key}", e.value) } else { w.push("unknown key `$path.${e.key}`"); continue }
+            if e.key == "light" { out.light = t } else { out.dark = t }
+        }
+        if out.light.is_empty() || out.dark.is_empty() { w.push("$path: it needs both `light` and `dark`"); return Shades {} }
+    } else {
+        out.light = text(mut w, path, v)
+        out.dark = out.light.clone()
+        if out.light.is_empty() { return Shades {} }
+    }
+    for t in [out.light.clone(), out.dark.clone()] { if !ok(t) { w.push("$path: \"$t\" is not $what"); return Shades {} } }
+    out
+}
+
+/// `#rrggbb` or `#rrggbbaa`.
+priv fn is_color(t: str) -> bool {
+    (t.len == 7 || t.len == 9) && t.starts_with("#") && all_bytes(t[1..].clone(), |b| std.text.is_ascii_digit(b) || (std.text.ascii_lower(b) >= 'a' && std.text.ascii_lower(b) <= 'f'))
+}
+
+/// Web links that open the app. One with a part that is not understood is left out whole, as that part might
+/// have narrowed it.
+priv fn read_links(mut w: Vec<str>, v: toml.Value) -> Vec<appdata.WebLink> {
+    let out: Vec<appdata.WebLink> = []
+    let .Array { items } = v else { w.push("links: ${show(v)} is not a list of tables"); return out }
+    for i in 0..items.len() {
+        let at = "links[$i]"
+        let before = w.len()
+        let host = ""
+        let paths: Vec<str> = []
+        for e in members(mut w, at, items[i]) {
+            match e.key {
+                "host" => host = text(mut w, "$at.host", e.value)
+                "paths" => {
+                    paths = words(mut w, "$at.paths", e.value)
+                    if paths.is_empty() { w.push("$at.paths: there are none; leave `paths` out for every path of the host") }
+                }
+                _ => w.push("unknown key `$at.${e.key}`")
+            }
+        }
+        if w.len() > before { continue }
+        match (try appdata.WebLink.new(host, paths)) {
+            .Ok(link) => out.push(link.clone())
+            .Err(e) => w.push("$at: ${e.why}")
+        }
+    }
+    out
+}
+
+priv fn read_updater(mut w: Vec<str>, v: toml.Value) -> Updater {
+    let out = Updater {}
+    for e in members(mut w, "updater", v) {
+        let at = "updater.${e.key}"
+        match e.key {
+            "github" => {
+                let t = text(mut w, at, e.value)
+                let parts = t.split("/")
+                if parts.len() == 2 && !parts[0].is_empty() && !parts[1].is_empty() { out.github = t } else { w.push("$at: \"$t\" is not OWNER/REPO") }
+            }
+            "url" => out.url = secure_url(mut w, at, e.value)
+            "public_key" => out.public_key = text(mut w, at, e.value)
+            "channels" => for c in members(mut w, at, e.value) {
+                let url = secure_url(mut w, "$at.${c.key}", c.value)
+                if !url.is_empty() { out.channels.push(Channel { name: c.key.clone(), url: move url }) }
+            }
+            _ => w.push("unknown key `$at`")
+        }
+    }
+    if !out.github.is_empty() && !out.url.is_empty() { w.push("updater: it has both `github` and `url`: `url` is left out"); out.url = "" }
+    // Without a key anyone who reaches the host could replace the app.
+    if !out.url.is_empty() && out.public_key.is_empty() { w.push("updater.url: it needs a `public_key`, which signs the updates"); return Updater {} }
+    if out.github.is_empty() && out.url.is_empty() && w.is_empty() { w.push("updater: it names neither `github` nor `url`") }
+    out
+}
+
+priv fn secure_url(mut w: Vec<str>, path: str, v: toml.Value) -> str {
+    let t = text(mut w, path, v)
+    if t.is_empty() || (t.starts_with("https://") && t.len > 8) { return t }
+    w.push("$path: \"$t\" is not an https:// address")
+    ""
+}
+
+priv fn read_web(mut x: Web, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "web", v) {
+        let at = "web.${e.key}"
+        match e.key {
+            "assets" => x.assets = read_assets(mut w, at, e.value)
+            "base" => {
+                let t = text(mut w, at, e.value)
+                let ok = t.starts_with("/") && t.ends_with("/") && !t.contains("//") && !has_control(t) && !t.contains("\"") && !t.contains("<") && !t.contains("&")
+                if ok { x.base = t } else { w.push("$at: \"$t\" is not a path such as /apps/orders/") }
+            }
+            "language" => {
+                let t = text(mut w, at, e.value)
+                if is_language(t) { x.language = t } else { w.push("$at: \"$t\" is no language code, such as \"en\" or \"zh-Hans\"") }
+            }
+            _ => w.push("unknown key `$at`")
+        }
+    }
+}
+
+priv fn read_ios(mut x: Ios, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "ios", v) {
+        let at = "ios.${e.key}"
+        match e.key {
+            "assets" => x.assets = read_assets(mut w, at, e.value)
+            "info" => x.info = read_dict(mut w, at, e.value)
+            "info_texts" => x.info_texts = read_info_texts(mut w, at, e.value)
+            "entitlements" => x.entitlements = read_dict(mut w, at, e.value)
+            _ => w.push("unknown key `$at`")
+        }
+    }
+}
+
+priv fn read_android(mut x: Android, mut w: Vec<str>, v: toml.Value) {
+    for e in members(mut w, "android", v) {
+        let at = "android.${e.key}"
+        match e.key {
+            "assets" => x.assets = read_assets(mut w, at, e.value)
+            "target_sdk" => x.target_sdk = api_level(mut w, at, e.value, x.target_sdk)
+            "min_sdk" => x.min_sdk = api_level(mut w, at, e.value, x.min_sdk)
+            "orientation" => {
+                let t = text(mut w, at, e.value)
+                if !t.is_empty() && all_bytes(t, std.text.is_ascii_alpha) { x.orientation = t } else { w.push("$at: \"$t\" is not a value of android:screenOrientation, such as portrait") }
+            }
+            "cleartext" => x.cleartext = flag(mut w, at, e.value)
+            "backup" => x.backup = flag(mut w, at, e.value)
+            "permissions" => for p in words(mut w, at, e.value) {
+                if p.contains(".") && all_bytes(p, |b| std.text.is_ascii_alnum(b) || b == '.' || b == '_') { x.permissions.push(p.clone()) } else { w.push("$at: \"$p\" is not a permission, such as android.permission.CAMERA") }
+            }
+            _ => w.push("unknown key `$at`")
+        }
+    }
+    if x.min_sdk > x.target_sdk { w.push("android.min_sdk: it is higher than `target_sdk`"); x.min_sdk = x.target_sdk }
+}
+
+priv fn api_level(mut w: Vec<str>, path: str, v: toml.Value, other: u32) -> u32 {
+    if v is .Int { v: n } { if n >= OLDEST_SDK.to_i64() && n < 1000 { return n.to_u32() } }
+    w.push("$path: ${show(v)} is not an API level from $OLDEST_SDK on")
+    other
+}

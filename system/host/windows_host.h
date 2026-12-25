@@ -143,7 +143,7 @@ void window_stop(void);
 
 /* --- who does what --- */
 
-BOOL start_once(BOOL single, const uint8_t *args, size_t args_len); /* FALSE if another one runs, and has them now */
+BOOL start_once(uint32_t single, const uint8_t *args, size_t args_len); /* FALSE if another one runs, and has them now */
 BOOL received(const COPYDATASTRUCT *data);
 void links_ask(const char *tag, In *in);
 void autostart_ask(const char *tag, In *in);

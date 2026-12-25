@@ -15,7 +15,7 @@ priv struct TerminalDesk {
     cursor_color: style.Color = style.Color {}
 }
 priv enum TerminalDeskMsg { Terminal(TerminalStep), Write(str), Do(TerminalDeskAct), Outer }
-@derive(Copy) priv enum TerminalDeskAct { Focus, Paste, Copy, Search, All, Clear, Shut }
+@derive(Copy) priv enum TerminalDeskAct { Focus, Paste, Copy, Search, All, Clear, Shut, Forget }
 
 impl rig.App<TerminalDeskMsg> for TerminalDesk {
     fn draw(s: Self, mut v: native.View<TerminalDeskMsg>) {
@@ -43,6 +43,7 @@ impl rig.App<TerminalDeskMsg> for TerminalDesk {
                 .All => s.terminal.select_all()
                 .Clear => s.terminal.clear_scrollback()
                 .Shut => s.terminal.close_search()
+                .Forget => s.terminal.clear_input()
             }
             .Outer => s.events.push(.Directory("outer"))
         }
@@ -108,6 +109,20 @@ priv fn terminal_drag(mut r: rig.Rig<TerminalDesk, TerminalDeskMsg>, from: layou
 /// A point in the middle of a cell.
 priv fn terminal_cell(r: rig.Rig<TerminalDesk, TerminalDeskMsg>, col: u64, row: u64) -> layout.Point {
     layout.Point { x: (col.to_f64() + 0.5) * r.app.state.terminal.cell.w, y: (row.to_f64() + 0.5) * 18.0 }
+}
+
+priv fn terminal_spacing(r: rig.Rig<TerminalDesk, TerminalDeskMsg>) -> f64 {
+    let out = 0.0
+    let .Some(i) = r.app.scene.find(native.id(["page", "t", "text", "cells"])) else { return out }
+    if r.app.scene.nodes[i].content is .Canvas { drawing: d, .. } { for op in d.ops { if op is .Font(t) { out = t.spacing } } }
+    out
+}
+
+priv fn terminal_font_size(r: rig.Rig<TerminalDesk, TerminalDeskMsg>) -> f64 {
+    let out = 0.0
+    let .Some(i) = r.app.scene.find(native.id(["page", "t", "text", "cells"])) else { return out }
+    if r.app.scene.nodes[i].content is .Canvas { drawing: d, .. } { for op in d.ops { if op is .Font(t) { out = t.size } } }
+    out
 }
 
 priv fn terminal_drawing(r: rig.Rig<TerminalDesk, TerminalDeskMsg>) -> str {
@@ -220,7 +235,86 @@ test "words that are composed can be sent as they change" {
         assert terminal_sent(mut r) == ""
         r.send(terminal_node(), .Compose { text: "ab", from: 2, to: 2 })
         r.send(terminal_node(), .Compose { text: "", from: 0, to: 0 })
+        // Nothing follows, so it was cancelled.
+        r.wait(200.0)
         assert terminal_sent(mut r) == "ab\x7f\x7f"
+    }
+}
+
+// Web, Android and iOS end a composition before they hand over what it committed.
+test "a composed word that is committed after the composition ended is not typed again" {
+    provide { native.Gauge.Estimate } {
+        let r = terminal_desk(TerminalDesk { composes: true })
+        r.move_focus(terminal_node())
+        r.send(terminal_node(), .Compose { text: "l", from: 1, to: 1 })
+        r.send(terminal_node(), .Compose { text: "ls", from: 2, to: 2 })
+        r.send(terminal_node(), .Compose { text: "", from: 0, to: 0 })
+        terminal_typed(mut r, "ls")
+        r.wait(200.0)
+        assert terminal_sent(mut r) == "ls"
+        // What the commit corrects is corrected.
+        r.send(terminal_node(), .Compose { text: " helo", from: 5, to: 5 })
+        r.send(terminal_node(), .Compose { text: "", from: 0, to: 0 })
+        terminal_typed(mut r, " hello")
+        assert terminal_sent(mut r) == " helo\x7flo"
+        // A composition that was cancelled is erased before the next key.
+        r.send(terminal_node(), .Compose { text: "xy", from: 2, to: 2 })
+        r.send(terminal_node(), .Compose { text: "", from: 0, to: 0 })
+        r.key("Enter")
+        assert terminal_sent(mut r) == "xy\x7f\x7f\r"
+    }
+}
+
+test "text typed after the app forgot the line reaches the program" {
+    provide { native.Gauge.Estimate } {
+        let r = terminal_desk()
+        r.move_focus(terminal_node())
+        r.app.state.events.clear()
+        terminal_typed(mut r, "ls")
+        terminal_tell(mut r, .Do(.Forget))
+        terminal_typed(mut r, "p")
+        assert terminal_sent(mut r) == "lsp"
+        terminal_tell(mut r, .Do(.Forget))
+        terminal_typed(mut r, "pwd")
+        assert terminal_sent(mut r) == "pwd"
+    }
+}
+
+test "with larger text the rows are higher, and the letters are spaced for their size once" {
+    provide { native.Gauge.Estimate } {
+        let r = terminal_desk()
+        terminal_tell(mut r, .Write("hello"))
+        let (_, rows) = r.app.state.terminal.size()
+        assert rows == 10
+        let (wide, spacing) = (r.app.state.terminal.cell.w, terminal_spacing(r))
+        r.signal(.Env(native.Env { text_scale: 1.5 }))
+        r.wait(200.0)
+        let (_, rows) = r.app.state.terminal.size()
+        assert rows == 6
+        assert r.app.state.terminal.cell.h == 27.0
+        assert terminal_font_size(r) == 19.5
+        let expected = r.app.state.terminal.cell.w - (wide - spacing) * 1.5
+        assert (terminal_spacing(r) - expected).abs() < 0.001
+    }
+}
+
+test "keys that would scroll go to the program while there is nothing to scroll, or it asks for all keys" {
+    provide { native.Gauge.Estimate } {
+        let r = terminal_desk()
+        r.move_focus(terminal_node())
+        r.app.state.events.clear()
+        r.key("PageUp", native.SHIFT)
+        r.key("Home", native.SHIFT)
+        r.key("ArrowUp", native.CTRL | native.SHIFT)
+        assert terminal_sent(mut r) == "\x1b[5;2~\x1b[1;2H\x1b[1;6A"
+        for i in 0..50u64 { terminal_tell(mut r, .Write("line $i\r\n")) }
+        r.key("PageUp", native.SHIFT)
+        assert terminal_sent(mut r) == ""
+        r.key("End", native.SHIFT)
+        terminal_tell(mut r, .Write("\x1b[>1u"))
+        r.key("PageUp", native.SHIFT)
+        assert terminal_sent(mut r) == "\x1b[5;2~"
+        assert r.access(["page", "t", "text"]).value.starts_with("line 41")
     }
 }
 

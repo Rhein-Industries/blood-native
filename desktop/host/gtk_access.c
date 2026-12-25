@@ -152,6 +152,9 @@ void bn_view_speak(BnView *v) {
     else gtk_accessible_reset_property(a, GTK_ACCESSIBLE_PROPERTY_LEVEL);
     if (GTK_IS_CHECK_BUTTON(w)) {
         gtk_check_button_set_inconsistent(GTK_CHECK_BUTTON(w), v->said.checked == 3);
+    } else if (v->edit) {
+        tri_state(a, GTK_ACCESSIBLE_STATE_SELECTED, v->said.selected);
+        tri_state(a, GTK_ACCESSIBLE_STATE_EXPANDED, v->said.expanded);
     } else if (w == GTK_WIDGET(v)) {
         /* A button that is on is pressed; other things are checked. */
         gboolean button = v->role == BN_ROLE_BUTTON;

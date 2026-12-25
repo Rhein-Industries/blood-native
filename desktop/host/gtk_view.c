@@ -629,6 +629,7 @@ static gboolean grab_focus(GtkWidget *w) {
     BnView *v = BN_VIEW(w);
     GtkWidget *to = v->edit ? v->edit : v->kind == BN_KIND_CONTROL ? v->inner : NULL;
     if (to) return gtk_widget_grab_focus(to);
+    if (v->element && bn_focus_element(v, BN_FOCUS_HERE)) return TRUE;
     if (!(v->wants & BN_FOCUSABLE)) return FALSE;
     return GTK_WIDGET_CLASS(bn_view_parent_class)->grab_focus(w);
 }
@@ -928,6 +929,7 @@ static void finalize(GObject *o) {
     g_free(v->mixed);
     g_free(v->content);
     g_free(v->uri);
+    g_free(v->why_not);
     g_free(v->held);
     g_free(v->label);
     g_free(v->help);

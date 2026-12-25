@@ -174,6 +174,7 @@ export class Views {
       case 29: case 30: return
       case 31: this.host.fullscreen(r.flag()); return
       case 37: this.host.setAppearance(r.u8()); return
+      case 58: { const rtl = r.flag(); this.host.setLanguage(r.text(), rtl); return }
       case 38: { const now = r.flag(); this.host.announce(r.text(), now); return }
       // The others are for what a page has not, or for later hosts.
     }

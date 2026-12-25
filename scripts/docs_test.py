@@ -101,6 +101,8 @@ class Docs(unittest.TestCase):
     def test_commands(self):
         self.finds("`blood run nobody.main`", "`blood` finds no nobody.main")
         self.finds("```sh\nblood build nobody.main -o x\n```", "`blood` finds no nobody.main")
+        self.finds("`blood run examples/tasks -- x`", "ok:")
+        self.finds("`blood run examples/none`", "`blood` finds no examples/none")
         self.finds("```sh\nscripts/none.sh\n```", "there is no scripts/none.sh")
 
     def test_samples(self):

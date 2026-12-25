@@ -270,13 +270,16 @@ def check_names(pages, known, files):
     entries = {m for d in known.values() for m in re.findall(r'^    entry: "([^"]+)"', (ROOT / d / "package.blood").read_text(), re.M)}
     # Those that a page has its reader make.
     entries |= {m for page in FILES.values() for text in page.values() for m in re.findall(r'entry: "([^"]+)"', text)}
+    # The folders of the apps that readers make.
+    made = {"app"}
     count = 0
 
     def check_command(page, n, text):
         nonlocal count
-        for entry in re.findall(r"\bblood (?:run|build) ([\w.]+)", text):
+        # Either a function that some package names as its `entry`, or a package by its folder.
+        for entry in re.findall(r"\bblood (?:run|build) ([\w./]*\w)", text):
             count += 1
-            if entry not in entries: problem(page, n, f"`blood` finds no {entry}")
+            if entry not in entries and entry not in made and f"{entry}/package.blood" not in files: problem(page, n, f"`blood` finds no {entry}")
 
     for page in pages:
         for n, line in prose_of(page):

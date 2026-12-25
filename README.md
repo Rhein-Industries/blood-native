@@ -58,6 +58,7 @@ blood run counter.main   # the smallest app
 blood run tasks.main     # a task list
 blood run gallery.main   # every component
 blood run foldersizes.main -- /usr   # work in the background
+blood run languages.main             # an app in five languages
 blood run webreader.main   # loads an address
 blood run terminal_tasks.main        # the task list in this terminal
 ```
@@ -75,6 +76,8 @@ The tool `blood-native` makes an app of your own: [Installation](docs/installati
   docks and a rich text editor
 - **Input:** pointer, wheel, keyboard shortcuts with contexts, input methods, drop
 - **Accessibility:** roles, names and states for screen readers, focus order, reduced motion
+- **Languages:** translations that the compiler checks, plurals, dates, numbers and prices as people write them in 19 languages, a
+  language chosen while the app runs, time zones
 - **App life:** start, changes, closing with a question, timers, parts with state and messages of their own
 - **Background work:** jobs on other threads with progress and a typed result, files, programs, and values that load
 - **Network:** requests, streams, WebSockets and TCP, with the package `net`
@@ -82,7 +85,7 @@ The tool `blood-native` makes an app of your own: [Installation](docs/installati
   clipboard, shortcuts that work everywhere, links that open the app, starting at login, the window's place and mode,
   the displays, media keys, a color from the screen. It works on Linux; for macOS and Windows it is written and only ran on
   stand-ins for them.
-- **Models without a window:** Markdown, code editing, translations, dates in 19 languages, charts, a terminal and more in
+- **Models without a window:** Markdown, code editing, charts, a terminal and more in
   `packages/`
 - **Tests** that press, type and wait without a display
 - **The tool `blood-native`:** makes an app, starts it again after each change, tests it, builds it for the desktop, the terminal

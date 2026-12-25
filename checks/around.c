@@ -27,7 +27,7 @@
 /* ---- what the app hears ---- */
 
 static GString *news;
-static gboolean dark, contrast, still;
+static gboolean dark, contrast, still, rtl;
 
 /* Works for so long and notes facts and what may end the app. Every wait is that of an app that is done with what it
  * heard. Returns what came. */
@@ -38,7 +38,7 @@ static const char *hear(double ms) {
     while (bn_now() - from < ms) {
         Got g = next(10);
         if (g.kind == BN_EV_FACTS) g_string_append_printf(news, "%s\x1f", g.text);
-        if (g.kind == BN_EV_ENV) { dark = (g.mods & BN_ENV_DARK) != 0; contrast = (g.mods & BN_ENV_CONTRAST) != 0; still = (g.mods & BN_ENV_LESS_MOTION) != 0; g_string_append(news, "env\x1f\x1f"); }
+        if (g.kind == BN_EV_ENV) { dark = (g.mods & BN_ENV_DARK) != 0; contrast = (g.mods & BN_ENV_CONTRAST) != 0; still = (g.mods & BN_ENV_LESS_MOTION) != 0; rtl = (g.mods & BN_ENV_RTL) != 0; g_string_append(news, "env\x1f\x1f"); }
         if (g.kind == BN_EV_CLOSE) g_string_append_printf(news, "close\x1f%u %g\x1f", g.code, g.a);
         if (g.kind == BN_EV_LOCALE) g_string_append_printf(news, "locale\x1f%s\x1f", g.text);
         if (g.kind == BN_EV_REOPEN) g_string_append(news, "reopen\x1f\x1f");
@@ -245,8 +245,35 @@ static int inner_height(uint64_t id) {
     return wants;
 }
 
+/* What `packages/texts --live` writes while the app runs. */
+static void save_texts(const char *path, const char *to) {
+    char *next = g_strconcat(path, ".new", NULL);
+    g_file_set_contents(next, to, -1, NULL);
+    g_rename(next, path);
+    g_free(next);
+}
+
+/* The app is in a language of its own, whatever the user's is. */
+static void language(void) {
+    begin(); tell(BN_OP_LANGUAGE); u8(1); str("fa"); end();
+    hear(150);
+    check(gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL && value("env") && !rtl, "GTK turns to the side of the app's language, and the app hears of the desktop's");
+    begin(); tell(BN_OP_LANGUAGE); u8(1); str("fa"); end();
+    hear(150);
+    check(!*news->str, "the same once more changes nothing");
+    begin(); tell(BN_OP_LANGUAGE); u8(0); str("zh-Hant-HK"); end();
+    hear(150);
+    check(gtk_widget_get_default_direction() == GTK_TEXT_DIR_LTR && strcmp(pango_language_to_string(bn_language()), "zh-hk") == 0, "letters are those of the place, as fonts know them");
+    begin(); tell(BN_OP_LANGUAGE); u8(0); str(""); end();
+    hear(150);
+    check(bn_language() == pango_language_get_default() && gtk_widget_get_default_direction() == GTK_TEXT_DIR_LTR, "and then those of the desktop again");
+}
+
 static int settings(void) {
     customs();
+    char *folder = g_dir_make_tmp("bn-texts-XXXXXX", NULL), *texts = g_build_filename(folder, "texts.json", NULL);
+    save_texts(texts, "{\"de\":{\"a\":\"one\"}}");
+    g_setenv("BLOOD_NATIVE_TEXTS", texts, TRUE);
     g_setenv("TZ", ":Asia/Kolkata", TRUE);
     set_up(FALSE, FALSE);
     if (!open_it()) return 2;
@@ -257,6 +284,8 @@ static int settings(void) {
     check(first.kind == BN_EV_ENV && first.mods & BN_ENV_DARK, "and the first the app hears of the window says so");
     is("accent", "ff8000ff", "with the color that stands out");
     is("languages", "en-US,en,de", "the languages come in the user's order");
+    is("formats", "de-DE", "dates and numbers are those of LC_TIME");
+    is("separators", ".,", "but for the marks, where LC_NUMERIC has others");
     is("hours", "12", "the clock is as the desktop has it");
     is("first_weekday", "mon", "a week begins where LC_TIME has it");
     is("short_date", "dd.MM.y", "and dates are written that way");
@@ -268,10 +297,11 @@ static int settings(void) {
     check(value("clock") && sscanf(value("clock"), "%lf %d", &unix_ms, &ahead) == 2 && ahead == 330 && fabs(unix_ms - (double)g_get_real_time() / 1000) < 60000, "the clock comes with how far it is ahead");
     is("text_scale", "1", "texts have the size they are given");
     is("background", "0", "a window that is about to open is not in the background");
-    is("can", "stick hide announce", "and what the platform can do is told");
+    is("can", "stick hide announce language", "and what the platform can do is told");
     check(value("version") && g_ascii_isdigit(*value("version")), "with its version");
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); end();
     hear(300);
+    is("texts", "{\"de\":{\"a\":\"one\"}}", "the texts that the author of the app has at hand come with it");
     if (!value("screen_reader")) hear(1000);
     is("screen_reader", "1", "a screen reader that runs is told");
 
@@ -290,6 +320,17 @@ static int settings(void) {
     is("hours", "24", "another clock is told");
     setting("org.gnome.desktop.interface", "clock-format", "'24h'");
     check(!*news->str, "once");
+
+    save_texts(texts, "{\"de\":{\"a\":\"two\"}}");
+    hear(400);
+    is("texts", "{\"de\":{\"a\":\"two\"}}", "those that were changed come again");
+    save_texts(texts, "broken \xff");
+    hear(400);
+    is("texts", NULL, "but not what is no text");
+    drop_folder(folder);
+    g_free(texts);
+    g_free(folder);
+    language();
 
     begin(); tell(BN_OP_APPEARANCE); u8(1); end();
     hear(150);

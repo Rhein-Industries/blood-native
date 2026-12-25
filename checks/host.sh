@@ -17,7 +17,7 @@ else
     trap 'rm -rf "$dir"' EXIT
 fi
 cc=${CC:-clang}
-host=(desktop/host/gtk*.c desktop/host/post.c)
+host=(desktop/host/gtk*.c desktop/host/post.c desktop/host/element.c)
 flags=(-std=c17 -g -Wall -Wextra -Werror $(pkg-config --cflags gtk4 pangoft2))
 libs=($(pkg-config --libs gtk4 pangoft2 fontconfig x11) -lm)
 "$cc" "${flags[@]}" -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined "${host[@]}" checks/host.c -o "$dir/host-asan" "${libs[@]}"

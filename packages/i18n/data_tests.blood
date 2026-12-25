@@ -12,6 +12,9 @@ test "the first language with data is used" {
     assert Formats.of("zh-Hant").dates.hour12
     assert Formats.for_languages(parse_languages(["da", "sv-SE", "en"])).locale.tag() == "sv-SE"
     assert Formats.of("en").dates.hour12
+    assert Formats.of("xx").locale.tag() == "en-US"
+    assert has_language("pt_BR.UTF-8")
+    assert !has_language("C")
     assert !Formats.of("en-GB").dates.hour12
     assert Languages {}.supported("en-GB")
     assert !Languages {}.supported("xx")
@@ -105,7 +108,7 @@ test "other digits take CLDR's symbols, then the language's own" {
 /// Adds English's data as `xx` with one part of it changed: what is wrong with it, or `""`.
 priv fn refused_with(from: str, to: str) -> str {
     let l = Languages {}
-    let json = (language_data("en") ?? "").replace(from, to)
+    let json = (language_data("en-US") ?? "").replace(from, to)
     let why = try { l.add("xx", json)?; "" } catch { DataError { what } => what }
     assert l.supported("xx") == why.is_empty()
     why
@@ -113,7 +116,7 @@ priv fn refused_with(from: str, to: str) -> str {
 
 test "data that does not read is refused" {
     assert refused_with("", "") == ""
-    let start = "{\n  \"numbers\": {"
+    let start = "{\"numbers\":{"
     for systems in [
         r#"{"arbext": {"decimal": "."}}"#, r#"{"roman": {"decimal": "."}}"#, r#"{"LATN": {"decimal": "."}}"#,
         r#"{"latn": "0123456789"}"#, r#"{"latn": {"digits": 12}}"#, r#"{"arab": {"numberingSystem": "arab"}}"#, r#""latn""#,
@@ -127,8 +130,11 @@ test "data that does not read is refused" {
         assert refused_with(start, "$start $digits,") == "`xx`: numbers: `digits` and `numberingSystem` come together, ten digits and their name"
     }
     // A fault in a region is one of the language.
-    assert refused_with("\"IN\": {", "\"IN\": {\"numberingSystems\": \"latn\",") != ""
-    assert refused_with("\"decimal\": \".\"", "\"decimal\": 1") != ""
+    assert refused_with(start, "{\"regions\": {\"IN\": {\"numbers\": {\"indian\": true}}}, \"numbers\": {") == ""
+    assert refused_with(start, "{\"regions\": {\"IN\": {\"numberingSystems\": \"latn\"}}, \"numbers\": {") != ""
+    assert refused_with("\"decimal\":\".\"", "\"decimal\": 1") != ""
+    assert refused_with("[\"day\",\"/\"]", "[\"month\",\"/\"]").contains("month is there twice")
+    assert refused_with("{0} hours", "{0} | hours").contains("line break")
     assert refused_with("\"decimal\"", "\"point\"") == "`xx`: `decimal` is missing"
     let l = Languages {}
     assert (try l.add("xx", r#"{"numbers": {}, "dates": {}}"#)).ok().is_none()
@@ -149,7 +155,7 @@ test "added data without units or names has those of English" {
 
 test "added data is used, also in place of a built-in language" {
     let l = Languages {}
-    let json = (language_data("en") ?? "").replace("{\n  \"numbers\": {", "{\n  \"numbers\": { \"numberingSystem\": \"test\", \"digits\": \"abcdefghij\",")
+    let json = (language_data("en") ?? "").replace("{\"numbers\":{", "{\"numbers\": { \"numberingSystem\": \"test\", \"digits\": \"abcdefghij\",")
     l.add("XX", json)?
     let own = l.formats(["xx-DE"], "en-US")
     assert own.name == "xx-DE"
@@ -160,30 +166,73 @@ test "added data is used, also in place of a built-in language" {
     assert Formats.of("sv").numbers.decimal == ","
 }
 
-test "every built-in language is complete" {
+/// A text of everything a language's data is used for.
+priv fn sample(f: Formats) -> str {
+    let out: Vec<str> = []
+    let at = Moment.utc(std.time.Timestamp { ns: (1_760_900_645) * 1_000_000_000 })
+    for style in [DateStyle.Short, DateStyle.Medium, DateStyle.Long, DateStyle.Full] {
+        out.push(f.date_time(at, style, style))
+        out.push(f.format_date(at, DateOptions { month: .Some(.Name { length: .Long }), year: .Some(.Plain) }))
+    }
+    for length in LENGTH_ORDER {
+        for month in 0..12i64 {
+            let day = Moment.utc(std.time.Timestamp { ns: (1_760_900_645 + month * 30 * 86_400) * 1_000_000_000 })
+            out.push(f.format_date(day, DateOptions { month: .Some(.Name { length }), weekday: .Some(length), hour: .Some(.Plain) }))
+            out.push(f.format_date(day, DateOptions { month: .Some(.Name { length }) }))
+        }
+        for (unit, _) in UNITS {
+            for x in [0.0f64, 1.0, 1.5, 2.0, 5.0, 21.0] { out.push(f.unit(x, unit, length)) }
+        }
+        for (unit, _) in TIME_UNITS {
+            for x in [-5.0f64, -2.0, -1.0, 0.0, 1.0, 2.0, 3.5] {
+                out.push(f.relative(x, unit, length))
+                out.push(f.relative_named(x, unit, length))
+            }
+        }
+        for kind in [ListKind.And, ListKind.Or, ListKind.Units] {
+            out.push(f.list(["1", "2"], kind, length))
+            out.push(f.list(["1", "2", "3", "4"], kind, length))
+        }
+    }
+    for x in [0.0f64, -1234.5, 1234567.891, 0.256, 123456789012.0] {
+        for notation in [Notation.Standard, .Scientific, .Compact, .CompactLong] { out.push(f.format(Number.of_f64(x), NumberOptions { notation, sign: .Always })) }
+        out.push(f.percent(x))
+        for line in MONEY.lines() {
+            let code = before(line, " ")
+            out.push(f.currency(x, code))
+            out.push(f.format(Number.of_f64(x), NumberOptions { style: .Currency { code, display: .NarrowSymbol } }))
+        }
+    }
+    joined(out, "\n")
+}
+
+test "every built-in language is complete, and its data as JSON formats like it" {
     for lang in BUILT_IN {
-        let json = language_data(lang) ?? ""
         let l = Languages {}
-        l.add("xx", json)?
+        l.add("xx", language_data(lang) ?? "")?
         let f = Formats.of(lang)
         assert f.locale.language() == lang
-        assert !child(child(std.json.Value.parse(json)?, "dates")?, "names")?.is_null()
-        assert f.dates.text.is_some()
-        let units = std.json.Value.parse(json)?.get_view("units")
-        let .Some(all) = units else { assert false; return }
         for length in LENGTHS {
-            let table = child(all, length)?
-            assert table.len() == UNITS.len()
             for (_, name) in UNITS {
-                for (_, form) in read_forms(child(table, name)?)?.texts { assert form.split("{0}").len() == 2 }
+                let line = table_line(units_of(lang), "$length $name") ?? "{0}"
+                for form in line.split("|") { assert form.split("{0}").len() == 2 }
+            }
+            for (_, name) in TIME_UNITS {
+                for what in ["past", "future"] {
+                    let line = table_line(relative_of(lang), "$length $name $what") ?? "{0}"
+                    for form in line.split("|") { assert form.contains("{0}") }
+                }
             }
         }
-        for units in f.relative.lengths {
-            for unit in units {
-                for (_, form) in unit.past.texts { assert form.contains("{0}") }
-                for (_, form) in unit.future.texts { assert form.contains("{0}") }
-            }
-        }
+        // The plural rules are those of the language, so only a language with one form reads as another.
+        if in_list(["ja", "ko", "th", "vi", "zh", "id"], lang) { assert sample(l.formats(["xx"], "en")) == sample(f) }
+        l.add(lang, language_data(lang) ?? "")?
+        assert sample(l.formats([lang.clone()], "en")) == sample(f)
+    }
+    for tag in ["en-US", "en-CA", "de-CH", "fr-CA", "zh-TW", "fa-AF", "es-MX"] {
+        let l = Languages {}
+        l.add(before(tag, "-"), language_data(tag) ?? "")?
+        assert sample(l.formats([tag.clone()], "en")) == sample(Formats.of(tag))
     }
 }
 
@@ -201,9 +250,9 @@ test "a region has its own fields" {
     let taiwan = Formats.of("zh-TW")
     assert taiwan.dates.hour12
     assert !taiwan.dates.pad_hour24
-    assert taiwan.numbers.compact_short[0].suffix == "萬"
+    assert taiwan.numbers.compact_short.starts_with("4:萬|")
     // Long names that are missing are the short ones.
-    assert taiwan.numbers.compact_long[0].suffix == "萬"
+    assert taiwan.format(Number.of_int(20000), NumberOptions { notation: .CompactLong }) == "2萬"
     let china = Formats.of("zh-CN")
     assert !china.dates.hour12
     assert china.dates.names.weekdays_short[0] == "周日"
@@ -214,8 +263,8 @@ test "Persian and Dari write their own digits" {
     assert fa.name == "fa-IR"
     assert fa.numbers.numbering.system == "arabext"
     assert fa.numbers.numbering.write("a1b23") == "a۱b۲۳"
-    assert fa.numbers.compact_short[0].suffix == "\u{a0}هزار"
-    assert fa.numbers.compact_long[3].suffix == " هزارمیلیارد"
+    assert fa.numbers.compact_short.starts_with("3:\u{a0}هزار|")
+    assert fa.numbers.compact_long.ends_with("|12: هزارمیلیارد")
     assert fa.numbers.currency_mark == "\u{200e}"
     let af = Formats.of("fa-AF")
     assert af.numbers.decimal == fa.numbers.decimal

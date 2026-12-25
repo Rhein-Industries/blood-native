@@ -83,7 +83,7 @@ It holds what is said about the app, in one place for all platforms: `name`, `id
 | `choices`, `dates`, `tables`, `lists` | The values some components take, such as `choices.Item` |
 | `keymap` | Shortcuts that people can change |
 | `markup`, `richtext`, `editing` | Markdown and HTML, rich text and code as models |
-| `i18n` | Translations, plurals, and numbers and dates in the user's language |
+| `i18n`, `texts` | Texts in the user's language, with numbers and dates as people write them there: see [Languages](languages.md) |
 | `rig` | Tests without a window |
 
 The [repository map](dev/repository-map.md) lists all of them.

@@ -9,6 +9,10 @@ beside it are the reference: another host does the same things and sends the sam
 - `desktop/host/bn_wire.h` has the buffer: every operation, property, flag and event, and a decoder for C. The end of the
   file says what a host has to take care of.
 - `native/wire.blood` writes the buffer. If you change one side, change the other and raise the version in both.
+- `desktop/host/bn_element.h` is for [views that an app or a library makes](../native-elements.md). `element.c` beside it does what is the
+  same on all hosts, and the end of the header says what is left for a host.
+- `packages/hostwire` reads with the C header what `native/wire.blood` writes, and says it in words for its tests. Add to them what you
+  add to the wire.
 - `desktop/package.blood` lists the C files, headers and libraries for each system.
 
 A buffer comes from our own core, but treat it as foreign: check every length, and ignore a node you do not know.

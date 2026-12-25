@@ -34,6 +34,7 @@ typedef struct {
     gboolean shown;    /* there were files or a text, and a picture beside them is only what they look like */
     const char *kind;  /* of the picture that is being read */
     GString *parts;    /* as BN_GOODS_* says */
+    char *text;        /* what is typed in after all was told, or NULL where the app does that */
 } Paste;
 
 static const char *const HTML[] = {"text/html", NULL};
@@ -168,6 +169,7 @@ static void on_text(GObject *from, GAsyncResult *result, gpointer data) {
         char *own = plain(text, -1);
         add_part(p, BN_GOODS_TEXT, own);
         p->shown = TRUE;
+        if (p->text) g_free(p->text), p->text = g_strdup(own);
         g_free(own);
     }
     g_free(text);
@@ -213,7 +215,11 @@ static void read_next(GdkClipboard *from, Paste *p) {
         }
     }
     BnView *v = bn_find(p->id);
-    if (v && v->born == p->born) bn_push((BnEvent){.kind = BN_EV_PASTED, .id = p->id, .text = p->parts->str});
+    if (v && v->born == p->born) {
+        bn_push((BnEvent){.kind = BN_EV_PASTED, .id = p->id, .text = p->parts->str});
+        if (p->text) bn_push((BnEvent){.kind = BN_EV_PASTE, .id = p->id, .text = p->text});
+    }
+    g_free(p->text);
     g_string_free(p->parts, TRUE);
     g_free(p);
 }
@@ -224,5 +230,6 @@ void bn_paste_all(BnView *v, GdkClipboard *from) {
     p->born = v->born;
     p->most = v->paste_most;
     p->parts = g_string_new(NULL);
+    if (!(v->tells & BN_HOLDS_PASTE)) p->text = g_strdup("");
     read_next(from, p);
 }

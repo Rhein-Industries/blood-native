@@ -1057,7 +1057,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   its end), and what they leave as BN_EV_KEY, Tab among it. BN_OP_TYPE_AT says where the caret is, for
  *   the window of the input method.
  * - BN_OP_PASTE: read the clipboard and answer with BN_EV_PASTE, also if it holds no text. A node with
- *   BN_WANTS_TEXT and BN_TELLS_PASTE gets BN_EV_PASTED instead, with the HTML and the files too.
+ *   BN_WANTS_TEXT and BN_TELLS_PASTE gets BN_EV_PASTED before it, with the HTML and the files too, and
+ *   with BN_HOLDS_PASTE only that.
  * - BN_WANTS_LOAD: send BN_EV_LOADED when a new picture can be shown or cannot be read, and when a
  *   node whose picture is there already comes to want it.
  * - The place of a drop in a and b.

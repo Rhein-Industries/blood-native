@@ -504,7 +504,7 @@ static void paste_in(uint64_t id) { begin(); tell(BN_OP_PASTE); u64(id); end(); 
 /* A text that looks like something, files and pictures, for a drawn text that wants all of it. */
 static void looks_and_files(void) {
     begin();
-    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_TEXT | BN_FOCUSABLE); tells(1, BN_TELLS_PASTE, 3);
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_TEXT | BN_FOCUSABLE); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 3);
     create(2, 0, 1, BN_KIND_VIEW, 0); wants(2, BN_WANTS_TEXT | BN_FOCUSABLE);
     tell(BN_OP_COPY); str("Hi"); str("<b>Hi</b>");
     tell(BN_OP_PASTE); u64(1);
@@ -515,10 +515,13 @@ static void looks_and_files(void) {
     begin(); tell(BN_OP_COPY); str("plain"); end();
     paste_in(1);
     expect("1 got tplain", "the next copy has none of it");
+    begin(); tells(2, BN_TELLS_PASTE, 0); end();
+    paste_in(2);
+    expect("2 got tplain, 2 pasted plain", "and one that is told and does not hold it back gets the text as well");
     put("image/png", "four");
     paste_in(1);
     expect("1 got fimage.png||image/png|4||b", "a picture that is too large is only named");
-    begin(); tells(1, BN_TELLS_PASTE, 0); end();
+    begin(); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 0); end();
     paste_in(1);
     char *got = g_strdup(heard(NULL)), **said = g_strsplit(got, "|", -1), *all = NULL;
     gboolean ok = g_strv_length(said) == 6 && !strcmp(said[0], "1 got fimage.png") && !strcmp(said[2], "image/png") && !strcmp(said[3], "4") && !strcmp(said[5], "t");

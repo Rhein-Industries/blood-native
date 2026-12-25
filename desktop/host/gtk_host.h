@@ -332,7 +332,7 @@ void bn_forget_pictures(void);
 /* gtk_clipboard.c */
 /* `html` is the same text as HTML, or NULL. */
 void bn_copy(GdkClipboard *to, const char *text, const char *html);
-/* Sends all that is on the clipboard as BN_EV_PASTED. */
+/* Sends all that is on the clipboard as BN_EV_PASTED, and then its text as BN_EV_PASTE if the view does not hold that back. */
 void bn_paste_all(BnView *v, GdkClipboard *from);
 
 /* gtk_canvas.c */

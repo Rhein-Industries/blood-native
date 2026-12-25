@@ -151,7 +151,7 @@ void bn_push_facts(void) {
     UITraitCollection *t = bn_stage.traitCollection;
     NSArray<NSString *> *languages = NSLocale.preferredLanguages;
     NSLocale *now = NSLocale.currentLocale, *usual = [NSLocale localeWithLocaleIdentifier:languages.firstObject ?: @"en"];
-    NSString *can = on_mac() ? @"announce back" : [device() isEqual:@"phone"] ? @"haptics app-settings announce back" : @"app-settings announce back";
+    NSString *can = on_mac() ? @"announce back stick" : [device() isEqual:@"phone"] ? @"haptics app-settings announce back stick" : @"app-settings announce back stick";
     /* Letters for reading have 17 points at the size that iOS comes with. */
     double body = [UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize;
     NSArray<NSString *> *all = @[

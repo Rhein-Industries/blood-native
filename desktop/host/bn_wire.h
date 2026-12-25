@@ -63,7 +63,7 @@ enum {
     BN_OP_FOCUS_INTO,     /* u64 node of BN_KIND_NATIVE, u8: Tab came, or came back, right after BN_OP_FOCUS for the same node */
     BN_OP_KEEP_PICTURE,   /* a name, then bn_picture: a picture to have for nodes and drawings with the address kept:NAME */
     BN_OP_DROP_PICTURE,   /* its name: nothing shows it any more */
-    BN_OP_KEEP_FONT,      /* bn_font: one more font that texts may have, answered by BN_EV_FONT */
+    BN_OP_KEEP_FONT,      /* bn_kept_font: one more font that texts may have, answered by BN_EV_FONT */
     BN_OP_SNAPSHOT        /* u64 node, f32 pixels to a point or 0 for the screen's: answered by BN_EV_SNAPSHOT */
 };
 enum { BN_WINDOW_FRAMED = 1, BN_WINDOW_TRANSPARENT = 2, BN_WINDOW_RESIZABLE = 4 };
@@ -601,7 +601,7 @@ typedef struct {
     BnStr path;
     uint32_t len; const uint8_t *bytes;
 } BnFont;
-static inline BnFont bn_font(BnIn *in) {
+static inline BnFont bn_kept_font(BnIn *in) {
     BnFont f = {{"", 0}, 0, 0, {"", 0}, 0, NULL};
     f.family = bn_str(in); f.weight = bn_u16(in); f.slant = bn_u8(in);
     if (!bn_u8(in)) { f.path = bn_str(in); return f; }

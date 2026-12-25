@@ -112,10 +112,14 @@ pub struct Stage {
     /// The keys that are down, for a terminal that tells when they come up.
     priv down: Vec<native.Key> = []
     priv tells_up: bool = false
+    /// The text that a selection was made in, up to the end of the selection.
+    priv mark_text: str = ""
     /// The text that the last key or press ended the selection of, for a command that came of it, also out of a menu.
     priv unmarked: str = ""
     /// Fields that get the clipboard's text typed, rather than hear of it.
     priv awaits: Vec<u64> = []
+    /// What was pasted that looks like paths, until it is known whether they lead to files.
+    priv maybe_files: Vec<str> = []
     /// Where the caret was last told to be in a field that tells it, and in which.
     priv caret_told: Option<(u64, layout.Rect)> = .None
     /// The open search, and what was looked for last.
@@ -192,7 +196,7 @@ pub fn Stage.tell(mut s: Stage, move e: native.Signal) { s.push(move e) }
 priv fn Stage.unsettled(s: Stage) -> bool {
     if s.later.len() > 0 { return true }
     for e in s.queue {
-        if e is .Input(i) && i.input is .Key(_) | .Press { .. } | .Toggle(_) | .Submit | .Context(_) | .Dismiss { .. } { return true }
+        if e is .Input(i) && (i.input is .Key(_) | .Press { .. } | .Toggle(_) | .Submit | .Context(_) | .Dismiss { .. } || i.input is .Pasted(g) && !g.files.is_empty()) { return true }
     }
     false
 }
@@ -337,7 +341,12 @@ pub fn Stage.show(mut s: Stage, nodes: Vec<native.Node>, u: native.Update) {
 /// Lets go of what the pointer held or marked, if that is gone.
 priv fn Stage.forget(mut s: Stage, nodes: Vec<native.Node>) {
     if s.pic.touch.held != 0 && s.index(s.pic.touch.held).is_none() { s.pic.touch.held = 0 }
-    if s.pic.touch.marked != 0 && !(s.index(s.pic.touch.marked) is .Some(i) && nodes[i].content is .Text(_)) { s.pic.touch.marked = 0 }
+    // A selection stays while the text up to its end is the same, as when a log grows.
+    if s.pic.touch.marked != 0 && !(s.index(s.pic.touch.marked) is .Some(i) && nodes[i].content is .Text(t) && Flow.of(t, s.pic.method).text.starts_with(s.mark_text)) {
+        s.pic.touch.marked = 0
+        s.stale = true
+        if s.grip is .Text { .. } { s.grip = .None; s.gripped = 0 }
+    }
     if s.pressed != 0 && s.index(s.pressed).is_none() { s.pressed = 0 }
     if s.pointed != 0 && s.index(s.pointed).is_none() { s.pointed = 0 }
     if s.gripped != 0 && s.index(s.gripped).is_none() { s.gripped = 0; s.grip = .None }
@@ -412,8 +421,9 @@ priv fn Stage.tell_caret(mut s: Stage, nodes: Vec<native.Node>) {
     let .Some(e) = s.pic.fields.get_view(id) else { return }
     let r = field_area(s.place(i), f.multiline)
     let box = s.place(i).rect
-    let (row, col) = e.lines(Rules.of(f), r.width().to_u64(), s.pic.method).spot(e.caret)
-    let x = r.left - box.left + col.to_i64() - e.left.to_i64()
+    let l = e.lines(Rules.of(f), r.width().to_u64(), s.pic.method)
+    let (row, col) = l.spot(e.caret)
+    let x = r.left - box.left + field_indent(f, r, l.rows[row].width, s.rtl) + col.to_i64() - e.left.to_i64()
     let y = r.top - box.top + row.to_i64() - e.top.to_i64()
     let now = layout.Rect { x: x.to_f64() * s.cell.w, y: y.to_f64() * s.cell.h, w: 1.0, h: s.cell.h }
     if s.caret_told == .Some((id, now)) { return }
@@ -518,6 +528,7 @@ priv fn Stage.obey(mut s: Stage, nodes: Vec<native.Node>, c: native.Command) {
 
 /// Gives a node the text that was asked for it with `Errand.Fetch` or `Errand.FetchSelected`.
 pub fn Stage.hand(mut s: Stage, id: u64, text: str) {
+    let text = lines_as_one(text)
     let n = s.awaits.len()
     s.awaits.retain { x => x != id }
     if s.awaits.len() < n { s.later.push(.Into(id, text.clone())) } else { s.send(id, .Paste(text.clone())) }
@@ -558,9 +569,29 @@ priv fn Stage.tell_paste(mut s: Stage, nodes: Vec<native.Node>, i: u64, text: st
     // Terminals paste the paths of files that are dropped on them.
     let files = [native.GoodsFile { name: last_name(p), path: p.clone() } for p in dropped(text)]
     let only = !files.is_empty()
+    if only { s.maybe_files.push(text.clone()) }
     s.send(nodes[i].id, .Pasted(native.Goods { files: move files, text: if only { "" } else { text.clone() } }))
     only || (tells & native.HOLDS_PASTE) != 0
 }
+
+/// Terminals send line breaks in what is pasted as the Enter key does, and Windows copies them as two characters.
+priv fn lines_as_one(text: str) -> str { if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() } }
+
+/// What was pasted looks like paths, but no such files are there: then it is a text like any other.
+fn Stage.paste_words(mut s: Stage, nodes: Vec<native.Node>, id: u64) {
+    let text = s.pasted_words()
+    if text.is_empty() { return }
+    let .Some(i) = s.index(id) else { return }
+    let tells = nodes[i].typing.tells
+    if (tells & native.TELLS_PASTE) != 0 {
+        s.send(id, .Pasted(native.Goods { text: text.clone() }))
+        if (tells & native.HOLDS_PASTE) != 0 { return }
+    }
+    if nodes[i].content is .Field(_) { s.type_text(nodes, id, text) } else { s.hand(id, text) }
+}
+
+/// The text of the oldest paste that looked like files, now that this is settled.
+fn Stage.pasted_words(mut s: Stage) -> str { if s.maybe_files.is_empty() { "" } else { (try s.maybe_files.remove(0)).ok() ?? "" } }
 
 priv fn last_name(path: str) -> str {
     let from = path.len()
@@ -627,7 +658,8 @@ priv fn Stage.typed_into(s: Stage, nodes: Vec<native.Node>) -> Option<u64> {
 priv fn Stage.caret(s: Stage, nodes: Vec<native.Node>) -> Option<Mark> {
     let .Some(i) = s.typed_into(nodes) else { return .None }
     let .Some(t) = s.types_at else { return .None }
-    if t.0 != nodes[i].id { return .None }
+    // Without a height there is none to be seen, as while the program in a terminal hides its own.
+    if t.0 != nodes[i].id || t.1.h <= 0.0 { return .None }
     let p = s.place(i)
     let at = Mark { x: p.rect.left + cell_of(t.1.x / s.cell.w + 0.01), y: p.rect.top + cell_of((t.1.y + t.1.h / 2.0) / s.cell.h) }
     if p.shown && p.seen().has(at.x, at.y) { .Some(at) } else { .None }
@@ -747,7 +779,7 @@ priv fn Stage.links_of(s: Stage, i: u64, t: native.Text, mut out: Vec<Stop>) {
     let rows = flow.rows(p.cols, t.wrap, t.lines)
     let last: u64 = 0
     for y in 0..rows.len() {
-        let x = p.inner.left + indent(t.align, p.inner.width(), rows[y].width.to_i64())
+        let x = p.inner.left + indent(t.align, p.inner.width(), rows[y].width.to_i64(), s.rtl)
         for g in rows[y].from..rows[y].to {
             let one = flow.glyphs[g]
             let k = link_start(t, one.span.to_u64())
@@ -840,6 +872,7 @@ priv fn Stage.go(mut s: Stage, nodes: Vec<native.Node>, i: u64, keyed: bool, who
 @derive(Copy, Eq, Show) priv enum Move { Next, Previous, Up, Down, Left, Right, PageUp, PageDown, Start, End, Back, Find, FindBack, Leave, Help }
 
 priv fn move_of(k: native.Key) -> Option<Move> {
+    let k = latin(k)
     if k.mods == native.CTRL {
         return match k.key {
             "n" => .Some(.Next), "p" => .Some(.Previous), "f" => .Some(.Right), "b" => .Some(.Left)
@@ -889,7 +922,7 @@ priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if s.log_key(k) { return }
     s.forget_unmarked(nodes)
     let alone = is_modifier(k)
-    if !alone && std.mem.replace(mut s.helps, false) && k.key.lower() == "e" { s.errands.push(.Log); return }
+    if !alone && std.mem.replace(mut s.helps, false) && (k.key.lower() == "e" || k.code == "KeyE") { s.errands.push(.Log); return }
     if !alone && s.search_key(nodes, k) { return }
     if !s.down.any({ x => same_key(x, k) }) && s.down.len() < 32 { s.down.push(k.clone()) }
     if !alone { s.keyed = true; s.tabbed = k.key == "Tab" && (k.mods & ~native.SHIFT) == 0 }
@@ -955,7 +988,7 @@ priv fn Stage.leave_over(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
 }
 
 /// The arrow that Ctrl+F or Ctrl+B stands for.
-priv fn arrow_of(k: native.Key) -> Option<str> { if k.mods != native.CTRL { .None } else { match k.key { "f" => .Some("ArrowRight"), "b" => .Some("ArrowLeft"), _ => .None } } }
+priv fn arrow_of(k: native.Key) -> Option<str> { if k.mods != native.CTRL { .None } else { match latin(k).key { "f" => .Some("ArrowRight"), "b" => .Some("ArrowLeft"), _ => .None } } }
 
 /// Something in the app may have a use for the arrow that a key stands for, as tabs and sliders have, before it moves the
 /// focus.
@@ -1000,7 +1033,7 @@ priv fn Stage.use_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key, aske
     let marked = s.marked_text(nodes)
     if copies(k) && marked is .Some(t) { s.copy_out(t); return }
     if s.pic.touch.marked != 0 && !alone {
-        if k.key.lower() == "a" && ((k.mods & ~native.SHIFT) == native.CTRL || k.mods == native.SUPER) { s.mark_all(nodes); return }
+        if latin(k).key.lower() == "a" && ((k.mods & ~native.SHIFT) == native.CTRL || k.mods == native.SUPER) { s.mark_all(nodes); return }
         // Any other key ends the selection, and Escape and Ctrl+G do nothing else.
         s.unmarked = s.marked_text(nodes) ?? ""
         s.pic.touch.marked = 0
@@ -1042,7 +1075,7 @@ priv fn Stage.middle(s: Stage, i: u64) -> (layout.Point, layout.Point) {
 }
 
 priv fn copies(k: native.Key) -> bool {
-    match k.key.lower() {
+    match latin(k).key.lower() {
         "c" => k.mods == native.CTRL || k.mods == native.CTRL | native.SHIFT || k.mods == native.SUPER
         "insert" => k.mods == native.CTRL
         "w" => k.mods == native.ALT
@@ -1169,10 +1202,11 @@ priv fn Stage.leave_field(mut s: Stage, nodes: Vec<native.Node>) {
 /// where it was on the screen.
 priv fn Stage.page(mut s: Stage, nodes: Vec<native.Node>, to: Move) {
     let focus = s.index(s.pic.touch.focus)
-    let .Some(i) = s.scroller(nodes, focus) else { return }
+    let .Some(i) = s.scroller(nodes, focus, true) else { return }
     if to == .Start || to == .End {
         // What comes before the first control is seen as well if there is room for both.
-        let _ = s.scroll_to(nodes, i, Offset { x: s.place(i).offset.x, y: if to == .Start { 0 } else { s.place(i).range_y } })
+        let q = s.place(i)
+        let _ = s.scroll_to(nodes, i, if q.range_y > 0 { Offset { x: q.offset.x, y: if to == .Start { 0 } else { q.range_y } } } else { Offset { x: if to == .Start { 0 } else { q.range_x }, y: q.offset.y } })
         let inside = s.stops_in(nodes, i)
         if inside.len() > 0 { s.go_to(nodes, inside[if to == .Start { 0 } else { inside.len() - 1 }]) }
         return
@@ -1180,8 +1214,11 @@ priv fn Stage.page(mut s: Stage, nodes: Vec<native.Node>, to: Move) {
     let p = s.place(i)
     let rows = std.num.max(p.rect.height() - p.trait.border.top - p.trait.border.bottom, 1)
     let from = if focus is .Some(f) && !s.place(f).seen().is_empty() { s.place(f).seen() } else { p.rect }
-    if !s.scroll_to(nodes, i, Offset { x: p.offset.x, y: p.offset.y + (if to == .PageUp { -rows } else { rows }) }) { return }
-    if nearest_seen(s.stops_in(nodes, i), from, true) is .Some(k) { s.go_to(nodes, k) }
+    let cols = std.num.max(p.rect.width() - p.trait.border.left - p.trait.border.right, 1)
+    let down = p.range_y > 0
+    let step = (if down { rows } else { cols }) * (if to == .PageUp { -1 } else { 1 })
+    if !s.scroll_to(nodes, i, if down { Offset { x: p.offset.x, y: p.offset.y + step } } else { Offset { x: p.offset.x + step, y: p.offset.y } }) { return }
+    if nearest_seen(s.stops_in(nodes, i), from, down) is .Some(k) { s.go_to(nodes, k) }
 }
 
 /// The stops inside a node.
@@ -1290,12 +1327,13 @@ priv fn Stage.beside(s: Stage, nodes: Vec<native.Node>, right: bool) -> Option<S
     best
 }
 
-/// The scrolling node around the focus, or without one the largest in sight.
-priv fn Stage.scroller(s: Stage, nodes: Vec<native.Node>, focus: Option<u64>) -> Option<u64> {
+/// The scrolling node around the focus, or without one the largest in sight. `sideways` takes one that has no other way to go
+/// as well.
+priv fn Stage.scroller(s: Stage, nodes: Vec<native.Node>, focus: Option<u64>, sideways: bool = false) -> Option<u64> {
     if focus is .Some(f) {
         let at = f
         while true {
-            if nodes[at].content is .Scroll(_) && s.place(at).range_y > 0 { return .Some(at) }
+            if nodes[at].content is .Scroll(_) && (s.place(at).range_y > 0 || (sideways && s.place(at).range_x > 0)) { return .Some(at) }
             if nodes[at].parent == 0 { break }
             at = s.pic.sheet.parents[at]
         }
@@ -1304,7 +1342,7 @@ priv fn Stage.scroller(s: Stage, nodes: Vec<native.Node>, focus: Option<u64>) ->
     let best: Option<u64> = .None
     let most: i64 = 0
     for i in top..s.place(top).trait.end {
-        if !(nodes[i].content is .Scroll(_)) || s.place(i).range_y == 0 { continue }
+        if !(nodes[i].content is .Scroll(_)) || (s.place(i).range_y == 0 && !(sideways && s.place(i).range_x > 0)) { continue }
         let r = s.place(i).seen()
         let area = r.width() * r.height()
         if area > most { most = area; best = .Some(i) }
@@ -1315,7 +1353,7 @@ priv fn Stage.scroller(s: Stage, nodes: Vec<native.Node>, focus: Option<u64>) ->
 /// Text from the clipboard or from an input method.
 pub fn Stage.paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     if nodes.len() == 0 { return }
-    s.take_paste(nodes, text)
+    s.take_paste(nodes, lines_as_one(text))
     s.tell_selection(nodes)
     s.tell_caret(nodes)
 }
@@ -1337,6 +1375,7 @@ priv fn Stage.take_paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     let .Some(to) = s.wanting(nodes, i, native.WANTS_DROP) else { return }
     let files = dropped(text)
     let place = s.local(nodes, to, at.x, at.y)
+    if !files.is_empty() { s.maybe_files.push(text.clone()) }
     let all = native.Goods { files: [native.GoodsFile { name: last_name(p), path: p.clone() } for p in files], text: if files.is_empty() { text.clone() } else { "" } }
     s.send(nodes[to].id, .Drop { what: if files.len() > 0 { .Files(move files) } else { .Text(text.clone()) }, at: place, all: move all })
 }
@@ -1498,7 +1537,7 @@ priv fn Stage.press_on(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64
     s.forget_unmarked(nodes)
     s.end_search()
     let here = Mark { x: m.x, y: m.y }
-    s.clicks = if here == s.down_at && m.button == s.button && now - s.down_ms < CLICK_MS { s.clicks + 1 } else { 1 }
+    s.clicks = if here == s.down_at && m.button == s.button && now - s.down_ms < CLICK_MS { s.clicks % 3 + 1 } else { 1 }
     s.down_at = here
     s.down_ms = now
     // Until it is known that the press is one on what lies there, a link there is not followed.
@@ -1614,7 +1653,8 @@ priv fn Stage.press_field(mut s: Stage, nodes: Vec<native.Node>, i: u64, f: nati
     let e = s.pic.fields.remove(id) ?? Entry.new(f.text)
     let l = e.lines(rules, r.width().to_u64(), s.pic.method)
     let row = std.num.max(m.y - r.top + e.top.to_i64(), 0)
-    let col = std.num.max(m.x - r.left + e.left.to_i64(), 0)
+    let shown = if f.multiline { std.num.min(row.to_u64(), l.rows.len() - 1) } else { 0 }
+    let col = std.num.max(m.x - r.left - field_indent(f, r, l.rows[shown].width, s.rtl) + e.left.to_i64(), 0)
     let at = if !f.multiline { l.hit(0, col.to_u64()) } else if row >= l.rows.len().to_i64() { e.text.len() } else { l.hit(row.to_u64(), col.to_u64()) }
     if drag { e.drag(at) } else { e.press(at, s.clicks, (m.mods & native.SHIFT) != 0, rules) }
     s.pic.fields.insert(id, move e)
@@ -1837,6 +1877,8 @@ priv fn Stage.pull_bar(mut s: Stage, nodes: Vec<native.Node>, i: u64, down: bool
     let p = s.place(i)
     let long = if down { track.height() } else { track.width() }
     let range = if down { p.range_y } else { p.range_x }
+    // What it scrolls may have become as small as its box while the thumb was held.
+    if long < 1 || range < 1 { return }
     let (_, size) = thumb_of(long, range, 0)
     if long <= size { return }
     let at = std.num.clamp(to - (if down { track.top } else { track.left }), 0, long - size)
@@ -1857,7 +1899,7 @@ priv fn Stage.glyph_at(s: Stage, i: u64, t: native.Text, x: i64, y: i64) -> (Flo
     let k = (y - p.inner.top).to_u64()
     if k >= rows.len() { return (move flow, n, false) }
     let row = rows[k]
-    let at = p.inner.left + indent(t.align, p.inner.width(), row.width.to_i64())
+    let at = p.inner.left + indent(t.align, p.inner.width(), row.width.to_i64(), s.rtl)
     if x < at { return (move flow, row.from, false) }
     for g in row.from..row.to {
         at += flow.glyphs[g].width.to_i64()
@@ -1882,6 +1924,7 @@ priv fn Stage.start_mark(mut s: Stage, nodes: Vec<native.Node>, i: u64, m: Mouse
     s.pic.touch.marked = nodes[i].id
     s.pic.touch.from = a
     s.pic.touch.to = b
+    s.mark_text = flow.text[0..b].clone()
     s.stale = true
 }
 
@@ -1907,13 +1950,16 @@ priv fn Stage.mark_to(mut s: Stage, nodes: Vec<native.Node>, i: u64, m: Mouse, f
     s.pic.touch.from = std.num.min(a, from)
     s.pic.touch.to = std.num.max(if here < from { to } else { b }, to)
     if unit == .Char && here < from { s.pic.touch.to = std.num.max(from, after) }
+    s.mark_text = flow.text[0..std.num.min(s.pic.touch.to, flow.text.len())].clone()
     s.stale = true
 }
 
 priv fn Stage.mark_all(mut s: Stage, nodes: Vec<native.Node>) {
     if s.index(s.pic.touch.marked) is .Some(i) && nodes[i].content is .Text(t) {
         s.pic.touch.from = 0
-        s.pic.touch.to = Flow.of(t, s.pic.method).text.len()
+        let all = Flow.of(t, s.pic.method).text.clone()
+        s.pic.touch.to = all.len()
+        s.mark_text = move all
         s.stale = true
     }
 }
@@ -1926,7 +1972,18 @@ priv fn Stage.marked_text(s: Stage, nodes: Vec<native.Node>) -> Option<str> {
     let .Text(t) = nodes[i].content else { return .None }
     let flow = Flow.of(t, s.pic.method)
     if touch.to > flow.text.len() { return .None }
-    .Some(flow.text[touch.from..touch.to].clone())
+    let out = ""
+    let k: u64 = 0
+    while k < flow.glyphs.len() {
+        let g = flow.glyphs[k]
+        k += 1
+        if g.to.to_u64() <= touch.from || g.from.to_u64() >= touch.to { continue }
+        let .Some(other) = t.spans[g.span.to_u64()].copies else { out.push(flow.text[std.num.max(g.from.to_u64(), touch.from)..std.num.min(g.to.to_u64(), touch.to)]); continue }
+        // A part that is copied as something else is copied whole.
+        out.push(other)
+        while k < flow.glyphs.len() && flow.glyphs[k].span == g.span { k += 1 }
+    }
+    .Some(move out)
 }
 
 // ---- painting ----
@@ -1971,6 +2028,7 @@ pub fn Stage.waits(s: Stage) -> bool { !s.queue.is_empty() || !s.later.is_empty(
 pub fn Stage.paint(mut s: Stage, nodes: Vec<native.Node>) {
     s.paper.reset(s.cols, s.rows, s.theme)
     if nodes.len() == 0 || s.pic.sheet.places.len() != nodes.len() { return }
+    s.pic.rtl = s.rtl
     s.pic.levels.clear()
     for id in s.levels.keys_view() { if s.levels.lookup(id) is .Some(l) { s.pic.levels.insert(id, l.now) } }
     s.pic.images.hang(nodes, s.pic.sheet, s.theme.depth)

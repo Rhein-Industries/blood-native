@@ -60,7 +60,6 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 | `system` | What an app asks of the desktop: dialogs for files, notifications, a tray icon. Answers on Linux only so far. |
 | `base` | Components |
 | `work` | Jobs on other threads, files, programs, values that load |
-| `net` | Requests, streams, WebSockets and TCP |
 | `style`, `layout` | Looks, and the types behind sizes and places |
 | `icons` | Lucide's icons, for `base.icon` and the `icon:` of components |
 | `draw`, `charts` | Own drawings on a canvas, and charts |
@@ -78,8 +77,8 @@ State, messages, `draw` and `on` do not know where they run. Put them into a pac
 small package with a `main`. `examples/terminal_tasks` shows the task list of `examples/tasks` in a terminal this way:
 
 <!-- blood: needs Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true } -->
-<!-- blood: needs Dep { name: "console", caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true } -->
-<!-- blood: needs Dep { name: "tasks", allow_ffi: true } -->
+<!-- blood: needs Dep { name: "console", caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true } -->
+<!-- blood: needs Dep { name: "tasks", caps: [.Env], allow_ffi: true } -->
 <!-- blood: in pub fn main() -> u8 -->
 ```blood
 provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, console.ErrorPipe } {
@@ -94,6 +93,12 @@ Its `package.blood` lists what a terminal needs. An app that wants to look diffe
 `v.image` takes the path of a file or a `data:` address. A relative path counts from the folder the app is started
 in, so an app that is started from elsewhere has to name its files in full. There is no way yet to bundle files
 into the app.
+
+## Licenses
+
+The library contains work of others, whose licenses ask that every copy of your app carries their text. `NOTICE` in the
+library's folder names them all. Ship it with the licenses beside it, or let the package `bundler` make one text of them,
+`load_notices("blood-native")`, for the files of your app.
 
 ## A newer library
 

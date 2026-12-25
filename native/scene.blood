@@ -72,7 +72,7 @@ fn Sizes.put(c: Sizes, key: u64, size: layout.LeafSize) {
 }
 
 /// The same as whole pixels, rounded down or up. A sum of offsets can be a hair off.
-priv fn pixels_down(x: f64, scale: f64) -> f64 { (x * scale + 0.015625).floor() / scale }
+fn pixels_down(x: f64, scale: f64) -> f64 { (x * scale + 0.015625).floor() / scale }
 priv fn pixels_up(x: f64, scale: f64) -> f64 { (x * scale - 0.015625).ceil() / scale }
 
 /// Sizes leaves through the platform's `Gauge`. `part` tells which nodes the layout is about, after
@@ -134,12 +134,14 @@ priv fn fixed_text(t: Text, limit: f64) -> layout.LeafSize {
     let glyph = size * 0.5
     let widest: f64 = 0.0
     let lines: u64 = 1
-    let x: f64 = 0.0
+    let x = t.indent()
     let word: f64 = 0.0
     // A line is as high as the highest hole in it.
     let above: f64 = 0.0
     let tall = line
     for s in t.spans {
+        // The room at both ends of a box behind letters.
+        if s.style.letters is .Some(l) { x += l.view().bg_pad_x * 2.0 }
         let wide = if s.room.w > 0.0 { s.room.w } else { glyph }
         if s.room.h > tall { tall = s.room.h }
         for i in 0..s.text.len() {
@@ -175,6 +177,7 @@ pub struct Scene {
     pub nodes: Vec<Node>
     pub mem: Memory
     priv sizes: Sizes
+    fits: Fits
     /// The open overlays that took the focus, and where it was before.
     priv holders: Vec<Holder> = []
     /// Where the focus belongs after the last update, if that changed it.
@@ -192,6 +195,7 @@ pub struct Scene {
     /// What the platform keeps of what the last pass declared, whether it knows of somebody who wants the
     /// system's back, and where a gesture for that goes.
     priv shown: Wanted = Wanted {}
+    priv shown_outside: Vec<Post> = []
     priv has_back: bool = false
     priv way_back: Option<WayBack> = .None
     /// The keys that the platform gives to the app first, and the field that it types into without the focus.
@@ -225,7 +229,7 @@ pub struct Update {
 pub fn Scene.new(env: Env = Env {}) -> Scene {
     let mem = Memory.new()
     mem.tell_window(env, env.now)
-    Scene { nodes: [], mem: move mem, sizes: Sizes.new() }
+    Scene { nodes: [], mem: move mem, sizes: Sizes.new(), fits: Fits { known: Map.new() } }
 }
 
 /// The node with this id, or `.None` if it is not declared.
@@ -242,10 +246,10 @@ priv const FAR_OFF: f64 = 1.0e9
 priv fn within_reach(x: f64) -> f64 { if x >= -FAR_OFF && x <= FAR_OFF { x } else if x > FAR_OFF { FAR_OFF } else if x < -FAR_OFF { -FAR_OFF } else { 0.0 } }
 priv fn sane(r: layout.Rect) -> layout.Rect { layout.Rect { x: within_reach(r.x), y: within_reach(r.y), w: within_reach(r.w), h: within_reach(r.h) } }
 
-priv fn points(l: layout.Length, of: f64) -> f64 { within_reach(match l { .Px(x) => x, .Percent(p) => p * of, .Auto => 0.0 }) }
+fn points(l: layout.Length, of: f64) -> f64 { within_reach(match l { .Px(x) => x, .Percent(p) => p * of, .Auto => 0.0 }) }
 
-priv fn sides(e: layout.Edges, of: f64) -> Sides {
-    Sides { top: points(e.top, of), right: points(e.right, of), bottom: points(e.bottom, of), left: points(e.left, of) }
+priv fn sides(e: layout.Edges, of: f64) -> layout.Sides {
+    layout.Sides { top: points(e.top, of), right: points(e.right, of), bottom: points(e.bottom, of), left: points(e.left, of) }
 }
 
 priv fn is_leaf(n: Node) -> bool { match n.kind { .View | .Scroll => false, _ => true } }
@@ -260,11 +264,16 @@ priv fn stamp_contents(mut nodes: Vec<Node>, old: Vec<Node>, from: Vec<u64>) {
             nodes[i].stamp = old[o].stamp
             continue
         }
-        blob.clear()
-        encode_content_to(mut blob, nodes[i].content)
-        let hash = std.hash.wyhash(blob.view_of(), 0)
-        nodes[i].stamp = if hash == 0 { 1 } else { hash }
+        nodes[i].stamp = stamp_of(nodes[i].content, mut blob)
     }
+}
+
+/// The hash of the content, never `0`. Uses `blob` to work with.
+fn stamp_of(c: Content, mut blob: std.bytes.Bytes) -> u64 {
+    blob.clear()
+    encode_content_to(mut blob, c)
+    let hash = std.hash.wyhash(blob.view_of(), 0)
+    if hash == 0 { 1 } else { hash }
 }
 
 /// Lays out the page and then each overlay, which may be tied to anything laid out before it. The
@@ -279,6 +288,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
     let count = nodes.len()
     let leaves: u64 = 0
     let places: Vec<Place> = Vec.with_capacity(count)
+    let shapes: Map<u64, style.Clip> = Map.new()
     let modal: u64 = 0
     // Overlays are declared among the nodes of the page. Each is laid out on its own.
     let layer_of: Vec<u64> = Vec.with_capacity(count)
@@ -310,10 +320,15 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             finds: n.touch.finds, slop: n.touch.slop, rank: n.rank,
             modal: n.wants & MODAL != 0, z: n.depth(),
         })
+        if n.look.effects is .Some(e) && e.view().shape is .Some(shape) {
+            places[i].shaped = true
+            shapes.insert(n.id, shape.clone())
+        }
     }
     s.mem.index = move index
     s.mem.places = move places
     s.mem.modal = modal
+    s.mem.shapes = move shapes
     s.mem.extents.clear()
     s.mem.spots.clear()
     s.mem.starts_now.clear()
@@ -404,6 +419,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
                 s.mem.keep_start(n.id, axes, p, n.within_reach(layout.Point { x: std.f64.INFINITY, y: std.f64.INFINITY }))
             }
         }
+        for i in part { if nodes[i].content is .Text(_) { s.fit_text(mut nodes, i) } }
     }
     s.mem.note_sticks(nodes)
     if !fitted.is_empty() { swap_fitted(mut nodes, mut fitted) }
@@ -460,16 +476,15 @@ fn Tie.place(t: Tie, own: layout.Rect) -> placement.Placed {
     let on = t.on
     if !t.inside && a.side != .Center {
         let side: placement.Side = match a.side { .Top => .Top, .Bottom | .Center => .Bottom, .Left => .Left, .Right => .Right }
-        let align: placement.Align = match a.align { .Start => .Start, .Center => .Center, .End => .End }
-        let o = placement.Options { side, align, offset: finite(a.gap), align_offset: finite(a.along), flip: a.flip, rtl: t.rtl }
+        let o = placement.Options { side, align: a.align, offset: finite(a.gap), align_offset: finite(a.along), flip: a.flip, rtl: t.rtl }
         let size = layout.Size { w: own.w, h: own.h }
         return if a.fit { placement.place_fitted(on, size, t.area, o) } else { placement.place(on, size, t.area, o) }
     }
     let end_x = t.area.x + t.area.w
     let end_y = t.area.y + t.area.h
     let mirrored = t.rtl && (a.side == .Top || a.side == .Bottom)
-    let align = if a.side == .Center { Across.Center } else if !mirrored { a.align } else {
-        match a.align { .Start => Across.End, .Center => Across.Center, .End => Across.Start }
+    let align = if a.side == .Center { placement.Align.Center } else if !mirrored { a.align } else {
+        match a.align { .Start => placement.Align.End, .Center => placement.Align.Center, .End => placement.Align.Start }
     }
     let by = if (align == .End) != (mirrored && align == .Center) { -a.along } else { a.along }
     let x = match align { .Start => on.x, .Center => on.x + (on.w - own.w) / 2.0, .End => on.x + on.w - own.w }
@@ -805,6 +820,8 @@ fn Scene.scope(s: Scene) -> u64 { s.mem.modal }
 /// into the platform leaves it to the core. Such a node may use Tab itself, so Ctrl+Tab (`ctrl`) leads out
 /// of it, too. Returns whether it moved.
 priv fn Scene.tab(mut s: Scene, back: bool, ctrl: bool) -> bool {
+    if !ctrl && s.next_link(back) { return true }
+    s.mem.links.back = back
     let scope = s.scope()
     let focused = s.mem.focused()
     let typing = focused is .Some(id) && s.find(id) is .Some(i) && s.nodes[i].wants & WANTS_TEXT != 0
@@ -1024,7 +1041,11 @@ pub fn Scene.send<S, Msg: Storable>(
     s.follow_press(event)
     s.mem.note(event)
     s.mirror(at, event.input)
-    if event.input is .Focus { .. } { s.trace_focus() }
+    if event.input is .Focus { on, .. } {
+        s.trace_focus()
+        if on { s.enter_links(event.id) }
+    }
+    if event.input is .Hover(false) { s.leave_links(event.id) }
     let hand = touched(event.input, s.mem.hand_on(event.id))
     let other_hand = hand != .None && hand != s.mem.env.last_input
     if other_hand {

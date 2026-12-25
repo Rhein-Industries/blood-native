@@ -21,6 +21,8 @@ pub struct View<Msg> {
     priv handed: Vec<Handed> = []
     priv layers: u32
     priv palette: style.Palette
+    /// The paint that drawings and controls take over from the boxes around them.
+    priv inks: Inks = Inks {}
     /// How texts follow the size that the user set.
     priv texts: TextScale = .Auto
     /// How many containers are open up to the outermost disabled one, `0` if none is.
@@ -94,7 +96,7 @@ pub fn child_id(parent: u64, key: str, copy: u64) -> u64 {
 }
 
 /// Stirs `x` into the hash `h`.
-@overflow(wrap) priv fn mix(h: u64, x: u64) -> u64 {
+@overflow(wrap) fn mix(h: u64, x: u64) -> u64 {
     let y = (h ^ x) * 0x9e3779b97f4a7c15
     y ^ (y >> 29)
 }
@@ -338,6 +340,14 @@ pub fn View.point_in<Msg>(mut v: View<Msg>, id: u64, at: layout.Point) -> Option
 /// node, as high as its line. Answered as `point_in`.
 pub fn View.caret_at<Msg>(mut v: View<Msg>, id: u64, byte: u64) -> Option<layout.Rect> { v.mem.caret_at(id, byte) }
 
+/// The lines that the text of the node `id` was broken into, `.None` when that was not asked before. Answered as
+/// `point_in`: what draws from it is drawn again whenever it changes.
+pub fn View.lines_of<Msg>(mut v: View<Msg>, id: u64) -> Option<Vec<TextLine>> { v.mem.lines_of(id) }
+
+/// Whether the text of the node `id` is not to be seen in full: it has more lines than it may, is longer than its
+/// one line, or its box is too low. `false` until that is known. For a button that shows the rest, or a hint.
+pub fn View.is_cut<Msg>(mut v: View<Msg>, id: u64) -> bool { v.mem.is_cut(id) }
+
 /// Whether the keyboard focus is on the node `id` or inside it. `state` tells about the node alone.
 pub fn View.holds_focus<Msg>(v: View<Msg>, id: u64) -> bool { v.mem.holds_focus(id) }
 
@@ -363,7 +373,7 @@ pub fn View.take<Msg>(mut v: View<Msg>, id: u64) -> Option<Input> {
 
 /// `take` for one kind of event. What is declared with the node has to leave the others to what the app says of the
 /// node after it, such as `on_drop` and `on_wheel`.
-priv fn View.take_that<Msg>(mut v: View<Msg>, id: u64, fits: (Input) -> bool) -> Option<Input> {
+fn View.take_that<Msg>(mut v: View<Msg>, id: u64, fits: (Input) -> bool) -> Option<Input> {
     let mine = match v.event { .Some(e) => e.id == id && fits(e.input), .None => false }
     if mine { v.take(id) } else { .None }
 }
@@ -510,8 +520,10 @@ pub fn View.add<Msg>(
         }
         other => move other
     }
-    if look.effects is .Some(e) { dress_picture(mut filled, e.view()) }
     v.scale_texts(mut filled)
+    let seen = move look
+    v.dress(mut seen, mut filled)
+    let touch = Touch { finds: presses_of(seen) }
     if v.shut > 0 && (wants != 0 || kind is .Input | .Control) {
         all |= DISABLED
         spoken.disabled = true
@@ -521,11 +533,17 @@ pub fn View.add<Msg>(
     let typing = match filled { .Field(f) => typing_of(f), _ => Typing {} }
     v.index.insert(id, v.nodes.len())
     v.nodes.push(Node {
-        id, parent: holder, owner: holder, up, kind, key: key.clone(), box: move shape, look: move look,
-        content: move filled, wants: all, access: move spoken, layer: v.layers, stick, typing,
+        id, parent: holder, owner: holder, up, kind, key: key.clone(), box: move shape, look: move seen,
+        content: move filled, wants: all, access: move spoken, layer: v.layers, stick, typing, touch,
     })
     if is_pinned(v.nodes[v.nodes.len() - 1].box) { v.pin() }
     id
+}
+
+/// What of a box the pointer finds, if its look says it.
+priv fn presses_of(l: style.Look) -> Option<Pointing> {
+    let .Some(e) = l.effects else { return .None }
+    match e.view().presses { .All => .None, .Inside => .Some(.Inside), .Itself => .Some(.Itself) }
 }
 
 /// Takes the offsets out of the box, which would move it from its place right away. Shares of a box count as
@@ -535,17 +553,6 @@ priv fn stick_of(mut box: layout.Style) -> Stick {
     Stick { top: offset_in(i.top), right: offset_in(i.right), bottom: offset_in(i.bottom), left: offset_in(i.left) }
 }
 priv fn offset_in(l: layout.Length) -> Option<f64> { match l { .Px(x) if x.is_finite() => .Some(x), _ => .None } }
-
-/// What a style says of a picture.
-priv fn dress_picture(mut c: Content, e: style.Effects) {
-    let picture: Option<Image> = match c { .Image(i) => .Some(i.clone()), _ => .None }
-    let .Some(i) = move picture else { return }
-    if e.fit is .Some(f) { i.fit = match f { .Contain => .Contain, .Cover => .Cover, .Fill => .Fill, .None => .None, .ScaleDown => .ScaleDown } }
-    if e.object_at is .Some(at) { i.at = at }
-    if e.hard_pixels { i.hard_pixels = true }
-    if !e.tint.is_clear() { i.tint = e.tint }
-    c = .Image(move i)
-}
 
 /// Puts the node that was just declared over the page, so that nothing around it scrolls or cuts it.
 priv fn View.pin<Msg>(mut v: View<Msg>) {
@@ -634,10 +641,12 @@ pub fn View.open<Msg>(
     let text = s.text.inherit(v.text_style())
     if text.color.is_current() { text.color = v.ink(s.text) }
     let kind: Kind = if content is .Scroll(_) { .Scroll } else { .View }
+    let inks: Option<Inks> = if s.look.effects.is_some() { .Some(v.inks.within(s.look)) } else { .None }
     let id = v.add(key, kind, move s, move content, wants, move access)
     v.open.push(v.nodes.len() - 1)
     v.inherited.push(move text)
-    v.scopes.push(Scope { palette: v.palette, texts: v.texts, handed: v.handed.len(), layers: v.layers })
+    v.scopes.push(Scope { palette: v.palette, texts: v.texts, handed: v.handed.len(), layers: v.layers, inks: v.inks.clone() })
+    if move inks is .Some(own) { v.inks = move own }
     if v.nodes[v.nodes.len() - 1].parent == 0 { v.layers += 1 }
     if v.shut == 0 && wants & DISABLED != 0 { v.shut = v.open.len() }
     id
@@ -649,6 +658,7 @@ pub fn View.close<Msg>(mut v: View<Msg>) requires v.open.len() > 1 {
     let _ = v.inherited.pop() ?? style.TextStyle {}
     if v.scopes.try_pop() is .Some(s) {
         v.palette = s.palette
+        v.inks = s.inks.clone()
         v.handed.truncate(s.handed)
         v.layers = s.layers
         if v.texts != s.texts { v.use_text_scale(s.texts) }
@@ -684,13 +694,12 @@ pub fn View.scroll<Msg>(mut v: View<Msg>, key: str, move s: style.Style, axes: S
 /// all the way, with the text size that the user set.
 pub fn View.text<Msg>(mut v: View<Msg>, key: str, text: str, move s: style.Style = style.Style {}, scale: TextScale = .Auto) {
     let own = s.text.inherit(v.text_style())
-    let wrap = !s.nowrap && own.wraps != .Some(false)
+    let base = own.clone()
     let spans: Vec<Span> = [Span { text: text.clone(), style: (move own).settle(v.ink(s.text)) }]
     let a = spans[0].style.align
     let align = v.side_of(a, s.reading, way_of(a, spans[0].style, spans))
-    let (lines, cut, at) = (s.lines, s.cut, s.text_at)
-    let selectable = s.selectable || can_select(spans[0].style)
-    let _ = v.add(key, .Text, move s, .Text(Text { spans: move spans, align, lines, cut, at, wrap, selectable, scale }))
+    let t = (Text { spans: move spans, align, scale }).settled(s, base)
+    let _ = v.add(key, .Text, move s, .Text(move t))
 }
 
 /// Text in several styles. What a span leaves open comes from `s`, then from the container. A press
@@ -706,26 +715,45 @@ pub fn View.rich<Msg>(mut v: View<Msg>, key: str, move text: Text, move s: style
         let mine = own.color.or_text(ink)
         span.style = (move own).settle(if mine.is_clear() { ink } else { mine })
         if span.style.bg.is_clear() { span.style.bg = base.bg }
-        if !span.link.is_empty() { links = true }
+        if !span.link.is_empty() && !span.hidden { links = true }
     }
     if t.align == .Start { t.align = base.align }
     t.align = v.side_of(t.align, s.reading, way_of(t.align, base, t.spans))
-    if t.lines == 0 { t.lines = s.lines }
-    if t.cut == .End { t.cut = s.cut }
-    if t.at == 0.0 { t.at = s.text_at }
-    if s.nowrap || base.wraps == .Some(false) { t.wrap = false }
-    if s.selectable || can_select(base) { t.selectable = true }
-    let id = v.add(key, .Text, move s, .Text(move t), if links { WANTS_PRESS } else { 0 })
-    if v.take_that(id, { i => i is .Link(_) }) is .Some(.Link(url)) { v.ask(.OpenUrl(url.clone())) }
+    t = (move t).settled(s, base)
+    let access = Access { label: t.spoken() ?? "" }
+    if links { v.light_links(key, mut t) }
+    let wants = if links { v.wants_of_links(t) } else { 0 }
+    let id = v.add(key, .Text, move s, .Text(move t), wants, move access)
+    if links { v.follow_links(id) }
 }
-
-/// Whether a box around a text, or the text itself, lets its letters be selected.
-priv fn can_select(t: style.TextStyle) -> bool { t.letters is .Some(l) && l.view().select == .Some(true) }
 
 /// A picture. `label` says what it shows.
 pub fn View.image<Msg>(mut v: View<Msg>, key: str, move image: Image, move s: style.Style, label: str = "") {
     let access = Access { role: .Image, label: label.clone(), hidden: label.is_empty() }
     let _ = v.add(key, .Image, move s, .Image(move image), 0, move access)
+}
+
+/// Gives every picture declared so far, those in drawings too, the address that `find` has for its own.
+/// An app's entry turns the addresses of shipped files into places with it, once `draw` is done.
+pub fn View.place_images<Msg>(mut v: View<Msg>, find: (str) -> Option<str>) {
+    for i in 0..v.nodes.len() {
+        if v.nodes[i].content is .Image(image) {
+            if find(image.uri) is .Some(uri) {
+                let moved = image.clone()
+                moved.uri = uri.clone()
+                v.nodes[i].content = .Image(move moved)
+            }
+        } else if v.nodes[i].content is .Canvas { drawing, rev } {
+            let places: Vec<(u64, draw.Op)> = []
+            for k in 0..drawing.ops.len() {
+                if drawing.ops[k] is .Image { uri, src, dst } && find(uri) is .Some(found) { places.push((k, .Image { uri: found.clone(), src, dst })) }
+            }
+            if places.is_empty() { continue }
+            let moved = drawing.clone()
+            for (k, op) in move places { moved.ops[k] = move op }
+            v.nodes[i].content = .Canvas { drawing: move moved, rev }
+        }
+    }
 }
 
 /// Draws with the operations of `drawing`. Change `rev` whenever the drawing changes.

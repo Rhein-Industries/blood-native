@@ -616,6 +616,9 @@ typedef struct {
     float zoom_min, zoom_max; /* the user may zoom between these, both 1 if not */
     uint8_t drag_keyboard; /* a drag: 0 leaves the keyboard on the screen, 1 puts it away, 2 takes it along */
     uint8_t tap_keyboard;  /* a tap: 0 as the platform does, 1 puts it away, 2 only if nothing is pressed, 3 leaves it */
+    uint8_t snap;          /* where a finger leaves it: 0 anywhere, 1 at multiples of its size, one at a time, 2 at multiples of
+                            * `snap_by` points, `snap_from` farther. Down if it scrolls that way, else to the side */
+    float snap_by, snap_from;
 } BnScroll;
 static inline BnScroll bn_scroll(BnIn *in) {
     BnScroll s;
@@ -623,6 +626,8 @@ static inline BnScroll bn_scroll(BnIn *in) {
     s.wheel = bn_f32(in); s.fling = bn_f32(in);
     s.bar_inset.top = bn_f32(in); s.bar_inset.right = bn_f32(in); s.bar_inset.bottom = bn_f32(in); s.bar_inset.left = bn_f32(in);
     s.zoom_min = bn_f32(in); s.zoom_max = bn_f32(in); s.drag_keyboard = bn_u8(in); s.tap_keyboard = bn_u8(in);
+    s.snap = 0; s.snap_by = s.snap_from = 0;
+    if (bn_more(in)) { s.snap = bn_u8(in); s.snap_by = bn_f32(in); s.snap_from = bn_f32(in); }
     return s;
 }
 
@@ -1046,6 +1051,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   shadows, raised letters, features and axes of fonts, colors of the caret and of what is selected, and holes that
  *   other views lie in. A picture has its place and hard pixels.
  * - bn_stick behind a frame, for hosts that say `can stick`.
+ * - `snap` of BnScroll, which only the iOS host follows: where the platform cannot say where a fling ends, base/scroll_area.blood
+ *   scrolls on once it rests.
  * - BN_OP_CARRY and BN_EV_CARRIED, BN_OP_WINDOW with BN_ENV_BARE, and BN_OP_FONT, after which `d` of BN_EV_ENV
  *   goes up.
  *

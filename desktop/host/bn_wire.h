@@ -27,7 +27,8 @@ enum {
     BN_OP_CARRY,        /* u64 node, u16 how many files, their paths, a text: what goes along when it is dragged. Nothing
                          * at all takes that back */
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
-    BN_OP_COPY, BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
+    BN_OP_COPY,         /* the text, and if there is more in the operation, the same as HTML */
+    BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
     BN_OP_PASTE, BN_OP_TYPE_AT,
     BN_OP_SHOW,         /* u8: show the window, or put it away while the app runs on */
     BN_OP_ANSWER,       /* u8 BN_WAIT or BN_STAY: to a question by BN_EV_CLOSE with a code */
@@ -1062,7 +1063,9 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   they and the keyboard type as BN_EV_KEY_TEXT, what is composed as BN_EV_COMPOSE (an empty text at
  *   its end), and what they leave as BN_EV_KEY, Tab among it. BN_OP_TYPE_AT says where the caret is, for
  *   the window of the input method.
- * - BN_OP_PASTE: read the clipboard and answer with BN_EV_PASTE, also if it holds no text.
+ * - BN_OP_PASTE: read the clipboard and answer with BN_EV_PASTE, also if it holds no text. A node with
+ *   BN_WANTS_TEXT and BN_TELLS_PASTE gets BN_EV_PASTED before it, with the HTML and the files too, and
+ *   with BN_HOLDS_PASTE only that.
  * - BN_WANTS_LOAD: send BN_EV_LOADED when a new picture can be shown or cannot be read, and when a
  *   node whose picture is there already comes to want it.
  * - The place of a drop in a and b.

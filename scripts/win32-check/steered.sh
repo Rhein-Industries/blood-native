@@ -53,9 +53,9 @@ hears "a file is copied" 'Done { tag: f }'
 ask paste-files g
 hears "and pasted" 'Files { tag: g, paths: [C:\steered\a b.note] }'
 ask autostart l on
-hears "it starts at login" 'Autostart { tag: l, on: true }'
+hears "it starts at login" 'Autostart { tag: l, on: true, needs_approval: false }'
 ask autostart l off
-hears "or not" 'Autostart { tag: l, on: false }'
+hears "or not" 'Autostart { tag: l, on: false, needs_approval: false }'
 ask shortcut s 'Ctrl+Alt+K' 'Find'
 hears "a shortcut is taken" 'ShortcutReady { tag: s, keys: Ctrl+Alt+K }'
 xdotool key ctrl+alt+k

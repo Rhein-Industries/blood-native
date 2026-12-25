@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-platform-ios/src/{view,surface,transition,image,blur}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-platform-ios/src/{view,surface,animation,image,blur}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* The view behind every node: its place and transform, its layers, what it draws itself, and how
  * it eases from one look to the next. desktop/host/appkit_view.m does the same with AppKit. */
 #import "uikit_host.h"

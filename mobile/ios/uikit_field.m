@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-platform-ios/src/{input,text_input}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-platform-ios/src/{input,mount}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* UIKit's own text fields and text views, without borders of their own: the node draws those. What
  * the app changes here never comes back as an event, for which `silent` is there. uikit_typing.m has the keyboard, the
  * menus and pasting. */

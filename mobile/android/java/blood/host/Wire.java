@@ -19,7 +19,7 @@ final class Wire {
             FOCUS = 20, BLUR = 21, REVEAL = 22, SCROLL_TO = 23, SELECT = 24, TITLE = 25, COPY = 26, OPEN_URL = 27, RESIZE = 28,
             MINIMIZE = 29, MAXIMIZE = 30, FULLSCREEN = 31, PASTE = 32, TYPE_AT = 33,
             SHOW = 34, ANSWER = 35, BACK = 36, APPEARANCE = 37, ANNOUNCE = 38, READER_FOCUS = 39, HAPTIC = 40, STATUS_BAR = 41, ORIENTATIONS = 42,
-            APP_SETTINGS = 43, FINGER = 47;
+            APP_SETTINGS = 43, FINGER = 47, INSERT = 49, END_COMPOSING = 50, EDIT = 51, TAKE_KEYS = 52, PASS_KEY = 55;
 
     /** Kinds of nodes. */
     static final int VIEW = 0, TEXT = 1, IMAGE = 2, SCROLL = 3, INPUT = 4, CANVAS = 5, CONTROL = 6;
@@ -110,6 +110,17 @@ final class Wire {
 
     String str() {
         return new String(bytes(), StandardCharsets.UTF_8);
+    }
+
+    /** A text that may be missing. */
+    String maybe() {
+        return flag() ? str() : null;
+    }
+
+    java.util.List<String> texts() {
+        java.util.List<String> all = new java.util.ArrayList<>();
+        for (int left = u32(); left > 0; left--) all.add(str());
+        return all;
     }
 
     /** A color as Android has it, {@code 0xAARRGGBB}. */

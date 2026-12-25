@@ -52,6 +52,11 @@ static BOOL is_taken(NSString *name, uint32_t mods) {
 
 static const NSEventModifierFlags HELD = NSEventModifierFlagShift | NSEventModifierFlagControl | NSEventModifierFlagOption | NSEventModifierFlagCommand;
 
+/* Whether it changes the text of the field it goes to. */
+static BOOL types(NSString *name, uint32_t mods) {
+    return !(mods & (BN_SUPER | BN_CTRL)) && ([name rangeOfComposedCharacterSequenceAtIndex:0].length == name.length || [name isEqual:@"Backspace"] || [name isEqual:@"Delete"]);
+}
+
 /* Whether something in the menus has this key. */
 static BOOL menu_has(NSMenu *m, NSString *key, NSEventModifierFlags mods) {
     for (NSMenuItem *i in m.itemArray) {
@@ -82,7 +87,7 @@ static BOOL edits_here(BNView *v, NSString *name, uint32_t mods) {
     return v->text && v->text->head.selectable && ([k isEqual:@"a"] || ([k isEqual:@"c"] && v->selected.length));
 }
 
-static BOOL is_composing(BNView *v) {
+BOOL bn_is_composing(BNView *v) {
     if (!v) return NO;
     if (v->marked || v->composing) return YES;
     NSResponder *r = bn_window.firstResponder;
@@ -93,10 +98,11 @@ static BOOL wanted(NSEvent *e) {
     BNView *v = bn_focused();
     NSString *name = bn_key_name(e);
     uint32_t mods = bn_mods(e.modifierFlags);
-    if (!name || is_composing(v)) return NO;
+    if (!name.length || bn_is_composing(v)) return NO;
     /* Without a field or an editor the app has every key first anyway, but for those of the menus. */
     BOOL secret = v && (v->typing.secret || [v->edit isKindOfClass:[NSSecureTextField class]]);
-    if (v && !secret && (v->edit || bn_types(v)) && is_taken(name, mods) && !is_reserved(name, mods)) return YES;
+    /* Nobody hears of what is typed into a password. */
+    if (v && !(secret && types(name, mods)) && (v->edit || bn_types(v)) && is_taken(name, mods) && !is_reserved(name, mods)) return YES;
     if (!(mods & BN_SUPER) || is_reserved(name, mods) || edits_here(v, name, mods)) return NO;
     return menu_has(NSApp.mainMenu, e.charactersIgnoringModifiers, e.modifierFlags & HELD);
 }
@@ -108,9 +114,10 @@ static void ask(BNWaiting *w) {
 }
 
 BOOL bn_key_first(NSEvent *e) {
-    if (e.type != NSEventTypeKeyDown || e == passed || e == seen) return NO;
+    if (e == passed || e == seen) return NO;
     if (!line) line = [NSMutableArray array];
-    BOOL want = wanted(e);
+    /* One that comes up while others wait, or a modifier, keeps its place behind them. */
+    BOOL want = e.type == NSEventTypeKeyDown && wanted(e);
     if (!want && !line.count) { seen = e; return NO; }
     BNWaiting *w = [BNWaiting new];
     w->e = e;
@@ -124,10 +131,12 @@ BOOL bn_key_first(NSEvent *e) {
 static void go_on(void) {
     while (line.count && !line[0]->asked) {
         BNWaiting *w = line[0];
-        if (wanted(w->e)) { ask(w); return; }
+        BOOL down = w->e.type == NSEventTypeKeyDown;
+        if (down && wanted(w->e)) { ask(w); return; }
         [line removeObjectAtIndex:0];
         seen = w->e;
-        [NSApp sendEvent:w->e];
+        /* AppKit keeps the release of a key to itself while Command is held. */
+        if (down) [NSApp sendEvent:w->e]; else [bn_window sendEvent:w->e];
     }
 }
 

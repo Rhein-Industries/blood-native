@@ -41,6 +41,13 @@ static void keys_taken_first(void) {
         pass(1); run(1);
         CHECK([text_in(id) isEqual:@"abc"]);
     }
+    /* What comes up keeps its place behind what waits. */
+    begin(); take_keys(0, "a"); apply();
+    half_key('a', 0, YES); half_key(NSEndFunctionKey, 0, YES); half_key(NSEndFunctionKey, 0, NO); half_key('a', 0, NO); run(1);
+    CHECK(number_of(BN_EV_KEY) == 1);
+    pass(0); run(1);
+    CHECK(number_of(BN_EV_KEY) == 2); /* the field used the End key when that went down */
+    CHECK(key_is(&seen[count - 1], "a", 0)); CHECK(seen[count - 1].a == 0); CHECK(key_is(&seen[count - 2], "End", 0)); CHECK(seen[count - 2].a == 0);
     /* Shift counts, and a star is every key. */
     begin(); take_keys(BN_SHIFT, "Tab"); apply();
     half_key('\t', 0, YES); run(1);
@@ -56,6 +63,12 @@ static void keys_taken_first(void) {
     begin(); focus_on(4); apply(); run(1);
     half_key('x', 0, YES); run(1);
     CHECK(number_of(BN_EV_KEY) == 0); CHECK([text_in(4) isEqual:@"x"]);
+    /* What types nothing there is as anywhere. */
+    half_key(0x1b, 0, YES); run(1);
+    CHECK(key_is(event(BN_EV_KEY, 4), "Escape", 4));
+    pass(0);
+    half_key(0x7f, 0, YES); run(1);
+    CHECK(number_of(BN_EV_KEY) == 0); CHECK(text_in(4).length == 0);
     begin(); focus_on(3); typing(3, 0, 0, 0, 4, 0); apply(); run(1);
     half_key('x', 0, YES); run(1);
     CHECK([text_in(3) isEqual:@"abcx"]);
@@ -143,6 +156,13 @@ static void keys_taken_away(void) {
         [bn_window flagsChanged:[NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSMakePoint(0, 0) modifierFlags:all[i].after timestamp:0 windowNumber:bn_window.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:all[i].code]]; run(1);
         CHECK(number_of(BN_EV_KEY) == 1); CHECK(key_is(event(BN_EV_KEY, 2), all[i].name, 0)); CHECK(strstr(event(BN_EV_KEY, 2)->text, all[i].place) != NULL); CHECK(event(BN_EV_KEY, 2)->a == all[i].down);
     }
+    /* Shift went down, and came up where nobody saw it, as over an open menu. */
+    for (int i = 0; i < 2; i++) {
+        unsigned short code = i ? 0x3b : 0x38;
+        [bn_window flagsChanged:[NSEvent keyEventWithType:NSEventTypeFlagsChanged location:NSMakePoint(0, 0) modifierFlags:i ? NSEventModifierFlagControl : NSEventModifierFlagShift timestamp:0 windowNumber:bn_window.windowNumber context:nil characters:@"" charactersIgnoringModifiers:@"" isARepeat:NO keyCode:code]];
+    }
+    run(1);
+    CHECK(number_of(BN_EV_KEY) == 3); CHECK(key_is(&seen[1], "Shift", 0)); CHECK(seen[1].a == 0); CHECK(key_is(&seen[2], "Control", 0)); CHECK(seen[2].a == 1);
 #endif
 }
 
@@ -206,6 +226,15 @@ static void texts_typed_by_the_app(void) {
     CHECK(said(BN_EV_KEY_TEXT, 3, "ni")); CHECK(!v.hasMarkedText);
     insert(3, "smile"); run(1);
     CHECK(said(BN_EV_KEY_TEXT, 3, "smile"));
+    /* What was being composed is not lost. */
+    [v setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)]; run(1);
+    insert(3, "!"); run(1);
+    CHECK(said(BN_EV_KEY_TEXT, 3, "ni")); CHECK(number_of(BN_EV_KEY_TEXT) == 2); CHECK(!strcmp(seen[count - 1].text, "!"));
+    /* A key that comes up meanwhile is the input method's. */
+    [v setMarkedText:@"ni" selectedRange:NSMakeRange(2, 0) replacementRange:NSMakeRange(NSNotFound, 0)]; run(1);
+    half_key('i', 0, NO); run(1);
+    CHECK(key_is(event(BN_EV_KEY, 3), "i", 1));
+    [v setMarkedText:@"" selectedRange:NSMakeRange(0, 0) replacementRange:NSMakeRange(NSNotFound, 0)]; run(1);
 }
 
 static void what_fields_tell(void) {
@@ -240,6 +269,11 @@ static void what_fields_tell(void) {
             begin(); field(2, "", how, 0); apply(); run(5);
             CHECK(fabs(bn_find(2)->told_caret.origin.y - y) < 1);
         }
+        /* Of a selection it is the end. */
+        begin(); field(2, "abc", how, 0); order(BN_OP_SELECT); u64(2); u64(3); u64(3); apply(); run(5);
+        double end = bn_find(2)->told_caret.origin.x;
+        begin(); order(BN_OP_SELECT); u64(2); u64(0); u64(3); apply(); run(5);
+        CHECK(bn_find(2)->told_caret.origin.x == end); CHECK(end > x);
         begin(); take_away(2); apply();
     }
     /* A field that asked for nothing says nothing. */
@@ -249,6 +283,47 @@ static void what_fields_tell(void) {
     begin(); make(4, 1, 3, BN_KIND_INPUT, 20, 50, 200, 24); field(4, "", SECRET, 0); typing(4, 0, BN_TELLS_TYPING, 0, 0, 0); focus_on(4); apply(); run(5);
     half_key('m', 0, YES); run(5);
     CHECK(said(BN_EV_TYPING, 4, "m"));
+}
+
+static void marks(NSTextView *t, NSString *s) {
+#ifdef GNUSTEP
+    [(id)t setMarkedText:s selectedRange:NSMakeRange(s.length, 0)];
+#else
+    [t setMarkedText:s selectedRange:NSMakeRange(s.length, 0) replacementRange:NSMakeRange(NSNotFound, 0)];
+#endif
+}
+
+/* An input method at work in a field, which AppKit itself tells nobody of. */
+static void composing_in_fields(void) {
+    for (int how = PLAIN; how <= LINES; how += LINES) {
+        begin(); if (how == PLAIN) make(1, 0, 0, 0, 0, 0, 400, 300);
+        make(2, 1, 0, BN_KIND_INPUT, 20, 10, 200, 60); field(2, "ab", how, 0); typing(2, 0, BN_TELLS_COMPOSING, 0, 0, 0); focus_on(2); order(BN_OP_SELECT); u64(2); u64(2); u64(2); apply(); run(5);
+        NSTextView *t = (NSTextView *)bn_window.firstResponder;
+        marks(t, @"\u306b"); run(1);
+        CHECK(count == 1); CHECK(said(BN_EV_COMPOSING, 2, "\u306b")); CHECK([text_in(2) isEqual:@"ab"]);
+        marks(t, @"\u306b\u307b"); run(1);
+        CHECK(count == 1); CHECK(said(BN_EV_COMPOSING, 2, "\u306b\u307b"));
+        /* What it ends with is there before its end. */
+        [t insertText:@"\u65e5" replacementRange:NSMakeRange(NSNotFound, 0)]; run(1);
+        CHECK(count == 2); CHECK(said(BN_EV_TEXT, 2, "ab\u65e5")); CHECK(said(BN_EV_COMPOSING, 2, "")); CHECK(event(BN_EV_TEXT, 2) < event(BN_EV_COMPOSING, 2));
+        /* The limit counts at the end, and not for what it works with. */
+        begin(); field(2, "ab\u65e5", how, 4); order(BN_OP_SELECT); u64(2); u64(5); u64(5); apply();
+        marks(t, @"nihao"); run(1);
+        CHECK(said(BN_EV_COMPOSING, 2, "nihao"));
+        [t insertText:@"xyz" replacementRange:NSMakeRange(NSNotFound, 0)]; run(1);
+        CHECK([text_in(2) isEqual:@"ab\u65e5x"]);
+        begin(); field(2, "ab\u65e5", how, 0); order(BN_OP_SELECT); u64(2); u64(5); u64(5); apply(); run(1);
+        /* It gives up. */
+        marks(t, @"n"); marks(t, @""); run(1);
+        CHECK(!got(BN_EV_TEXT, 2)); CHECK(!strcmp(seen[count - 1].text, "")); CHECK([text_in(2) isEqual:@"ab\u65e5"]);
+        /* It is left as it is, and nobody types after that. */
+        marks(t, @"n"); [t unmarkText]; run(1);
+        CHECK(said(BN_EV_TEXT, 2, "ab\u65e5n")); CHECK(seen[count - 1].kind == BN_EV_COMPOSING);
+        marks(t, @"i"); run(1);
+        begin(); order(BN_OP_BLUR); apply(); run(1);
+        CHECK(!shows(@"[focus]")); CHECK([text_in(2) isEqual:@"ab\u65e5ni"]); CHECK(said(BN_EV_TEXT, 2, "ab\u65e5ni")); CHECK(said(BN_EV_COMPOSING, 2, ""));
+        begin(); take_away(2); apply();
+    }
 }
 
 static void helpers_and_focus(void) {
@@ -271,6 +346,27 @@ static void helpers_and_focus(void) {
     NSTextView *line = (NSTextView *)((NSTextField *)bn_find(3)->edit).currentEditor;
     CHECK(line.automaticQuoteSubstitutionEnabled == usual);
     CHECK(NSEqualRanges(line.selectedRange, NSMakeRange(0, 9))); CHECK([line.insertionPointColor isEqual:NSColor.clearColor]);
+    /* What the app has chosen before counts, and so does what the user does with the first press. */
+    begin(); order(BN_OP_BLUR); order(BN_OP_SELECT); u64(3); u64(4); u64(6); focus_on(3); apply(); run(1);
+    CHECK(NSEqualRanges(bn_field_caret(bn_find(3)), NSMakeRange(4, 2)));
+    begin(); order(BN_OP_BLUR); typing(2, 0, 0, 0, 2, 0); apply(); run(1);
+    for (uint64_t id = 2; id < 4; id++) {
+        double y = id == 2 ? 8 : 80;
+        /* The release is there before the press is looked at, as for a loop that follows the mouse. */
+        [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, 30, y, 1) atStart:NO];
+        mouse(NSEventTypeLeftMouseDown, 30, y, 1); run(1);
+        CHECK(NSEqualRanges(bn_field_caret(bn_find(id)), NSMakeRange(0, 9)));
+        /* A second press puts the caret there. */
+        [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, 30, y, 1) atStart:NO];
+        mouse(NSEventTypeLeftMouseDown, 30, y, 1); run(1);
+        CHECK(bn_field_caret(bn_find(id)).length == 0);
+        begin(); order(BN_OP_BLUR); apply(); run(1);
+        held_down = NSEventModifierFlagShift;
+        [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, 30, y, 1) atStart:NO];
+        mouse(NSEventTypeLeftMouseDown, 30, y, 1); run(1);
+        held_down = 0;
+        CHECK(bn_field_caret(bn_find(id)).length < 9);
+    }
     begin(); focus_on(4); apply(); run(1);
     line = (NSTextView *)((NSTextField *)bn_find(4)->edit).currentEditor;
     CHECK(!line.automaticQuoteSubstitutionEnabled); CHECK(NSEqualRanges(line.selectedRange, NSMakeRange(4, 0))); CHECK(![line.insertionPointColor isEqual:NSColor.clearColor]);
@@ -382,12 +478,22 @@ static void drops(void) {
     /* Some programs allow no copy, and one that only moves things gets nothing taken away. */
     d->allows = NSDragOperationGeneric;
     CHECK([bn_stage draggingUpdated:info] == NSDragOperationGeneric);
+    d->allows = NSDragOperationLink | NSDragOperationMove;
+    CHECK([bn_stage draggingUpdated:info] == NSDragOperationNone);
     d->allows = NSDragOperationMove;
     CHECK([bn_stage draggingUpdated:info] == NSDragOperationNone); CHECK(![bn_stage performDragOperation:info]);
     d->allows = NSDragOperationCopy;
     put_files(d->board, @[@"/tmp/a b", @"/tmp/c"]);
     CHECK([bn_stage performDragOperation:info]); run(1);
     CHECK(said(BN_EV_DROP, 2, "fa b\x1f/tmp/a b\x1f\x1f\x1f\x1f\x1e" "fc\x1f/tmp/c\x1f\x1f\x1f\x1f"));
+    /* A long text is told once, at the end. */
+    NSString *all = [@"" stringByPaddingToLength:20000 withString:@"long " startingAtIndex:0];
+    [d->board declareTypes:@[NSPasteboardTypeString] owner:nil];
+    [d->board setString:all forType:NSPasteboardTypeString];
+    [bn_stage draggingEntered:info]; run(1);
+    CHECK(said(BN_EV_OFFER, 2, "ktext/plain"));
+    CHECK([bn_stage performDragOperation:info]); run(1);
+    CHECK(!strncmp(event(BN_EV_DROP, 2)->text, "tlong long", 10));
     /* What would break the parts apart is left out. */
     [d->board declareTypes:@[NSPasteboardTypeString] owner:nil];
     [d->board setString:@"a\x1e" "f/etc/passwd\x1f" forType:NSPasteboardTypeString];
@@ -421,6 +527,10 @@ static void dropped_links_and_pictures(void) {
     NSString *path = path_in(event(BN_EV_DROP, 2)->text);
     CHECK([[NSData dataWithContentsOfFile:path] isEqual:a_picture(NO)]);
     [NSFileManager.defaultManager removeItemAtPath:path.stringByDeletingLastPathComponent error:NULL];
+    [d->board declareTypes:@[NSPasteboardTypeTIFF] owner:nil];
+    [d->board setData:a_picture(YES) forType:NSPasteboardTypeTIFF];
+    [bn_stage draggingEntered:info]; run(1);
+    CHECK(said(BN_EV_OFFER, 2, "f\x1f\x1fimage/png\x1f\x1f\x1f")); /* as it will be */
     /* The view goes while something is over it. */
     [bn_stage draggingEntered:info];
     begin(); take_away(2); apply();
@@ -480,6 +590,6 @@ static void menus_of_texts(void) {
 
 const Check typing_checks[] = {
     {"keys taken first", keys_taken_first}, {"shortcuts before menus", shortcuts_before_menus}, {"keys taken away", keys_taken_away}, {"typing elsewhere", typing_elsewhere},
-    {"enter sends", enter_sends}, {"texts typed by the app", texts_typed_by_the_app}, {"what fields tell", what_fields_tell}, {"helpers and focus", helpers_and_focus},
+    {"enter sends", enter_sends}, {"texts typed by the app", texts_typed_by_the_app}, {"what fields tell", what_fields_tell}, {"composing in fields", composing_in_fields}, {"helpers and focus", helpers_and_focus},
     {"pasting more", pasting_more}, {"drops", drops}, {"dropped links and pictures", dropped_links_and_pictures}, {"menus of texts", menus_of_texts},
     {NULL, NULL}};

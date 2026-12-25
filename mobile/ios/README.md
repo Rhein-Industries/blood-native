@@ -113,9 +113,9 @@ What `Info.plist` has to say (`services/Info.plist` has all but the last):
   `apple-app-site-association` on the site. They come as `Event.Link`, too. So does what the user goes on with from
   another device. For addresses that are not web pages add `$(PRODUCT_BUNDLE_IDENTIFIER).url` to `NSUserActivityTypes`.
 - **Files your app opens**: `CFBundleDocumentTypes`. The app gets a copy as `Event.Open`.
-- **The languages of your texts**: `CFBundleLocalizations`. VoiceOver's words for states (checked, expanded) and
-  the buttons that iOS adds follow the one iOS picks. It has English, Chinese, Japanese and Korean words, and says the
-  English ones in any other language.
+- **The languages of your texts**: `CFBundleLocalizations`. The buttons that iOS adds follow the one iOS picks, and so
+  do VoiceOver's words for states (checked, expanded) until the app chooses a language with `cx.language`. They are
+  there in English, Chinese, Japanese and Korean, and in English for any other language.
 - **Remote notifications**: the capability *Push Notifications*, and `remote-notification` among `UIBackgroundModes`
   if the server wakes the app to fetch something, or else `BNRemoteNotifications` set to true. Without either the
   app has no delegate methods for them, and `Push` is refused.

@@ -124,6 +124,11 @@ BOOL bn_is_rtl(void);
 void bn_leave_asked(uint32_t code); /* the system ends the app: tells it so at once */
 
 /* uikit_controller.m */
+/* The language that the app is in, for VoiceOver's words; nil for the one of the app's (CFBundleLocalizations) that iOS
+ * picks for the user. */
+void bn_set_language(NSString *tag);
+NSString *bn_language(void);
+void bn_words_changed(void);
 void bn_nothing_asked(void); /* the app is another one: all is as if it had asked for nothing */
 void bn_note_asked(void);    /* remembers what it has asked for so far, back among it ... */
 void bn_asked_as_noted(void); /* ... and goes back to that */

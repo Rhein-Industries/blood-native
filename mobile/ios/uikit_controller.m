@@ -13,6 +13,7 @@ static struct {
     UIStatusBarStyle bar;
     UIUserInterfaceStyle style;
     UIInterfaceOrientationMask turns;    /* 0: all that the app allows */
+    NSString *language;                  /* that the app is in, or nil for the user's */
     BOOL back;                           /* only in `noted`: uikit_touch.m keeps this one */
 } asked, noted;
 
@@ -213,6 +214,7 @@ void bn_nothing_asked(void) {
     bn_set_status_bar(0, NO, NO);
     bn_set_appearance(0);
     bn_set_orientations(0);
+    bn_set_language(nil);
 }
 
 void bn_note_asked(void) {
@@ -226,7 +228,14 @@ void bn_asked_as_noted(void) {
     if (asked.style != noted.style) [shown dress:noted.style];
     [shown turn:noted.turns];
     if (bn_wants_back() != noted.back) bn_want_back(noted.back);
+    bn_set_language(noted.language);
 }
+
+void bn_set_language(NSString *tag) {
+    asked.language = tag.length ? tag : nil;
+    bn_words_changed();
+}
+NSString *bn_language(void) { return asked.language ?: NSBundle.mainBundle.preferredLocalizations.firstObject; }
 
 void bn_set_title(NSString *s) { bn_stage.window.windowScene.title = s; }
 void bn_set_fullscreen(BOOL on) { [shown fill:on]; }

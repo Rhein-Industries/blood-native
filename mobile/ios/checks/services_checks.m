@@ -74,6 +74,17 @@ static void hand(NSData *d) {
     bn_sys_ask(d.bytes, d.length);
     fake_wait(0.08);
 }
+/* What an update of the app has for `cx.language`. */
+static BOOL speak_in(NSString *tag) {
+    NSMutableData *o = [NSMutableData data], *op = [NSMutableData data];
+    sys_put_u8(op, 0);
+    sys_put_text(op, tag);
+    sys_put_u32(o, BN_WIRE_VERSION);
+    sys_put_u8(o, BN_OP_LANGUAGE);
+    sys_put_bytes(o, op);
+    sys_put_u8(o, BN_OP_END);
+    return bn_apply(o.bytes, o.length) != 0;
+}
 #define ask sys_event
 /* What came with iOS 26 and 27.1. */
 static int folded;
@@ -579,6 +590,14 @@ void fake_play(void) {
     CHECK([plain_view.accessibilityValue isEqual:@"チェックあり"]);
     fake_language = @"fr";
     CHECK([plain_view.accessibilityValue isEqual:@"checked"]);
+    /* and the one that the app chooses, until it goes back to the user's */
+    CHECK(speak_in(@"ko-KR") && [plain_view.accessibilityValue isEqual:@"선택됨"]);
+    bn_note_asked();
+    CHECK(speak_in(@"ja") && [plain_view.accessibilityValue isEqual:@"チェックあり"]);
+    /* an app that failed goes back to what it had asked for before */
+    bn_asked_as_noted();
+    CHECK([plain_view.accessibilityValue isEqual:@"선택됨"]);
+    CHECK(speak_in(@"") && [plain_view.accessibilityValue isEqual:@"checked"]);
     /* the app takes a message box back, whatever it is doing */
 #define box_of(tag, field, sel)                                                                                                                                                    \
     ({                                                                                                                                                                             \

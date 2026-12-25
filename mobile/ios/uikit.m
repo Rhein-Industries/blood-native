@@ -388,6 +388,9 @@ void bn_surroundings_changed(void) {
     bn_push_env();
 }
 
+/* UIKit's own views were given theirs, the others look them up. */
+void bn_words_changed(void) { for (BNView *v in views.allValues) if (v->kind == BN_KIND_CONTROL) bn_speak(v); }
+
 void bn_fonts_changed(void) {
     fonts++;
     bn_forget_fonts();
@@ -608,6 +611,7 @@ static BOOL apply(BnIn *all) {
         case BN_OP_APPEARANCE: { uint8_t look = bn_u8(in); if (!in->bad) bn_set_appearance(look); break; }
         case BN_OP_ANNOUNCE: { BOOL at_once = bn_u8(in) != 0; BnStr t = bn_str(in); if (!in->bad) bn_announce(bn_string(t), at_once); break; }
         case BN_OP_READER_FOCUS: bn_read_from(bn_find(bn_u64(in))); break;
+        case BN_OP_LANGUAGE: { bn_u8(in); BnStr tag = bn_str(in); if (!in->bad) bn_set_language(bn_string(tag)); break; }
         case BN_OP_HAPTIC: { uint8_t tap = bn_u8(in); if (!in->bad) bn_haptic(tap); break; }
         case BN_OP_STATUS_BAR: { uint8_t text = bn_u8(in); BOOL hidden = bn_u8(in) != 0, animated = bn_u8(in) != 0; if (!in->bad) bn_set_status_bar(text, hidden, animated); break; }
         case BN_OP_ORIENTATIONS: { uint32_t which = bn_u32(in); if (!in->bad) bn_set_orientations(which); break; }

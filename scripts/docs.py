@@ -212,7 +212,8 @@ def write_packages(known, check):
     page = ROOT / "docs/dev/repository-map.md"
     rows = ["| Package | What it is |", "|---|---|"]
     for name, folder in sorted(known.items()):
-        if not folder.startswith("packages/"): continue
+        # What is deeper belongs to a package, such as the apps that the tool makes.
+        if not folder.startswith("packages/") or folder.count("/") > 1: continue
         about = " ".join(re.findall(r"^/// ?(.*)$", (ROOT / folder / "package.blood").read_text(), re.M))
         about = re.sub(rf"^`{re.escape(name)}`: ", "", about)
         about = re.split(r"(?<=[^.])\.(?= [A-Z]|$)", about)[0]

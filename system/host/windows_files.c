@@ -203,12 +203,58 @@ static HRESULT reveal(const WCHAR *path) {
     return hr;
 }
 
+/* --- The Recycle Bin --- */
+
+/* What no bin takes, such as a file on a share or one that is too large for it, Windows deletes for good, and with the
+ * flags that keep it silent it does not ask first. The app asked for the bin, so that is refused. */
+#define NO_BIN HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
+
+/* Hears of what IFileOperation is about to delete, and whether it goes to the bin. */
+typedef struct {
+    IFileOperationProgressSink face;
+    BOOL refused;
+} Sink;
+
+static HRESULT STDMETHODCALLTYPE sink_query(IFileOperationProgressSink *s, REFIID id, void **out) {
+    if (!IsEqualIID(id, &IID_IUnknown) && !IsEqualIID(id, &IID_IFileOperationProgressSink)) { *out = NULL; return E_NOINTERFACE; }
+    *out = s;
+    return S_OK;
+}
+/* It lives as long as the call that uses it. */
+static ULONG STDMETHODCALLTYPE sink_count(IFileOperationProgressSink *s) { return (void)s, 1; }
+static HRESULT STDMETHODCALLTYPE sink_quiet(IFileOperationProgressSink *s) { return (void)s, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_finished(IFileOperationProgressSink *s, HRESULT hr) { return (void)s, (void)hr, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_named(IFileOperationProgressSink *s, DWORD f, IShellItem *i, LPCWSTR n) { return (void)s, (void)f, (void)i, (void)n, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_renamed(IFileOperationProgressSink *s, DWORD f, IShellItem *i, LPCWSTR n, HRESULT hr, IShellItem *made) { return (void)s, (void)f, (void)i, (void)n, (void)hr, (void)made, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_move(IFileOperationProgressSink *s, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n) { return (void)s, (void)f, (void)i, (void)to, (void)n, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_moved(IFileOperationProgressSink *s, DWORD f, IShellItem *i, IShellItem *to, LPCWSTR n, HRESULT hr, IShellItem *made) { return (void)s, (void)f, (void)i, (void)to, (void)n, (void)hr, (void)made, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_delete(IFileOperationProgressSink *s, DWORD flags, IShellItem *i) {
+    (void)i;
+    if (flags & 0x80 /* TSF_DELETE_RECYCLE_IF_POSSIBLE: it goes to the bin */) return S_OK;
+    ((Sink *)(void *)s)->refused = TRUE;
+    return E_ABORT;
+}
+static HRESULT STDMETHODCALLTYPE sink_deleted(IFileOperationProgressSink *s, DWORD f, IShellItem *i, HRESULT hr, IShellItem *made) { return (void)s, (void)f, (void)i, (void)hr, (void)made, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_made(IFileOperationProgressSink *s, DWORD f, IShellItem *to, LPCWSTR n, LPCWSTR like, DWORD attributes, HRESULT hr, IShellItem *made) { return (void)s, (void)f, (void)to, (void)n, (void)like, (void)attributes, (void)hr, (void)made, S_OK; }
+static HRESULT STDMETHODCALLTYPE sink_progress(IFileOperationProgressSink *s, UINT total, UINT so_far) { return (void)s, (void)total, (void)so_far, S_OK; }
+
+static IFileOperationProgressSinkVtbl sink_table = {
+    sink_query, sink_count, sink_count, sink_quiet, sink_finished, sink_named, sink_renamed, sink_move, sink_moved, sink_move, sink_moved,
+    sink_delete, sink_deleted, sink_named, sink_made, sink_progress, sink_quiet, sink_quiet, sink_quiet};
+
+/* For the older call, which tells nothing: only the drives that are built in have a bin for certain. */
+static BOOL has_bin(const WCHAR *path) {
+    WCHAR root[MAX_PATH];
+    return GetVolumePathNameW(path, root, ARRAYSIZE(root)) && GetDriveTypeW(root) == DRIVE_FIXED;
+}
+
 static HRESULT trash_as_before(const WCHAR *path) {
+    if (!has_bin(path)) return NO_BIN;
     /* The list of paths ends with an empty one. */
     size_t n = wcslen(path);
     WCHAR *list = alloc((n + 2) * sizeof *list);
     wcscpy(list, path);
-    SHFILEOPSTRUCTW op = {.wFunc = FO_DELETE, .pFrom = list, .fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT};
+    SHFILEOPSTRUCTW op = {.wFunc = FO_DELETE, .pFrom = list, .fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING};
     int code = SHFileOperationW(&op);
     free(list);
     return !code && !op.fAnyOperationsAborted ? S_OK : code && code < 0x70 ? HRESULT_FROM_WIN32((DWORD)code) : E_FAIL;
@@ -219,15 +265,17 @@ static HRESULT trash(const WCHAR *path) {
     IFileOperation *op = NULL;
     IShellItem *item = NULL;
     BOOL stopped = FALSE;
+    Sink sink = {{&sink_table}, FALSE};
     HRESULT hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item);
     if (FAILED(hr)) return hr;
     hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOperation, (void **)&op);
     if (SUCCEEDED(hr)) hr = IFileOperation_SetOperationFlags(op, FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | RECYCLE);
-    if (SUCCEEDED(hr)) hr = IFileOperation_DeleteItem(op, item, NULL);
+    if (SUCCEEDED(hr)) hr = IFileOperation_DeleteItem(op, item, &sink.face);
     if (SUCCEEDED(hr)) hr = IFileOperation_PerformOperations(op);
     if (SUCCEEDED(hr) && SUCCEEDED(IFileOperation_GetAnyOperationsAborted(op, &stopped)) && stopped) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     DROP(item);
     DROP(op);
+    if (sink.refused) return NO_BIN;
     return hr == E_NOTIMPL || hr == REGDB_E_CLASSNOTREG || hr == E_NOINTERFACE ? trash_as_before(path) : hr;
 }
 
@@ -244,6 +292,7 @@ void files_job(uint8_t kind, const char *tag, In *in, HWND owner) {
         else hr = kind == BN_ASK_OPEN_PATH ? open_with_shell(what) : kind == BN_ASK_REVEAL ? reveal(what) : trash(what);
     }
     if (SUCCEEDED(hr)) done(tag);
+    else if (kind == BN_ASK_TRASH && hr == NO_BIN) failed(tag, BN_NO_UNAVAILABLE, "there is no Recycle Bin for this, so it would be gone for good");
     else failed_with(tag, hr);
     free(what);
 }
@@ -256,7 +305,9 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     (void)kind;
     WCHAR *title = in_wide(in), *text = in_wide(in), **labels = in_wides(in);
     uint32_t cancel = in_u32(in), preferred = in_u32(in);
-    if (in_u8(in)) {
+    BOOL field = in_u8(in);
+    uint32_t destructive = field ? BN_SYS_NONE : in_u32(in);
+    if (field) {
         /* Without its field the answer would be none. */
         failed(tag, BN_NO_UNAVAILABLE, "a message box of Windows has no field for text");
         free(title), free(text);
@@ -290,6 +341,11 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     c.cButtons = count;
     c.pButtons = count ? buttons : NULL;
     c.dwCommonButtons = count ? 0 : TDCBF_OK_BUTTON;
+    /* Without a button for Enter the first one gets it, which must not be the one that loses something. */
+    if (preferred >= count && destructive < count) {
+        preferred = cancel;
+        for (UINT i = count; (preferred >= count || preferred == destructive) && i-- > 0;) preferred = i;
+    }
     c.nDefaultButton = preferred < count ? FIRST + (int)preferred : 0;
     /* Only the newer of the two libraries of this name has it. */
     ULONG_PTR cookie = bn_styles_on();

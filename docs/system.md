@@ -62,6 +62,20 @@ A request that fails is answered with `Event.Failed`. `why` is a sentence for a 
 Failures are also written to standard error, unless `App.logs` is off. Someone who closes a dialog is no failure: the
 answer then has no files, no button or no color.
 
+## Paths
+
+Every path in a request is whole, from the root or on Windows from a drive or a share: opening, showing and trashing a
+file, `CopyFiles` and the recent files. A relative one is `.Invalid` on every system before anything happens, because it
+would be read against the folder of whoever started the app.
+
+## Message boxes and menus
+
+Enter presses `preferred`. A box that names none and has a `destructive` button gives Enter to the button that cancels,
+else to the last one that loses nothing, on Linux and Windows. On macOS Enter then presses none.
+
+A menu item with a role, such as `menus.standard(.Quit)`, is carried out by the system on macOS and Linux. Linux also
+tells it as `MenuChosen`, so do not do it a second time. Windows only tells it.
+
 ## The window and the displays
 
 `Event.Window` and `Event.Displays` come once at the start and at every change. `Ask.Window` changes the window: its mode, its size and place,

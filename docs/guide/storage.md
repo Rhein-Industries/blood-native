@@ -134,7 +134,8 @@ pub fn remember(name: str) -> bool needs { web.Page } { web.save("name", name) }
 pub fn recall() -> Option<str> needs { web.Page } { web.saved("name") }
 ```
 
-`save` returns `false` if the browser did not keep the value. Most browsers stop at 5 MB.
+`save` returns `false` if the browser did not keep the value. Most browsers stop at 5 MB. For more there are the
+private files of the app, with `web.write_file` and `web.read_file`.
 
 ## Other things that are kept
 

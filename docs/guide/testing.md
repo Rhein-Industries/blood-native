@@ -44,7 +44,8 @@ test "the app greets by name" {
 ```
 
 By habit tests go into files that end in `_tests.blood`. Run them with `blood test`, or `blood test app -k "greets"` for those
-whose name has that text. The package has to depend on `rig`.
+whose name has that text. In an app, `blood-native test` does the same and can write a JUnit report: see
+[Command line](command-line.md#the-commands). The package has to depend on `rig`.
 
 A node is named by its path of keys, the same keys that `draw` gives. `native.Gauge.Estimate` measures texts roughly,
 without fonts, so tests do not depend on the machine.
@@ -118,7 +119,7 @@ app asked for, compare with `system.Ask.of(post)`. For files, provide `std.sys.M
 `console.open` drives an app in a terminal that is not there. You name nodes with a selector, and a step that a user
 could not take fails: a press on something disabled, covered or not there.
 
-<!-- blood: needs Dep { name: "console", caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true } -->
+<!-- blood: needs Dep { name: "console", caps: [.Clock, .Env, .Fs, .Process, .Stdio], allow_ffi: true } -->
 <!-- blood: needs Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true } -->
 ```blood
 test "the app greets in a terminal" {

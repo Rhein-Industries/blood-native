@@ -64,8 +64,8 @@ screen reader when it appears. Options of `base.input` also include `placeholder
 `purpose` says what a field is for: `.Text`, `.Password`, `.Email`, `.Number`, `.Phone`, `.Url`, `.Search`. It chooses
 the keys, the capitals, correction and what the system fills in. A password is never corrected or learned.
 
-Today `purpose` is what the hosts act on: Android and iOS choose the keys and what to fill in by it, and every host
-hides a password.
+Today `purpose` is what the hosts act on: Android, iOS and the web choose the keys and what to fill in by it, and
+every host hides a password.
 
 The platform field, `v.field` with `native.Field`, has more: `keyboard` (`native.Keyboard`: `kind`, `capitals`,
 `correct`, `spelling`, `label` for the return key, `look`), `autofill` (`native.Autofill`: names, addresses, cards,

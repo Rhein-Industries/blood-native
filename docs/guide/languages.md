@@ -94,10 +94,9 @@ There is no ready set of translations of these words, and no check that lists th
 
 ## What differs per platform
 
-The user's languages come from the host: the GTK host tells only the first one, the others tell all of them. A terminal
-reads them from `LANG`, `LC_ALL`, `LC_MESSAGES` and `LANGUAGE`. Right to left comes from the system's setting, on Linux
-from GTK. Time zone, clock and first weekday are not told by the GTK host: see
-[Device and environment](device-and-environment.md#what-each-host-reports).
+The user's languages come from the host. A terminal reads them from `LANG`, `LC_ALL`, `LC_MESSAGES` and `LANGUAGE`.
+Right to left comes from the system's setting, on Linux from GTK. `v.regional()` also has the time zone, the clock and
+the first weekday where the host says them: see [Device and environment](device-and-environment.md#what-each-host-reports).
 
 ## Traps
 

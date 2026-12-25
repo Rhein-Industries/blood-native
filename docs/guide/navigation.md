@@ -113,9 +113,10 @@ pub fn letter_of(url: str) -> Option<str> {
 }
 ```
 
-`appdata.LinkInbox` keeps links that the system opened the app with, and `appdata.AppLinks` says which an app claims.
-**No host in this branch gets such links from the system and hands them to the app**, and nothing registers a scheme.
-What is here is the part that does not depend on the system.
+On a desktop, an app started with `system.run` names its schemes in `system.App.schemes` and hears
+`system.Event.Link(url)`: see [Command line](command-line.md#one-app-at-a-time). In a browser the link is the address:
+see above. **No host for phones hands a link to the app yet.** `appdata.LinkInbox` keeps links, and `appdata.AppLinks`
+says which an app claims.
 
 `base.link` shows a link and opens web addresses in the browser. An address without a scheme, such as `/orders/42`, is
 only reported, with `base.link_with`.
@@ -127,7 +128,19 @@ only reported, with `base.link_with`.
 | Linux, macOS, Windows | yes | the Back key of a keyboard, the back button at the side of a mouse |
 | Android | yes | button and gesture |
 | iOS | with a keyboard | a swipe from the edge and VoiceOver's gesture |
-| Web | yes | the browser's Back button does **not** reach the app |
+| Web | yes | the browser's Back button, see below |
+
+In a browser, Back closes an open dialog. It goes back a page of the app only if the app says how deep it is, with
+`site.address` of the package `site`, and asks with `v.on_back`:
+
+<!-- blood: in fn declare(depth: u64, mut v: native.View<bool>) -->
+<!-- blood: needs Dep { name: "site" } -->
+```blood
+site.address(mut v, "/letters", depth: depth)
+```
+
+`site.on_move(mut v) { move to => … }` hears when the user goes to another address. All of this needs an app that is the
+whole page, not one in a part of a page or in a frame. [web/README.md](../../web/README.md#addresses) has the rest.
 
 On Apple's keyboards Command+[ goes back too. Pages slide where fingers point and change at once elsewhere;
 `base.nav_routes(routes, animation)` sets it for all. With reduced motion they fade. Android and iOS were not run on a

@@ -77,7 +77,7 @@ pub fn mail(mut v: native.View<MailMsg>) {
 }
 ```
 
-The Windows, macOS, iOS and Android hosts offer these actions. **The GTK and web hosts do not yet**, so give the same
+The GTK, Windows, macOS, iOS and Android hosts offer these actions. **The web host does not yet**, so give the same
 thing a button or a key as well.
 
 ## Focus
@@ -125,7 +125,7 @@ test "the search says how many it found" {
 
 | Host | Roles and names | `cx.announce` | Live texts | Actions | `cx.focus_reader` |
 |---|---|---|---|---|---|
-| Linux, GTK | GTK's accessibility | **does nothing** | only `.Status` and `.Alert` | no | no |
+| Linux, GTK | GTK's accessibility | yes | yes | yes | yes |
 | macOS | NSAccessibility | yes | yes | yes | yes |
 | Windows | UI Automation | yes | yes | yes | yes |
 | Web | ARIA and HTML elements | yes | yes | no | yes |
@@ -133,12 +133,11 @@ test "the search says how many it found" {
 | iOS | VoiceOver's interface | yes | yes | yes | yes |
 | Terminal | none | shown as a notice | no | no | no |
 
-- On Linux only the text inside a node with the role `.Status` or `.Alert` is read by itself; `live` on another node is
-  ignored there. So give a live text one of the two roles, as the first sample does. `cx.announce` does nothing, and
-  `env.can(native.CAN_ANNOUNCE)` is false.
-- The table is read from the host code. What was tried: the GTK host's accessibility interface is checked on Linux, on
-  Ubuntu 24.04. Nobody has listened to the macOS, Windows, iOS or Android host with a screen reader on a real device.
-  The web host was not tried with a screen reader either.
+- On Linux `cx.focus_reader` can put the reader on text that cannot take the keyboard focus only from GTK 4.18 on. With
+  an older GTK the text is read out, and the reader stays where it is.
+- The table is read from the host code. The GTK host is checked on Linux through the accessibility interface
+  (AT-SPI), on Ubuntu 24.04. Nobody has listened to the macOS, Windows, iOS or Android host with a screen reader on a
+  real device, and the web host was not tried with one either.
 
 ## Traps
 

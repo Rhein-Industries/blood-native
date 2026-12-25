@@ -58,16 +58,17 @@ What a host does not report keeps the start value: 800 by 600, `.Desktop`, `.Unk
 
 | | Linux (GTK) | macOS | Windows | Terminal | Web | Android | iOS |
 |---|---|---|---|---|---|---|---|
-| size, dark, motion, contrast | yes | yes | yes | size and dark | yes | yes | yes |
+| size, dark | yes | yes | yes | yes | yes | yes | yes |
+| reduced motion, high contrast | yes | yes | yes | no | yes | yes | yes |
 | `touch` | no | no | yes | no | yes | yes | yes |
-| `text_scale` | no | no | yes | no | no | yes | yes |
-| `screen_reader` | no | yes | yes | no | no | yes | yes |
-| `network` | no | yes | yes | no | on or off | no | yes |
-| languages | first only | yes | yes | from `LANG` and the like | yes | yes | yes |
-| time of day (`unix`) | no | yes | yes | yes | yes | yes | yes |
+| `text_scale` | yes | no | yes | no | yes | yes | yes |
+| `screen_reader` | yes | yes | yes | no | no | yes | yes |
+| `network` | no | yes | yes | no | yes | no | yes |
+| languages | yes | yes | yes | from `LANG` and the like | yes | yes | yes |
+| time of day (`unix`) | yes | yes | yes | yes | yes | yes | yes |
 
-On Linux, `env.unix` is 0 in a GTK window: get the time of day from
-`std.sys.Clock` outside `draw` if you need it.
+A GTK app learns that a finger was used last from `env.last_input`, not from `env.touch`. In a browser the network's
+`kind` is known only where the browser says it; else the app hears only whether it is online.
 
 Only Linux has been run on a real system. The macOS host was run against GNUstep, the Windows host under Wine, the
 web host in Playwright's browsers, and Android against its own code on a desktop computer. The iOS host was never run

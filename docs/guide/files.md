@@ -147,8 +147,18 @@ latter was never run on Windows. On macOS the package of the app has to say it, 
 | iOS, Android, web | the hosts run no jobs, see below | no |
 
 The hosts for phones and for the browser have no `run_working`. On a phone, `appdata` finds the app's folders (see
-[Storage](storage.md)), and reading a file there is up to your own code. In a browser there are no paths: see
-[web/README.md](../../web/README.md).
+[Storage](storage.md)), and reading a file there is up to your own code.
+
+In a browser there are no paths to the user's files. The package `web` picks files (`web.pick_files`), offers a
+download (`web.download`) and keeps private files of the app (`web.read_file`, `web.write_file`). The answers come as
+messages: see [web/README.md](../../web/README.md).
+
+<!-- blood: new browser -->
+```blood
+pub fn choose() needs { web.Page } { web.pick_files("import") }
+
+pub fn export(text: str) needs { web.Page } { web.download("notes.txt", std.bytes.of_str(text), "text/plain") }
+```
 
 ## Traps
 

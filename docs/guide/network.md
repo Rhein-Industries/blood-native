@@ -17,9 +17,9 @@ pub fn draw(mut v: native.View<Msg>) {
 }
 ```
 
-`network.kind` is `.Unknown` where the host does not say. `is_online` is then `true`, so that the app tries. Only the
-hosts for Windows, macOS and iOS report the network, and none of them was tried on a real system. **The GTK host on
-Linux does not report it yet**, so there it is always `.Unknown`. `expensive` and `constrained` say that the user would
+`network.kind` is `.Unknown` where the host does not say. `is_online` is then `true`, so that the app tries. The
+hosts for the web, Windows, macOS and iOS report the network. The last three were not tried on a real system. **The GTK
+host on Linux does not report it**, and neither does the Android host, so there it is always `.Unknown`. `expensive` and `constrained` say that the user would
 like the app to send little.
 
 ## Download a file with a bar

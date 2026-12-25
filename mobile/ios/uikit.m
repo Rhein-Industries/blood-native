@@ -1,4 +1,4 @@
-// Ported from nsh crates/nsh-platform-ios/src/{surface,mount,frames,system}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-platform-ios/src/{surface,mount,animation,system}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* UIKit host: what is between UIKit and the app. Events wait in a queue, and the app works them off
  * as soon as the main loop is free; what it answers changes the views at once. uikit_controller.m
  * starts all this, and uikit_view.m says what a view is. */

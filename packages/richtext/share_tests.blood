@@ -1,0 +1,180 @@
+/// Tests of working together. The first cases follow those of prosemirror-collab.
+namespace richtext
+
+/// Editors of one document, and the list between them.
+priv struct Table { list: SharedDoc, editors: Vec<Editor> }
+
+priv fn table_of(count: u64, text: str = "doc(p('<a>'))") -> Table fails { Error } {
+    let first = starter_editor(text)?
+    let editors: Vec<Editor> = []
+    for i in 0..count {
+        let e = first.clone()
+        e.share("editor $i")
+        editors.push(e)
+    }
+    Table { list: SharedDoc.new(first.schema(), first.doc()), editors }
+}
+
+/// Everything goes over the wire as text.
+priv fn sent(schema: Schema, c: Changes) -> Changes fails { Error, std.json.Bad } { Changes.from_json(schema, std.json.Value.parse(c.to_json(schema).encode())?)? }
+
+/// One editor sends until the list has taken what it did.
+priv fn sync(mut t: Table, i: u64) fails { Error, std.json.Bad } {
+    for _ in 0..4 {
+        let news = t.list.since(t.editors[i].version() ?? 0) ?? fail state_error("The list has forgotten that")
+        t.editors[i].receive(sent(t.list.schema, news)?)?
+        let .Some(own) = t.editors[i].unsent() else { return }
+        let _ = t.list.take(sent(t.list.schema, own)?)?
+    }
+}
+
+priv fn sync_all(mut t: Table) fails { Error, std.json.Bad } { for _ in 0..2 { for i in 0..t.editors.len() { sync(mut t, i)? } } }
+
+priv fn type_at(mut e: Editor, pos: u64, text: str) -> bool {
+    let tr = e.tr()
+    select_in(mut tr, Selection.cursor_at(pos))
+    (try e.apply(tr)) is .Ok(_) && e.type_text(text)
+}
+
+priv fn all_equal(t: Table) -> bool { t.editors.all({ e => e.doc() == t.list.doc && e.unsent() is .None }) }
+
+test "what one types the other gets" {
+    let t = table_of(2)?
+    assert t.editors[0].type_text("hi")
+    let own = t.editors[0].unsent() ?? fail state_error("nothing to send")
+    assert own.version == 0 && own.steps.len() == 1 && own.clients == ["editor 0"]
+    assert own.to_json(t.list.schema).encode() == "{\"version\":0,\"steps\":[{\"stepType\":\"replace\",\"from\":1,\"to\":1,\"slice\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}],\"clientIDs\":[\"editor 0\"]}"
+    sync_all(mut t)?
+    assert shown(t.editors[1]) == "doc(p('<a>hi'))" && all_equal(t)
+    assert t.editors[0].version() == Option.Some(1) && t.list.version() == 1
+}
+
+test "changes at the same time all stay, and each undoes its own" {
+    let t = table_of(2, "doc(p('one<a>'))")?
+    assert type_at(mut t.editors[0], 1, "A") && type_at(mut t.editors[1], 4, "B")
+    sync_all(mut t)?
+    assert t.list.doc.content.to_text(t.list.schema) == "AoneB" && all_equal(t)
+    assert t.editors[0].run(.Undo) && !t.editors[0].run(.Undo)
+    sync_all(mut t)?
+    assert t.list.doc.content.to_text(t.list.schema) == "oneB" && all_equal(t)
+    assert t.editors[1].run(.Undo) && t.editors[0].run(.Redo)
+    sync_all(mut t)?
+    assert t.list.doc.content.to_text(t.list.schema) == "Aone" && all_equal(t)
+}
+
+test "typing that was not sent yet is still undone in one go when others were faster" {
+    let t = table_of(2)?
+    for (time, c) in [(1000u64, "a"), (1100, "b"), (1200, "c")] {
+        t.editors[0].now = .Some(time)
+        assert t.editors[0].type_text(c)
+    }
+    assert t.editors[1].type_text("xy")
+    sync(mut t, 1)?
+    sync_all(mut t)?
+    assert all_equal(t)
+    assert t.editors[0].run(.Undo) && !t.editors[0].run(.Undo)
+    sync_all(mut t)?
+    assert t.list.doc.content.to_text(t.list.schema) == "xy" && all_equal(t)
+}
+
+test "what was written where others deleted goes, and the rest stays" {
+    let t = table_of(2, "doc(p('one two three<a>'))")?
+    assert type_at(mut t.editors[0], 6, "X")
+    let tr = t.editors[1].tr()
+    tr.transform.delete(t.list.schema, 4, 9)?
+    let _ = t.editors[1].apply(tr)?
+    sync(mut t, 1)?
+    sync_all(mut t)?
+    assert t.list.doc.content.to_text(t.list.schema) == "onethree" && all_equal(t)
+    assert t.editors[0].run(.InsertText { text: "!" })
+    sync_all(mut t)?
+    assert all_equal(t)
+}
+
+test "the cursor stays before what others write at its place, and chosen styles stay chosen" {
+    let t = table_of(2, "doc(p('ab<a>'))")?
+    assert t.editors[0].run(.ToggleMark { mark: "bold" })
+    assert type_at(mut t.editors[1], 3, " theirs")
+    sync(mut t, 1)?
+    let before = t.editors[0].state().scroll_count()
+    sync(mut t, 0)?
+    assert shown(t.editors[0]) == "doc(p('ab<a> theirs'))"
+    assert t.editors[0].state().scroll_count() == before
+    assert t.editors[0].type_text("c") && shown(t.editors[0]) == "doc(p('ab' b('c<a>') ' theirs'))"
+}
+
+test "changes of others come in however long the document may be" {
+    let limited = starter_editor("doc(p('<a>'))", [], [Extension { name: "limit", behaviors: [.Limit { limit: CharacterLimit { limit: .Some(3) } }] }])?
+    let list = SharedDoc.new(limited.schema(), limited.doc())
+    limited.share("small")
+    assert list.take(Changes { version: 0, steps: [Step.replace(1, 1, Slice.new(Fragment.of([list.schema.text("longer", [])]), 0, 0))], clients: ["other"] })?
+    limited.receive(list.since(0) ?? fail state_error("none"))?
+    assert limited.doc() == list.doc && !limited.type_text("x")
+}
+
+test "the list takes changes of its last version only, and an editor asks for no gap" {
+    let t = table_of(2)?
+    assert t.editors[0].type_text("a") && t.editors[1].type_text("b")
+    assert t.list.take(t.editors[0].unsent() ?? fail state_error("none"))?
+    assert !t.list.take(t.editors[1].unsent() ?? fail state_error("none"))?
+    assert t.list.since(2) is .None
+    // Once more what it has already does nothing.
+    let news = t.list.since(0) ?? fail state_error("none")
+    t.editors[1].receive(news)?
+    let was = t.editors[1].doc().to_owned()
+    t.editors[1].receive(news)?
+    assert t.editors[1].doc() == was
+    let late = Changes { version: 5, ..news.clone() }
+    assert (try t.editors[1].receive(late)) is .Err(_) && t.editors[1].doc() == was
+    let alone = starter_editor("doc(p('<a>'))")?
+    assert (try alone.receive(news)) is .Err(_)
+}
+
+test "what does not fit is refused and changes nothing" {
+    let t = table_of(1, "doc(p('ab<a>'))")?
+    assert t.editors[0].type_text("c")
+    let was = t.editors[0].doc().to_owned()
+    let bad = Changes { version: 0, steps: [Step.replace(40, 50, Slice.new(Fragment.new(), 0, 0))], clients: ["other"] }
+    assert (try t.editors[0].receive(bad)) is .Err(_) && t.editors[0].doc() == was
+    assert t.editors[0].version() == Option.Some(0) && t.editors[0].unsent().is_some()
+    assert (try t.list.take(bad)) is .Err(_) && t.list.version() == 0
+    let s = t.list.schema.clone()
+    for text in ["{}", "{\"version\":-1,\"steps\":[],\"clientIDs\":[]}", "{\"version\":0,\"steps\":[{}],\"clientIDs\":[]}", "{\"version\":0,\"steps\":[{\"stepType\":\"replace\"}],\"clientIDs\":[\"a\"]}", "{\"version\":0,\"steps\":[{\"stepType\":\"docAttr\",\"attr\":\"x\",\"value\":1}],\"clientIDs\":[2]}"] {
+        assert (try Changes.from_json(s, std.json.Value.parse(text)?)) is .Err(_)
+    }
+}
+
+test "three that write, style, split, delete and undo at random end with one document" {
+    let x: u64 = 7
+    let t = table_of(3, "doc(p('some words to begin with<a>') ul(li(p('item'))))")?
+    for round in 0..300 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let i = x / 7 % 3
+        let e = t.editors[i].clone()
+        let size = e.doc().content.size
+        let (a, b) = (x / 11 % size, x / 13 % size)
+        e.now = .Some(round * 300)
+        if (try e.doc().resolve(a)) is .Ok(p) && p.parent().is_textblock() {
+            let tr = e.tr()
+            select_in(mut tr, if x / 5 % 3 == 0 { Selection.between(e.doc(), a, b) } else { Selection.cursor_at(a) })
+            let _ = e.apply(tr)?
+        }
+        let _ = match x / 17 % 8 {
+            0 | 1 | 2 => e.type_text("w$round "),
+            3 => e.run(.ToggleMark { mark: "bold" }),
+            4 => press_key(mut e, "Enter"),
+            5 => e.run(.DeleteSelection),
+            6 => e.run(.Undo),
+            _ => e.run(.Redo),
+        }
+        t.editors[i] = e
+        if x / 19 % 3 == 0 { sync(mut t, x / 23 % 3)? }
+    }
+    sync_all(mut t)?
+    assert all_equal(t)
+    t.list.doc.check(t.list.schema)?
+    // Undoing everything goes without a hitch, and all still agree.
+    for i in 0..3 { for _ in 0..60 { let _ = t.editors[i].run(.Undo) } }
+    sync_all(mut t)?
+    assert all_equal(t)
+}

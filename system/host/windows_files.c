@@ -11,11 +11,56 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The way Explorer writes a path: with `\`, and without the `\\?\` before it that only programs know. */
-static void as_explorer(WCHAR *path) {
-    if (wcsncmp(path, L"\\\\?\\UNC\\", 8) == 0) memmove(path + 1, path + 7, (wcslen(path + 7) + 1) * sizeof *path);
-    else if (wcsncmp(path, L"\\\\?\\", 4) == 0) memmove(path, path + 4, (wcslen(path + 4) + 1) * sizeof *path);
-    for (WCHAR *c = path; *c; c++) if (*c == L'/') *c = L'\\';
+/* --- Paths --- */
+
+static BOOL parts(WCHAR c) { return c == L'\\' || c == L'/'; }
+static BOOL is_name(const WCHAR *s, size_t n, const WCHAR *name) { return n == wcslen(name) && _wcsnicmp(s, name, n) == 0; }
+
+/* Whether `s` is a device in every folder: `nul`, and also `nul.txt`. */
+static BOOL is_device(const WCHAR *s, size_t n) {
+    static const WCHAR *const names[] = {L"CON", L"PRN", L"AUX", L"NUL", L"CONIN$", L"CONOUT$"};
+    for (size_t i = 0; i < n; i++) if (s[i] == L'.') n = i;
+    while (n && s[n - 1] == L' ') n--;
+    for (size_t i = 0; i < ARRAYSIZE(names); i++) if (is_name(s, n, names[i])) return TRUE;
+    /* The small numbers count, too. */
+    return n == 4 && (is_name(s, 3, L"COM") || is_name(s, 3, L"LPT")) && ((s[3] >= L'1' && s[3] <= L'9') || s[3] == 0xb9 || s[3] == 0xb2 || s[3] == 0xb3);
+}
+
+BOOL as_explorer(WCHAR *path) {
+    if (wcsncmp(path, L"\\\\?\\", 4) != 0) {
+        if (parts(path[0]) && parts(path[1]) && (path[2] == L'?' || path[2] == L'.') && parts(path[3])) return FALSE;
+        for (WCHAR *c = path; *c; c++) if (*c == L'/') *c = L'\\';
+        return TRUE;
+    }
+    /* Behind these letters Windows takes a name as it is. Without them it drops dots and spaces at the end, among others,
+     * and would open or throw away another file. */
+    WCHAR *plain = path + 4, *at;
+    if (_wcsnicmp(plain, L"UNC\\", 4) == 0) {
+        WCHAR *share = wcschr(plain + 4, L'\\');
+        at = plain + 4;
+        plain += 2;
+        if (!share || !share[1] || share[1] == L'\\') return FALSE;
+    } else if (((plain[0] >= L'a' && plain[0] <= L'z') || (plain[0] >= L'A' && plain[0] <= L'Z')) && plain[1] == L':' && plain[2] == L'\\') at = plain + 3;
+    else return FALSE;
+    if (wcslen(plain) >= MAX_PATH) return FALSE;
+    while (*at) {
+        size_t n = wcscspn(at, L"\\");
+        if (!n || at[n - 1] == L'.' || at[n - 1] == L' ' || wcscspn(at, L"/") < n || is_device(at, n)) return FALSE;
+        at += n + (at[n] != 0);
+    }
+    if (plain == path + 6) plain[0] = L'\\';
+    memmove(path, plain, (wcslen(plain) + 1) * sizeof *path);
+    return TRUE;
+}
+
+BOOL same_path(const WCHAR *a, const WCHAR *b) {
+    WCHAR *x = copy_wide(a), *y = copy_wide(b);
+    /* One that cannot be written otherwise is compared as it is. */
+    as_explorer(x);
+    as_explorer(y);
+    BOOL same = _wcsicmp(x, y) == 0;
+    free(x), free(y);
+    return same;
 }
 
 static BOOL is_whole(const WCHAR *path) { return (*path && path[1] == L':' && path[2] == L'\\') || (path[0] == L'\\' && path[1] == L'\\'); }
@@ -65,8 +110,7 @@ static void set_up(IFileDialog *d, const Wanted *w, BOOL folders) {
     if (*w->name) IFileDialog_SetFileName(d, w->name);
     if (*w->folder) {
         IShellItem *at = NULL;
-        as_explorer(w->folder);
-        if (SUCCEEDED(SHCreateItemFromParsingName(w->folder, NULL, &IID_IShellItem, (void **)&at))) IFileDialog_SetFolder(d, at);
+        if (as_explorer(w->folder) && SUCCEEDED(SHCreateItemFromParsingName(w->folder, NULL, &IID_IShellItem, (void **)&at))) IFileDialog_SetFolder(d, at);
         DROP(at);
     }
     if (w->count && !folders) {
@@ -194,9 +238,8 @@ void files_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     HRESULT hr;
     if (kind == BN_ASK_OPEN_URL) hr = open_with_shell(what);
     else {
-        as_explorer(what);
         /* Windows would look for a program of that name elsewhere. */
-        if (!is_whole(what)) hr = E_INVALIDARG;
+        if (!as_explorer(what) || !is_whole(what)) hr = E_INVALIDARG;
         else if (GetFileAttributesW(what) == INVALID_FILE_ATTRIBUTES) hr = HRESULT_FROM_WIN32(GetLastError());
         else hr = kind == BN_ASK_OPEN_PATH ? open_with_shell(what) : kind == BN_ASK_REVEAL ? reveal(what) : trash(what);
     }
@@ -394,8 +437,7 @@ void recent_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     (void)kind, (void)owner;
     uint8_t what = in_u8(in);
     WCHAR *path = what == ADD || what == FORGET ? in_wide(in) : NULL;
-    if (path) as_explorer(path);
-    if (path && !is_whole(path)) failed(tag, BN_NO_INVALID, "the path is not an absolute one");
+    if (path && (!as_explorer(path) || !is_whole(path))) failed(tag, BN_NO_INVALID, "Windows has no such absolute path");
     else if (what == ADD && GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) failed_with(tag, HRESULT_FROM_WIN32(GetLastError()));
     else {
         if (what == ADD) {

@@ -24,7 +24,13 @@ static int function_key(const char *key) {
     return n >= 1 && n <= 24 ? n : 0;
 }
 
-/* The key that types a character without Shift, on the keyboard that the user has. 0 if there is none. */
+/* Where these are on the keyboard of the United States, whose names for them Windows uses. */
+static const struct { WCHAR letter; UINT key; } american[] = {
+    {L'=', VK_OEM_PLUS}, {L'-', VK_OEM_MINUS}, {L',', VK_OEM_COMMA}, {L'.', VK_OEM_PERIOD}, {L';', VK_OEM_1}, {L'/', VK_OEM_2}, {L'`', VK_OEM_3},
+    {L'[', VK_OEM_4}, {L'\\', VK_OEM_5}, {L']', VK_OEM_6}, {L'\'', VK_OEM_7},
+};
+
+/* The key that types a character without Shift, on the keyboard that the user has, else on the American one. 0 if there is none. */
 static UINT key_of(const char *key) {
     int i = named(key), f = function_key(key);
     if (i >= 0) return names[i].key;
@@ -32,9 +38,12 @@ static UINT key_of(const char *key) {
     if (key[0] >= 'a' && key[0] <= 'z' && !key[1]) return (UINT)(key[0] - 'a' + 'A');
     if (key[0] >= '0' && key[0] <= '9' && !key[1]) return (UINT)key[0];
     WCHAR *w = wide(key);
-    SHORT found = w[0] && !w[1] ? VkKeyScanW(w[0]) : -1;
+    WCHAR letter = w[0] && !w[1] ? w[0] : 0;
+    SHORT found = letter ? VkKeyScanW(letter) : -1;
     free(w);
-    return found != -1 && !(found >> 8 & 0xff) ? (UINT)(found & 0xff) : 0;
+    if (found != -1 && !(found >> 8 & 0xff)) return (UINT)(found & 0xff);
+    for (size_t k = 0; k < ARRAYSIZE(american); k++) if (american[k].letter == letter) return american[k].key;
+    return 0;
 }
 
 WCHAR *keys_label(uint8_t mods, const char *key) {

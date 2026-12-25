@@ -58,12 +58,9 @@ GdkTexture *bn_kept_picture(const char *address) {
 typedef struct { char *name, *family; int weight, own_weight; gboolean italic, own_italic, any_weight; } Face;
 static GPtrArray *faces;
 
-static gboolean has_file(FcPattern *p, const char *path) {
-    FcChar8 *file;
-    return FcPatternGetString(p, FC_FILE, 0, &file) == FcResultMatch && !strcmp((const char *)file, path);
-}
+static void drop_face(gpointer data) { Face *f = data; g_free(f->name); g_free(f->family); g_free(f); }
 
-static void add_face(FcPattern *p, BnFont f, char *name) {
+static void add_face(FcPattern *p, BnFont f, const char *name) {
     FcChar8 *family;
     int slant = FC_SLANT_ROMAN;
     double weight = FC_WEIGHT_REGULAR;
@@ -74,13 +71,35 @@ static void add_face(FcPattern *p, BnFont f, char *name) {
     n->any_weight = FcPatternGetDouble(p, FC_WEIGHT, 0, &weight) == FcResultTypeMismatch;
     n->name = g_strdup(name);
     n->family = g_strdup((const char *)family);
-    n->own_weight = n->any_weight ? 400 : (int)FcWeightToOpenTypeDouble(weight);
+    n->own_weight = n->any_weight ? f.weight ? f.weight : 400 : (int)FcWeightToOpenTypeDouble(weight);
     n->own_italic = slant != FC_SLANT_ROMAN;
     n->weight = f.weight ? f.weight : n->own_weight;
     n->italic = f.slant ? f.slant == 2 : n->own_italic;
     if (f.weight) n->any_weight = FALSE;
-    if (!faces) faces = g_ptr_array_new();
+    if (!faces) faces = g_ptr_array_new_with_free_func(drop_face);
+    /* A later one takes the place of the same face. */
+    for (guint i = 0; i < faces->len; i++) {
+        Face *was = g_ptr_array_index(faces, i);
+        if (g_ascii_strcasecmp(was->name, name) || was->weight != n->weight || was->any_weight != n->any_weight || was->italic != n->italic) continue;
+        g_ptr_array_remove_index(faces, i);
+        break;
+    }
     g_ptr_array_add(faces, n);
+}
+
+/* The faces in a file, and with `name` what the app calls them. FALSE if there are none. */
+static gboolean add_faces(const char *path, BnFont f, const char *name) {
+    FcFontSet *in = FcFontSetCreate();
+    gboolean found = in && FcFileScan(in, NULL, NULL, NULL, (const FcChar8 *)path, FcFalse) && in->nfont > 0, varies = FALSE;
+    FcBool on;
+    /* One with axes is listed once more for each style that it has a name for. */
+    for (int i = 0; found && i < in->nfont; i++) varies |= FcPatternGetBool(in->fonts[i], FC_VARIABLE, 0, &on) == FcResultMatch && on;
+    for (int i = 0; found && *name && i < in->nfont; i++) {
+        if (varies && !(FcPatternGetBool(in->fonts[i], FC_VARIABLE, 0, &on) == FcResultMatch && on)) continue;
+        add_face(in->fonts[i], f, name);
+    }
+    if (in) FcFontSetDestroy(in);
+    return found;
 }
 
 /* What is wrong with it, or NULL. */
@@ -98,16 +117,9 @@ static const char *keep_font(BnFont f, char *name) {
         if (fd < 0) return "there is no memory for this font";
         path = g_strdup_printf("/proc/self/fd/%d", fd);
     } else path = bn_dup(f.path);
-    gboolean found = FALSE;
-    if (bn_add_font(path)) {
-        FcFontSet *all = FcConfigGetFonts(NULL, FcSetApplication);
-        for (int i = 0; all && i < all->nfont; i++) {
-            if (!has_file(all->fonts[i], path)) continue;
-            found = TRUE;
-            if (*name) add_face(all->fonts[i], f, name);
-        }
-    }
-    if (!found && fd >= 0) close(fd);
+    gboolean found = add_faces(path, f, name);
+    if (found) bn_add_font(path);
+    else if (fd >= 0) close(fd);
     g_free(path);
     return found ? NULL : "there is no font in it that this system can read";
 }

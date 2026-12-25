@@ -312,6 +312,8 @@ static void set_hint(BnView *v, BnField f, const char *hint) {
     if (!same) bn_view_speak(v);
 }
 
+static gboolean refonting; /* the content is what the app said last; what was typed since then is not in it */
+
 static void set_field(BnView *v, BnIn *in) {
     static const GtkInputPurpose purposes[] = {GTK_INPUT_PURPOSE_FREE_FORM, GTK_INPUT_PURPOSE_PASSWORD, GTK_INPUT_PURPOSE_EMAIL, GTK_INPUT_PURPOSE_NUMBER, GTK_INPUT_PURPOSE_PHONE, GTK_INPUT_PURPOSE_URL, GTK_INPUT_PURPOSE_FREE_FORM};
     BnField f = bn_field(in);
@@ -340,7 +342,7 @@ static void set_field(BnView *v, BnIn *in) {
         gtk_editable_set_editable(GTK_EDITABLE(t), !f.read_only);
         gtk_editable_set_alignment(GTK_EDITABLE(t), f.align == BN_ALIGN_CENTER ? 0.5f : f.align == BN_ALIGN_END ? 1 : 0);
     }
-    put_text(v, text);
+    if (!refonting) put_text(v, text);
     g_free(text);
     g_free(hint);
 }
@@ -440,9 +442,7 @@ static void set_control(BnView *v, BnIn *in) {
         break;
     }
     case BN_PROGRESS: {
-        gboolean moves = TRUE;
-        g_object_get(gtk_widget_get_settings(w), "gtk-enable-animations", &moves, NULL);
-        gboolean on = c.value < 0 && moves;
+        gboolean on = c.value < 0 && bn_moves();
         if (c.value >= 0) gtk_progress_bar_set_fraction(GTK_PROGRESS_BAR(w), MIN(c.value, 1));
         else gtk_progress_bar_pulse(GTK_PROGRESS_BAR(w));
         gtk_progress_bar_set_pulse_step(GTK_PROGRESS_BAR(w), 0.02);
@@ -501,7 +501,7 @@ static void set_text(BnView *v, BnIn *in) {
         gtk_label_set_yalign(l, bn_text_at(v->layout));
         uint32_t selected = bn_selection_of(v->layout);
         set_rule(v, selected ? bn_selection_rule(selected) : NULL);
-        gtk_label_set_justify(l, t.align == BN_ALIGN_CENTER ? GTK_JUSTIFY_CENTER : (t.align == BN_ALIGN_END) != rtl ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
+        gtk_label_set_justify(l, t.align == BN_ALIGN_CENTER ? GTK_JUSTIFY_CENTER : t.align == BN_ALIGN_JUSTIFY ? GTK_JUSTIFY_FILL : (t.align == BN_ALIGN_END) != rtl ? GTK_JUSTIFY_RIGHT : GTK_JUSTIFY_LEFT);
     } else {
         v->drawn_over = FALSE;
         if (v->inner) bn_view_set_inner(v, NULL);
@@ -518,6 +518,7 @@ const char *bn_link_at(BnView *v, double x, double y) {
     if (!v->links || !v->layout) return NULL;
     graphene_point_t from = bn_text_fit(v->layout, bn_inside(v, &v->look, v->frame.w, v->frame.h));
     int at, trailing;
+    if (!bn_is_line_shown(v->layout, y - (double)from.y)) return NULL;
     if (!pango_layout_xy_to_index(v->layout, bn_units(x - (double)from.x), bn_units(y - (double)from.y), &at, &trailing)) return NULL;
     for (guint i = 0; i < v->links->len; i++) {
         BnLink *l = &g_array_index(v->links, BnLink, i);
@@ -551,6 +552,7 @@ static void set_image(BnView *v, BnIn *in) {
 
 static void read_content(BnView *v) {
     BnIn in = {v->content, v->content + v->content_len, 0};
+    v->letters = bn_largest_letters(v->content, v->content_len, v->kind);
     switch (v->kind) {
     case BN_KIND_TEXT: set_text(v, &in); break;
     case BN_KIND_IMAGE: set_image(v, &in); break;
@@ -572,6 +574,8 @@ void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len) {
 }
 
 void bn_view_refont(BnView *v) {
+    refonting = TRUE;
     if (v->content && (v->kind == BN_KIND_TEXT || v->kind == BN_KIND_INPUT)) read_content(v);
+    refonting = FALSE;
     gtk_widget_queue_draw(GTK_WIDGET(v));
 }

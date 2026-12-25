@@ -248,6 +248,7 @@ with them, and `rm -rf .blood` in your worktree as the very last step before you
 # Part five: work packages and landing
 
 - The audit against nsh is in `$S/audit/audit.json`; `python3 $S/gap.py "<package>"` prints the gaps of a work package.
+- Waiting for a landing can take longer than the two hours a background command may run. After 115 minutes land.sh ends with exit 75: your branch keeps its place, just call it again with the same worktree. Do not poll it with other commands. Stopping the call yourself takes the branch out of the queue.
 - The trunk is `nsh-port`. A branch gets there only through `$S/land.sh <worktree>` (see its head for the exit codes;
   `$S/land.log` lists what landed). Nobody commits in /home/user/blood-native.
 - `core` lands there too. From then on `git merge nsh-port` is what part four calls `git merge core`.

@@ -141,6 +141,17 @@ def t_hosts():
     order([]); w=branch('one',{'win.blood':'1'}); os.mkdir(w+'/scripts'); open(w+'/scripts/check-hosts.sh','w').write('#!/bin/sh\n[ ! -f bad.blood ] || { echo "bad.blood:1: error in $GNUSTEP_ROOT"; exit 1; }\n'); os.chmod(w+'/scripts/check-hosts.sh',0o755); sh('git add -A && git commit -qm hosts',w)
     open(W+'/s/hosts.env','w').write('# what they need\nGNUSTEP_ROOT=/opt/g\n'); end(land(w),0); n=len(tests()); sh('git fetch -q origin nsh-port:refs/heads/seen',W+'/r'); g=land(branch('good',{'good.blood':'1'})); b=land(branch('bad',{'bad.blood':'1'}))
     o=end(b,5); end(g,0); assert '/opt/g' in o and 'does not compile' in log() and 'bad.blood' not in files() and 'good.blood' in files() and len(tests())-n<=2,(o,tests())
+def t_limit():
+    "the call ends at its limit, or is killed: the branch keeps its place, and the next call hears the end of the same run"
+    order([B()]); w=branch('one',{'one.blood':'1'}); o=end(land(w,LAND_CALL='1'),75); assert 'keeps its place' in o
+    p=land(w); time.sleep(1); p.kill(); p.wait(); q=land(w); r=land(w); time.sleep(1); assert len([n for n in os.listdir(W+'/s/queue') if n.endswith('.json')])==1; order([{'who':'A','since':0}])
+    for x in (q,r): o=end(x,0); assert 'waits already' in o and 'landed' in o,o
+    assert tests()==[False] and 'one.blood' in files() and not os.listdir(W+'/s/queue'),(tests(),os.listdir(W+'/s/queue'))
+def t_withdrawn():
+    "a call that is stopped takes its branch out of the queue, also with a steward"
+    order([B()]); shutil.copy(SCRIPT,W+'/s/land.py'); e={**os.environ,'LAND_ROOT':W+'/s','LAND_REPO':W+'/r','LAND_NAME':'A','LAND_LOOK':'0.3','LAND_WAIT':'0.3','LAND_WRITES':'A'}
+    s=subprocess.Popen(['python3',STEWARD],env=e,stdout=open(W+'/s/steward.log','a'),stderr=subprocess.STDOUT); time.sleep(0.5); p=land(branch('one',{'one.blood':'1'})); q=land(branch('two',{'two.blood':'1'})); time.sleep(1.5)
+    p.terminate(); assert p.wait(5)==143; order([{'who':'A','since':0}]); end(q,0); assert 'two.blood' in files() and 'one.blood' not in files(),files(); s.terminate(); s.wait(5)
 def t_taken():
     "the turn is given to B during a run: what it proves waits, B's turn is respected"
     order([{'who':'A','since':0,'first':time.time(),'go':time.time()}]); p=land(branch('one',{'one.blood':'1'}),SECS='3'); until(tests); order([B(),{'who':'A','since':0}])

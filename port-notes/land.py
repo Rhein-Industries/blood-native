@@ -11,7 +11,9 @@ once what waits, with less priority than a landing, so that whoever breaks a tes
 comes, what was proved on the trunk as it is then goes out right away, and a run on it goes on with full priority. If
 another machine landed in between, all tests run again on the new trunk, but then most is compiled.
 After it says landed: `git merge nsh-port` before you go on in your worktree.
-Exit codes: 0 landed; 2 uncommitted files; 3 conflict with the trunk; 5 type check; 6 tests; 7 trunk or push.
+Exit codes: 0 landed; 2 uncommitted files; 3 conflict with the trunk; 5 type check; 6 tests; 7 trunk or push; 75 it still
+waits after nearly two hours, the longest a background command may take: the branch keeps its place, call this again
+with the same worktree to hear the end. Stopping the call (SIGTERM) before that takes the branch out of the queue.
 """
 import fcntl, json, os, random, re, signal, subprocess, sys, time
 
@@ -26,6 +28,7 @@ GENERATED = {'package.lock', 'examples/gallery/main.blood'}
 MEMBERS = 'workspace.blood'    # its list of members is joined name by name, not line by line
 MOST = 10    # branches in one landing
 LONG = int(os.environ.get('LAND_LONG', 1800))    # seconds of a turn
+CALL = int(os.environ.get('LAND_CALL', 6900))    # seconds after which a call that waits says so and ends
 NEED = int(os.environ.get('LAND_NEED', 720))    # what a landing needs of it
 FREE = int(os.environ.get('LAND_FREE', 600))    # after which a machine without a place in the order lands
 WAIT = float(os.environ.get('LAND_WAIT', 12))    # seconds between two looks at the order while nothing runs
@@ -107,7 +110,7 @@ def finish(req, code, text, detail=''):
 def alive(pid):
     try:
         os.kill(pid, 0)
-        return True
+        return open(f'/proc/{pid}/stat').read().rsplit(')', 1)[1].split()[0] != 'Z'  # ended, but nobody asked how
     except OSError:
         return False
 
@@ -508,9 +511,40 @@ def publish(order):
     return not p['own'] and bool(waiting())
 
 
-def main():
+def call():
+    """What an agent starts. The work is done by a process of its own, so that no limit of the caller ends it."""
     if len(sys.argv) != 2 or not os.path.isdir(sys.argv[1]):
         sys.exit(__doc__)
+    w, start, p = os.path.realpath(sys.argv[1]), time.time(), None
+    what = (out('branch', '--show-current', cwd=w), out('rev-parse', 'HEAD', cwd=w))
+    os.makedirs(Q, exist_ok=True)
+    same = [r for r in waiting() if (r['branch'], r['commit']) == what and r.get('out')]
+    if same and not out('status', '--short', cwd=w):
+        said, pid = same[-1]['out'], same[-1]['pid']
+        print('waits already, since', time.strftime('%H:%M', time.gmtime(os.stat(said).st_ctime)), flush=True)
+    else:
+        said = f'{S}/tmp/call-{time.time_ns()}.out'
+        p = subprocess.Popen([sys.executable, os.path.abspath(__file__), w], stdout=open(said, 'w'), stderr=subprocess.STDOUT,
+                             stdin=subprocess.DEVNULL, env={**os.environ, 'LAND_OUT': said}, start_new_session=True)
+        pid = p.pid
+
+    def stop(*_):
+        alive(pid) and os.kill(pid, signal.SIGTERM)
+        p and p.wait()
+        sys.exit(143)
+    signal.signal(signal.SIGTERM, stop)
+    while p.poll() is None if p else alive(pid):
+        if time.time() - start > CALL:
+            print('It still waits and keeps its place. Call this again with the same worktree to hear the end.')
+            return 75
+        time.sleep(0.5)
+    text = open(said).read()
+    code = re.search(r'\nexit (\d+)\n$', text)
+    print(text[:code.start()] if code else text)
+    return int(code[1]) if code else (p.returncode if p else 7)
+
+
+def work():
     w = os.path.realpath(sys.argv[1])
     b = out('branch', '--show-current', cwd=w)
     if b in ('', 'main', TRUNK):
@@ -526,7 +560,7 @@ def main():
         print(f'nothing to land: {c[:7]} is in the trunk already')
         return 0
     os.makedirs(Q, exist_ok=True)
-    req = {'branch': b, 'commit': c, 'worktree': w, 'pid': os.getpid(), 'file': f'{Q}/{time.time_ns()}-{b.replace("/", "-")}.json'}
+    req = {'branch': b, 'commit': c, 'worktree': w, 'pid': os.getpid(), 'out': os.environ.get('LAND_OUT'), 'file': f'{Q}/{time.time_ns()}-{b.replace("/", "-")}.json'}
     with open(req['file'] + '.tmp', 'w') as f:
         json.dump(req, f)
     os.replace(req['file'] + '.tmp', req['file'])
@@ -564,6 +598,19 @@ def main():
         if d.f_bavail * d.f_frsize < 24e9:
             subprocess.run(['rm', '-rf', w + '/.blood'])
     return r['code']
+
+
+def main():
+    if 'LAND_OUT' not in os.environ:
+        return call()
+    code = 7
+    try:
+        code = work()
+    except SystemExit as e:
+        code = e.code
+    finally:
+        print(f'\nexit {code}', flush=True)
+    return code
 
 
 sys.exit(main())

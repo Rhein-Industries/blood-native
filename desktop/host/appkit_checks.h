@@ -42,7 +42,7 @@ void control(uint64_t id, int kind, double value, const char *label);
 void scrolls(uint64_t id, int x, int y, BnScroll more); /* a node that scrolls so. `by_user` and the zoom of nothing said are as usual */
 
 void check(BOOL ok, const char *what, const char *file, int line);
-#define CHECK(x) check((x), #x, __FILE_NAME__, __LINE__)
+#define CHECK(x) check((x) != 0, #x, __FILE_NAME__, __LINE__)
 
 typedef struct { int kind; uint64_t id; double a, b, c, d; uint32_t mods, code; char text[256]; } Seen;
 extern Seen seen[512];

@@ -201,6 +201,7 @@ export class Views {
       case 29: case 30: return
       case 31: this.host.fullscreen(r.flag()); return
       case 37: this.host.setAppearance(r.u8()); return
+      case 58: { const rtl = r.flag(); this.host.setLanguage(r.text(), rtl); return }
       case 38: { const now = r.flag(); this.host.announce(r.text(), now); return }
       case 47: { const finger = r.u32(); this.host.input.fingers.given(finger, r.u64()); return }
       case 48: this.host.input.drops.may = r.flag(); return

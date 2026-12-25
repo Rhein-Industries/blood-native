@@ -1,0 +1,179 @@
+// Ported in part from nsh crates/nsh-core/src/image.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Pictures that the app has as bytes or as pixels, how loading one stands, and what shows as a picture.
+///
+///     fn on(mut s: Reader, move m: Msg, mut cx: native.Cx<Msg>) {
+///         match m {
+///             .CoverCame(bytes) => cx.keep_picture("cover", .Encoded(bytes))
+///             .Drawn { w, h, rgba } => cx.keep_picture("page", .Pixels { w, h, rgba })
+///             .Export => cx.snapshot(["chart"], 2.0)
+///         }
+///     }
+///
+///     fn draw(s: Reader, mut v: native.View<Msg>) {
+///         v.image("cover", native.Image { uri: native.kept("cover") }, style.new().w(200.0))
+///         if v.picture_state("cover") is .Failed(why) { v.text("why", why) }
+///         v.canvas("chart", style.new().size(400.0, 300.0), chart(s), s.rev)
+///         if v.snapshot_of("chart") is .Some(.Png(bytes)) { v.send(.Save(bytes)) }
+///     }
+///
+/// The platform decodes pictures. What it takes besides PNG and JPEG depends on it.
+namespace native
+
+/// A picture that the app has in memory.
+@derive(Eq) pub enum Picture {
+    /// The content of a file, such as a PNG or a JPEG.
+    Encoded(Vec<u8>)
+    /// Rows from top to bottom without gaps, four bytes for each pixel: red, green, blue and how opaque it is, by which the
+    /// others are not multiplied. Pixels that are missing at the end are clear.
+    Pixels { w: u32, h: u32, rgba: Vec<u8> }
+}
+
+/// How the picture of an image node stands.
+@derive(Eq, Show) pub enum PictureState {
+    /// Nothing was heard of it so far.
+    Waiting
+    /// So many bytes of it are there. `total` is `0` where nobody says how many there will be.
+    Loading { got: u64, total: u64 }
+    /// It shows. The size is in pixels, `0` on a host that does not tell.
+    Shown { w: u32, h: u32 }
+    /// It cannot be read, and why, if the host tells.
+    Failed(str)
+}
+
+/// What came of `Cx.snapshot`.
+@derive(Eq) pub enum Snapshot {
+    /// The content of a PNG file.
+    Png(Vec<u8>)
+    /// Why there is none.
+    Failed(str)
+}
+
+/// The address of a picture that the app keeps with `Cx.keep_picture`, for `Image.uri` and for what a canvas draws.
+pub fn kept(name: str) -> str { "kept:$name" }
+
+// How a kept picture is known to the core: how often it changed, so that nodes with it are another content then, and its
+// size, so that the layout need not ask for it.
+@derive(Copy) struct KeptPicture { rev: u64, w: u32 = 0, h: u32 = 0 }
+
+// What is known of the picture with this address in a node.
+struct PictureLoad { uri: str, state: PictureState = .Waiting }
+
+/// Hands the platform a picture to have under `name` until it is dropped or another one is kept under that name, which
+/// then shows wherever the first one did. For each new picture of a video or a camera that is fast enough to do it
+/// every frame, as `Pixels`. Nodes and drawings show it by the address `native.kept(name)`. So far the GTK host alone has it.
+pub fn Cx.keep_picture<Msg>(mut cx: Cx<Msg>, name: str, move picture: Picture) { cx.commands.push(.KeepPicture { name: name.clone(), picture: move picture }) }
+
+/// Lets go of a picture that nothing shows any more.
+pub fn Cx.drop_picture<Msg>(mut cx: Cx<Msg>, name: str) { cx.commands.push(.DropPicture(name.clone())) }
+
+/// Makes a picture of the node at a path of keys and all that is in it, as it looks at the end of this update, with
+/// `scale` pixels to a point, or with those of the screen for `0.0`. What becomes of it, `View.snapshot_of` says. It has
+/// no background but the node's own, and what the platform draws by itself, such as a web page, may be missing in it. So far
+/// the GTK host alone does it. The others never answer.
+pub fn Cx.snapshot<Msg>(mut cx: Cx<Msg>, path: [str], scale: f64 = 0.0) { cx.commands.push(.Snapshot { id: id_in(cx.at, path), scale }) }
+
+/// How the picture of the image called `key`, declared before in this container, stands. It begins anew with another address.
+/// So far the GTK host alone says how large it is or why it cannot be read, and no host how much of it is there.
+pub fn View.picture_state<Msg>(mut v: View<Msg>, key: str) -> PictureState {
+    let .Some(id) = v.latest(key) else { return .Waiting }
+    let uri = ""
+    let _ = v.amend(id) { mut n =>
+        n.wants |= WANTS_LOAD
+        if n.content is .Image(i) { uri = i.uri.clone() }
+    }
+    if v.mem.loads.lookup(id) is .Some(l) && l.uri == uri { return l.state.clone() }
+    v.mem.loads.insert(id, PictureLoad { uri: move uri })
+    .Waiting
+}
+
+/// The picture that was made of the node called `key`, declared before in this container, right when it is there: see
+/// `Cx.snapshot`.
+pub fn View.snapshot_of<Msg>(mut v: View<Msg>, key: str) -> Option<Snapshot> {
+    let .Some(id) = v.latest(key) else { return .None }
+    let hit = v.event is .Some(e) && e.id == id && e.input is .Snapshot(_)
+    if !hit { return .None }
+    match std.mem.replace(mut v.event, .None) {
+        .Some(e) => match e.input { .Snapshot(s) => .Some(s.clone()), _ => .None }
+        .None => .None
+    }
+}
+
+fn Memory.load_of(mut m: Memory, id: u64, move state: PictureState) {
+    let .Some(l) = m.loads.lookup(id) else { return }
+    let uri = l.uri.clone()
+    m.loads.insert(id, PictureLoad { uri: move uri, state: move state })
+}
+
+/// Whether it loaded, from a host that says no more than that.
+fn Memory.loaded(mut m: Memory, id: u64, ok: bool) {
+    let .Some(l) = m.loads.lookup(id) else { return }
+    if ok && !(l.state is .Shown { .. }) { m.load_of(id, .Shown { w: 0, h: 0 }) }
+    if !ok && !(l.state is .Failed(_)) { m.load_of(id, .Failed("")) }
+}
+
+fn Memory.keep_picture(mut m: Memory, name: str, picture: Picture) {
+    let rev = m.revs + 1
+    m.revs = rev
+    let (w, h): (u32, u32) = match picture {
+        .Pixels { w, h, .. } => (w, h)
+        .Encoded(bytes) => match images.upright_size(bytes) { .Some(p) => (p.w, p.h), .None => (0, 0) }
+    }
+    m.pictures.insert(name.clone(), KeptPicture { rev, w, h })
+}
+
+/// The address by which a host sees the picture at `uri`: a kept one has a number behind it that changes with it.
+priv fn Memory.address(m: Memory, uri: str) -> Option<(str, layout.Size)> {
+    if m.pictures.is_empty() || !uri.starts_with("kept:") { return .None }
+    let .Some(p) = m.pictures.lookup(uri[5..]) else { return .None }
+    .Some(("$uri#${p.rev}", layout.Size { w: p.w.to_f64(), h: p.h.to_f64() }))
+}
+
+/// Gives `i` the address and the size of the picture that is kept, if it shows one.
+fn Memory.find_picture(m: Memory, mut i: Image) {
+    let .Some((uri, size)) = m.address(i.uri) else { return }
+    i.uri = move uri
+    let by = if i.density > 0.0 { i.density } else { 1.0 }
+    if i.size == (layout.Size {}) { i.size = layout.Size { w: size.w / by, h: size.h / by } }
+}
+
+/// The same for all that a drawing shows. Returns what its `rev` is with that.
+fn Memory.find_pictures(m: Memory, mut d: draw.Drawing, rev: u64) -> u64 {
+    let now = rev
+    if m.pictures.is_empty() { return now }
+    for op in mut d.ops {
+        if op is .Image { uri, src, dst } && m.address(uri) is .Some((found, _)) {
+            for i in 0..found.len() { now = mix(now, found.byte(i).to_u64()) }
+            op = .Image { uri: move found, src, dst }
+        }
+    }
+    now
+}
+
+/// How large a picture is whose size is known: in what is open it keeps its shape.
+fn size_of_picture(size: layout.Size, known_w: Option<f64>, known_h: Option<f64>) -> layout.LeafSize {
+    let w = known_w ?? match known_h { .Some(h) if size.h > 0.0 => size.w * h / size.h, _ => size.w }
+    let h = known_h ?? if known_w.is_some() && size.w > 0.0 { size.h * w / size.w } else { size.h }
+    layout.LeafSize { w, h, baseline: h }
+}
+
+/// What a host sends for `Cx.snapshot`: a `data:` URL of the PNG, or why there is none.
+fn snapshot_from(ok: bool, text: str) -> Snapshot {
+    if !ok { return .Failed(text.clone()) }
+    try { let (_, bytes) = images.decode_data_uri(text)?; .Png(move bytes) } catch { e => .Failed(e.message()) }
+}
+
+/// Writes four bytes for each of its pixels, whatever `rgba` has.
+fn Out.picture(mut o: Out, p: Picture) {
+    match p {
+        .Encoded(bytes) => { o.u8(0); o.u32(0); o.u32(0); o.u32(bytes.len().to_u32()); o.b.push_bytes(bytes) }
+        .Pixels { w, h, rgba } => {
+            let need = w.to_u64() * h.to_u64() * 4
+            // A picture of more than 1 GB is none.
+            if need > 0x40000000 { o.u8(1); o.u32(0); o.u32(0); o.u32(0); return }
+            o.u8(1); o.u32(w); o.u32(h); o.u32(need.to_u32())
+            let there = std.num.min(need, rgba.len())
+            o.b.push_bytes(rgba[0..there])
+            for _ in there..need { o.b.push_byte(0) }
+        }
+    }
+}

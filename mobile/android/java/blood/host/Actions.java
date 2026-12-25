@@ -29,9 +29,15 @@ final class Actions {
         if (a != null) a.setTitle(title);
     }
 
-    static void copy(Context context, String text) {
+    /** @param html the same with its look, or null */
+    static void copy(Context context, String text, String html) {
         ClipboardManager board = context.getSystemService(ClipboardManager.class);
-        if (board != null) board.setPrimaryClip(ClipData.newPlainText("", text));
+        try {
+            if (board != null) board.setPrimaryClip(html != null ? ClipData.newHtmlText("", text, html) : ClipData.newPlainText("", text));
+        } catch (RuntimeException e) {
+            // It goes to the system in one piece of about a megabyte at most.
+            android.util.Log.w("blood", "the clipboard did not take a text", e);
+        }
     }
 
     /** The text of the clipboard, or an empty one. */

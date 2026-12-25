@@ -36,8 +36,10 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move step: EditorStep, mut cx
     let before = (s.scroll, s.events.len())
     s.editor.tick(now)
     match move step {
-        .Laid { id, room, gutter, line, letters, cell, ascii, fonts, grown, fresh, focused } => {
+        .Laid { id, room, gutter, line, letters, cell, ascii, fonts, grown, folding, fresh, focused } => {
             s.grown = grown
+            s.unfoldable = !folding
+            editor_refold(mut s, false)
             if fresh { s.focused = focused; s.moved_at = now }
             s.laid(id, room, gutter, line, letters, cell, move ascii, fonts, fresh)
             match std.mem.replace(mut s.awaits, .Nothing) { .Text => s.focus(mut cx), .Search => editor_enter_search(mut s, mut cx), .Nothing => () }
@@ -69,8 +71,13 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move step: EditorStep, mut cx
         }
         .Typed(text) => s.type_in(text)
         .Composed { text, from, to } => {
-            // What is composed takes the place of what is selected.
-            if !text.is_empty() && s.editor.composition().is_none() && !s.editor.selections().only_carets() { s.run(.Edit(.Delete)) }
+            // The text stays as it is until the commit, what is selected too. The input method offers its own
+            // candidates, so ours make way.
+            if !text.is_empty() && s.editor.composition().is_none() {
+                editor_end_completion(mut s)
+                let _ = s.ghost.hide()
+            }
+            if text.is_empty() && s.editor.composition().is_some() { s.composed = .Some(now) }
             s.editor.compose(text, .Some(editing.Span { start: from, end: to }))
             // The carets are where they were.
             s.seen = s.editor.revisions()
@@ -144,8 +151,13 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move step: EditorStep, mut cx
         .Query(text) => {
             editor_look_for(mut s) { q => q.query = text.clone() }
             // The first one from where the selection starts.
+            let had = editor_own_selections(s)
             let found = s.editor.matches()
-            if codeedit.next_match(found.view_of(), s.editor.selections().primary().range().start) is .Some(i) { let one = found[i]; s.select([one]) }
+            if codeedit.next_match(found.view_of(), s.editor.selections().primary().range().start) is .Some(i) {
+                let one = found[i]
+                s.select([one])
+                editor_note_sought(mut s, move had)
+            }
         }
         .With(text) => if s.panel is .Some(p) { s.panel = .Some(EditorPanel { replaces: p.replaces, with: move text }) }
         .Panel(button) => s.press_button(button, mut cx)
@@ -169,10 +181,12 @@ pub fn EditorState.update<Msg>(mut s: EditorState, move step: EditorStep, mut cx
             s.focus(mut cx)
         }
     }
-    if s.scroll != s.told {
-        s.told = s.scroll
+    let seen = (s.scroll, s.content_size(), s.room)
+    if s.id != 0 && s.told != .Some(seen) {
+        let moved = if s.told is .Some(last) { last.0 != s.scroll } else { s.scroll != layout.Point {} }
+        s.told = .Some(seen)
         s.events.push(.Scrolled)
-        if !editor_shows_caret(s) { editor_end_completion(mut s) }
+        if moved && !editor_shows_caret(s) { editor_end_completion(mut s) }
     }
     if s.events.len() > before.1 { s.moved_at = now }
     if s.focused && (s.events.len() > before.1 || s.scroll != before.0 || s.editor.composition().is_some()) {
@@ -316,7 +330,9 @@ pub fn EditorState.copy_selected<Msg>(mut s: EditorState, mut cx: native.Cx<Msg>
 
 priv fn EditorState.type_in(mut s: EditorState, text: str) {
     if s.setup.read_only || text.is_empty() { return }
-    s.typing = text.clone()
+    // What an input method commits asks for no completions. Platforms end the composition just before, or with it.
+    let recent = if std.mem.take(mut s.composed) is .Some(at) { s.now - at < EDITOR_COMMIT_MS } else { false }
+    s.typing = if recent || s.editor.composition().is_some() { "" } else { text.clone() }
     let _ = s.editor.type_text(text)
     editor_settle(mut s)
     s.typing = ""
@@ -468,6 +484,9 @@ priv fn EditorState.quiet(mut s: EditorState) {
 /// How long what is said about a word stays when the pointer left the word, if something there can be pressed.
 priv const EDITOR_LEAVES_MS: f64 = 300.0
 
+/// The longest time between the end of a composition and the text it commits.
+priv const EDITOR_COMMIT_MS: f64 = 30.0
+
 /// The longest time between what a platform tells of a paste and the text of it.
 priv const EDITOR_PASTE_MS: f64 = 500.0
 
@@ -563,17 +582,33 @@ priv fn EditorState.step(mut s: EditorState, now: f64) {
 
 priv fn EditorState.press_button<Msg>(mut s: EditorState, button: EditorButton, mut cx: native.Cx<Msg>) {
     match button {
-        .Next => s.run(.FindNext)
-        .Previous => s.run(.FindPrevious)
+        .Next => { let had = editor_own_selections(s); s.run(.FindNext); editor_note_sought(mut s, move had) }
+        .Previous => { let had = editor_own_selections(s); s.run(.FindPrevious); editor_note_sought(mut s, move had) }
         .Case => editor_look_for(mut s) { q => q.match_case = !q.match_case }
         .Word => editor_look_for(mut s) { q => q.whole_word = !q.whole_word }
         .Regex => editor_look_for(mut s) { q => q.regex = !q.regex }
-        .Selection => editor_look_for(mut s) { q => q.in_selection = !q.in_selection }
+        .Selection => {
+            // Not only the match that the panel went to: what was selected before.
+            if !s.search.in_selection {
+                let own = editor_own_selections(s)
+                if !own.same_places(s.editor.selections()) { editor_choose(mut s, own); editor_settle(mut s) }
+            }
+            editor_look_for(mut s) { q => q.in_selection = !q.in_selection }
+        }
         .Replace => { let with = s.panel_text(); s.replace_match(with) }
         .ReplaceAll => { let with = s.panel_text(); let _ = s.replace_all(with) }
         .Expand => if s.panel is .Some(p) { s.panel = .Some(EditorPanel { replaces: !p.replaces, with: p.with.clone() }) }
         .Close => { s.close_search(); s.focus(mut cx) }
     }
+}
+
+/// What the user selected: what was there before the panel went to a match, as long as nothing else moved.
+priv fn editor_own_selections(s: EditorState) -> editing.Selections {
+    if s.sought is .Some(it) && it.2 == s.editor.revisions().text && it.1.same_places(s.editor.selections()) { it.0.clone() } else { s.editor.selections().to_owned() }
+}
+
+priv fn editor_note_sought(mut s: EditorState, move had: editing.Selections) {
+    s.sought = .Some((move had, s.editor.selections().to_owned(), s.editor.revisions().text))
 }
 
 priv fn EditorState.panel_text(s: EditorState) -> str { if s.panel is .Some(p) { p.with.clone() } else { "" } }

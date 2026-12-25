@@ -1,6 +1,7 @@
 /* Ported from nsh crates/nsh-platform-windows/src/{tray,chrome}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
  * Icons beside the clock, and their menus. */
 #include "windows_host.h"
+#include <shlwapi.h>
 #include <shellapi.h>
 #include <stdlib.h>
 #include <string.h>
@@ -156,18 +157,22 @@ static NOTIFYICONDATAW data_of(const Icon *i) {
     return d;
 }
 
+/* The icon of a picture file, or NULL. */
+static HICON read_icon(const WCHAR *path, int side) {
+    Picture p;
+    size_t n = wcslen(path);
+    if (n > 4 && _wcsicmp(path + n - 4, L".ico") == 0) return LoadImageW(NULL, path, IMAGE_ICON, side, side, LR_LOADFROMFILE);
+    if (!n || !picture_of(path, NULL, 0, side, FALSE, &p)) return NULL;
+    HICON icon = icon_of(&p);
+    free(p.bits);
+    return icon;
+}
+
 static void load_picture(Icon *i) {
     HICON was = i->own ? i->icon : NULL;
     int side = i->side = icon_side();
-    Picture p;
-    size_t n = wcslen(i->picture);
-    i->icon = NULL;
     i->own = TRUE;
-    if (n > 4 && _wcsicmp(i->picture + n - 4, L".ico") == 0) i->icon = LoadImageW(NULL, i->picture, IMAGE_ICON, side, side, LR_LOADFROMFILE);
-    else if (n && picture_of(i->picture, NULL, 0, side, FALSE, &p)) {
-        i->icon = icon_of(&p);
-        free(p.bits);
-    }
+    i->icon = read_icon(i->picture, side);
     if (!i->icon) {
         /* The app's own, from the program or from its window. */
         i->own = FALSE;
@@ -226,6 +231,16 @@ void tray_ask(uint8_t kind, const char *tag, In *in) {
     }
     WCHAR *picture = in_wide(in), *tip = in_wide(in), *title = in_wide(in);
     BOOL fresh = !i || wcscmp(i->picture, picture) != 0;
+    /* A file that was named and cannot be read is told, and the icon stays as it was. */
+    if (fresh && *picture && !PathIsRelativeW(picture)) {
+        HICON read = read_icon(picture, icon_side());
+        if (!read) {
+            failed(tag, BN_NO_MISSING, "the picture of the tray icon cannot be read");
+            free(picture), free(tip), free(title);
+            return;
+        }
+        DestroyIcon(read);
+    }
     if (!i) {
         i = alloc(sizeof *i);
         i->number = ++last_number;

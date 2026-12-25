@@ -271,15 +271,39 @@ char *bn_languages(void) {
     return g_string_free(all, FALSE);
 }
 
-/* The setting for a group of customs if it is another one than that of the language. Without one the language says
- * it all, and the app knows more of that than the C library. */
-static const char *custom_of(int group) {
-    const char *own = setlocale(group, NULL), *spoken = setlocale(LC_MESSAGES, NULL);
-    char *a = own ? tag_of(own) : NULL, *b = spoken ? tag_of(spoken) : NULL;
+/* Whether a group of customs has another setting than `than`. */
+static gboolean is_apart(const char *own, int than) {
+    const char *other = setlocale(than, NULL);
+    char *a = own ? tag_of(own) : NULL, *b = other ? tag_of(other) : NULL;
     gboolean apart = a && g_strcmp0(a, b) != 0;
     g_free(a);
     g_free(b);
-    return apart ? own : NULL;
+    return apart;
+}
+
+/* The setting for a group of customs if it is another one than that of the language, or than that of dates, by which the app
+ * goes in all of them. Without one those say it all, and the app knows more of that than the C library. */
+static const char *custom_of(int group) {
+    const char *own = setlocale(group, NULL);
+    return is_apart(own, LC_MESSAGES) || is_apart(own, LC_TIME) ? own : NULL;
+}
+
+/* Whose dates and numbers the user wants, if that is not their first language. The variables say so even where the C library
+ * lacks the data. */
+static void tell_formats(void) {
+    const char *all = g_getenv("LC_ALL"), *dates = g_getenv("LC_TIME");
+    char *first = bn_languages(), *tag = !(all && *all) && dates && *dates ? tag_of(dates) : NULL;
+    first[strcspn(first, ",")] = 0;
+    fact("formats", tag && strcmp(tag, first) != 0 ? tag : "");
+    g_free(tag);
+    g_free(first);
+    char *marks = NULL;
+    if (custom_of(LC_NUMERIC)) {
+        const struct lconv *c = localeconv();
+        marks = g_strconcat(c->decimal_point, c->thousands_sep, NULL);
+    }
+    fact("separators", marks && g_utf8_validate(marks, -1, NULL) ? marks : "");
+    g_free(marks);
 }
 
 /* A date as the C library writes it, `%d.%m.%Y`, in the way of the CLDR: `dd.MM.y`. Nothing if it has something else
@@ -643,10 +667,11 @@ void bn_facts_open(void) {
     gtk_event_controller_set_propagation_phase(hand, GTK_PHASE_CAPTURE);
     g_signal_connect(hand, "event", G_CALLBACK(on_hand), NULL);
     gtk_widget_add_controller(bn_window, hand);
-    fact("can", "stick hide announce");
+    fact("can", "stick hide announce language");
     char *languages = bn_languages();
     fact("languages", languages);
     g_free(languages);
+    tell_formats();
     tell_customs();
     tell_version();
     tell_clock();

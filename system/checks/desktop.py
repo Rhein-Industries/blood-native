@@ -320,8 +320,8 @@ def key(*names):
     settle(300)
 
 
-def windows():
-    out = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", ID], capture_output=True, text=True).stdout
+def windows(of=ID):
+    out = subprocess.run(["xdotool", "search", "--onlyvisible", "--class", of], capture_output=True, text=True).stdout
     return out.split()
 
 
@@ -418,10 +418,24 @@ app.answer("all", "withdraw-all", "all")
 check("and then the rest", until(lambda: notices.last("CloseNotification") == (3,)), notices.last("CloseNotification"))
 app.answer("mail", "picture-note", "mail", "/tmp/a.png")
 check("a picture goes with it", notices.last("Notify")[6].get("image-path") == "/tmp/a.png", notices.last("Notify"))
-for what in ("name", "about", "pictures"):
+for what in ("name", "about"):
     check(f"Linux has no `{what}` and says so", "Refusal.Unavailable" in app.answer("no", what, "no"), app.lines[-1:])
 badges = []
 bus.signal_subscribe(None, "com.canonical.Unity.LauncherEntry", "Update", None, None, 0, lambda *a: badges.append(a[5].unpack()))
+# A sound as `appdata.Notification` has it: a path among what comes with the program.
+os.makedirs(f"{HOME}/program/sounds", exist_ok=True)
+open(f"{HOME}/program/sounds/ding.oga", "w").write("ding")
+for said, hint in (
+    ("asset:/sounds/ding.oga", ("sound-file", f"{HOME}/program/sounds/ding.oga")),
+    ("sounds/ding.oga", ("sound-file", f"{HOME}/program/sounds/ding.oga")),
+    ("asset:sounds/gone.oga", None),
+    ("message-new-instant", ("sound-name", "message-new-instant")),
+    (f"{HOME}/elsewhere.oga", ("sound-file", f"{HOME}/elsewhere.oga")),
+):
+    app.answer("s", "sound", "s", said)
+    hints = notices.last("Notify")[6]
+    got = [(k, v) for k, v in hints.items() if k.startswith("sound")]
+    check(f"the sound `{said.replace(HOME, '~')}` reaches the desktop as it takes it", got == ([hint] if hint else []), got)
 app.answer("badge", "badge", "12")
 until(lambda: badges)
 check("the icon gets a number", badges and badges[0] == (f"application://{ID}.desktop", {"count": 12, "count-visible": True}), badges)
@@ -466,6 +480,7 @@ def shown(wanted):
     return get(item, "/StatusNotifierItem", ITEM, wanted)
 
 
+check("and no guide for the width of the title, which changes", shown("XAyatanaLabelGuide") == "", shown("XAyatanaLabelGuide"))
 check("with its icon, title and tooltip", (shown("IconName"), shown("XAyatanaLabel"), shown("ToolTip")[2], shown("Id")) == ("mail-unread", "3", "Checks & more", ID), shown("ToolTip"))
 check("a click opens the menu", shown("ItemIsMenu") and shown("Menu") == "/MenuBar", shown("Menu"))
 check("which a panel that only clicks learns", isinstance(call(item, "/StatusNotifierItem", ITEM, "Activate", GLib.Variant("(ii)", (0, 0))), GLib.Error))
@@ -492,8 +507,14 @@ def click(number):
 
 click(by_label["Status"][2][1][0])
 check("choosing an item is heard", app.hears(r'^MenuChosen \{ tag: tray, id: off, role: Option.None'), app.lines[-1:])
+app.ask("unsaved", "on")
+settle(300)
 click(by_label["Quit"][0])
 check("a standard item by its role", app.hears(r'^MenuChosen \{ tag: tray, id: , role: Option.Some { value: .*Quit'), app.lines[-1:])
+check("and the system asks the app to quit", app.hears(r"^MayEnd \{ why: Leave.Quit \}"), app.lines[app.read :])
+app.ask("stay")
+app.ask("unsaved", "off")
+settle(300)
 click(by_label["Never"][0])
 settle(200)
 check("a disabled one is not", len(app.lines) == app.read, app.lines[app.read :])
@@ -502,7 +523,7 @@ bus.signal_subscribe(None, None, None, None, None, 0, lambda *a: changed.append(
 check("a change is answered at once", app.answer("tray", "tray", "tray", "", "4", "opening") == 'Done { tag: tray }', app.lines[-1:])
 until(lambda: len(changed) >= 2)
 names = [name for name, _ in changed]
-check("the panel hears what changed", names.count("NewIcon") == 1 and ("XAyatanaNewLabel", ("4", "4")) in changed and "LayoutUpdated" not in names, changed)
+check("the panel hears what changed", names.count("NewIcon") == 1 and ("XAyatanaNewLabel", ("4", "")) in changed and "LayoutUpdated" not in names, changed)
 again = call(item, "/MenuBar", MENU, "AboutToShow", GLib.Variant("(i)", (0,)))
 check("the app changes a menu before it opens", again == (True,), again)
 revision, root = layout()
@@ -798,13 +819,18 @@ check("a kind has to be one", "not a MIME type" in app.answer("p", "paste-data",
 check("files are copied", "Done" in app.answer("c", "copy-files", "c", f"{HOME}/a b.note", f"{HOME}/plain.txt"), app.lines[-1:])
 line = app.answer("p", "paste-files", "p")
 check("and pasted", f"{HOME}/a b.note" in line and "plain.txt" in line, line)
+# Against the folder of whoever started the app such a path would name anything.
+open(f"{HOME}/rel", "w").write("stays")
+for what in ("trash", "open-path", "reveal"):
+    got = app.answer("t", what, "t", "rel")
+    check(f"`{what}` takes no relative path", "Refusal.Invalid" in got and "not an absolute path" in got and os.path.exists(f"{HOME}/rel"), got)
 check("no files are nothing to copy", "no files" in app.answer("c", "copy-files", "c"), app.lines[-1:])
 check("but not from a path that is not whole", "not an absolute path" in app.answer("c", "copy-files", "c", "x"), app.lines[-1:])
 got = app.answers("long", 3, "long", "long", "40000")
 shalom = "\u05e9\u05dc\u05d5\u05dd <b>&amp; \U0001f600" * 40000
 check("a very long text in two directions arrives whole", len(got) == 3 and any(shalom in one for one in got) and notices.last("Notify")[3] == shalom, [one[:80] for one in got])
 app.ask("autostart", "", "ask")
-check("a request without a tag is answered too", app.hears("^Autostart { tag: , on: false }"), app.lines[-1:])
+check("a request without a tag is answered too", app.hears("^Autostart { tag: , on: false, needs_approval: false }"), app.lines[-1:])
 
 # --- Recent files and starting at login ---
 
@@ -815,7 +841,19 @@ check("which other apps see", until(lambda: os.path.exists(recent) and "Checks &
 app.answer("r", "recent", "r", "add", f"{HOME}/a b.note")
 line = app.answer("r", "recent", "r", "forget", f"{HOME}/plain.txt")
 check("one is forgotten", "a b.note" in line and "plain.txt" not in line, line)
-check("then all", "files: []" in app.answer("r", "recent", "r", "clear"), app.lines[-1:])
+# A file that another app used too.
+open(f"{HOME}/shared.txt", "w").write("shared")
+app.answer("r", "recent", "r", "add", f"{HOME}/shared.txt")
+until(lambda: "shared.txt" in open(recent).read())
+marks = GLib.BookmarkFile.new()
+marks.load_from_file(recent)
+marks.add_application(GLib.filename_to_uri(f"{HOME}/shared.txt", None), "Other App", "other %u")
+marks.to_file(recent)
+settle(2500)
+line = app.answer("r", "recent", "r", "clear")
+check("then all of the app's own, and another's stays", "shared.txt" in line and "a b.note" not in line, line)
+line = app.answer("r", "recent", "r", "forget", f"{HOME}/shared.txt")
+check("until the app forgets it by name", "files: []" in line, line)
 login_entry = f"{config}/autostart/{ID}.desktop"
 os.remove(installed)
 shutil.copy(APP, installed)
@@ -884,6 +922,49 @@ if box:
     subprocess.run(["xdotool", "windowfocus", "--sync", box])
     key("Escape")
 check("a file dialog that is cancelled gives no files", app.hears(r'^Files \{ tag: f, paths: \[\] \}'), app.lines[-1:])
+# Pictures: what is small enough and every program reads stays as it is, the rest is made anew.
+subprocess.run([sys.executable, "-c", f"""
+import gi
+gi.require_version('GdkPixbuf', '2.0')
+from gi.repository import GdkPixbuf
+p = GdkPixbuf.Pixbuf.new(0, False, 8, 64, 32); p.fill(0x2060ffff)
+p.savev({HOME + '/wide.png'!r}, 'png', [], []); p.savev({HOME + '/camera.bmp'!r}, 'bmp', [], [])
+"""], check=True)
+
+
+def picks(path, *how):
+    app.ask("pictures", "pp", *how)
+    box = dialog()
+    settle(800)
+    if box:
+        subprocess.run(["xdotool", "windowfocus", "--sync", box])
+        if path:
+            # Pasted at once: typed letter by letter, the dialog completes names in between.
+            offer = subprocess.Popen(["xclip", "-selection", "clipboard"], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True)
+            offer.stdin.write(path)
+            offer.stdin.close()
+            settle(300)
+            key("ctrl+l")
+            settle(500)
+            key("ctrl+a", "ctrl+v")
+            settle(800)
+            key("Return")
+        else:
+            key("Escape")
+    return app.hears(r"^(Pictures|Failed) \{ tag: pp\b") or "nothing"
+
+
+line = picks(f"{HOME}/wide.png", "1")
+check("a picture that will do is the person's own file", f"path: {HOME}/wide.png, name: wide.png, mime_type: image/png, width: 64, height: 32" in line, line)
+line = picks(f"{HOME}/wide.png", "1", "16")
+check("a larger one is made smaller", "name: wide.png, mime_type: image/png, width: 16, height: 8" in line and f"path: {HOME}" not in line, line)
+line = picks(f"{HOME}/camera.bmp", "1")
+check("one that few programs read becomes a JPEG", "name: camera.jpg, mime_type: image/jpeg, width: 64, height: 32" in line, line)
+line = picks(f"{HOME}/plain.txt", "1")
+check("what is no picture is told", "Refusal.Invalid" in line, line)
+line = picks("", "3")
+check("no pictures where the person changes their mind", "Pictures { tag: pp, pictures: [] }" in line, line)
+
 app.ask("pick", "s", "save", HOME)
 box = dialog()
 settle(800)
@@ -895,6 +976,24 @@ if box:
 check("a save dialog gives the suggested name", app.hears(rf'^Files \{{ tag: s, paths: \[{HOME}/new.txt\]'), app.lines[-1:])
 
 # --- The window ---
+
+# A box that loses something, and names no button for Enter.
+for buttons, cancel, wanted in ((("Delete", "Keep"), "1", 1), (("Delete", "Keep"), "", 1), (("Keep", "Delete", "Not now"), "2", 2)):
+    lost = str(buttons.index("Delete"))
+    app.ask("doom", "q", lost, cancel, *buttons)
+    box = dialog()
+    settle(500)
+    if box:
+        subprocess.run(["xdotool", "windowfocus", "--sync", box])
+        key("Return")
+    check(
+        f"Enter spares what {buttons} would lose, cancel {cancel or 'none'}",
+        app.hears(rf'^Chosen \{{ tag: q, button: Option.Some \{{ value: {wanted} \}}'),
+        app.lines[-1:],
+    )
+    if len(windows()) > 1:
+        key("Escape")
+        until(lambda: len(windows()) == 1)
 
 app.answer("w", "hide", "w")
 check("the window hides", until(lambda: not windows()), windows())
@@ -927,6 +1026,23 @@ check("a program around the app shares", app.answer("give", "share", "give", "He
 check("and picks files", (app.ask("pick", "own", "file", HOME), app.hears("^Files"))[1] == "Files { tag: own, paths: [/library/a.txt] }", app.lines[-1:])
 check("but not what makes no sense", "reason: Refusal.Invalid" in app.answer("give", "share", "give", ""), app.lines[-1:])
 check("the rest is the desktop's", "Done" in app.answer("n", "notify", "n", "Still here"), app.lines[-1:])
+if os.path.exists(opened):
+    os.remove(opened)
+app.ask("open-url", "url", "https://own.example/page")
+check("it opens a link of the window too", app.hears("^Link { 0: https://own.example/page }"), app.lines[-2:])
+settle(300)
+check("and the desktop does not", not os.path.exists(opened), os.path.exists(opened) and open(opened).read())
+app.ask("open-url", "url", "https://example.com/other")
+check("other links are the desktop's", was_opened("https://example.com/other"))
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+
+app = App("--working-own")
+until(windows)
+settle(500)
+check("it can be around an app that works in the background", app.answer("give", "share", "give", "Hello") == "ShareEnded { tag: give, shared: true, with: Own }", app.lines[-1:])
+app.ask("work", "20")
+check("whose work goes on", until(lambda: notices.last("Notify")[3] == "Counted to 20"), notices.last("Notify"))
 app.ask("quit")
 until(lambda: app.process.poll() is not None)
 
@@ -937,8 +1053,31 @@ settle(500)
 check("one in C picks colors", app.answer("ink", "color", "ink") == f"Color {{ tag: ink, color: Option.Some {{ value: Color {{ rgba: {0x00FF00FF} }} }} }}", app.lines[-2:])
 check("and the desktop is not asked", portal.count("PickColor") == count, portal.calls[-1:])
 check("a shared text comes in", app.hears("^Shared { 0: SharedText { text: Look, subject: At } }"), app.lines[-1:])
+os.remove(opened)
+check("it opens links", app.answer("url", "url", "url", "https://example.com/a") == "Done { tag: url }", app.lines[-1:])
+app.ask("open-url", "url", "https://example.com/b")
+settle(400)
+check("those of the window without a word to the app", not os.path.exists(opened) and [line for line in app.lines[app.read :] if "Done" in line] == [], app.lines[app.read :])
 app.ask("quit")
 until(lambda: app.process.poll() is not None)
+
+# --- An app that is written wrongly, and one that ends early ---
+
+os.remove(f"{data}/applications/{ID}.desktop")
+app = App("--wrong", "a b.note")
+until(windows)
+check("a scheme that is none is told", app.hears("^Failed { tag: links, why: `mail to` is not a URL scheme.*Refusal.Invalid"), app.lines)
+check("but a file still opens", app.hears("^Open { 0: .*/a b.note }"), app.lines)
+entry_now = f"{data}/applications/{ID}.desktop"
+check("and the desktop hears of its kinds of files", until(lambda: os.path.exists(entry_now)) and "MimeType=text/x-note;\n" in open(entry_now).read(), os.path.exists(entry_now) and open(entry_now).read())
+check("and nothing of the links", os.path.exists(entry_now) and "mail to" not in open(entry_now).read())
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+app = App()
+until(windows)
+settle(500)
+app.ask("pick", "f", "file", HOME, "then", "url", "u", "https://example.com/late", "then", "alert", "q", "Close?", "then", "quit")
+check("an app can end while a dialog and a link are on their way", until(lambda: app.process.poll() is not None) and app.process.returncode == 0, app.process.returncode)
 
 # --- An app that starts hidden ---
 
@@ -962,6 +1101,63 @@ app.ask("work", "50")
 check("work on another thread and the desktop go together", until(lambda: notices.last("Notify")[3] == "Counted to 50"), notices.last("Notify"))
 app.ask("quit", "badly")
 check("and such an app ends too, with its own code", until(lambda: app.process.poll() is not None) and app.process.returncode == 3, app.process.returncode)
+
+# --- An id with a part that starts with a digit, which the bus does not take as it is ---
+
+app = App("--digits")
+until(lambda: windows("org.example.2048"))
+settle(500)
+again = app.ask("--digits", "checks://digits")
+check("such an app runs once all the same", again == 0 and app.hears("^Link { 0: checks://digits }") and len(windows("org.example.2048")) == 1, (again, app.lines[app.read :], windows("org.example.2048")))
+app.ask("quit", "", "--digits")
+check("and ends", until(lambda: app.process.poll() is not None), app.process.poll())
+
+# --- Menu items that the system carries out by their role ---
+
+app = App()
+until(windows)
+settle(500)
+app.ask("field", "carried over")
+settle(500)
+key("Tab")
+settle(200)
+
+
+def perform(role):
+    return app.answer("p", "perform", "p", role)
+
+
+got = [perform("selectAll"), perform("copy")]
+line = app.answer("v", "paste", "v")
+check("`Copy` copies what is selected in the focused field", got == ["Done { tag: p }"] * 2 and "carried over" in line, (got, line))
+got = [perform("cut")]
+line = app.answer("v", "paste", "v")
+check("`Cut` takes it out", got == ["Done { tag: p }"] and "Field { 0:  }" in app.lines and "carried over" in line, (got, line, app.lines[-6:]))
+app.read = len(app.lines)
+got = [perform("paste")]
+check("`Paste` puts it back", got == ["Done { tag: p }"] and app.hears("^Field { 0: carried over }"), (got, app.lines[-6:]))
+check("`About` is still not there", "Refusal.Unavailable" in perform("about"), app.lines[-1:])
+app.ask("unsaved", "on")
+settle(300)
+app.ask("perform", "p", "close")
+check("`Close` closes the window as its owner does", app.hears("^MayEnd { why: Leave.Window }"), app.lines[app.read :])
+app.ask("quit")
+until(lambda: app.process.poll() is not None)
+
+watcher.start()
+for role in ("Quit",):
+    app = App()
+    until(windows)
+    settle(300)
+    app.answer("tray", "tray", "tray", "mail-unread", "")
+    item = watcher.last("RegisterStatusNotifierItem")[0]
+    _, root = layout()
+    number = next(child[0] for child in root[2] if child[1].get("label") == role)
+    app.read = len(app.lines)
+    call(item, "/MenuBar", MENU, "Event", GLib.Variant("(isvu)", (number, "clicked", GLib.Variant("s", ""), 0)))
+    check(f"choosing `{role}` in the tray is heard", app.hears(r"^MenuChosen .*Quit"), app.lines[app.read :])
+    check("and the app quits", until(lambda: app.process.poll() is not None) and app.process.returncode == 0 and app.lines[-1:] == ["Quitting"], (app.process.poll(), app.lines[-3:]))
+watcher.stop()
 
 # --- The window, with a window manager, and the displays ---
 
@@ -1011,6 +1207,7 @@ if shutil.which("openbox") and shutil.which("xwininfo"):
     check("what is not given stays", until(lambda: place() == (200, 160, 500, 300)), place())
     app.answer("w", "window", "w", "bounds", "", "", "520")
     check("also when only a size is", until(lambda: place() == (200, 160, 520, 300)), place())
+    check("nor the middle of a display that is not there", "Refusal.Missing" in app.answer("w", "window", "w", "center", "nowhere") and place() == (200, 160, 520, 300), app.lines[-1:])
     check("no window is as wide as nothing", "Refusal.Invalid" in app.answer("w", "window", "w", "bounds", "", "", "0"), app.lines[-1:])
     middle = ((1000 - 520 - wide + 1) // 2, (800 - 300 - high + 1) // 2, 520, 300)
     check("it goes to the middle", "Done" in app.answer("w", "window", "w", "center") and until(lambda: place() == middle), (place(), middle))
@@ -1037,6 +1234,34 @@ if shutil.which("openbox") and shutil.which("xwininfo"):
     check("fitted to the displays there are", told("mode: WindowMode.Maximized", "width: 400, height: 200, x: Option.Some { value: 300 }, y: Option.Some { value: 300 }"), state())
     app.answer("w", "window", "w", "normal")
     told("mode: WindowMode.Normal")
+    back = lambda w, h, x, y: f"width: {w}, height: {h}, x: Option.Some {{ value: {x} }}, y: Option.Some {{ value: {y} }}"
+    app.answer("w", "window", "w", "maximized", "then", "window", "w", "bounds", "70", "80", "410", "260")
+    check("a place takes a window out of the mode that fills the screen", told("mode: WindowMode.Normal", back(410, 260, 70, 80)) and until(lambda: place() == (70, 80, 410, 260)), (place(), state()))
+    app.answer("w", "window", "w", "full-screen")
+    told("mode: WindowMode.FullScreen")
+    app.answer("w", "window", "w", "center")
+    middle = ((1000 - 410 - wide + 1) // 2, (800 - 260 - high + 1) // 2)
+    check("the middle too", told("mode: WindowMode.Normal", back(410, 260, *middle)) and until(lambda: place() == (*middle, 410, 260)), (place(), state()))
+    app.answer("w", "window", "w", "maximized")
+    told("mode: WindowMode.Maximized")
+    app.answer("w", "window", "w", "normal", "then", "window", "w", "bounds", "90", "100", "420", "270")
+    check("a mode and a place in one go", told("mode: WindowMode.Normal", back(420, 270, 90, 100)) and until(lambda: place() == (90, 100, 420, 270)), (place(), state()))
+    app.answer("w", "window", "w", "maximized")
+    told("mode: WindowMode.Maximized")
+    app.answer("w", "put", "w", "450", "280", "30", "40", "then", "window", "w", "bounds", "", "45", "440", "then", "window", "w", "full-screen")
+    check("what follows a placement counts too", told("mode: WindowMode.FullScreen", back(440, 280, 30, 45)), state())
+    app.answer("w", "window", "w", "normal")
+    check("and is what the window goes back to", until(lambda: place() == (30, 45, 440, 280)), (place(), state()))
+    app.answer("w", "window", "w", "minimize", "then", "window", "w", "bounds", "44", "55", "310", "210")
+    told("minimized: true", back(310, 210, 44, 55))
+    app.answer("w", "window", "w", "restore")
+    check("one that is put away can be moved", until(lambda: place() == (44, 55, 310, 210)), (place(), state()))
+    app.answer("w", "hide", "w", "then", "window", "w", "bounds", "144", "155")
+    check("and a hidden one, which has no keyboard", told("visible: false, focused: false", back(310, 210, 144, 155)), state())
+    app.answer("w", "show", "w")
+    check("so it shows there", told("visible: true") and until(lambda: place() == (144, 155, 310, 210)), (place(), state()))
+    app.answer("w", "put", "w", "400", "200", "30", "40")
+    told(back(400, 200, 30, 40))
     subprocess.run(["xdotool", "windowmove", windows()[0], "70", "90"])
     check("a move by the person is heard", told("x: Option.Some { value: 70 }, y: Option.Some { value: 90 }", "w: "), state())
     app.answer("w", "hide", "w")
@@ -1062,6 +1287,42 @@ if shutil.which("openbox") and shutil.which("xwininfo"):
     check("which the app hears", told("x: Option.Some { value: 111 }, y: Option.Some { value: 122 }"), state())
     app.ask("quit")
     until(lambda: app.process.poll() is not None)
+    # The title bar inside of the window, as GTK has it on Wayland.
+    os.environ["GTK_CSD"] = "1"
+    for turn in ("again", "and again"):
+        app = App()
+        until(windows)
+        settle(500)
+        check(f"a title bar of GTK's own is not taken for a part of the app's size, {turn}", told("visible: true", back(500, 420, 111, 122)), state())
+        app.ask("quit")
+        until(lambda: app.process.poll() is not None)
+        check("nor kept as one", '"height":420.0,"x":111.0,"y":122.0' in open(kept).read(), open(kept).read())
+    app = App()
+    until(windows)
+    app.answer("w", "window", "w", "full-screen")
+    check("full screen keeps the size without it", told("mode: WindowMode.FullScreen", back(500, 420, 111, 122)), state())
+    app.answer("w", "window", "w", "normal")
+    app.answer("w", "window", "w", "bounds", "30", "40", "400", "300")
+    check("and so does a new size", told("mode: WindowMode.Normal", back(400, 300, 30, 40)), state())
+    app.ask("quit")
+    until(lambda: app.process.poll() is not None)
+    # Hyprland calls every window maximized, so there the flag says nothing, to the window's own host neither.
+    for hyprland, said in ((False, "true"), (True, "false")):
+        if hyprland:
+            os.environ["HYPRLAND_INSTANCE_SIGNATURE"] = "check"
+        app = App()
+        until(windows)
+        settle(500)
+        app.ask("window", "w", "maximized")
+        settle(700)
+        app.ask("frame")
+        check(f"a window the desktop calls maximized is one: {said}", app.hears(rf"^Frame \{{ maximized: {said} \}}"), app.lines[-3:])
+        app.ask("window", "w", "normal")
+        settle(300)
+        app.ask("quit")
+        until(lambda: app.process.poll() is not None)
+    del os.environ["HYPRLAND_INSTANCE_SIGNATURE"]
+    del os.environ["GTK_CSD"]
     manager.terminate()
     manager.wait()
 else:

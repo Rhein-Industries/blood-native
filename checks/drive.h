@@ -20,7 +20,7 @@ static void check(gboolean ok, const char *name) {
 }
 
 /* Complaints of GTK count as failures. GSK complains about views that are too large to draw, which
- * the numbers here ask for. */
+ * the numbers here ask for. But if one of them fails, nothing that comes after it is drawn either. */
 static int complaints;
 
 static GLogWriterOutput on_log(GLogLevelFlags level, const GLogField *fields, gsize n, gpointer data) {
@@ -30,7 +30,7 @@ static GLogWriterOutput on_log(GLogLevelFlags level, const GLogField *fields, gs
         if (strcmp(fields[i].key, "GLIB_DOMAIN") == 0) domain = fields[i].value;
         if (strcmp(fields[i].key, "MESSAGE") == 0) text = fields[i].value;
     }
-    if (!(level & (G_LOG_LEVEL_WARNING | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR)) || !domain || strcmp(domain, "Gsk") == 0) return G_LOG_WRITER_HANDLED;
+    if (!(level & (G_LOG_LEVEL_WARNING | G_LOG_LEVEL_CRITICAL | G_LOG_LEVEL_ERROR)) || !domain || (strcmp(domain, "Gsk") == 0 && !strstr(text, "drawing failure"))) return G_LOG_WRITER_HANDLED;
     /* Lines far lower than their letters, which GTK mentions and then shows as asked. */
     if (strstr(text, "reported baselines")) return G_LOG_WRITER_HANDLED;
     /* GTK counts for itself which widgets a button holds down, for the look of its own. It miscounts when the
@@ -41,7 +41,7 @@ static GLogWriterOutput on_log(GLogLevelFlags level, const GLogField *fields, gs
     /* What is typed in a field of several lines can move its scroll bar after the layout of a frame, which then lacks
      * the bar. */
     if (strstr(text, "Trying to snapshot GtkGizmo")) return G_LOG_WRITER_HANDLED;
-    if (complaints++ < 10) fprintf(stderr, "      %s: %s\n", domain, text);
+    if (complaints++ < 200) fprintf(stderr, "      %s: %s\n", domain, text);
     if (g_getenv("BN_TRAP")) G_BREAKPOINT();
     return G_LOG_WRITER_HANDLED;
 }
@@ -177,14 +177,15 @@ static const char *heard(const char *last) {
         if (!g.kind) { if (seen || !last) break; continue; }
         char *w = NULL, *cut = strchr(g.text, 0x1f);
         uint32_t phase = g.code & 0xff;
-        if (g.kind == BN_EV_DROP_FILES) g_strdelimit(g.text, "\x1f", '|');
+        /* The parts of what is dropped or pasted, and of a file what is known. */
+        if (g.kind == BN_EV_DROP_FILES || g.kind == BN_EV_DROP || g.kind == BN_EV_PASTED || g.kind == BN_EV_MENU_ITEM) { g_strdelimit(g.text, "\x1f", '|'); g_strdelimit(g.text, "\x1e", ';'); }
         else if (cut) *cut = 0;
         if (g.kind == BN_EV_PRESS) w = g_strdup_printf("press %g", g.a);
-        else if (g.kind == BN_EV_POINTER && phase == 0) w = g_strdup_printf("down %u %g", g.code >> 8, g.c);
+        else if (g.kind == BN_EV_POINTER && phase == 0) w = g_strdup_printf("%s %u %g", g.d ? "finger" : "down", g.code >> 8 & 0xff, g.c);
         else if (g.kind == BN_EV_POINTER && phase < 4) w = g_strdup(phase == 1 ? "move" : phase == 2 ? "up" : "cancel");
         else if (g.kind == BN_EV_ACTIVE) w = g_strdup(g.a ? "active" : "idle");
         else if (g.kind == BN_EV_FOCUS) w = g_strdup(!g.a ? "blur" : g.b ? "ring" : "focus");
-        else if (g.kind == BN_EV_KEY && g.a) w = g_strdup_printf("key %s%s", g.mods & BN_CTRL ? "ctrl-" : g.mods & BN_SHIFT ? "shift-" : "", g.text);
+        else if (g.kind == BN_EV_KEY && g.a) w = g_strdup_printf("%s %s%s", g.c == 4 ? "asks" : "key", g.mods & BN_CTRL ? "ctrl-" : g.mods & BN_SHIFT ? "shift-" : "", g.text);
         else if (g.kind == BN_EV_TEXT) w = g_strdup_printf("text %s", g.text);
         else if (g.kind == BN_EV_KEY_TEXT) w = g_strdup_printf("typed %s", g.text);
         else if (g.kind == BN_EV_WHEEL) w = g_strdup_printf("wheel %g", g.b);
@@ -194,6 +195,17 @@ static const char *heard(const char *last) {
         else if (g.kind == BN_EV_DROP_FILES) w = g_strdup_printf("files %s", g.text);
         else if (g.kind == BN_EV_DROP_TEXT) w = g_strdup_printf("dropped %s", g.text);
         else if (g.kind == BN_EV_CARRIED) w = g_strdup(g.a ? "carried" : "kept");
+        else if (g.kind == BN_EV_DROP) w = g_strdup_printf("drops %s", g.text);
+        else if (g.kind == BN_EV_PASTED) w = g_strdup_printf("all %s", g.text);
+        else if (g.kind == BN_EV_MENU_ITEM) w = g_strdup_printf("item %s", g.text);
+        else if (g.kind == BN_EV_COMPOSING) w = g_strdup_printf("composes %s", g.text);
+        else if (g.kind == BN_EV_COMPOSE) w = g_strdup_printf("draws %s", g.text);
+        else if (g.kind == BN_EV_TYPING) w = g_strdup_printf("types %s", g.text);
+        else if (g.kind == BN_EV_SUBMIT) w = g_strdup("submit");
+        else if (g.kind == BN_EV_PINCH) w = g_strdup_printf("pinch %u %.2f %.0f", g.code, g.a, g.b);
+        else if (g.kind == BN_EV_SCROLLING) w = g_strdup_printf("scrolls %u", g.code);
+        else if (g.kind == BN_EV_ZOOMED) w = g_strdup_printf("zoomed %.2f", g.a);
+        else if (g.kind == BN_EV_DISMISS) w = g_strdup("dismiss");
         else if (g.kind == BN_EV_PASTE) w = g_strdup_printf("pasted %s", g.text);
         if (!w) continue;
         char *one = g_strdup_printf("%" G_GUINT64_FORMAT " %s", g.id, w);
@@ -256,6 +268,7 @@ static void rest(void) { drain(0); double from = bn_now(); while (bn_now() - fro
 static uint32_t *shot; /* 0xffRRGGBB, line by line */
 static int shot_w, shot_h;
 
+/* With BN_PNG each one is written to a file whose name begins like that, to be looked at. */
 static void shoot_now(void) {
     shot_w = gtk_widget_get_width(GTK_WIDGET(bn_stage));
     shot_h = gtk_widget_get_height(GTK_WIDGET(bn_stage));
@@ -266,6 +279,10 @@ static void shoot_now(void) {
     GdkTexture *t = gsk_renderer_render_texture(gtk_native_get_renderer(GTK_NATIVE(bn_window)), node, &GRAPHENE_RECT_INIT(0, 0, (float)shot_w, (float)shot_h));
     shot = g_renew(uint32_t, shot, (gsize)shot_w * (gsize)shot_h);
     gdk_texture_download(t, (guchar *)shot, (gsize)shot_w * 4);
+    static int shots;
+    char *path = g_getenv("BN_PNG") ? g_strdup_printf("%s-%d.png", g_getenv("BN_PNG"), ++shots) : NULL;
+    if (path) gdk_texture_save_to_png(t, path);
+    g_free(path);
     g_object_unref(t);
     gsk_render_node_unref(node);
     g_object_unref(all);
@@ -284,11 +301,12 @@ static void box(uint64_t id, uint32_t color, float radius, float border, gboolea
     for (int i = 0; i < 4; i++) f32(radius);
     u8(0); for (int i = 0; i < 4; i++) f32(border); for (int i = 0; i < 4; i++) u32(0xff0000ff);
 }
-static void letters(uint64_t id, uint8_t align, gboolean selectable, const char *t) {
+static void letters_of(uint64_t id, uint8_t align, gboolean selectable, const char *t, float size) {
     tell(BN_OP_CONTENT); u64(id);
     u32(11 + 8 + (uint32_t)strlen(t) + 29);
     u8(align); u32(0); u8((uint8_t)selectable); u8(0); u32(1);
-    str(t); str(""); u32(0xff); f32(14); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    str(t); str(""); u32(0xff); f32(size); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
 }
+static void letters(uint64_t id, uint8_t align, gboolean selectable, const char *t) { letters_of(id, align, selectable, t, 14); }
 
 #endif

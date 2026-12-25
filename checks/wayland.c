@@ -1,7 +1,9 @@
 /* Checks the window of the GTK host on Wayland, under a compositor that takes a made-up mouse from any program
  * (wlroots' virtual pointer): the size of the content below the title bar that GTK draws there, moving and sizing
- * by views of the app, what the app asks of its window, and the last selection.
+ * by views of the app, what the app asks of its window, and the last selection. The compositor has no touchscreen, so fingers and pinches on a
+ * touchpad are handed to GTK in this program, at the place where they come in from the compositor.
  * checks/wayland.sh builds this and runs it under labwc. */
+#define _GNU_SOURCE
 #include "drive.h"
 #include <gdk/wayland/gdkwayland.h>
 #include <linux/input-event-codes.h>
@@ -14,8 +16,8 @@ static const struct wl_interface pointer_interface;
 static const struct wl_interface *new_pointer[] = {&wl_seat_interface, &pointer_interface}, *none[5];
 static const struct wl_message manager_requests[] = {{"create_virtual_pointer", "?on", new_pointer}, {"destroy", "", none}};
 static const struct wl_interface manager_interface = {"zwlr_virtual_pointer_manager_v1", 1, 2, manager_requests, 0, NULL};
-static const struct wl_message pointer_requests[] = {{"motion", "uff", none}, {"motion_absolute", "uuuuu", none}, {"button", "uuu", none}, {"axis", "uuf", none}, {"frame", "", none}};
-static const struct wl_interface pointer_interface = {"zwlr_virtual_pointer_v1", 1, 5, pointer_requests, 0, NULL};
+static const struct wl_message pointer_requests[] = {{"motion", "uff", none}, {"motion_absolute", "uuuuu", none}, {"button", "uuu", none}, {"axis", "uuf", none}, {"frame", "", none}, {"axis_source", "u", none}, {"axis_stop", "uu", none}, {"axis_discrete", "uufi", none}};
+static const struct wl_interface pointer_interface = {"zwlr_virtual_pointer_v1", 1, 8, pointer_requests, 0, NULL};
 
 static struct wl_proxy *mouse;
 enum { WIDE = 1280, HIGH = 720 }; /* the screen of a compositor without one */
@@ -48,6 +50,88 @@ static void moved(void) { wl_proxy_marshal_flags(mouse, 4, NULL, 1, 0); wl_displ
 static void to(int x, int y) { wl_proxy_marshal_flags(mouse, 1, NULL, 1, 0, ms(), (uint32_t)x, (uint32_t)y, (uint32_t)WIDE, (uint32_t)HIGH); moved(); }
 static void hold(uint32_t which, gboolean on) { wl_proxy_marshal_flags(mouse, 2, NULL, 1, 0, ms(), which, (uint32_t)on); moved(); }
 
+/* ---- fingers ---- */
+
+/* GTK looks these two up here before it finds those of the library. So it is told that the seat has a touchscreen, and
+ * what it wants to be called for a finger or a pinch is kept. */
+typedef struct { void *of, *data; const void *does; } Listens;
+static Listens seat, touchscreen, pincher;
+
+static void on_capabilities(void *data, struct wl_seat *s, uint32_t has) { (void)data; ((const struct wl_seat_listener *)seat.does)->capabilities(seat.data, s, has | WL_SEAT_CAPABILITY_TOUCH); }
+static void on_name(void *data, struct wl_seat *s, const char *name) { (void)data; ((const struct wl_seat_listener *)seat.does)->name(seat.data, s, name); }
+
+int wl_proxy_add_listener(struct wl_proxy *p, void (**does)(void), void *data) {
+    static int (*real)(struct wl_proxy *, void (**)(void), void *);
+    static const struct wl_seat_listener own = {on_capabilities, on_name};
+    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wl_proxy_add_listener");
+    const char *what = wl_proxy_get_class(p);
+    if (!strcmp(what, "wl_touch")) touchscreen = (Listens){p, data, does};
+    if (!strcmp(what, "zwp_pointer_gesture_pinch_v1")) pincher = (Listens){p, data, does};
+    if (!strcmp(what, "wl_seat") && !seat.does) {
+        seat = (Listens){p, data, does};
+        union { const struct wl_seat_listener *l; void (**f)(void); } mine = {&own};
+        return real(p, mine.f, data);
+    }
+    return real(p, does, data);
+}
+
+struct wl_proxy *wl_proxy_marshal_flags(struct wl_proxy *p, uint32_t op, const struct wl_interface *of, uint32_t version, uint32_t flags, ...) {
+    static struct wl_proxy *(*real)(struct wl_proxy *, uint32_t, const struct wl_interface *, uint32_t, uint32_t, union wl_argument *);
+    if (!real) *(void **)&real = dlsym(RTLD_NEXT, "wl_proxy_marshal_array_flags");
+    const char *what = wl_proxy_get_class(p);
+    /* Nobody at the other end knows of this one. */
+    if (of && !strcmp(of->name, "wl_touch")) return wl_proxy_create(p, &wl_touch_interface);
+    if (!strcmp(what, "wl_touch")) { if (flags & WL_MARSHAL_FLAG_DESTROY) wl_proxy_destroy(p); return NULL; }
+    union wl_argument all[20] = {0};
+    const struct wl_interface *own = NULL;
+    va_list list;
+    va_start(list, flags);
+    memcpy(&own, p, sizeof own); /* the first thing in a proxy */
+    int n = 0;
+    for (const char *c = own->methods[op].signature; *c; c++) {
+        switch (*c) {
+        case 'i': all[n++].i = va_arg(list, int32_t); break;
+        case 'u': all[n++].u = va_arg(list, uint32_t); break;
+        case 'f': all[n++].f = va_arg(list, wl_fixed_t); break;
+        case 's': all[n++].s = va_arg(list, const char *); break;
+        case 'o': case 'n': all[n++].o = va_arg(list, struct wl_object *); break;
+        case 'a': all[n++].a = va_arg(list, struct wl_array *); break;
+        case 'h': all[n++].h = va_arg(list, int32_t); break;
+        default: break;
+        }
+    }
+    va_end(list);
+    return real(p, op, of, version, flags, all);
+}
+
+static struct wl_surface *surface(void) {
+G_GNUC_BEGIN_IGNORE_DEPRECATIONS
+    return gdk_wayland_surface_get_wl_surface(gtk_native_get_surface(GTK_NATIVE(bn_window)));
+G_GNUC_END_IGNORE_DEPRECATIONS
+}
+
+/* A point of the content in the surface, which has the title bar and the shadow in it as well. */
+static void on_surface(double x, double y, wl_fixed_t *sx, wl_fixed_t *sy) {
+    graphene_point_t p;
+    double left, top;
+    gtk_native_get_surface_transform(GTK_NATIVE(bn_window), &left, &top);
+    if (!gtk_widget_compute_point(GTK_WIDGET(bn_stage), bn_window, &GRAPHENE_POINT_INIT((float)x, (float)y), &p)) p = GRAPHENE_POINT_INIT(0, 0);
+    *sx = wl_fixed_from_double((double)p.x + left);
+    *sy = wl_fixed_from_double((double)p.y + top);
+}
+
+static void finger(int id, int phase, double x, double y) {
+    const struct wl_touch_listener *l = touchscreen.does;
+    wl_fixed_t sx, sy;
+    on_surface(x, y, &sx, &sy);
+    if (phase == 0) l->down(touchscreen.data, touchscreen.of, 1, ms(), surface(), id, sx, sy);
+    else if (phase == 1) l->motion(touchscreen.data, touchscreen.of, ms(), id, sx, sy);
+    else l->up(touchscreen.data, touchscreen.of, 1, ms(), id);
+    l->frame(touchscreen.data, touchscreen.of);
+    double from = bn_now();
+    while (bn_now() - from < 15) if (!g_main_context_iteration(NULL, FALSE)) g_usleep(1000);
+}
+
 /* ---- the app ---- */
 
 typedef struct { double w, h; uint32_t state; } Told;
@@ -71,7 +155,7 @@ static void on_painted(GdkFrameClock *c, gpointer data) {
     (void)c, (void)data;
     BnView *v = bn_find(1);
     frames++;
-    if (v && ((int)v->frame.w != gtk_widget_get_width(GTK_WIDGET(bn_stage)) || (int)v->frame.h != gtk_widget_get_height(GTK_WIDGET(bn_stage)))) late++;
+    if (v && bn_stage && ((int)v->frame.w != gtk_widget_get_width(GTK_WIDGET(bn_stage)) || (int)v->frame.h != gtk_widget_get_height(GTK_WIDGET(bn_stage)))) late++;
 }
 
 static void command(uint8_t op, int with) { begin(); tell(op); if (with >= 0) u8((uint8_t)with); end(); live(500); }
@@ -180,6 +264,73 @@ static void selection(void) {
     expect("4 pasted Gr\xc3\xbc\xc3\x9f\x65", "and for the app itself");
 }
 
+static void lets(double time) { double from = bn_now(); while (bn_now() - from < time) if (!g_main_context_iteration(NULL, FALSE)) g_usleep(1000); }
+
+/* Fingers go the whole way through GTK here, whose own widgets want them, too. */
+static void fingers(void) {
+    begin();
+    for (uint64_t id = 2; id < 5; id++) remove_it(id);
+    create(5, 1, 0, BN_KIND_SCROLL, 0); place(5, 0, 0, 300, 300); scroller(5, 0, 1, 1, 300, 2000);
+    create(6, 5, 0, BN_KIND_CONTROL, 0); place(6, 0, 0, 200, 40);
+    tell(BN_OP_CONTENT); u64(6); u32(1 + 24 + 4 + 2); u8(BN_BUTTON); f64(0); f64(0); f64(1); str("ok");
+    create(7, 5, 6, BN_KIND_VIEW, 0); place(7, 0, 50, 200, 50); wants(7, BN_WANTS_PRESS | BN_WANTS_ACTIVE);
+    create(8, 5, 7, BN_KIND_VIEW, 0); place(8, 0, 110, 200, 50); wants(8, BN_WANTS_POINTER | BN_WANTS_PRESS | BN_WANTS_ACTIVE);
+    tell(BN_OP_TOUCH); u64(8); for (int i = 0; i < 4; i++) f32(0); u8(BN_WAY_LEFT); u8(0); f32(0); u8(0);
+    create(9, 5, 8, BN_KIND_INPUT, 0); place(9, 0, 170, 200, 40); field(9, FALSE, "words"); wants(9, BN_FOCUSABLE);
+    end();
+    live(300);
+    if (!touchscreen.does) { check(FALSE, "GTK asks for the touchscreen"); return; }
+    finger(0, 0, 50, 75); finger(0, 2, 0, 0);
+    expect("7 active, 7 idle, 7 press 1", "a tap presses a view once");
+    finger(0, 0, 50, 20); finger(0, 2, 0, 0);
+    expect("6 press 1", "and a button of GTK's");
+    finger(0, 0, 50, 75); finger(0, 1, 50, 60); finger(0, 1, 50, 40); lets(100); finger(0, 2, 0, 0);
+    expect("", "a finger that scrolls presses nothing");
+    check(fabs(scrolled(5, TRUE) - 20) < 0.1, "but scrolls");
+    begin(); tell(BN_OP_SCROLL_TO); u64(5); f32(0); f32(0); u8(0); end(); live(100);
+    finger(0, 0, 50, 20); finger(0, 1, 50, 5); finger(0, 1, 50, 0); lets(100); finger(0, 2, 0, 0);
+    expect("", "also one that went down on a button of GTK's");
+    check(fabs(scrolled(5, TRUE) - 5) < 0.1, "which loses it");
+    begin(); tell(BN_OP_SCROLL_TO); u64(5); f32(0); f32(0); u8(0); end(); live(100);
+    finger(0, 0, 100, 135); finger(1, 0, 150, 135); finger(1, 1, 155, 135); finger(1, 2, 0, 0); finger(0, 2, 0, 0);
+    expect("8 finger 0 1, 8 move, 8 active, 8 up, 8 idle, 8 press 1, 8 active, 8 up, 8 idle, 8 press 1", "two fingers are two for a view that hears of them");
+    finger(0, 0, 100, 135); lets(200); begin(); tell(BN_OP_FINGER); u32(1); u64(8); end(); finger(0, 1, 60, 135); finger(0, 2, 0, 0);
+    expect("8 finger 0 1, 8 active, 8 idle, 8 move, 8 up", "one that the core gives to a view presses nothing");
+    finger(0, 0, 50, 190); finger(0, 2, 0, 0); live(100);
+    check(strstr(views(), "[focus]") != NULL, "a tap in a field begins its editing");
+}
+
+/* Two fingers on a touchpad. */
+static void pad_scrolls(int x, int y) {
+    to(x + 50, y + 75); live(100);
+    for (int i = 0; i < 6; i++) {
+        wl_proxy_marshal_flags(mouse, 5, NULL, 1, 0, 1u);
+        wl_proxy_marshal_flags(mouse, 3, NULL, 1, 0, ms(), 0u, wl_fixed_from_int(8));
+        moved(); lets(12);
+    }
+    double at = scrolled(5, TRUE);
+    check(at > 60, "a touchpad scrolls");
+    wl_proxy_marshal_flags(mouse, 5, NULL, 1, 0, 1u);
+    wl_proxy_marshal_flags(mouse, 6, NULL, 1, 0, ms(), 0u);
+    moved(); lets(400);
+    if (scrolled(5, TRUE) <= at + 20) fprintf(stderr, "      from %g to %g\n", at, scrolled(5, TRUE));
+    check(scrolled(5, TRUE) > at + 20, "and it goes on when the fingers are lifted");
+    begin(); wants(5, BN_WANTS_PINCH); end(); drain(0);
+    if (!pincher.does) { check(FALSE, "GTK asks for pinches"); return; }
+    /* begin, update and end of the interface pointer-gestures-unstable-v1 */
+    struct Pinches {
+        void (*begin)(void *, void *, uint32_t, uint32_t, struct wl_surface *, uint32_t);
+        void (*update)(void *, void *, uint32_t, wl_fixed_t, wl_fixed_t, wl_fixed_t, wl_fixed_t);
+        void (*end)(void *, void *, uint32_t, uint32_t, int32_t);
+    };
+    const struct Pinches *p = pincher.does;
+    p->begin(pincher.data, pincher.of, 1, ms(), surface(), 2); lets(20);
+    p->update(pincher.data, pincher.of, ms(), 0, 0, wl_fixed_from_double(1.5), wl_fixed_from_double(10)); lets(20);
+    p->update(pincher.data, pincher.of, ms(), 0, 0, wl_fixed_from_double(2), wl_fixed_from_double(5)); lets(20);
+    p->end(pincher.data, pincher.of, 1, ms(), 0); lets(20);
+    expect("5 pinch 0 1.00 0, 5 pinch 1 2.00 15, 5 pinch 2 2.00 15", "a pinch on it comes with its size and how far it turned");
+}
+
 int main(void) {
     out = g_byte_array_new();
     g_log_set_writer_func(on_log, NULL, NULL);
@@ -191,6 +342,9 @@ int main(void) {
     sizes();
     by_hand();
     selection();
+    fingers();
+    int x, y;
+    if (corner(&x, &y)) pad_scrolls(x, y);
     bn_close();
     check(complaints == 0, "GTK had nothing to complain about");
     fprintf(stderr, "%d passed, %d failed\n", passed, failed);

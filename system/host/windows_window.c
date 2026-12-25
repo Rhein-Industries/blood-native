@@ -374,13 +374,13 @@ static BOOL center(const WCHAR *id) {
     State s = state_now();
     const Screen *on = NULL;
     for (int i = 0; i < all->count; i++) if (_wcsicmp(all->all[i].id, *id ? id : s.display) == 0) on = &all->all[i];
-    if (!on) on = all->count ? &all->all[0] : NULL;
+    if (!on && !*id) on = all->count ? &all->all[0] : NULL;
     if (!on) return FALSE;
     double work[4];
     points_on(on, &on->work, work);
     RECT m = margins(bn_window()), first = rect_for(all, work[0], work[1], s.width, s.height);
     double width = (first.right - first.left - m.left - m.right) / on->scale, height = (first.bottom - first.top - m.top - m.bottom) / on->scale;
-    lay(s.mode, work[0] + (work[2] - width) / 2, work[1] + fmax((work[3] - height) / 2, 0), s.width, s.height);
+    lay(NORMAL, work[0] + (work[2] - width) / 2, work[1] + fmax((work[3] - height) / 2, 0), s.width, s.height);
     return TRUE;
 }
 
@@ -414,7 +414,7 @@ static void change_window(const char *tag, In *in) {
     default: failed(tag, BN_NO_UNAVAILABLE, "this version of the package cannot do that with a window"); return;
     }
     if (ok) done(tag);
-    else failed(tag, BN_NO_MISSING, "there is no display");
+    else failed(tag, BN_NO_MISSING, "there is no such display");
 }
 
 void window_ask(uint8_t kind, const char *tag, In *in) {

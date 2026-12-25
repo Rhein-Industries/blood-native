@@ -2,6 +2,7 @@
 // run on Linux and, under Wine, on Windows:
 //
 //     drive FOLDER        FOLDER is where server.py wrote its ports
+//     drive FOLDER MS     only ends after so many milliseconds, while calls are under way
 #include "../host/net_host.h"
 
 #include <stdbool.h>
@@ -40,7 +41,7 @@ static void put(char what, const void *bytes, size_t n) {
 }
 static void text(char what, const char *s) { put(what, s, strlen(s)); }
 
-static char ports[8][32];
+static char ports[12][32];
 static int port_count;
 static const char *port(const char *name) {
     for (int i = 0; i < port_count; i++) if (!strncmp(ports[i], name, strlen(name)) && ports[i][strlen(name)] == '=') return ports[i] + strlen(name) + 1;
@@ -204,10 +205,11 @@ static void troubles(void) {
     begin("GET", at("http", "127.0.0.1", "HTTP", "/endless"));
     uint64_t b = go();
     doze(300);
-    // Nobody took anything of the flood, so it had to stop at a bound.
+    // Nobody took anything of the flood, so it had to stop at a bound. It goes on as soon as this takes
+    // some, so a little more than the bound may come.
     size_t held = 0;
-    while (next(b, 0) && held < (2u << 20)) held += event_size;
-    CHECK(held > 100000 && held < (2u << 20));
+    while (next(b, 0) && held < (16u << 20)) held += event_size;
+    CHECK(held > 100000 && held < (16u << 20));
     int e = 0;
     for (int i = 0; i < 100 && e != BN_NET_DATA; i++) e = next(b, 100);
     CHECK(e == BN_NET_DATA);
@@ -285,6 +287,37 @@ static void lines(void) {
     CHECK(got.why == BN_NET_WHY_REFUSED);
 }
 
+#ifndef _WIN32
+#include <fcntl.h>
+#include <sys/socket.h>
+// Whether a program that is started now would get one of the connections.
+static bool connections_leak(void) {
+    for (int fd = 3; fd < 512; fd++) {
+        struct sockaddr_storage a;
+        socklen_t n = sizeof a;
+        if (!getpeername(fd, (struct sockaddr *)&a, &n) && a.ss_family != AF_UNIX && !(fcntl(fd, F_GETFD) & FD_CLOEXEC)) return true;
+    }
+    return false;
+}
+#endif
+
+// What is written to a call that is over does not pile up, and says so.
+static void ended(void) {
+    begin("GET", at("http", "127.0.0.1", "HTTP", "/cut"));
+    put(BN_NET_KIND, "\1", 1);
+    uint64_t id = go();
+    CHECK(next(id, 5000) == BN_NET_REACHED);
+#ifndef _WIN32
+    CHECK(!connections_leak());
+#endif
+    CHECK(bn_net_write(id, (const uint8_t *)"GET /cut HTTP/1.0\r\n\r\n", 21, BN_NET_DATA) == 21);
+    int e;
+    while ((e = next(id, 5000)) == BN_NET_SENT || e == BN_NET_DATA) {}
+    CHECK(e == BN_NET_END || e == BN_NET_FAILED);
+    CHECK(bn_net_write(id, (const uint8_t *)"x", 1, BN_NET_DATA) == UINT64_MAX && bn_net_write(id, NULL, 0, BN_NET_DATA) == UINT64_MAX);
+    bn_net_end(id);
+}
+
 #ifdef _WIN32
 // Only here does the host speak the protocol itself.
 static int skip_sent(uint64_t id) {
@@ -330,7 +363,7 @@ int main(int n, char **args) {
     snprintf(path, sizeof path, "%s/ports", args[1]);
     FILE *f = fopen(path, "r");
     if (!f) return 2;
-    while (port_count < 8 && fgets(ports[port_count], 32, f)) ports[port_count][strcspn(ports[port_count], "\r\n")] = 0, port_count++;
+    while (port_count < 12 && fgets(ports[port_count], 32, f)) ports[port_count][strcspn(ports[port_count], "\r\n")] = 0, port_count++;
     fclose(f);
     // The certificate of the server counts only where `SSL_CERT_FILE` can say so.
 #ifdef _WIN32
@@ -338,6 +371,11 @@ int main(int n, char **args) {
 #else
     bool trusted = getenv("SSL_CERT_FILE") != NULL;
 #endif
+    if (n > 2) {
+        for (int i = 0; i < 3; i++) begin("GET", at("https", "localhost", "TLS", "/big?3000000")), go();
+        doze(atoi(args[2]));
+        return 0;
+    }
 #define RUN(what) (printf("%s\n", #what), fflush(stdout), what)
     RUN(requests());
     RUN(bodies(args[1]));
@@ -345,6 +383,7 @@ int main(int n, char **args) {
     RUN(tls(trusted));
     RUN(proxy(trusted));
     RUN(lines());
+    RUN(ended());
 #ifdef _WIN32
     RUN(sockets());
 #endif

@@ -695,6 +695,7 @@ final class NodeView extends ViewGroup {
 
     // ---- drawing ----
 
+    @SuppressLint("MissingSuperCall") // Further in, once what is around it is set, and not at all for what cannot be seen.
     @Override public void draw(Canvas canvas) {
         Look l = shown();
         if (l.opacity <= 0 || getWidth() == 0 && getHeight() == 0 && getChildCount() == 0) return;

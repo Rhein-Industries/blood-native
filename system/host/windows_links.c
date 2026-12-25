@@ -34,18 +34,38 @@ static LSTATUS put_text(const WCHAR *key, const WCHAR *name, const WCHAR *text) 
 
 static WCHAR *command_line(const WCHAR *more) { return joined(L"\"", program, L"\"", more, NULL); }
 
-/* The program that a command starts: what is in quotes, or up to the first space. */
+static BOOL is_file(const WCHAR *path) {
+    DWORD a = GetFileAttributesW(path);
+    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* The program that a command starts: what is in quotes. Without them Windows tries what stands before each space in
+ * turn, so it is the first of those that is a file, else what stands before the first one. */
 static WCHAR *program_of(const WCHAR *command) {
     while (*command == L' ') command++;
     BOOL quoted = *command == L'"';
     WCHAR *s = copy_wide(command + quoted);
-    s[wcscspn(s, quoted ? L"\"" : L" \t")] = 0;
+    if (quoted) {
+        s[wcscspn(s, L"\"")] = 0;
+        return s;
+    }
+    for (size_t at = wcscspn(s, L" \t");; at += 1 + wcscspn(s + at + 1, L" \t")) {
+        WCHAR was = s[at];
+        s[at] = 0;
+        WCHAR *ending = joined(s, L".exe", NULL);
+        BOOL found = is_file(s) || is_file(ending);
+        free(ending);
+        if (found) return s;
+        s[at] = was;
+        if (!was) break;
+    }
+    s[wcscspn(s, L" \t")] = 0;
     return s;
 }
 
 static BOOL starts_this(const WCHAR *command) {
     WCHAR *p = command ? program_of(command) : NULL;
-    BOOL same = p && _wcsicmp(p, program) == 0;
+    BOOL same = p && same_path(p, program);
     free(p);
     return same;
 }
@@ -67,15 +87,23 @@ static BOOL can_be_key(const WCHAR *s) { return *s && wcslen(s) < 200 && !wcspbr
 
 static WCHAR *scheme_key(const WCHAR *scheme) { return joined(CLASSES, scheme, NULL); }
 
+/* A value of this user's, else of all users'. */
+static WCHAR *of_user_or_all(const WCHAR *key, const WCHAR *name) {
+    WCHAR *s = registry_text(key, name), all[1024];
+    DWORD size = sizeof all;
+    if (!s && RegGetValueW(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ, NULL, all, &size) == ERROR_SUCCESS) s = copy_wide(all);
+    return s;
+}
+
 /* Another app that is there has the scheme, for this user or for all of them. */
 static BOOL is_taken(const WCHAR *key) {
-    WCHAR *at = joined(key, L"\\shell\\open\\command", NULL), *command = registry_text(at, NULL), all[1024];
-    DWORD size = sizeof all;
-    if (!command && RegGetValueW(HKEY_LOCAL_MACHINE, at, NULL, RRF_RT_REG_SZ, NULL, all, &size) == ERROR_SUCCESS) command = copy_wide(all);
+    WCHAR *at = joined(key, L"\\shell\\open\\command", NULL), *command = of_user_or_all(at, NULL);
+    /* An object that Windows makes opens the links then, whatever the command says. */
+    WCHAR *delegate = of_user_or_all(at, L"DelegateExecute");
     WCHAR *owner = registry_text(key, L"BloodApp"), *other = command ? program_of(command) : NULL;
-    BOOL ours = !command || starts_this(command) || (owner && wcscmp(owner, app_id) == 0);
-    BOOL taken = !ours && GetFileAttributesW(other) != INVALID_FILE_ATTRIBUTES;
-    free(at), free(command), free(owner), free(other);
+    BOOL ours = (owner && wcscmp(owner, app_id) == 0) || (!delegate && (!command || starts_this(command)));
+    BOOL taken = !ours && (delegate || (other && GetFileAttributesW(other) != INVALID_FILE_ATTRIBUTES));
+    free(at), free(command), free(delegate), free(owner), free(other);
     return taken;
 }
 
@@ -250,14 +278,15 @@ void autostart_ask(const char *tag, In *in) {
     /* One that starts another copy of the app stays. */
     if (set == OFF && starts_this(now)) s = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, app_id);
     if (s) { failed_with(tag, HRESULT_FROM_WIN32((DWORD)s)); goto end; }
-    BOOL on = set == ON || (set == ASK && starts_this(now));
+    BOOL on = set == ON || (set == ASK && starts_this(now)), waits = FALSE;
     /* Windows' settings leave the command and note here that the user switched it off: only they can take that back. */
     if (on && RegGetValueW(HKEY_CURRENT_USER, APPROVED, app_id, RRF_RT_REG_BINARY, NULL, mark, &size) == ERROR_SUCCESS && size && mark[0] & 1) {
-        on = FALSE;
+        on = FALSE, waits = TRUE;
         if (set == ON) { failed(tag, BN_NO_DENIED, "the user switched this off in the settings of Windows, under Startup apps"); goto end; }
     }
     Out o = event(8, tag); /* Autostart in system/wire.blood */
     out_u8(&o, on);
+    out_u8(&o, waits);
     tell(&o);
 end:
     free(command), free(now);

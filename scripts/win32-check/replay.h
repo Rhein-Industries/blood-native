@@ -49,6 +49,8 @@ void key(WORD vk, BOOL up);
 void type(WORD vk);
 void with(WORD held, WORD vk);
 void type_text(const WCHAR *t);
+/* One finger, which only a touch screen has. phase: 0 down, 1 move, 2 up, 3 cancel */
+static inline void bn_touched(int phase, float x, float y) { bn_finger(1, phase, x, y, NULL); }
 /* The Unix program that presses real keys, which Wine can start; not there on Windows. */
 BOOL xdotool(const WCHAR *what);
 
@@ -118,6 +120,9 @@ void first_away(void); /* opens a window itself */
 /* replay_parts.c */
 void page_parts(void);
 
+/* replay_hands.c */
+void page_hands(void); /* with a window manager */
+
 /* replay_pages.c */
 void page_controls(void);
 void page_open(void);
@@ -132,6 +137,7 @@ void page_roles(void);
 void read_controls(void);
 extern int lost_elements;     /* how many a screen reader found in the wrong place */
 void said_links(void);        /* the links in texts, for screen readers */
+void said_drawn(void);        /* the text of an editor that draws itself, and menus for screen readers */
 void said_acts(void);         /* what it offers to do, and what it says by itself */
 void said_more(void);         /* what an app may say of a view beyond its name */
 const char *read_names(void); /* every element with its name and states, a line for each */

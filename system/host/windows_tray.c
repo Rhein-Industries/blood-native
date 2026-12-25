@@ -1,6 +1,7 @@
 /* Ported from nsh crates/nsh-platform-windows/src/{tray,chrome}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
  * Icons beside the clock, and their menus. */
 #include "windows_host.h"
+#include <shlwapi.h>
 #include <shellapi.h>
 #include <stdlib.h>
 #include <string.h>
@@ -30,6 +31,7 @@ typedef struct Icon {
     BOOL clicks, opening; /* takes clicks, tells of opening */
     HICON icon;
     BOOL own; /* the icon was made here */
+    int side; /* what it was made for */
     BOOL there;
     Entries *menu;
     BOOL asked; /* the app may change the menu before it opens */
@@ -39,6 +41,9 @@ typedef struct Icon {
 static Icon *icons;
 static UINT last_number;
 static BOOL is_open;
+enum { MOST_RETRIES = 60 };
+static int retries; /* since the taskbar last took an icon */
+static UINT open_number; /* the icon whose menu that is */
 
 /* --- Menus --- */
 
@@ -141,6 +146,8 @@ static UINT bar_dpi(void) {
     return bar ? GetDpiForWindow(bar) : GetDpiForSystem();
 }
 
+static int icon_side(void) { return max(GetSystemMetricsForDpi(SM_CXSMICON, bar_dpi()), 16); }
+
 static NOTIFYICONDATAW data_of(const Icon *i) {
     NOTIFYICONDATAW d;
     memset(&d, 0, sizeof d);
@@ -150,18 +157,22 @@ static NOTIFYICONDATAW data_of(const Icon *i) {
     return d;
 }
 
+/* The icon of a picture file, or NULL. */
+static HICON read_icon(const WCHAR *path, int side) {
+    Picture p;
+    size_t n = wcslen(path);
+    if (n > 4 && _wcsicmp(path + n - 4, L".ico") == 0) return LoadImageW(NULL, path, IMAGE_ICON, side, side, LR_LOADFROMFILE);
+    if (!n || !picture_of(path, NULL, 0, side, FALSE, &p)) return NULL;
+    HICON icon = icon_of(&p);
+    free(p.bits);
+    return icon;
+}
+
 static void load_picture(Icon *i) {
     HICON was = i->own ? i->icon : NULL;
-    int side = max(GetSystemMetricsForDpi(SM_CXSMICON, bar_dpi()), 16);
-    Picture p;
-    size_t n = wcslen(i->picture);
-    i->icon = NULL;
+    int side = i->side = icon_side();
     i->own = TRUE;
-    if (n > 4 && _wcsicmp(i->picture + n - 4, L".ico") == 0) i->icon = LoadImageW(NULL, i->picture, IMAGE_ICON, side, side, LR_LOADFROMFILE);
-    else if (n && picture_of(i->picture, NULL, 0, side, FALSE, &p)) {
-        i->icon = icon_of(&p);
-        free(p.bits);
-    }
+    i->icon = read_icon(i->picture, side);
     if (!i->icon) {
         /* The app's own, from the program or from its window. */
         i->own = FALSE;
@@ -185,13 +196,17 @@ static void show(Icon *i) {
     if (i->there && Shell_NotifyIconW(NIM_MODIFY, &d)) return;
     i->there = Shell_NotifyIconW(NIM_ADD, &d);
     if (i->there) {
+        retries = 0;
         d.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &d);
     } else i->there = Shell_NotifyIconW(NIM_MODIFY, &d); /* it was busy, and the icon is there from before */
+    /* While the user logs in the taskbar often has no time, and says nothing once it has. */
+    if (!i->there && retries < MOST_RETRIES) SetTimer(helper, TIMER_TRAY, 1000, NULL);
 }
 
 static void remove_icon(Icon *i) {
     NOTIFYICONDATAW d = data_of(i);
+    if (is_open && open_number == i->number) EndMenu();
     if (i->there) Shell_NotifyIconW(NIM_DELETE, &d);
     for (Icon **at = &icons; *at; at = &(*at)->next) if (*at == i) { *at = i->next; break; }
     if (i->own && i->icon) DestroyIcon(i->icon);
@@ -216,6 +231,16 @@ void tray_ask(uint8_t kind, const char *tag, In *in) {
     }
     WCHAR *picture = in_wide(in), *tip = in_wide(in), *title = in_wide(in);
     BOOL fresh = !i || wcscmp(i->picture, picture) != 0;
+    /* A file that was named and cannot be read is told, and the icon stays as it was. */
+    if (fresh && *picture && !PathIsRelativeW(picture)) {
+        HICON read = read_icon(picture, icon_side());
+        if (!read) {
+            failed(tag, BN_NO_MISSING, "the picture of the tray icon cannot be read");
+            free(picture), free(tip), free(title);
+            return;
+        }
+        DestroyIcon(read);
+    }
     if (!i) {
         i = alloc(sizeof *i);
         i->number = ++last_number;
@@ -285,6 +310,7 @@ void tray_menu(UINT number) {
     char *tag = copy_text(i->tag);
     HMENU menu = build(m, 0, GetSystemMetricsForDpi(SM_CXSMICON, bar_dpi()), 0);
     is_open = TRUE;
+    open_number = number;
     /* Otherwise it stays when the user clicks elsewhere. */
     SetForegroundWindow(helper);
     int chosen = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | (GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : 0u), i->at.x, i->at.y, helper, NULL);
@@ -304,7 +330,13 @@ void tray_menu(UINT number) {
     free(tag);
 }
 
+void tray_retry(void) {
+    retries++;
+    for (Icon *i = icons; i; i = i->next) if (!i->there) show(i);
+}
+
 void tray_again(void) {
+    retries = 0;
     for (Icon *i = icons; i; i = i->next) {
         i->there = FALSE;
         show(i);
@@ -314,7 +346,7 @@ void tray_again(void) {
 void tray_colors(void) {
     for (Icon *i = icons; i; i = i->next) {
         size_t n = wcslen(i->picture);
-        if (n < 4 || _wcsicmp(i->picture + n - 4, L".svg") != 0) continue;
+        if (i->side == icon_side() && (n < 4 || _wcsicmp(i->picture + n - 4, L".svg") != 0)) continue;
         load_picture(i);
         show(i);
     }

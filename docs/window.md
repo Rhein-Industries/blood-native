@@ -1,7 +1,7 @@
 # The window
 
 A window behaves as its desktop expects before you write any code. This page says what it does by itself, and how an app
-draws its own title bar, changes the size of the window and takes what is dropped on it.
+draws its own title bar, changes the size of the window, takes what is dropped on it, and lets the user drag things out.
 
 ## What works without code
 
@@ -61,7 +61,18 @@ let _ = v.open("corner", style.new().absolute().bottom(0.0).right(0.0).size(16.0
 v.close()
 ```
 
-A window without the title bar of the system is not offered on Linux yet, so there your bar comes below it.
+`cx.window` takes the title bar of the system away, so that yours is the only one. Send it from `v.on_start`, and the
+window never shows with both. The rest of `native.WindowOptions` makes the window transparent, keeps its size, or gives it a
+least one:
+
+<!-- blood: in fn begin(mut cx: native.Cx<Msg>) -->
+```blood
+cx.window(native.WindowOptions { framed: false, min: layout.Size { w: 400.0, h: 300.0 } })
+```
+
+`env.frame.bare` says whether that happened. So far it does on Linux alone. `cx.window` replaces all of the options, so name
+those again that are to stay. GTK has no way to give a window a largest size, a place on the screen or a place in front of all
+others.
 
 ## What is dropped on it
 
@@ -83,6 +94,32 @@ match v.take(id) {
 }
 v.close()
 ```
+
+## What is dragged out of it
+
+`v.carry` lets the user drag a view to other programs, and to views with `native.WANTS_DROP`. It takes the paths of files, a text,
+or both. The view hears `Input.Carried(true)` if something took it, and `Input.Carried(false)` if not:
+
+<!-- blood: with
+pub fn note(_taken: bool) {}
+-->
+<!-- blood: in fn source(mut v: native.View<Msg>) -->
+```blood
+let id = v.open("report", style.new().size(200.0, 40.0))
+v.text("name", "report.pdf")
+v.close()
+v.carry("report", native.Carry { files: ["/home/ada/report.pdf"] })
+if v.take(id) is .Some(.Carried(taken)) { note(taken) }
+```
+
+The other program gets a copy: nothing is moved or deleted. So far this works on Linux alone. A view that also has
+`native.WANTS_POINTER` keeps its drags for itself and cannot be dragged out.
+
+## Fonts in files
+
+`cx.add_font("/usr/share/notes/Inter.ttf")` adds the font of a file for as long as the app runs; then name its family with
+`style.new().family("Inter")`. Texts that named it before are laid out again. A file without a font changes nothing, and the log
+says so. So far this works on Linux alone.
 
 ## The last selection
 

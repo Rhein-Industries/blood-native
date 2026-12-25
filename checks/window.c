@@ -622,8 +622,34 @@ static void own_font(void) {
     if (w2 < 110) fprintf(stderr, "      %d points wide, then %d; measured %g, then %g\n", w, w2, was, now);
     check(w < 40 && w2 > 110 && w2 < 125 && now == 120 && h >= 13 && h <= 15, "a text has a font from a file of the app, also one that was there before");
     check(after > MAX(before, 0), "and the app is told to measure again");
-    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); end();
-    check(told_fonts() < 0, "a file without a font changes nothing");
+    /* What the user typed meanwhile is not lost, nor is the cursor's place. */
+    begin(); create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 0, 100, 400, 30); field(3, FALSE, "app"); create(4, 1, 3, BN_KIND_INPUT, 0); place(4, 0, 140, 400, 60); field(4, TRUE, "app"); end();
+    probe(BN_EV_TEXT, 3, 0, "typed "); probe(BN_EV_TEXT, 4, 0, "typed ");
+    drain(50);
+    g_object_set(gtk_settings_get_default(), "gtk-font-name", "Sans 11", NULL);
+    char said[2000];
+    said[MIN(bn_probe_dump((uint8_t *)said, sizeof said - 1), sizeof said - 1)] = 0;
+    if (!strstr(said, "typed app|6") || !strstr(strstr(said, "typed app|6") + 1, "typed app|6")) fprintf(stderr, "%s", said);
+    check(strstr(said, "typed app|6") && strstr(strstr(said, "typed app|6") + 1, "typed app|6"), "what was typed stays when a font changes");
+    begin(); remove_it(3); remove_it(4); end();
+    drain(100);
+    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); tell(BN_OP_FONT); str(g_get_tmp_dir()); tell(BN_OP_FONT); str("/etc/passwd"); tell(BN_OP_FONT); str(path); end();
+    check(told_fonts() < 0, "a file without a font changes nothing, nor does one that is there already");
+    /* The user installs a font, upon which GTK reads those of the system again. */
+    char *dir = g_build_filename(g_get_user_data_dir(), "fonts", NULL), *new = g_build_filename(dir, "bn-another.ttf", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    g_file_get_contents(path, (char **)&data, &n, NULL);
+    /* Fontconfig looks at the time of the folder, in seconds. */
+    g_usleep(1100000);
+    g_file_set_contents(new, (const char *)data, (gssize)n, NULL);
+    g_free(data);
+    g_object_set(gtk_settings_get_default(), "gtk-fontconfig-timestamp", 4711u, NULL);
+    double again = told_fonts();
+    letters_now(&w2, &h, &now);
+    check(again > after && w2 > 110 && now == 120, "and it stays when a font is installed on the system");
+    g_remove(new);
+    g_free(new);
+    g_free(dir);
     begin(); remove_it(1); end();
     drain(50);
     g_remove(path);
@@ -891,6 +917,21 @@ static void carries(void) {
     expect("3 press 1", "a press is still a press");
     begin(); tell(BN_OP_CARRY); u64(2); u16(0); str(""); end();
     take(2, 1, 60, "", "until it carries nothing any more");
+    /* One so large that no screen has room for its picture. */
+    begin(); place(2, 10, 200, 40000, 40000); tell(BN_OP_CARRY); u64(2); u16(0); str("large"); end();
+    drain(50);
+    take(2, 1, 60, "1 over, 1 dropped large, 2 carried", "a view of any size can be dragged");
+    /* It goes away on the way. */
+    begin(); place(2, 10, 200, 100, 40); end();
+    drain(50);
+    rest();
+    point_at(2, 20, 20); drain(50);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { point_at(2, 20 + (float)i * 5, 20); spin(30); }
+    begin(); remove_it(2); end();
+    for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 20); spin(40); }
+    button(1, FALSE);
+    expect("1 over, 1 dropped large", "what was dragged arrives, also when its view is gone by then");
 }
 
 /* ---- before GTK starts ---- */

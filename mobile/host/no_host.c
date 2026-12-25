@@ -14,6 +14,8 @@
 #pragma weak bn_ending
 #pragma weak bn_start_hidden
 #pragma weak bn_starts_hidden
+#pragma weak bn_name_app
+#pragma weak bn_app_id
 #include "../../desktop/host/post.c"
 
 OTHERWISE uint32_t bn_apply(const uint8_t *bytes, size_t len) { (void)bytes, (void)len; return 1; }

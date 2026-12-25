@@ -1,5 +1,5 @@
 // Ported from nsh crates/nsh-engine/src/storage.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
-namespace appdata
+namespace app
 
 /// The text of the file at `path`. `.None` when there is none.
 priv fn text_at(path: str) -> Option<str> needs { std.sys.Fs } {
@@ -337,5 +337,78 @@ test "ten thousand changes are saved and read again" {
         assert again.storage.get("key7") == .Some("changed")
         assert again.storage.entries() == kept.storage.entries()
         assert again.storage.bytes() == kept.storage.bytes()
+    }
+}
+
+test "two programs with one folder keep each other's changes, and the later one of a key counts" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.with_prefix("storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let one = StorageFile.open(t.path())
+        let two = StorageFile.open(t.path())
+        let ears = two.storage.watch()
+        one.storage.set("a", "1")?
+        one.storage.set("both", "one")?
+        one.file.save(mut one.storage)?
+        assert two.file.was_changed()
+        two.storage.set("b", "2")?
+        two.storage.set("both", "two")?
+        two.file.save(mut two.storage)?
+        assert !two.file.was_changed()
+        assert two.storage.entries() == [("a", "1"), ("b", "2"), ("both", "two")]
+        // It hears of what the other did, but not that `both` was something else for a moment.
+        assert two.storage.heard(ears).contains(.Set { key: "a", value: "1" })
+        assert one.file.was_changed()
+        one.file.save(mut one.storage)?
+        assert one.storage.entries() == two.storage.entries()
+        // One that writes the file anew does not lose what the other has in its log.
+        one.storage.remove("a")
+        one.file.close(mut one.storage)?
+        two.storage.set("c", "3")?
+        two.file.close(mut two.storage)?
+        assert StorageFile.open(t.path()).storage.entries() == [("b", "2"), ("both", "two"), ("c", "3")]
+    }
+}
+
+test "what could not be written is not taken for what another program removed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.with_prefix("storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let kept = StorageFile.open(t.path())
+        kept.storage.set("a", "1")?
+        kept.file.save(mut kept.storage)?
+        kept.storage.clear()
+        kept.storage.set("b", "2")?
+        std.sys.Fs.remove(t.join("storage.log")?)?
+        std.sys.Fs.make_dir_all(t.join("storage.log")?)?
+        assert save_fails(mut kept)
+        std.sys.Fs.remove_tree(t.join("storage.log")?)?
+        // Another program writes in the meantime.
+        let other = StorageFile.open(t.path())
+        other.storage.set("c", "3")?
+        other.file.save(mut other.storage)?
+        kept.file.save(mut kept.storage)?
+        assert kept.storage.get("b") == .Some("2")
+        assert StorageFile.open(t.path()).storage.entries() == kept.storage.entries()
+    }
+}
+
+test "a save in three steps does the same, and does not need the storage while the disk is slow" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.with_prefix("storage")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let kept = StorageFile.open(t.path())
+        kept.storage.set("a", "1")?
+        let turn = kept.file.begin()
+        let w = kept.file.prepare(turn, mut kept.storage)
+        // This comes too late for it, and in time for the next.
+        let late = try kept.storage.set("a", "2")
+        let done = try kept.file.write(w, false)
+        turn.end()
+        assert done.is_ok() && late.is_ok()
+        assert StorageFile.open(t.path()).storage.get("a") == .Some("1")
+        assert kept.storage.has_unsaved()
+        kept.file.save(mut kept.storage)?
+        assert StorageFile.open(t.path()).storage.get("a") == .Some("2")
     }
 }

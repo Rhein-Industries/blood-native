@@ -10,6 +10,7 @@
 | `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
 | `web/` | Runs an app in a browser, as a page of HTML elements |
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
+| `testing/` | Uses an app without a window as a person would, for tests |
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `net/` | Requests, WebSockets and TCP. The hosts in C are in `net/host/`, checks with servers in `net/checks/`. |
 | `packages/` | Models and other packages without platform code, listed below |
@@ -45,6 +46,7 @@
 |---|---|
 | `scripts/check.sh` | Everything, or the parts you name: docs, types, lint, tests, real widgets, screen readers, the hosts, phones and browsers |
 | `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
+| `scripts/check-uikit.sh` | The checks of the UIKit host on Linux, with an imitation of UIKit from `mobile/ios/checks` |
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
 | `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |

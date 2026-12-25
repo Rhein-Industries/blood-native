@@ -1,0 +1,319 @@
+namespace app
+
+test "levels are read, and the longest target counts" {
+    let (l, odd) = Levels.parse("warn, app=debug,net=off,net.cache=INFO,sync")
+    assert odd.is_empty()
+    assert l.keep(.Warn, "other") && !l.keep(.Info, "other")
+    // The app's own lines have no target.
+    assert l.keep(.Debug, "") && l.keep(.Debug, "app") && !l.keep(.Trace, "")
+    assert !l.keep(.Error, "net") && !l.keep(.Error, "net.http") && l.keep(.Info, "net.cache") && l.keep(.Info, "net.cache.disk")
+    assert l.keep(.Warn, "network") && l.keep(.Trace, "sync")
+    let (off, _) = Levels.parse("off")
+    assert !off.keep(.Error, "")
+    // Targets alone say nothing about the others, of which only errors are kept.
+    let (one, _) = Levels.parse("sync=debug")
+    assert one.keep(.Debug, "sync") && one.keep(.Error, "") && !one.keep(.Warn, "")
+    let (_, bad) = Levels.parse("loud!,a=b,=info,a=info=warn,info")
+    assert bad == ["loud!", "a=b", "=info", "a=info=warn"]
+}
+
+test "without a word the app's own lines are kept from info up, and of libraries what went wrong" {
+    let usual = Levels.usual()
+    assert usual.keep(.Info, "") && !usual.keep(.Debug, "") && usual.keep(.Warn, "net") && !usual.keep(.Info, "net")
+    assert Levels.usual(true).keep(.Info, "net")
+}
+
+test "a line has the time, the level, whose it is and the fields" {
+    let ns: i64 = 1_794_472_205_123_456_789
+    assert log_line(ns, .Info, "", "signed in") == "2026-11-12T08:30:05.123Z INFO  app: signed in\n"
+    assert log_line(ns, .Error, "net", "a\nb\n") == "2026-11-12T08:30:05.123Z ERROR net: a\n    b\n"
+    assert log_time(-1) == "1969-12-31T23:59:59.999Z"
+    assert with_fields("loaded", [.Int("n", -3), .Str("from", "a \"b\""), .Str("to", "c"), .Bool("ok", true), .Str("none", "")]) == "loaded n=-3 from=\"a \\\"b\\\"\" to=c ok=true none=\"\""
+    assert is_log_line(log_line(ns, .Debug, "x", "y"))
+}
+
+test "what stands behind the last line of a log is what the program said last" {
+    let a = log_line(0, .Info, "", "one")
+    let b = log_line(1, .Error, "", "two\nthree")
+    assert last_words("$a$b") == ""
+    assert last_words("${a}Gtk-WARNING: late\n$b") == ""
+    assert last_words("$a${b}blood trap: bounds_check in x\n    note\n") == "blood trap: bounds_check in x\n    note"
+    // Libraries warn of this and that, which is not why it ended.
+    assert last_words("${a}libEGL warning: slow\nblood trap: x\nbacktrace:\n  #0 0x1\n") == "blood trap: x\nbacktrace:\n  #0 0x1"
+    assert last_words("${a}libEGL warning: slow\n(orders:12): Gtk-WARNING **: late\n") == ""
+    assert last_words("${a}Gtk-WARNING: late\nfree(): invalid pointer\n") == "free(): invalid pointer"
+    assert last_words("") == ""
+}
+
+/// The app that these tests run, in a folder of its own.
+priv fn orders() -> Settings {
+    let s = Settings.new()
+    s.id = "com.acme.orders"
+    s.data_dir = "/data/orders"
+    move s
+}
+
+/// The text of a file, or nothing.
+priv fn text_in(path: str) -> str needs { std.sys.Fs } { let t: Option<str> = try std.sys.Fs.read_text(path); t ?? "" }
+
+/// A fixed environment, as a program finds it.
+priv fn variables(log: str) -> std.sys.EnvMap fails { std.Malformed } { std.sys.EnvMap.from(if log.is_empty() { [("HOME", "/home/ada")].to_vec() } else { [("HOME", "/home/ada"), (LOG_VARIABLE, log.clone())].to_vec() })? }
+
+test "an app writes its log into a file that it knows" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(variables("")?), std.sys.Process.Test, std.sys.Clock.Fixed, Quiet } {
+        let about = orders()
+        let run = Run.start(mut about)
+        provide { Known(about), Logged(run.share()) } {
+            assert About.log_file() == .Some("/data/orders/logs/app.log")
+            assert About.last_crash() is .None
+            std.Log.info("signed in", [.Str("who", "ada")])
+            std.Log.debug("not kept")
+            std.Log.log(.Info, "net", "not kept either")
+            std.Log.log(.Warn, "net", "slow")
+            assert !std.Log.enabled(.Debug, "")
+        }
+        run.finish()
+        run.close()
+        let text = text_in("/data/orders/logs/app.log")
+        assert text.lines().len() == 2 && text.contains(" INFO  app: signed in who=ada\n") && text.contains(" WARN  net: slow\n")
+    }
+}
+
+test "the environment says which lines are kept, and what it cannot mean is said" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(variables("debug,x=loud")?), std.sys.Process.Test, std.sys.Clock.Fixed, Quiet } {
+        let about = orders()
+        let run = Run.start(mut about)
+        provide { Logged(run.share()) } { std.Log.debug("kept") }
+        run.finish()
+        run.close()
+        let text = text_in("/data/orders/logs/app.log")
+        assert text.contains("DEBUG app: kept") && text.contains("`x=loud` in BLOOD_LOG is no level")
+    }
+}
+
+test "a log that grows too long starts anew, and three old ones stay" {
+    provide { std.sys.MemFs } {
+        let f = LogFile { folder: "/logs", most: 30 }
+        for i in 0..6u64 { let _ = f.add("line $i of twenty bytes\n", 0) }
+        f.shut()
+        assert text_in("/logs/app.log") == "line 5 of twenty bytes\n"
+        assert text_in("/logs/app.1.log") == "line 4 of twenty bytes\n"
+        assert text_in("/logs/app.3.log") == "line 2 of twenty bytes\n"
+        assert text_in("/logs/app.4.log") == ""
+        // Another program put it aside: the next line goes into the new one.
+        let _ = f.add("a\n", 0)
+        std.sys.Fs.rename("/logs/app.log", "/logs/elsewhere")?
+        assert f.add("b\n", 0)
+        assert text_in("/logs/app.log") == "b\n"
+        f.shut()
+    }
+}
+
+test "a log that cannot be written is left alone for a while" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/logs/app.log")?
+        let f = LogFile { folder: "/logs" }
+        assert !f.add("a\n", 0)
+        std.sys.Fs.remove_tree("/logs/app.log")?
+        assert !f.add("b\n", LOG_AGAIN_NS - 1)
+        assert f.add("c\n", LOG_AGAIN_NS)
+        assert text_in("/logs/app.log") == "c\n"
+        f.shut()
+    }
+}
+
+test "the next start knows how a run ended that did not come to its end" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, Quiet } {
+        let t = std.r#test.TempDir.with_prefix("run")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let about = orders()
+        about.data_dir = t.path()
+        let logs = t.join("logs")?
+        std.sys.Fs.make_dir_all(logs)?
+        // What a run leaves behind that a trap has ended.
+        std.sys.write_text("$logs/run-1", "5000")?
+        // And one that starts at the same time.
+        std.sys.write_text("$logs/run-2", "")?
+        std.sys.write_text("$logs/app.log", "${log_line(0, .Info, "", "fine so far")}blood trap: bounds_check in x\n")?
+        let run = Run.start(mut about)
+        provide { Known(about) } { assert About.last_crash() == .Some(Crash { why: "blood trap: bounds_check in x", started: 5000.0 }) }
+        assert text_in("$logs/app.log").contains(" WARN  app.run: the last run did not come to its end: blood trap: bounds_check in x\n")
+        // This one runs, so another start does not take it for a crash.
+        let twin = orders()
+        twin.data_dir = t.path()
+        let other = Run.start(mut twin)
+        provide { Known(twin) } { assert About.last_crash() is .None }
+        other.finish()
+        other.close()
+        run.finish()
+        run.close()
+        assert !std.sys.Fs.exists("$logs/run-1")? && std.sys.Fs.exists("$logs/run-2")?
+        // That one came to its end. Both had the note of this process, which is gone.
+        let again = Run.start(mut about)
+        provide { Known(about) } { assert About.last_crash() is .None }
+        again.finish()
+        again.close()
+    }
+}
+
+@derive(Eq, Show, std.Json) priv struct Prefs { size: u32 = 12, face: str = "" }
+
+/// What an app does with its storage, whatever that is.
+priv fn use_storage() needs { Storage } fails { appdata.StorageFull } {
+    assert Storage.get("theme") is .None && Storage.get_as<Prefs>("prefs") is .None
+    Storage.set("theme", "dark")?
+    Storage.set_as("prefs", Prefs { size: 14 })?
+    assert Storage.get("theme") == .Some("dark") && Storage.get_as<Prefs>("prefs") == .Some(Prefs { size: 14 })
+    // Something else than what was asked for.
+    assert Storage.get_as<Prefs>("theme") is .None
+    assert Storage.keys() == ["prefs", "theme"]
+    Storage.remove("theme")
+    assert Storage.keys() == ["prefs"]
+    let long = "x"
+    for _ in 0..23 { long = "$long$long" }
+    assert (try Storage.set("long", long)).is_err() && Storage.get("long") is .None
+}
+
+test "the storage of a test is in memory" {
+    provide { InMemory([]) } {
+        use_storage()?
+        Storage.clear()
+        assert Storage.keys().is_empty()
+    }
+    provide { InMemory([("a", "1")]) } { assert Storage.get("a") == .Some("1") }
+}
+
+test "the storage of an app is there again at the next start, and a thread writes it while the app runs" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, Quiet } {
+        let t = std.r#test.TempDir.with_prefix("run")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let about = orders()
+        about.data_dir = t.path()
+        let run = Run.start(mut about)
+        scope {
+            let keeper = fork { run.keep_up({ => () }) }
+            provide { Kept(run.share()) } {
+                let used = try use_storage()
+                assert used.is_ok()
+                // Somebody who looks at the folder sees it soon, though the app goes on.
+                let there = false
+                for _ in 0..200u64 {
+                    if StorageFile.open(t.path()).storage.has("prefs") { there = true; break }
+                    std.sys.Clock.sleep(std.time.millis(20))
+                }
+                assert there
+                let late = try Storage.set("late", "yes")
+                assert late.is_ok()
+            }
+            run.finish()
+            std.tasks.Task.join_ok(move keeper)
+        }
+        run.close()
+        let again = Run.start(mut about)
+        provide { Kept(again.share()) } { assert Storage.get("late") == .Some("yes") && Storage.keys() == ["late", "prefs"] }
+        again.finish()
+        again.close()
+    }
+}
+
+test "an app that was started twice hears what the other one keeps" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, std.tasks.PoolTasks, Quiet } {
+        let t = std.r#test.TempDir.with_prefix("run")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let about = orders()
+        about.data_dir = t.path()
+        let run = Run.start(mut about)
+        let rings: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+        scope {
+            let keeper = fork { run.keep_up({ => let _ = rings.fetch_add(1, .AcqRel) }) }
+            let other = StorageFile.open(t.path())
+            let done = try { other.storage.set("theme", "dark")? }
+            assert done.is_ok()
+            let kept = try other.file.save(mut other.storage)
+            assert kept.is_ok()
+            for _ in 0..200u64 {
+                if rings.load(.Acquire) > 0 { break }
+                std.sys.Clock.sleep(std.time.millis(20))
+            }
+            run.finish()
+            std.tasks.Task.join_ok(move keeper)
+        }
+        assert rings.load(.Acquire) >= 1
+        provide { Kept(run.share()) } { assert Storage.get("theme") == .Some("dark") }
+        run.close()
+    }
+}
+
+test "without an id nothing is written anywhere" {
+    provide { std.sys.MemFs, std.sys.Env.Fixed(variables("")?), std.sys.Process.Test, std.sys.Clock.Fixed, Quiet } {
+        let about = Settings.new()
+        let run = Run.start(mut about)
+        provide { Known(about), Kept(run.share()), Logged(run.share()) } {
+            let used = try use_storage()
+            assert used.is_ok()
+            std.Log.info("hello")
+            assert About.log_file() is .None
+        }
+        run.finish()
+        run.close()
+        assert !(std.sys.Fs.exists("/home/ada")?)
+    }
+}
+
+priv struct Page { heard: Vec<str> = [] }
+
+priv enum PageMsg { Theme(Option<str>), Read(Result<Vec<u8>, appdata.FileProblem>), Ask(str) }
+
+priv fn draw_kept(_s: Page, mut v: native.View<PageMsg>) needs { Storage } {
+    on_stored(mut v, "theme") { move t => PageMsg.Theme(move t) }
+    on_file(mut v, "notes") { move r => PageMsg.Read(move r) }
+}
+
+priv fn on_kept(mut s: Page, move msg: PageMsg, mut cx: native.Cx<PageMsg>) needs { About } {
+    match move msg {
+        .Theme(t) => s.heard.push(t ?? "none")
+        .Read(r) => s.heard.push(match text_of_file(r) { .Ok(text) => text.clone(), .Err(e) => "$e" })
+        .Ask(address) => read_file(mut cx, "notes", address)
+    }
+}
+
+test "whoever watches a value hears of each change, and not of the first time" {
+    provide { native.Gauge.Estimate, InMemory([("theme", "light")]), Known(Settings.new()) } {
+        let a: native.Session<Page, PageMsg> = native.Session.new(Page {}, native.Env {})
+        let now = 0.0
+        let turn = 0u64
+        let _ = a.handle(.Env(native.Env { width: 300.0, height: 200.0 }), now, { s, mut v => draw_kept(s, mut v) }, { mut s, move m, mut cx => on_kept(mut s, move m, mut cx) })
+        for change in ["", "dark", "dark", "-", "blue"] {
+            if change == "-" { Storage.remove("theme") } else if !change.is_empty() { Storage.set("theme", change)? }
+            turn += 1
+            now = turn.to_f64() * 100.0
+            let _ = a.handle(.Post(native.Post { of: NEWS }), now, { s, mut v => draw_kept(s, mut v) }, { mut s, move m, mut cx => on_kept(mut s, move m, mut cx) })
+            // Nothing in the picture changed, so the app asks for another.
+            assert a.needs_frame()
+            let _ = a.handle(.Frame, now, { s, mut v => draw_kept(s, mut v) }, { mut s, move m, mut cx => on_kept(mut s, move m, mut cx) })
+        }
+        std.test.assert_eq("heard", std.text.join(a.state.heard, ","), "dark,none,blue")
+    }
+}
+
+test "a file that the app asks for goes out by the address that the platform has, and its answer comes to whoever listens" {
+    let about = Settings.new()
+    about.shipped = .Folder { root: "/opt/orders", only: [] }
+    provide { native.Gauge.Estimate, InMemory([]), Known(about) } {
+        let cx = native.Cx.new<PageMsg>(native.Env {})
+        read_file(mut cx, "notes", "asset:/notes.txt", 9)
+        assert cx.commands.len() == 1
+        let assert .Post(p) = cx.commands[0]
+        assert p.of == appdata.FILES
+        assert appdata.FileRead.decode(p.bytes) == .Some(appdata.FileRead { name: "notes", most: 9, address: "/opt/orders/notes.txt" })
+
+        let a: native.Session<Page, PageMsg> = native.Session.new(Page {}, native.Env {})
+        let _ = a.handle(.Env(native.Env { width: 300.0, height: 200.0 }), 0.0, { s, mut v => draw_kept(s, mut v) }, { mut s, move m, mut cx => on_kept(mut s, move m, mut cx) })
+        for (name, result) in [("notes", Result<Vec<u8>, appdata.FileProblem>.Ok(std.bytes.of_str("hello"))), ("other", .Ok([])), ("notes", .Err(.NotFound)), ("notes", .Ok([255]))] {
+            let post = native.Post { of: appdata.FILES, bytes: appdata.FileContents { name: name.clone(), result: result.clone() }.encode() }
+            let _ = a.handle(.Post(move post), 0.0, { s, mut v => draw_kept(s, mut v) }, { mut s, move m, mut cx => on_kept(mut s, move m, mut cx) })
+            let _ = a.catch_up(0.0, { s, mut v => draw_kept(s, mut v) }, { mut s, move m, mut cx => on_kept(mut s, move m, mut cx) })
+        }
+        std.test.assert_eq("heard", std.text.join(a.state.heard, ","), "hello,there is no such file,the file is no text")
+    }
+}

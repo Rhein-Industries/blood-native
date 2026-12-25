@@ -61,6 +61,23 @@ function popupOf(a, role, views) {
   return role.startsWith('menuitem') ? 'menu' : ''
 }
 
+/** Whether the name of `v` or what stands in it says `value` already. */
+function says(v, value) {
+  const words = (text) => ` ${text.toLowerCase().replace(/[^\p{L}\p{N}]+/gu, ' ').trim()} `
+  const sought = words(value)
+  if (sought === '  ') return false
+  const label = v.target.getAttribute('aria-label')
+  const read = [label ?? '']
+  if (label == null || v.target.getAttribute('role') === 'combobox') for (const e of v.el.querySelectorAll('.bn-copy, button, label')) read.push(e.textContent)
+  return words(read.join(' ')).includes(sought)
+}
+
+/** The hint, description and value of `v` in words, those of them that nothing else says. */
+export function describe(v, a) {
+  const value = v.ranged || !a.value || says(v, a.value) ? '' : a.value
+  set(v.target, 'aria-description', [a.hint, a.description, value].filter(Boolean).join(', '))
+}
+
 const number = (x) => (Number.isFinite(x) ? String(x) : '')
 
 /** Tells about the view `v`, on the element that takes the focus, what `a` (see `readAccess`) says. `views` finds the views it names. */
@@ -79,7 +96,8 @@ export function setAccess(v, a, views) {
   set(el, 'aria-valuenow', number(now))
   set(el, 'aria-valuemin', number(min))
   set(el, 'aria-valuemax', number(max))
-  set(el, 'aria-description', [a.hint, a.description, range ? '' : a.value].filter(Boolean).join(', '))
+  v.ranged = range
+  describe(v, a)
   set(el, 'aria-level', a.level && known !== 'heading' ? String(a.level) : '')
   set(el, 'aria-posinset', a.position && PLACED.has(known) ? String(a.position) : '')
   set(el, 'aria-setsize', a.count && PLACED.has(known) ? String(a.count) : '')

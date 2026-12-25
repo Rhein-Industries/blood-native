@@ -263,6 +263,7 @@ static gboolean on_close(GtkWindow *w, gpointer data) {
 
 /* The desktop finds an app's icon, and screen readers its name, by the name of the program. */
 static void name_program(const char *title) {
+    if (bn_app_id()) g_set_prgname(bn_app_id());
     char *path = g_get_prgname() ? NULL : g_file_read_link("/proc/self/exe", NULL), *name = path ? g_path_get_basename(path) : NULL;
     if (name) g_set_prgname(name);
     g_free(name);
@@ -535,7 +536,7 @@ static void apply(BnIn *in, uint8_t op) {
     BnView *v = NULL;
     /* Every operation up to the choice of a text names its node first. */
     if ((op != BN_OP_CREATE && op != BN_OP_BLUR && op <= BN_OP_SELECT) || op == BN_OP_PASTE || op == BN_OP_TYPE_AT || op == BN_OP_PASTE_SELECTED || op == BN_OP_ZOOM_TO || op == BN_OP_TELL || op == BN_OP_FOCUS_INTO || op == BN_OP_SNAPSHOT) v = bn_find(bn_u64(in));
-    if (!v || v != fresh || op < BN_OP_FRAME || op > BN_OP_CARRY) place_fresh();
+    if (!v || v != fresh || op < BN_OP_FRAME || op > BN_OP_ATTRS) place_fresh();
     switch (op) {
     case BN_OP_CREATE: create(in); break;
     case BN_OP_REMOVE: remove_view(v); break;
@@ -626,7 +627,7 @@ static void apply(BnIn *in, uint8_t op) {
     }
     case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); bn_push_env(); break; }
     case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_added = TRUE; g_free(path); break; }
-    case BN_OP_KEEP_FONT: { BnFont f = bn_font(in); if (!in->bad && bn_keep_font(f)) fonts_added = TRUE; break; }
+    case BN_OP_KEEP_FONT: { BnFont f = bn_kept_font(in); if (!in->bad && bn_keep_font(f)) fonts_added = TRUE; break; }
     case BN_OP_KEEP_PICTURE: { BnStr name = bn_str(in); BnPicture p = bn_picture(in); if (!in->bad) bn_keep_picture(name, p); break; }
     case BN_OP_DROP_PICTURE: { BnStr name = bn_str(in); if (!in->bad) bn_drop_picture(name); break; }
     case BN_OP_SNAPSHOT: { float scale = bn_f32(in); if (v && !in->bad) bn_snapshot(v, scale); break; }

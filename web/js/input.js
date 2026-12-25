@@ -5,7 +5,7 @@
 import { Kind, Wants, Mod, Ev, Phase, Control, bytesBefore } from './wire.js'
 import { composes, fieldTakes, watchField } from './field.js'
 import { slideBy } from './control.js'
-import { deselect, selected, selectAll } from './select.js'
+import { deselect, selected, selectAll, selectionIn } from './select.js'
 
 const HOLD = 500
 const SLOP = 10
@@ -82,6 +82,11 @@ export class Input {
     this.listen(window, 'keydown', (e) => { if (!MODIFIERS.has(e.key) && !(modsOf(e) & ~Mod.SHIFT)) this.inputWith(true) }, { capture: true })
     this.listen(root, 'pointerdown', (e) => this.pressOutside(e), { capture: true })
     this.listen(root, 'mousedown click dblclick auxclick contextmenu', (e) => this.swallow(e), { capture: true })
+    // A click moves the focus, which is then none that Tab brought.
+    this.listen(root, 'pointerdown', () => { this.lastKey = null }, { capture: true })
+    // Where a node has taken a finger to itself, the browser scrolls nothing with it.
+    this.listen(root, 'touchstart', (e) => { if (e.touches.length === 1) this.keptFinger = false }, { passive: true })
+    this.listen(root, 'touchmove', (e) => { if (this.keptFinger && e.cancelable) e.preventDefault() }, { passive: false })
     this.listen(root, 'pointerdown', (e) => this.pointerDown(e))
     this.listen(root, 'pointermove', (e) => this.pointerMove(e))
     this.listen(window, 'pointerup', (e) => this.pointerUp(e, false))
@@ -112,7 +117,7 @@ export class Input {
   /** Runs `f`, and does not take what the elements report meanwhile for the user's doing. */
   quietly(f) {
     this.quiet++
-    try { f() } finally { this.quiet-- }
+    try { return f() } finally { this.quiet-- }
   }
 
   send(e) { if (!this.quiet) this.host.post(e) }
@@ -260,6 +265,12 @@ export class Input {
   mouseDown(e) {
     const at = this.views.of(e.target)
     const to = this.focusing(at)
+    // What selects all as it gets the focus is not to have the cursor placed by the same click.
+    if (at?.field && at.typed?.selects && this.views.focused() !== at.field) {
+      e.preventDefault()
+      at.field.focus()
+      return
+    }
     if (to?.typing) {
       // The field cannot be pressed itself. The keyboard on screen comes only with a focus given now.
       e.preventDefault()
@@ -442,6 +453,8 @@ export class Input {
   watchScroll(v) {
     v.scroller.addEventListener('scroll', () => { v.bars.show(); this.scrolled(v) }, { passive: true })
     v.el.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') v.bars.show() })
+    // Also from inside of it, so that a bar that has faded can be taken hold of.
+    v.el.addEventListener('pointermove', (e) => { if (e.pointerType === 'mouse' && v.bars.near(e)) v.bars.show() })
   }
 
   /** Tells the app how far a view is scrolled, by whomever. */
@@ -471,7 +484,7 @@ export class Input {
   selected() {
     this.host.selectionChanged()
     const v = this.views.of(this.views.focused())
-    if (!v?.field || !(v.wants & Wants.SELECT)) return
+    if (!v?.field || !this.root.contains(v.el) || !(v.wants & Wants.SELECT)) return
     const { value, selectionStart, selectionEnd } = v.field
     if (selectionStart === null) return
     const at = [bytesBefore(value, selectionStart), bytesBefore(value, selectionEnd)]
@@ -485,6 +498,7 @@ export class Input {
   focusChanged(e) {
     const v = this.views.of(e.target)
     if (this.quiet || !v || v.gone || e.target !== v.target) return
+    if (e.type === 'focusin' && v.field && v.typed?.selects) v.field.select()
     this.tellFocus(v, e.type === 'focusin')
   }
 
@@ -569,7 +583,7 @@ export class Input {
     // the Option key types, too.
     if (v?.typing && letter && !(this.host.env.apple ? command & ~Mod.ALT : command)) return
     if (v?.field) {
-      if (e.key === 'Enter' && !mods && v.field.localName === 'input') {
+      if (e.key === 'Enter' && !mods && (v.field.localName === 'input' || v.typed?.sends)) {
         e.preventDefault()
         if (down && !e.repeat) this.send({ kind: Ev.SUBMIT, id: v.id })
         return
@@ -643,6 +657,9 @@ export class Input {
     if (v?.typing) { e.preventDefault(); return }
     if (!this.host.full && !inside && !this.entered) return
     e.preventDefault()
+    // With a selection in text that is there to be selected, all of that text.
+    const text = selectionIn(this.views.stage)?.closest('.bn-copy.bn-selectable')
+    if (text) { selectAll(text); return }
     selectAll(this.views.modal()?.el ?? this.views.stage)
   }
 
@@ -734,8 +751,10 @@ export class Input {
     this.dropping = null
     if (!v) return
     const [x, y] = this.local(v, e)
-    if (files) this.send({ kind: Ev.DROP_FILES, id: v.id, a: x, b: y, text: [...e.dataTransfer.files].map((f) => this.host.keepFile(f)).join('\x1f') })
-    else this.send({ kind: Ev.DROP_TEXT, id: v.id, a: x, b: y, text: e.dataTransfer.getData('text/plain') || e.dataTransfer.getData('text/uri-list') })
+    if (files) {
+      const all = droppedFiles(e.dataTransfer)
+      if (all.length) this.send({ kind: Ev.DROP_FILES, id: v.id, a: x, b: y, text: all.map((f) => this.host.keepFile(f)).join('\x1f') })
+    } else this.send({ kind: Ev.DROP_TEXT, id: v.id, a: x, b: y, text: e.dataTransfer.getData('text/plain') || e.dataTransfer.getData('text/uri-list') })
   }
 
   setDropping(v) {
@@ -745,6 +764,13 @@ export class Input {
     if (was && !was.gone) this.send({ kind: Ev.DRAG_OVER, id: was.id, a: 0 })
     if (v) this.send({ kind: Ev.DRAG_OVER, id: v.id, a: 1 })
   }
+}
+
+/** The files of a drop. A folder cannot be read as one and is left out. */
+function droppedFiles(data) {
+  const items = [...(data.items ?? [])].filter((i) => i.kind === 'file')
+  if (!items.length) return [...data.files]
+  return items.filter((i) => !i.webkitGetAsEntry?.()?.isDirectory).map((i) => i.getAsFile()).filter(Boolean)
 }
 
 /** The links in the text of `v` that can be followed: by the browser, or by the app. */

@@ -47,6 +47,8 @@ pub struct Rig<S, Msg> {
     priv tells_hand: bool = false
     /// The keys that the app wants before a field has them.
     priv first_keys: Vec<native.TakenKey> = []
+    /// What is selected in a field: its id and where that begins and ends, in bytes.
+    priv marked: Option<(u64, u64, u64)> = .None
 }
 
 /// Starts `state` in a window of `env`'s size. Provide a `native.Gauge` to measure texts, such as
@@ -98,7 +100,11 @@ priv fn Rig.follow<S, Msg>(mut r: Rig<S, Msg>, u: native.Update, mut waiting: Ve
 /// Does what the app asks of the platform, as far as there is something to do here.
 priv fn Rig.obey<S, Msg>(mut r: Rig<S, Msg>, c: native.Command, mut waiting: Vec<native.Signal>) {
     match c {
-        .Focus(id) => { for e in refocus(mut r.focus, id) { waiting.push(.Input(native.Event { id: e.0, input: .Focus { on: e.1, visible: e.1 } })) } }
+        .Focus(id) => {
+            for e in refocus(mut r.focus, id) { waiting.push(.Input(native.Event { id: e.0, input: .Focus { on: e.1, visible: e.1 } })) }
+            r.select_on_focus(id)
+        }
+        .Select { id, from, to } => r.marked = .Some((id, from, to))
         .Blur => { if std.mem.replace(mut r.focus, .None) is .Some(id) { waiting.push(.Input(native.Event { id, input: .Focus { on: false, visible: false } })) } }
         .Copy(text) => {
             r.clipboard = text.clone()
@@ -173,8 +179,13 @@ pub const FRAME: f64 = 16.0
 /// something moves by itself there is a frame every `FRAME` milliseconds.
 pub fn Rig.wait<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, ms: f64) needs { native.Gauge } {
     let end = r.now + ms
-    for _i in 0..10000u64 {
+    // Every step takes a millisecond of the clock at least, so this ends.
+    let at_once: u64 = 0
+    while true {
         let left = r.app.patience(r.now)
+        // What is due at once again and again gets one turn in each frame, as on a screen.
+        at_once = if left == 0.0 { at_once + 1 } else { 0 }
+        if at_once > 100 { left = FRAME }
         let frame = r.app.wants_frame() && (left < 0.0 || left > FRAME)
         if frame { left = FRAME }
         if r.quit || left < 0.0 || r.now + left > end { break }
@@ -192,37 +203,205 @@ priv fn refocus(mut focus: Option<u64>, id: u64) -> Vec<(u64, bool)> {
 
 /// The user moves the focus to the node `id`.
 pub fn Rig.move_focus<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, id: u64) needs { native.Gauge } {
+    r.marked = .None
     for e in refocus(mut r.focus, id) { r.send(e.0, .Focus { on: e.1, visible: e.1 }) }
+    r.select_on_focus(id)
 }
 
 /// Lets the node `id` hear `input`, as if the platform had said it.
 pub fn Rig.send<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, move input: native.Input) needs { native.Gauge } {
+    // A text that a test gives a field itself leaves nothing selected in it.
+    if input is .Text(_) { r.marked = .None }
     r.signal(.Input(native.Event { id, input: move input }))
 }
 
-/// Presses the node with this path of keys, which must be there.
+/// The user presses the node with this path of keys, which must be there and in sight. One beside an open
+/// popup, or behind a dialog, is not reached: the press closes what is in front, as in a window. Nothing
+/// comes of a press on one that is disabled.
 pub fn Rig.press<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, path: [str]) needs { native.Gauge } {
     assert r.shows(path)
-    r.send(native.id(path), .Press {})
+    let id = native.id(path)
+    if r.beside(id) { return }
+    // What is not seen until the pointer is on it can be pressed. What takes no room cannot.
+    assert !r.gone(r.app.scene.find(id) ?? 0)
+    if !r.toggle(id) { r.send(id, .Press {}) }
 }
 
-/// Presses a key, named as in `native.Key`, where the focus is or else on the page.
+/// The user presses a key, named as in `native.Key`, where the focus is or else on the page. It does there what
+/// it does in a window: a field is edited, a button is pressed, Tab moves on. Only the arrows leave a
+/// field's cursor at its end, where `type` writes.
 pub fn Rig.key<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, key: str, mods: u32 = 0) needs { native.Gauge } {
-    let types = key.len() == 1 && (mods == 0 || mods == native.SHIFT)
-    r.send(r.focus ?? native.ROOT, .Key(native.Key { key: key.clone(), text: if types { key.clone() } else { "" }, mods }))
+    let id = r.focus ?? native.ROOT
+    let plain = mods & ~native.SHIFT == 0
+    if r.edit_key(id, key, mods) { return }
+    if plain && (key == "Enter" || key == " ") && r.activate(id, key) { return }
+    let types = plain && std.text.char_count(key) == 1
+    r.send(id, .Key(native.Key { key: key.clone(), text: if types { key.clone() } else { "" }, mods }))
+    if key == "Tab" && plain && !r.used && (r.focus ?? native.ROOT) == id { r.tab(mods == native.SHIFT) }
 }
 
-/// Whether there is a node with this path of keys.
+/// What a field does with a key itself. `false` if the key is the app's.
+priv fn Rig.edit_key<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, key: str, mods: u32) -> bool needs { native.Gauge } {
+    let .Some(i) = r.app.scene.find(id) else { return false }
+    let .Field(f) = r.app.scene.nodes[i].content else { return false }
+    let (multiline, read_only, len) = (f.multiline, f.read_only, f.text.len())
+    let sends = !multiline || f.on_return is .Send | .SendAndLeave
+    if mods & (native.CTRL | native.SUPER) != 0 && mods & native.ALT == 0 && std.text.lower(key) == "a" {
+        r.marked = .Some((id, 0, len))
+        return true
+    }
+    if mods & ~native.SHIFT != 0 { return false }
+    if std.text.char_count(key) == 1 { r.type(key); return true }
+    let marked = r.marked_in(id)
+    match key {
+        "Enter" => {
+            if mods == 0 && sends { r.send(id, .Submit) } else if multiline { r.insert(id, "\n") } else { return false }
+            true
+        }
+        "Backspace" | "Delete" => {
+            // With nothing to take away the app hears of Backspace.
+            if key == "Backspace" && len == 0 { return false }
+            if read_only { return true }
+            let .Field(f) = r.app.scene.nodes[i].content else { return true }
+            let (from, to) = match marked {
+                .Some(m) => m
+                .None => (if key == "Delete" || len == 0 { len } else { f.text.floor_char_boundary(len - 1) }, len)
+            }
+            if from == to { return true }
+            let left = "${f.text[0..from]}${f.text[to..len]}"
+            r.marked = .None
+            r.send(id, .Text(move left))
+            true
+        }
+        _ => false
+    }
+}
+
+/// The selected part of the field `id`, if something is selected and its text still has it.
+fn Rig.marked_in<S, Msg>(r: Rig<S, Msg>, id: u64) -> Option<(u64, u64)> {
+    let .Some(m) = r.marked else { return .None }
+    let .Some(i) = r.app.scene.find(id) else { return .None }
+    let .Field(f) = r.app.scene.nodes[i].content else { return .None }
+    if m.0 != id || m.1 >= m.2 || m.2 > f.text.len() || !f.text.is_char_boundary(m.1) || !f.text.is_char_boundary(m.2) { return .None }
+    .Some((m.1, m.2))
+}
+
+/// Selects all of a field that wants that as it gets the focus.
+priv fn Rig.select_on_focus<S, Msg>(mut r: Rig<S, Msg>, id: u64) {
+    let .Some(i) = r.app.scene.find(id) else { return }
+    if !r.app.scene.nodes[i].typing.select_on_focus { return }
+    if r.app.scene.nodes[i].content is .Field(f) { r.marked = .Some((id, 0, f.text.len())) }
+}
+
+/// Enter or the space bar on what is pressed or ticked by them. `false` if the key is the app's.
+priv fn Rig.activate<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, key: str) -> bool needs { native.Gauge } {
+    let .Some(i) = r.app.scene.find(id) else { return false }
+    let n = r.app.scene.nodes[i]
+    let wants = n.wants
+    let kind = n.kind
+    if wants & native.DISABLED != 0 || kind == .Input { return false }
+    if r.toggle(id) { return true }
+    if wants & native.WANTS_PRESS == 0 || wants & native.WANTS_KEYS != 0 { return false }
+    // The space bar holds it down first, like the pointer.
+    if key == " " && wants & native.WANTS_ACTIVE != 0 {
+        r.send(id, .Active(true))
+        r.send(id, .Active(false))
+    }
+    r.send(id, .Press {})
+    true
+}
+
+/// Ticks or unticks the platform's own box or switch at `id`, as far as it is one and may be used.
+fn Rig.toggle<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, id: u64) -> bool needs { native.Gauge } {
+    let .Some(i) = r.app.scene.find(id) else { return false }
+    let .Control(c) = r.app.scene.nodes[i].content else { return false }
+    if !(c.kind == .Checkbox || c.kind == .Switch) || r.app.scene.nodes[i].wants & native.DISABLED != 0 { return false }
+    let on = c.value == 0.0
+    r.send(id, .Toggle(on))
+    true
+}
+
+/// Moves the focus to the next stop, or the one before, as the toolkit does where the core leaves it to that.
+priv fn Rig.tab<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, back: bool) needs { native.Gauge } {
+    let stops = r.app.scene.stops(native.ROOT)
+    let n = stops.len()
+    if n == 0 { return }
+    let next = if back { n - 1 } else { 0 }
+    if r.focus is .Some(now) {
+        for i in 0..n { if stops[i] == now { next = (if back { i + n - 1 } else { i + 1 }) % n } }
+    }
+    let to = stops[next]
+    // The only stop keeps the focus.
+    if r.focus != .Some(to) { r.move_focus(to) }
+}
+
+/// A press on the node `id`, or on an empty place with `0`, closes the open popups and dialogs that are in
+/// front of it, and does nothing else then, unless they let it through. Returns whether that was all.
+fn Rig.beside<S: App<Msg> + Storable, Msg: Storable>(mut r: Rig<S, Msg>, id: u64) -> bool needs { native.Gauge } {
+    // The overlay that it is in, and how far in front that is.
+    let top = id
+    let layer: u32 = 0
+    while r.app.scene.find(top) is .Some(i) {
+        let n = r.app.scene.nodes[i]
+        layer = n.layer
+        if n.parent == 0 { break }
+        top = n.parent
+    }
+    if layer > 0 && r.app.scene.find(top) is .Some(i) && r.app.scene.nodes[i].wants & native.PASSIVE != 0 { return false }
+    // An overlay is what the window holds in front of the page.
+    let over: Vec<(u64, bool)> = [
+        (n.id, n.wants & native.PRESS_THROUGH != 0)
+        for n in r.app.scene.nodes if n.rank == 2 && n.parent == 0 && n.layer > layer && n.wants & native.PASSIVE == 0
+    ]
+    let swallowed = false
+    // From the front.
+    for k in 0..over.len() {
+        let o = over[over.len() - 1 - k]
+        if !o.1 { swallowed = true }
+        r.send(o.0, .Dismiss { outside: true, on: id })
+    }
+    swallowed
+}
+
+/// Whether there is a node with this path of keys. One that is kept out of sight counts: `texts` has what is seen.
 pub fn Rig.shows<S, Msg>(r: Rig<S, Msg>, path: [str]) -> bool { r.app.scene.find(native.id(path)).is_some() }
 
-/// The texts on screen, from first to last.
+/// Whether the node at `i`, or something around it, is hidden.
+priv fn Rig.hidden<S, Msg>(r: Rig<S, Msg>, i: u64) -> bool {
+    let at = i
+    while true {
+        if r.app.scene.nodes[at].look.hidden { return true }
+        if at == 0 { break }
+        at = r.app.scene.nodes[at].up
+    }
+    false
+}
+
+/// Whether the node at `i`, or something around it, is not laid out at all.
+priv fn Rig.gone<S, Msg>(r: Rig<S, Msg>, i: u64) -> bool {
+    let at = i
+    while at != 0 {
+        if r.app.scene.nodes[at].box.display == .None { return true }
+        at = r.app.scene.nodes[at].up
+    }
+    false
+}
+
+/// The texts on screen, from first to last: also the titles of the platform's own buttons and boxes.
 pub fn Rig.texts<S, Msg>(r: Rig<S, Msg>) -> Vec<str> {
     let out: Vec<str> = []
-    for n in r.app.scene.nodes {
-        if n.content is .Text(t) { for s in t.spans { out.push(s.text.clone()) } }
+    for i in 0..r.app.scene.nodes.len() {
+        if r.hidden(i) { continue }
+        let n = r.app.scene.nodes[i]
+        if n.content is .Text(t) { for s in t.spans { if !s.hidden { out.push(s.text.clone()) } } }
         if n.content is .Field(f) { out.push(f.text.clone()) }
+        if n.content is .Control(c) && title_of(c) != "" { out.push(title_of(c)) }
     }
     move out
+}
+
+priv fn title_of(c: native.Control) -> str {
+    if c.kind == .Button || c.kind == .Checkbox || c.kind == .Switch { c.label.clone() } else { "" }
 }
 
 /// Whether some node shows exactly this text.
@@ -236,9 +415,12 @@ pub fn Rig.access<S, Msg>(r: Rig<S, Msg>, path: [str]) -> native.Access {
     match r.app.scene.find(native.id(path)) { .Some(i) => r.app.scene.nodes[i].access.clone(), .None => native.Access {} }
 }
 
-/// The first node with this role and spoken label.
+/// The first node with this role and spoken label. The platform's own button without one is named by its title.
 pub fn Rig.labelled<S, Msg>(r: Rig<S, Msg>, role: native.Role, label: str) -> Option<u64> {
-    for n in r.app.scene.nodes { if n.access.role == role && n.access.label == label { return .Some(n.id) } }
+    for n in r.app.scene.nodes {
+        if n.access.role != role { continue }
+        if n.access.label == label || n.access.label == "" && n.content is .Control(c) && title_of(c) == label { return .Some(n.id) }
+    }
     .None
 }
 

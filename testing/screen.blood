@@ -1,0 +1,558 @@
+// Ported from nsh crates/nsh-testing/src/screen.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What is on screen: where each declared node is drawn, how much of it shows, what a pointer there
+/// reaches, and which nodes a selector names. Worked out from the scene after each update.
+namespace testing
+
+/// Maps points of a node to points of the window: `x' = a x + c y + e`, `y' = b x + d y + f`.
+@derive(Copy, Eq) priv struct Matrix { a: f64 = 1.0, b: f64 = 0.0, c: f64 = 0.0, d: f64 = 1.0, e: f64 = 0.0, f: f64 = 0.0 }
+
+/// The map that applies `n` first and then `m`.
+priv fn chained(m: Matrix, n: Matrix) -> Matrix {
+    Matrix {
+        a: m.a * n.a + m.c * n.b, b: m.b * n.a + m.d * n.b,
+        c: m.a * n.c + m.c * n.d, d: m.b * n.c + m.d * n.d,
+        e: m.a * n.e + m.c * n.f + m.e, f: m.b * n.e + m.d * n.f + m.f,
+    }
+}
+
+priv fn mapped(m: Matrix, p: layout.Point) -> layout.Point {
+    layout.Point { x: m.a * p.x + m.c * p.y + m.e, y: m.b * p.x + m.d * p.y + m.f }
+}
+
+/// The point that `m` maps to `p`, or `.None` if `m` flattens everything onto a line.
+priv fn unmapped(m: Matrix, p: layout.Point) -> Option<layout.Point> {
+    let det = m.a * m.d - m.b * m.c
+    if det == 0.0 { return .None }
+    let x = p.x - m.e
+    let y = p.y - m.f
+    .Some(layout.Point { x: (m.d * x - m.c * y) / det, y: (m.a * y - m.b * x) / det })
+}
+
+/// The box around `r` once `m` has mapped it.
+priv fn mapped_box(m: Matrix, r: layout.Rect) -> layout.Rect {
+    if m.a == 1.0 && m.b == 0.0 && m.c == 0.0 && m.d == 1.0 { return layout.Rect { x: r.x + m.e, y: r.y + m.f, w: r.w, h: r.h } }
+    let p = mapped(m, layout.Point { x: r.x, y: r.y })
+    let lo = p
+    let hi = p
+    let corners: Vec<layout.Point> = [layout.Point { x: r.x + r.w, y: r.y }, layout.Point { x: r.x, y: r.y + r.h }, layout.Point { x: r.x + r.w, y: r.y + r.h }]
+    for c in corners {
+        let q = mapped(m, c)
+        lo = layout.Point { x: std.f64.min(lo.x, q.x), y: std.f64.min(lo.y, q.y) }
+        hi = layout.Point { x: std.f64.max(hi.x, q.x), y: std.f64.max(hi.y, q.y) }
+    }
+    layout.Rect { x: lo.x, y: lo.y, w: hi.x - lo.x, h: hi.y - lo.y }
+}
+
+/// Moves around the origin of a node of the size `w` by `h`, as hosts apply `style.Transform`.
+priv fn own_transform(t: style.Transform, w: f64, h: f64) -> Matrix {
+    if t == (style.Transform {}) { return Matrix {} }
+    let ox = w * t.origin_x
+    let oy = h * t.origin_y
+    let turn = t.rotate * std.f64.PI / 180.0
+    let m = Matrix { e: ox + t.x, f: oy + t.y }
+    m = chained(m, Matrix { a: std.f64.cos(turn), b: std.f64.sin(turn), c: -std.f64.sin(turn), d: std.f64.cos(turn) })
+    let sx = t.skew_x * std.f64.PI / 180.0
+    let sy = t.skew_y * std.f64.PI / 180.0
+    m = chained(m, Matrix { b: std.f64.sin(sy) / std.f64.cos(sy), c: std.f64.sin(sx) / std.f64.cos(sx) })
+    m = chained(m, Matrix { a: t.scale_x, d: t.scale_y })
+    chained(m, Matrix { e: -ox, f: -oy })
+}
+
+priv fn overlap(a: layout.Rect, b: layout.Rect) -> layout.Rect {
+    let x = std.f64.max(a.x, b.x)
+    let y = std.f64.max(a.y, b.y)
+    let w = std.f64.min(a.x + a.w, b.x + b.w) - x
+    let h = std.f64.min(a.y + a.h, b.y + b.h) - y
+    if w <= 0.0 || h <= 0.0 { layout.Rect {} } else { layout.Rect { x, y, w, h } }
+}
+
+priv fn is_empty(r: layout.Rect) -> bool { r.w <= 0.0 || r.h <= 0.0 }
+priv fn middle(r: layout.Rect) -> layout.Point { layout.Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 } }
+priv fn holds(r: layout.Rect, p: layout.Point) -> bool { p.x >= r.x && p.y >= r.y && p.x < r.x + r.w && p.y < r.y + r.h }
+
+/// Stands for "no node" among indexes.
+priv const NONE: u64 = std.u64.MAX
+
+/// Everything here is by index into the scene's nodes.
+priv struct Screen {
+    /// The node whose view holds it. The page and the overlays have `NONE`.
+    parent: Vec<u64>
+    /// The node it was declared in.
+    owner: Vec<u64>
+    /// Where what was declared in it ends: nodes are in pre-order.
+    end: Vec<u64>
+    /// The page (`0`) or the overlay it is in.
+    top: Vec<u64>
+    /// What each node holds, from back to front.
+    kids: Vec<Vec<u64>>
+    /// The page and the overlays, from back to front.
+    tops: Vec<u64>
+    at: Vec<Matrix>
+    /// The box around it in the window, transforms applied.
+    drawn: Vec<layout.Rect>
+    /// What of `drawn` is not clipped away or scrolled out of sight.
+    visible: Vec<layout.Rect>
+    /// Has an area the user sees now or can scroll to.
+    shown: Vec<bool>
+    hidden: Vec<bool>
+    disabled: Vec<bool>
+    /// Assistive technologies leave it out.
+    silent: Vec<bool>
+    /// The order selectors go through: the overlay in front first, the page last. What scrolls comes in the
+    /// order it stands there, all else as it was declared.
+    order: Vec<u64>
+}
+
+/// Sorts what a scroll view holds, and what the boxes right in it hold, by where it stands along the way it scrolls.
+priv fn sort_by_place(mut xs: Vec<u64>, nodes: Vec<native.Node>, i: u64, holder: u64) {
+    let axes = match nodes[i].content { .Scroll(a) => a, _ => match (if holder == NONE { native.Content.None } else { nodes[holder].content.clone() }) { .Scroll(a) => a, _ => return } }
+    let rtl = nodes[i].box.rtl
+    for a in 1..xs.len() {
+        let j = a
+        while j > 0 {
+            let x = nodes[xs[j - 1]].frame
+            let y = nodes[xs[j]].frame
+            let later = if axes.y { x.y > y.y } else if rtl { x.x + x.w < y.x + y.w } else { x.x > y.x }
+            if !later { break }
+            let was = xs[j - 1]
+            xs[j - 1] = xs[j]
+            xs[j] = was
+            j -= 1
+        }
+    }
+}
+
+/// Adds `i` and all that it holds to `order`, in the order `kids` has it.
+priv fn walk(kids: Vec<Vec<u64>>, i: u64, mut order: Vec<u64>) {
+    let left: Vec<u64> = [i]
+    while left.len() > 0 {
+        let at = left[left.len() - 1]
+        left.truncate(left.len() - 1)
+        order.push(at)
+        let n = kids[at].len()
+        for k in 0..n { left.push(kids[at][n - 1 - k]) }
+    }
+}
+
+/// The part of a scrolling node its content shows through.
+priv fn port_of(n: native.Node) -> layout.Rect {
+    layout.Rect { x: n.border.left, y: n.border.top, w: n.frame.w - n.border.left - n.border.right, h: n.frame.h - n.border.top - n.border.bottom }
+}
+
+/// How far a scrolling node can be scrolled along each axis.
+priv fn scroll_room(n: native.Node) -> layout.Point {
+    let .Scroll(axes) = n.content else { return layout.Point {} }
+    let port = port_of(n)
+    layout.Point {
+        x: if axes.x { std.f64.max(n.extent.w - n.border.left - port.w, 0.0) } else { 0.0 },
+        y: if axes.y { std.f64.max(n.extent.h - n.border.top - port.h, 0.0) } else { 0.0 },
+    }
+}
+
+/// Sorts siblings by `z`, those with the same one in the order they were declared.
+priv fn sort_by_z(mut xs: Vec<u64>, nodes: Vec<native.Node>) {
+    let flat = true
+    for x in xs { if nodes[x].look.z != 0 { flat = false } }
+    if flat { return }
+    for i in 1..xs.len() {
+        let j = i
+        while j > 0 && nodes[xs[j - 1]].look.z > nodes[xs[j]].look.z {
+            let was = xs[j - 1]
+            xs[j - 1] = xs[j]
+            xs[j] = was
+            j -= 1
+        }
+    }
+}
+
+/// `offsets` holds how far each scrolling node is scrolled on the platform's side.
+priv fn screen_of(scene: native.Scene, offsets: Map<u64, layout.Point>) -> Screen {
+    let nodes = scene.nodes
+    let n = nodes.len()
+    let window = layout.Rect { w: scene.mem.env.width, h: scene.mem.env.height }
+    let index: Map<u64, u64> = Map.new()
+    let s = Screen {
+        parent: [], owner: [], end: [i + 1 for i in 0..n], top: [], kids: [[] for _ in 0..n], tops: [], at: [], drawn: [], visible: [], shown: [],
+        hidden: [], disabled: [], silent: [], order: [],
+    }
+    // What is left of the window inside each node, now and wherever it can be scrolled to.
+    let clip: Vec<layout.Rect> = []
+    let reach: Vec<layout.Rect> = []
+    for i in 0..n {
+        let node = nodes[i]
+        index.insert(node.id, i)
+        let p = if node.parent == 0 { NONE } else { index.get(node.parent) ?? NONE }
+        s.parent.push(p)
+        s.owner.push(if node.owner == 0 { NONE } else { index.get(node.owner) ?? NONE })
+        let from = if p == NONE { Matrix {} } else { s.at[p] }
+        let off = offsets.get(node.parent) ?? layout.Point {}
+        let place = chained(from, Matrix { e: node.frame.x - off.x, f: node.frame.y - off.y })
+        let m = chained(place, own_transform(node.look.transform, node.frame.w, node.frame.h))
+        s.at.push(m)
+        let whole = layout.Rect { w: node.frame.w, h: node.frame.h }
+        let drawn = mapped_box(m, whole)
+        s.drawn.push(drawn)
+        if p == NONE { s.tops.push(i); s.top.push(i) } else { s.kids[p].push(i); s.top.push(s.top[p]) }
+        s.hidden.push(node.look.hidden || (p != NONE && s.hidden[p]))
+        s.disabled.push(node.wants & native.DISABLED != 0 || (p != NONE && s.disabled[p]))
+        s.silent.push(node.access.hidden || (p != NONE && s.silent[p]))
+        let around = if p == NONE { window } else { clip[p] }
+        let wide = if p == NONE { window } else { reach[p] }
+        s.visible.push(if s.hidden[i] { layout.Rect {} } else { overlap(drawn, around) })
+        s.shown.push(!s.hidden[i] && !is_empty(whole) && !is_empty(overlap(drawn, wide)))
+        // What its own children are cut to.
+        if node.content is .Scroll(axes) {
+            let port = port_of(node)
+            let seen = overlap(mapped_box(m, port), around)
+            clip.push(seen)
+            let far = overlap(mapped_box(m, port), wide)
+            if !is_empty(far) {
+                let to = offsets.get(node.id) ?? layout.Point {}
+                let all = mapped_box(m, layout.Rect {
+                    x: port.x - to.x, y: port.y - to.y,
+                    w: std.f64.max(node.extent.w - node.border.left, port.w), h: std.f64.max(node.extent.h - node.border.top, port.h),
+                })
+                if axes.x { far.x = all.x; far.w = all.w }
+                if axes.y { far.y = all.y; far.h = all.h }
+            }
+            reach.push(far)
+        } else if node.look.clip {
+            clip.push(overlap(drawn, around))
+            reach.push(overlap(drawn, wide))
+        } else {
+            clip.push(around)
+            reach.push(wide)
+        }
+    }
+    for k in 0..n {
+        let i = n - 1 - k
+        let around = s.owner[i]
+        if around != NONE { s.end[around] = std.num.max(s.end[around], s.end[i]) }
+    }
+    let lined = s.kids.clone()
+    for i in 0..n { if lined[i].len() > 1 { sort_by_place(mut lined[i], nodes, i, s.parent[i]) } }
+    for i in 0..n { sort_by_z(mut s.kids[i], nodes) }
+    sort_by_z(mut s.tops, nodes)
+    for k in 0..s.tops.len() {
+        let t = s.tops[s.tops.len() - 1 - k]
+        walk(lined, t, mut s.order)
+    }
+    move s
+}
+
+/// The overlay in front, or `.None` while there is none. Tooltips and notices do not count.
+priv fn front_overlay(s: Screen, nodes: Vec<native.Node>) -> Option<u64> {
+    for k in 0..s.tops.len() {
+        let t = s.tops[s.tops.len() - 1 - k]
+        if nodes[t].layer > 0 && nodes[t].wants & native.PASSIVE == 0 { return .Some(t) }
+    }
+    .None
+}
+
+/// The modal overlay in front, or `.None`. Nothing behind it can be used.
+priv fn open_modal(s: Screen, nodes: Vec<native.Node>) -> Option<u64> {
+    for k in 0..s.tops.len() {
+        let t = s.tops[s.tops.len() - 1 - k]
+        if nodes[t].wants & native.MODAL != 0 { return .Some(t) }
+    }
+    .None
+}
+
+// ---- what a pointer reaches ----
+
+/// The node in front at `p`, a point of the window. `NONE` outside the window and beside a modal
+/// overlay. Disabled views are looked past unless `off` is set: they hear neither the pointer nor the
+/// wheel nor what is dragged over them, but keep a press from what is behind or around them.
+priv fn hit(s: Screen, nodes: Vec<native.Node>, p: layout.Point, off: bool = false) -> u64 {
+    for k in 0..s.tops.len() {
+        let t = s.tops[s.tops.len() - 1 - k]
+        if pick(s, nodes, t, p, off) is .Some(i) { return i }
+        if nodes[t].wants & native.MODAL != 0 { return NONE }
+    }
+    NONE
+}
+
+priv fn pick(s: Screen, nodes: Vec<native.Node>, i: u64, p: layout.Point, off: bool) -> Option<u64> {
+    let n = nodes[i]
+    if n.look.hidden || n.look.inert || n.wants & native.NO_POINTER != 0 || !off && s.disabled[i] { return .None }
+    let .Some(own) = unmapped(s.at[i], p) else { return .None }
+    let inside = holds(layout.Rect { w: n.frame.w, h: n.frame.h }, own)
+    let cuts = n.look.clip || n.kind == .Scroll
+    let through = if n.kind == .Scroll { holds(port_of(n), own) } else { inside }
+    if !cuts || through {
+        let kids = s.kids[i]
+        for k in 0..kids.len() {
+            if pick(s, nodes, kids[kids.len() - 1 - k], p, off) is .Some(j) { return .Some(j) }
+        }
+    }
+    if inside { .Some(i) } else { .None }
+}
+
+/// Whether `i` is `around` or held by it.
+priv fn is_within(s: Screen, i: u64, around: u64) -> bool {
+    let at = i
+    while at != NONE {
+        if at == around { return true }
+        at = s.parent[at]
+    }
+    false
+}
+
+/// Whether `i` was declared in `around`, however deep. Unlike `is_within` this goes through overlays.
+priv fn declared_in(s: Screen, i: u64, around: u64) -> bool { i > around && i < s.end[around] }
+
+// ---- texts and names ----
+
+/// The text a node shows itself, apart from what is in a field.
+priv fn own_text(n: native.Node) -> str {
+    match n.content {
+        .Text(t) => {
+            if t.spans.len() == 1 { return t.spans[0].text.clone() }
+            let out = ""
+            for s in t.spans { out.push(s.text) }
+            move out
+        }
+        .Control(c) => c.label.clone()
+        _ => ""
+    }
+}
+
+/// The texts on screen, in the order selectors look: the overlay in front first.
+priv fn texts_of(s: Screen, nodes: Vec<native.Node>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in s.order {
+        if !s.shown[i] { continue }
+        let t = own_text(nodes[i])
+        if !t.is_empty() { out.push(move t) }
+    }
+    move out
+}
+
+/// The texts `i` shows and those declared in it, in order.
+priv fn texts_in(s: Screen, nodes: Vec<native.Node>, i: u64, spoken: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in i..s.end[i] {
+        if !s.shown[k] || (spoken && s.silent[k]) { continue }
+        let t = own_text(nodes[k])
+        if !t.is_empty() { out.push(move t) }
+    }
+    move out
+}
+
+/// What assistive technologies call a node: its label, else the texts in it.
+priv fn name_of(s: Screen, nodes: Vec<native.Node>, i: u64) -> str {
+    let n = nodes[i]
+    if !n.access.label.is_empty() { return n.access.label.clone() }
+    let words: Vec<str> = []
+    for t in texts_in(s, nodes, i, true) {
+        let w = t.trim()
+        if !w.is_empty() { words.push(move w) }
+    }
+    std.text.join(words, " ")
+}
+
+/// The keys on the way to a node, joined by slashes. `id:` takes this or any end of it.
+priv fn path_of(s: Screen, nodes: Vec<native.Node>, i: u64) -> str {
+    if i == 0 { return "window" }
+    let keys: Vec<str> = []
+    let at = i
+    while at != NONE && at != 0 {
+        keys.push(nodes[at].key.clone())
+        at = s.owner[at]
+    }
+    keys.reverse()
+    std.text.join(keys, "/")
+}
+
+// ---- selectors ----
+
+priv fn ends_path(s: Screen, nodes: Vec<native.Node>, i: u64, want: str) -> bool {
+    if i == 0 || i == NONE { return false }
+    if nodes[i].access.test_id == want && !want.is_empty() { return true }
+    if want.starts_with("/") { return path_of(s, nodes, i) == want[1..want.len()] }
+    let key = nodes[i].key
+    if want == key { return true }
+    if want.len() <= key.len() + 1 || !want.ends_with(key) { return false }
+    let cut = want.len() - key.len() - 1
+    want.byte(cut) == '/' && ends_path(s, nodes, s.owner[i], want[0..cut])
+}
+
+priv fn reads_text(n: native.Node, w: Wanted) -> bool {
+    match n.content {
+        .Text(_) => reads(w, own_text(n))
+        .Control(c) => !c.label.is_empty() && reads(w, c.label)
+        .Field(f) => reads(w, if f.text.is_empty() { f.hint } else { f.text })
+        _ => false
+    }
+}
+
+priv fn role_of(n: native.Node) -> native.Role {
+    if n.access.role != .None { return n.access.role }
+    match n.content {
+        .Control(c) => match c.kind { .Button => .Button, .Checkbox => .Checkbox, .Switch => .Switch, .Slider => .Slider, .Progress => .Progress, .Spinner => .None }
+        .Field(_) => .TextField
+        _ => .None
+    }
+}
+
+priv fn checked_of(n: native.Node) -> native.Tri {
+    if n.access.checked != .Unset { return n.access.checked }
+    if n.content is .Control(c) && (c.kind == .Checkbox || c.kind == .Switch) { return if c.value != 0.0 { .Yes } else { .No } }
+    .Unset
+}
+
+/// Whether the user sees it disabled. Some components take presses all the same, to say why nothing happens.
+priv fn is_off(s: Screen, nodes: Vec<native.Node>, i: u64) -> bool { s.disabled[i] || nodes[i].access.disabled }
+
+priv fn is_so(s: Screen, scene: native.Scene, focused: u64, i: u64, state: Condition) -> bool {
+    let n = scene.nodes[i]
+    let touched = scene.mem.state(n.id)
+    match state {
+        .Checked => checked_of(n) == .Yes
+        .Unchecked => checked_of(n) == .No
+        .Mixed => checked_of(n) == .Mixed
+        .Selected => n.access.selected == .Yes
+        .Expanded => n.access.expanded == .Yes
+        .Collapsed => n.access.expanded == .No
+        .Disabled => is_off(s, scene.nodes, i)
+        .Enabled => !is_off(s, scene.nodes, i)
+        .Focused => n.id == focused
+        .Hovered => touched.hovered
+        .Pressed => touched.pressed
+        .DraggedOver => touched.drag_over
+    }
+}
+
+/// The nodes on screen that the selector names, those in front first.
+priv fn resolve(s: Screen, scene: native.Scene, focused: u64, sel: Selector) -> Vec<u64> {
+    let nodes = scene.nodes
+    let found: Vec<u64> = []
+    for k in 0..sel.parts.len() {
+        let part = sel.parts[k]
+        let room: Vec<u64> = []
+        for i in s.order {
+            if i == 0 || !s.shown[i] { continue }
+            if k > 0 {
+                let inside = false
+                for f in found { if declared_in(s, i, f) { inside = true } }
+                if !inside { continue }
+            }
+            room.push(i)
+        }
+        found = matches_of(s, nodes, room, part.matcher)
+        for p in part.picks {
+            found = match p {
+                .Nth(n) => if n < found.len() { [found[n]] } else { [] }
+                .State(state) => [i for i in found if is_so(s, scene, focused, i, state)]
+            }
+        }
+    }
+    move found
+}
+
+priv fn matches_of(s: Screen, nodes: Vec<native.Node>, room: Vec<u64>, m: Matcher) -> Vec<u64> {
+    match m {
+        .Every => room.clone()
+        .Path(want) => [i for i in room if ends_path(s, nodes, i, want)]
+        .Label(w) => [i for i in room if !nodes[i].access.label.is_empty() && reads(w, nodes[i].access.label)]
+        .Text(w) => [i for i in room if reads_text(nodes[i], w)]
+        .Role { role, name } => {
+            let out: Vec<u64> = []
+            for i in room {
+                if role_of(nodes[i]) != role || s.silent[i] { continue }
+                if name is .Some(w) && !reads(w, name_of(s, nodes, i)) { continue }
+                out.push(i)
+            }
+            move out
+        }
+        .View(id) => [i for i in room if nodes[i].id == id]
+        .Any(want) => {
+            let by_path: Vec<u64> = [i for i in room if ends_path(s, nodes, i, want)]
+            if by_path.len() > 0 { return move by_path }
+            let w: Wanted = .Exact(want.trim())
+            let by_label: Vec<u64> = [i for i in room if !nodes[i].access.label.is_empty() && reads(w, nodes[i].access.label)]
+            if by_label.len() > 0 { return move by_label }
+            [i for i in room if reads_text(nodes[i], w)]
+        }
+    }
+}
+
+// ---- one node, for tests ----
+
+priv fn opacity_of(s: Screen, nodes: Vec<native.Node>, i: u64) -> f64 {
+    let out = 1.0
+    for k in outwards(s, i) { out *= nodes[k].look.opacity }
+    out
+}
+
+/// One node as the user meets it, taken at the moment of asking.
+pub struct Element {
+    pub id: u64
+    /// The keys on the way to it, as `page/new/draft`. `id:` followed by this names it.
+    pub path: str
+    pub kind: native.Kind
+    pub role: native.Role
+    /// What assistive technologies call it: its label, else the texts in it.
+    pub name: str
+    /// The texts it shows, with spaces between them. For a field, what the field holds.
+    pub text: str
+    /// What an empty field shows.
+    pub hint: str
+    /// Where a slider or a progress bar stands.
+    pub number: f64
+    /// The box around it in the window, transforms applied.
+    pub bounds: layout.Rect
+    /// What of `bounds` the user sees now. Empty for a node scrolled out of sight.
+    pub visible: layout.Rect
+    /// Takes input: neither it nor a node around it is disabled, and it is no read-only field.
+    pub enabled: bool
+    pub focused: bool
+    pub hovered: bool
+    pub pressed: bool
+    pub checked: native.Tri
+    pub selected: native.Tri
+    pub expanded: native.Tri
+    /// What assistive technologies say besides its name, such as `3 of 5`.
+    pub value: str
+    /// Of a heading or a tree item.
+    pub level: u32
+    /// How far it is scrolled, and how far it can be.
+    pub scroll: layout.Point
+    pub scroll_end: layout.Point
+    /// The colors, borders, corners and shadows the app gave it. What the platform draws itself is not in
+    /// here. While a transition runs these are the values at its end.
+    pub look: style.Look
+    /// How much of it can be seen through what is behind: its own opacity times that of everything around it.
+    pub opacity: f64
+    /// The font and color of a field's text, or of where a text begins.
+    pub font: style.TextStyle
+    /// The parts of a text, each with its words, its style and its link.
+    pub spans: Vec<native.Span>
+    /// All that assistive technologies are told, as the app said it.
+    pub access: native.Access
+}
+
+priv fn element_of(s: Screen, scene: native.Scene, offsets: Map<u64, layout.Point>, focused: u64, i: u64) -> Element {
+    let n = scene.nodes[i]
+    let touched = scene.mem.state(n.id)
+    let text = match n.content { .Field(f) => f.text.clone(), _ => std.text.join(texts_in(s, scene.nodes, i, false), " ") }
+    Element {
+        id: n.id, path: path_of(s, scene.nodes, i), kind: n.kind, role: role_of(n), name: name_of(s, scene.nodes, i), text: move text,
+        hint: match n.content { .Field(f) => f.hint.clone(), _ => "" },
+        number: match n.content { .Control(c) => c.value, _ => 0.0 },
+        bounds: s.drawn[i], visible: s.visible[i],
+        enabled: !is_off(s, scene.nodes, i) && !(n.content is .Field(f) && f.read_only),
+        focused: n.id == focused, hovered: touched.hovered, pressed: touched.pressed,
+        checked: checked_of(n), selected: n.access.selected, expanded: n.access.expanded,
+        value: n.access.value.clone(), level: n.access.level,
+        scroll: offsets.get(n.id) ?? layout.Point {}, scroll_end: scroll_room(n),
+        look: n.look.clone(), opacity: opacity_of(s, scene.nodes, i),
+        spans: match n.content { .Text(t) => t.spans.clone(), _ => [] },
+        access: n.access.clone(),
+        font: match n.content {
+            .Field(f) => f.style.clone(),
+            .Text(t) => if t.spans.len() > 0 { t.spans[0].style.clone() } else { style.TextStyle {} }
+            _ => style.TextStyle {}
+        },
+    }
+}

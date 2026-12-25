@@ -581,6 +581,7 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_WANTS: { uint32_t w = bn_u32(in); if (v && !in->bad) bn_view_wants(v, w); break; }
     case BN_OP_ACCESS: { BnAccess a = bn_access(in); if (v && !in->bad) bn_view_set_access(v, a); break; }
     case BN_OP_EXTENT: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad) set_extent(v, w, h); break; }
+    case BN_OP_TYPING: { BnTyping t = bn_typing(in); if (v && !in->bad) v->tells = t.tells, v->paste_most = t.paste_most; break; }
     case BN_OP_CARRY: {
         uint16_t n = bn_u16(in);
         GSList *files = NULL;
@@ -597,7 +598,13 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_SCROLL_TO: { float x = bn_f32(in), y = bn_f32(in); uint8_t smooth = bn_u8(in); if (!in->bad) bn_scroll_to(v, x, y, smooth); break; }
     case BN_OP_SELECT: { uint64_t a = bn_u64(in), b = bn_u64(in); if (!in->bad) select_text(v, a, b); break; }
     case BN_OP_TITLE: { char *t = bn_dup(bn_str(in)); if (!in->bad) gtk_window_set_title(GTK_WINDOW(bn_window), t); g_free(t); break; }
-    case BN_OP_COPY: { char *t = bn_dup(bn_str(in)); if (!in->bad) gdk_clipboard_set_text(gtk_widget_get_clipboard(bn_window), t); g_free(t); break; }
+    case BN_OP_COPY: {
+        char *t = bn_dup(bn_str(in)), *html = in->p < in->end ? bn_dup(bn_str(in)) : NULL;
+        if (!in->bad) bn_copy(gtk_widget_get_clipboard(bn_window), t, html);
+        g_free(t);
+        g_free(html);
+        break;
+    }
     case BN_OP_OPEN_URL: { BnStr u = bn_str(in); if (!in->bad) open_url(u); break; }
     case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad) bn_set_size((double)w, (double)h); break; }
     case BN_OP_MINIMIZE: gtk_window_minimize(GTK_WINDOW(bn_window)); break;
@@ -609,7 +616,13 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_APPEARANCE: { uint8_t look = bn_u8(in); if (!in->bad) bn_force_look(look); break; }
     case BN_OP_ANNOUNCE: { uint8_t at_once = bn_u8(in); char *t = bn_dup(bn_str(in)); if (!in->bad) bn_announce(t, at_once != 0); g_free(t); break; }
     case BN_OP_READER_FOCUS: { BnView *to = bn_find(bn_u64(in)); if (to && !in->bad) bn_reader_focus(to); break; }
-    case BN_OP_PASTE: if (v) paste(v, gtk_widget_get_clipboard(bn_window)); break;
+    case BN_OP_PASTE: {
+        if (!v) break;
+        GdkClipboard *from = gtk_widget_get_clipboard(bn_window);
+        /* Fields of GTK's put in what is pasted by themselves. */
+        if (v->tells & BN_TELLS_PASTE && v->wants & BN_WANTS_TEXT) bn_paste_all(v, from); else paste(v, from);
+        break;
+    }
     case BN_OP_COPY_SELECTED: { char *t = bn_dup(bn_str(in)); if (!in->bad) gdk_clipboard_set_text(gtk_widget_get_primary_clipboard(bn_window), t); g_free(t); break; }
     case BN_OP_PASTE_SELECTED: if (v) paste_selected(v); break;
     case BN_OP_TYPE_AT: {

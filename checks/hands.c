@@ -499,6 +499,16 @@ static void held_down(void) {
     gtk_window_destroy(GTK_WINDOW(other));
     XSetInputFocus(screen, x_window, RevertToPointerRoot, CurrentTime); XSync(screen, False);
     heard(NULL);
+    /* By their numbers in the kernel: a key of a Japanese keyboard, and some that all have. */
+    static const struct { unsigned at; const char *name; } places[] = {{124, "IntlYen"}, {92, "Convert"}, {99, "PrintScreen"}, {30, "KeyA"}, {158, "BrowserBack"}};
+    int named = 0;
+    for (size_t i = 0; i < G_N_ELEMENTS(places); i++) {
+        x_key(screen, places[i].at + 8, 1, 0); x_key(screen, places[i].at + 8, 0, 0); XSync(screen, False);
+        gboolean is = FALSE;
+        while ((g = next(150)).kind) if (g.kind == BN_EV_KEY && g.a) { char **parts = g_strsplit(g.text, "\x1f", -1); is = g_strv_length(parts) == 4 && !strcmp(parts[2], places[i].name); g_strfreev(parts); }
+        if (is) named++; else fprintf(stderr, "      %s has no such place\n", places[i].name);
+    }
+    check(named == 5, "a key says its place, whatever it types");
     type(XF86XK_AudioPlay, 0); type(XF86XK_AudioRaiseVolume, 0); type(XF86XK_Forward, 0);
     expect("1 key MediaPlayPause, 1 key AudioVolumeUp, 1 key BrowserForward", "keys for music, the volume and the browser have their names");
     unsigned code = XKeysymToKeycode(screen, GDK_KEY_F9);

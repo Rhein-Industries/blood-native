@@ -716,13 +716,14 @@ gboolean bn_pointer_event(GdkEvent *e) {
     if (t == GDK_SCROLL) {
         if (!(mods_now & BN_CTRL)) return FALSE;
         double dx = 0, dy = 0;
-        switch (gdk_scroll_event_get_direction(e)) {
-        case GDK_SCROLL_UP: dy = -1; break;
-        case GDK_SCROLL_DOWN: dy = 1; break;
-        case GDK_SCROLL_LEFT: dx = -1; break;
-        case GDK_SCROLL_RIGHT: dx = 1; break;
-        default: gdk_scroll_event_get_deltas(e, &dx, &dy);
+        /* A wheel with fine steps tells of parts of one, under the name of a whole one. */
+        gdk_scroll_event_get_deltas(e, &dx, &dy);
+        if (dx == 0 && dy == 0) {
+            GdkScrollDirection way = gdk_scroll_event_get_direction(e);
+            dx = way == GDK_SCROLL_RIGHT ? 1 : way == GDK_SCROLL_LEFT ? -1 : 0;
+            dy = way == GDK_SCROLL_DOWN ? 1 : way == GDK_SCROLL_UP ? -1 : 0;
         }
+        if (dx == 0 && dy == 0) return FALSE;
         return bn_wheel_zooms(x, y, dx, dy, gdk_scroll_event_get_unit(e) == GDK_SCROLL_UNIT_SURFACE);
     }
     how_now = how_of(e);

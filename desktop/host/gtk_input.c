@@ -720,17 +720,22 @@ static gboolean is_nameless(const char *name) { return !strcmp(name, "Dead") || 
 /* The key's place, as the web names it. X11 and Wayland number keys as the kernel does, from 8. */
 static const char *place_name(guint code) {
     static const char *const names[] = {
-        [1] = "Escape", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0", "Minus", "Equal", "Backspace",
-        "Tab", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "BracketLeft", "BracketRight", "Enter",
-        "ControlLeft", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon", "Quote", "Backquote",
-        "ShiftLeft", "Backslash", "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "ShiftRight",
-        "NumpadMultiply", "AltLeft", "Space", "CapsLock", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "NumLock", "ScrollLock",
-        "Numpad7", "Numpad8", "Numpad9", "NumpadSubtract", "Numpad4", "Numpad5", "Numpad6", "NumpadAdd", "Numpad1", "Numpad2", "Numpad3", "Numpad0", "NumpadDecimal",
-        [86] = "IntlBackslash", "F11", "F12", [96] = "NumpadEnter", "ControlRight", "NumpadDivide", "PrintScreen", "AltRight",
-        [102] = "Home", "ArrowUp", "PageUp", "ArrowLeft", "ArrowRight", "End", "ArrowDown", "PageDown", "Insert", "Delete",
-        [113] = "AudioVolumeMute", "AudioVolumeDown", "AudioVolumeUp", [117] = "NumpadEqual", [119] = "Pause", [121] = "NumpadComma", [125] = "MetaLeft", "MetaRight", "ContextMenu", "BrowserStop",
-        [140] = "LaunchApp2", [155] = "LaunchMail", "BrowserFavorites", [158] = "BrowserBack", "BrowserForward", [161] = "Eject", [163] = "MediaTrackNext", "MediaPlayPause", "MediaTrackPrevious", "MediaStop",
-        [172] = "BrowserHome", "BrowserRefresh", [183] = "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24", [217] = "BrowserSearch"};
+        [1] = "Escape", "Digit1", "Digit2", "Digit3", "Digit4", "Digit5", "Digit6", "Digit7", "Digit8", "Digit9", "Digit0", "Minus", "Equal",
+        "Backspace", "Tab", "KeyQ", "KeyW", "KeyE", "KeyR", "KeyT", "KeyY", "KeyU", "KeyI", "KeyO", "KeyP", "BracketLeft", "BracketRight", "Enter",
+        "ControlLeft", "KeyA", "KeyS", "KeyD", "KeyF", "KeyG", "KeyH", "KeyJ", "KeyK", "KeyL", "Semicolon", "Quote", "Backquote", "ShiftLeft",
+        "Backslash", "KeyZ", "KeyX", "KeyC", "KeyV", "KeyB", "KeyN", "KeyM", "Comma", "Period", "Slash", "ShiftRight", "NumpadMultiply", "AltLeft",
+        "Space", "CapsLock", "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "NumLock", "ScrollLock", "Numpad7", "Numpad8", "Numpad9",
+        "NumpadSubtract", "Numpad4", "Numpad5", "Numpad6", "NumpadAdd", "Numpad1", "Numpad2", "Numpad3", "Numpad0", "NumpadDecimal", [85] = "Lang5",
+        "IntlBackslash", "F11", "F12", "IntlRo", "Lang3", "Lang4", "Convert", "KanaMode", "NonConvert", [96] = "NumpadEnter", "ControlRight",
+        "NumpadDivide", "PrintScreen", "AltRight", [102] = "Home", "ArrowUp", "PageUp", "ArrowLeft", "ArrowRight", "End", "ArrowDown", "PageDown",
+        "Insert", "Delete", [113] = "AudioVolumeMute", "AudioVolumeDown", "AudioVolumeUp", "Power", "NumpadEqual", [119] = "Pause", "ShowAllWindows",
+        "NumpadComma", "Lang1", "Lang2", "IntlYen", "MetaLeft", "MetaRight", "ContextMenu", "BrowserStop", "Again", [131] = "Undo", "Select", "Copy",
+        "Open", "Paste", "Find", "Cut", "Help", [140] = "LaunchApp2", [142] = "Sleep", "WakeUp", "LaunchApp1", [155] = "LaunchMail", "BrowserFavorites",
+        [158] = "BrowserBack", "BrowserForward", [161] = "Eject", [163] = "MediaTrackNext", "MediaPlayPause", "MediaTrackPrevious", "MediaStop",
+        "MediaRecord", "MediaRewind", [171] = "MediaSelect", "BrowserHome", "BrowserRefresh", [179] = "NumpadParenLeft", "NumpadParenRight",
+        [183] = "F13", "F14", "F15", "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24", [201] = "MediaPause", [207] = "MediaPlay",
+        "MediaFastForward", [217] = "BrowserSearch", [224] = "BrightnessDown", "BrightnessUp", [227] = "DisplayToggleIntExt", [231] = "MailSend",
+        "MailReply", "MailForward"};
     const char *name = code >= 8 && code - 8 < G_N_ELEMENTS(names) ? names[code - 8] : NULL;
     return name ? name : "";
 }

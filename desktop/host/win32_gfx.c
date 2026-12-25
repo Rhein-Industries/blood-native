@@ -89,12 +89,19 @@ static void clip_off(void) {
     clipped = FALSE;
 }
 
+/* The first row or column of dots whose middle is not before `at`. A middle that is all but on it counts
+ * as on it: in a group the same place is counted from another corner, and comes out a hair off. */
+static float first_dot(float at) { return ceilf(at * bn_gfx.scale - 0.5f - 1.0f / 256) / bn_gfx.scale; }
+
 void bn_set_clip(BnBox b) {
     clip_off();
     bn_gfx.clip = b;
+    /* Direct2D is given whole dots: at a scale such as 1.5 an edge can lie on the middle of one, and it
+     * would be up to the hair which side gets it. */
+    BnBox whole = {first_dot(b.left), first_dot(b.top), first_dot(b.right), first_dot(b.bottom)};
     BnMatrix was = bn_gfx.world;
     bn_gfx.dc->v->SetTransform(bn_gfx.dc, &unit);
-    bn_gfx.dc->v->PushAxisAlignedClip(bn_gfx.dc, &b, BN_AA_ALIASED);
+    bn_gfx.dc->v->PushAxisAlignedClip(bn_gfx.dc, &whole, BN_AA_ALIASED);
     bn_gfx.dc->v->SetTransform(bn_gfx.dc, &was);
     clipped = TRUE;
 }

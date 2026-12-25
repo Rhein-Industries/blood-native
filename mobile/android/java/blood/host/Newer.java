@@ -1,6 +1,14 @@
 package blood.host;
 
+import android.annotation.SuppressLint;
 import android.annotation.TargetApi;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
+import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.res.Configuration;
 import android.graphics.BlendMode;
 import android.graphics.Canvas;
@@ -15,6 +23,9 @@ import android.graphics.RenderEffect;
 import android.graphics.RenderNode;
 import android.graphics.Shader;
 import android.os.Build;
+import android.os.ext.SdkExtensions;
+import android.provider.MediaStore;
+import android.service.chooser.ChooserResult;
 import android.text.StaticLayout;
 import android.view.View;
 import android.view.Window;
@@ -88,7 +99,27 @@ final class Newer {
         v.setStateDescription(state);
     }
 
+    /** Whether Android has a page of its own for picking pictures. Updates have brought it to Android 11 and 12, too. */
+    @SuppressLint("NewApi")
+    static boolean picksPictures() {
+        return has(33) || has(30) && SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2;
+    }
+
+    static Intent pictures(int limit) {
+        Intent i = new Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*");
+        int most = Math.min(limit, MediaStore.getPickImagesMaxLimit());
+        if (most > 1) i.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, most);
+        return i;
+    }
+
     // ---- Android 12, API 31 ----
+
+    static final int MUTABLE = PendingIntent.FLAG_MUTABLE;
+
+    /** Whether the user lets the app say to the minute when it wants to be woken. */
+    static boolean wakesExactly(AlarmManager clock) {
+        return clock.canScheduleExactAlarms();
+    }
 
     /** What "bold text" among the settings adds to the weight of every font. */
     static int bolder(Configuration c) {
@@ -128,6 +159,11 @@ final class Newer {
     }
 
     // ---- Android 13, API 33 ----
+
+    /** Listens to what the system and the app itself send, and to no other app. */
+    static void hear(Context context, BroadcastReceiver ear, IntentFilter what) {
+        context.registerReceiver(ear, what, Context.RECEIVER_NOT_EXPORTED);
+    }
 
     /**
      * Hears of the back button and the gesture for it while something in the app goes back. The system
@@ -198,6 +234,12 @@ final class Newer {
     }
 
     // ---- Android 15, API 35 ----
+
+    /** The app that was chosen to share with, or null for what the sheet does itself, such as copying. */
+    static ComponentName chosen(Intent intent) {
+        ChooserResult r = intent.getParcelableExtra(Intent.EXTRA_CHOOSER_RESULT, ChooserResult.class);
+        return r != null ? r.getSelectedComponent() : null;
+    }
 
     /** Has lines break by the advances of their letters, as they were measured, and not by the ink. */
     static void breakByAdvance(StaticLayout.Builder b) {

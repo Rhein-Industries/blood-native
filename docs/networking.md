@@ -102,7 +102,7 @@ The same way you set `redirects`, `cookies`, `proxy` and `most`, the size that a
 ## WebSocket
 
 `net.talk` holds a connection until one side closes it, or fails if it breaks off. The app speaks with `net.say` and
-`net.hang_up`, by the name of the work. After `hang_up` it hears no more messages, only the end:
+`net.hang_up`, by the name of the work. Once the work knows of `hang_up`, only the end is heard:
 
 <!-- blood: new room -->
 ```blood

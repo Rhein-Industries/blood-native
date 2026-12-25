@@ -36,18 +36,26 @@ NSRect bn_in_sight(BNView *v) { return CGRectApplyAffineTransform(bn_stage.bound
 
 static BOOL contains(BNView *v, NSPoint local) { return local.x >= 0 && local.y >= 0 && local.x < v.bounds.size.width && local.y < v.bounds.size.height; }
 
+/* `contains` for a view that takes presses beyond its edges. */
+static BOOL reaches(BNView *v, NSPoint local) {
+    const BnSides *more = &v->touch.slop;
+    return local.x >= -more->left && local.y >= -more->top && local.x < v.bounds.size.width + more->right && local.y < v.bounds.size.height + more->bottom;
+}
+
 /* The node at `p`, a point in the space of the parent of `v`. Children may reach out of `v`
- * unless it clips them. A disabled node is there as well: what is behind it is not meant. */
-static BNView *hit_in(BNView *v, NSPoint p) {
-    if (v.isHidden || v->look.inert || v->wants & BN_NO_POINTER) return nil;
+ * unless it clips them. A disabled node is there as well: what is behind it is not meant. `open` says
+ * whether what is around it lets it be pointed at, which one with BN_FINDS_ALL does not mind. */
+static BNView *hit_in(BNView *v, NSPoint p, BOOL open) {
+    if (v.isHidden) return nil;
+    open = v->touch.finds == BN_FINDS_ALL || (open && !v->look.inert && !(v->wants & BN_NO_POINTER));
     p = CGPointApplyAffineTransform(p, CGAffineTransformInvert(bn_to_parent(v)));
-    BOOL inside = contains(v, p);
-    if (!inside && v->wrap) return nil;
-    for (BNView *c in bn_children(v).reverseObjectEnumerator) {
-        BNView *found = hit_in(c, p);
-        if (found) return found;
+    if (contains(v, p) || !v->wrap) {
+        for (BNView *c in bn_children(v).reverseObjectEnumerator) {
+            BNView *found = hit_in(c, p, open && v->touch.finds != BN_FINDS_ITSELF);
+            if (found) return found;
+        }
     }
-    return inside ? v : nil;
+    return open && v->touch.finds != BN_FINDS_INSIDE && reaches(v, p) ? v : nil;
 }
 
 static BOOL is_modal(BNView *v) { return v->layer_no > 0 && v->wants & BN_MODAL; }
@@ -55,14 +63,13 @@ static BOOL is_modal(BNView *v) { return v->layer_no > 0 && v->wants & BN_MODAL;
 BNView *bn_hit(NSPoint in_window) {
     NSPoint p = on_stage(in_window);
     for (BNView *c in bn_children(bn_stage).reverseObjectEnumerator) {
-        BNView *found = hit_in(c, p);
+        BNView *found = hit_in(c, p, YES);
         if (found || is_modal(c)) return found;
     }
     return nil;
 }
 
-/* The nearest view outwards that is not disabled. */
-static BNView *usable(BNView *v) {
+BNView *bn_usable(BNView *v) {
     BNView *found = v;
     for (; v; v = bn_parent(v)) if (v->wants & BN_DISABLED) found = bn_parent(v);
     return found;
@@ -87,7 +94,7 @@ static NSView *view_at(NSPoint in_window) {
     return v ?: bn_stage;
 }
 
-static uint32_t mods_of(NSEventModifierFlags f) {
+uint32_t bn_mods(NSEventModifierFlags f) {
     return (f & NSEventModifierFlagShift ? BN_SHIFT : 0) | (f & NSEventModifierFlagControl ? BN_CTRL : 0) | (f & NSEventModifierFlagOption ? BN_ALT : 0) | (f & NSEventModifierFlagCommand ? BN_SUPER : 0);
 }
 
@@ -110,9 +117,11 @@ static void let_space_go(void) {
     if (v) set_active(v, NO);
 }
 
+BNView *bn_focused(void) { return bn_owner(bn_window.firstResponder); }
+
 /* The focus stays where it is when the window goes to the back. */
 void bn_focus_changed(void) {
-    BNView *was = last, *now = bn_owner(bn_window.firstResponder);
+    BNView *was = last, *now = bn_focused();
     if (bn_applying || (was && was->silent)) return;
     if (now == was && (!now || now->focused)) return;
     last = now;
@@ -277,7 +286,7 @@ static NSString *base_of(NSEvent *e) {
 }
 
 /* The name of a key as on the web, or nil if it has none. */
-static NSString *key_name(NSEvent *e) {
+NSString *bn_key_name(NSEvent *e) {
     NSString *plain = e.charactersIgnoringModifiers, *typed = e.characters;
     unichar c = plain.length ? [plain characterAtIndex:0] : 0;
     switch (c) {
@@ -316,9 +325,33 @@ static NSString *typed_by(NSEvent *e, NSString *name) {
     return s.length && prints([s characterAtIndex:0]) ? s : @"";
 }
 
-static void push_key(BNView *v, NSEvent *e, NSString *name, NSString *typed, uint32_t mods, BOOL down, BOOL repeat) {
+/* What BN_EV_KEY says in `c`. */
+enum { TAKEN_AWAY = 2, WAITS = 4 };
+
+/* The keys that are down, by their numbers: when the window loses the keyboard nobody says that they come up. */
+static NSMutableDictionary<NSNumber *, NSString *> *down_keys;
+
+static double age_of(NSEvent *e) {
+    double ago = e.timestamp > 0 ? (NSProcessInfo.processInfo.systemUptime - e.timestamp) * 1000 : 0;
+    return ago > 0 && ago < 10000 ? ago : 0;
+}
+
+static void push_key(BNView *v, NSEvent *e, NSString *name, NSString *typed, uint32_t mods, BOOL down, BOOL repeat, int more) {
+    if (down && e && bn_is_passed(e)) return;
     NSString *text = [NSString stringWithFormat:@"%@\x1f%@\x1f%@\x1f%@", name, typed ?: @"", e ? place_of(e) : @"", base_of(e)];
-    bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .a = down, .b = repeat, .mods = mods, .text = text});
+    if (e) {
+        if (!down_keys) down_keys = [NSMutableDictionary dictionary];
+        if (down) down_keys[@(e.keyCode)] = text; else [down_keys removeObjectForKey:@(e.keyCode)];
+    }
+    bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .a = down, .b = repeat, .c = more, .mods = mods, .text = text, .ago = e ? age_of(e) : 0});
+}
+
+/* What is held down will be let go elsewhere. */
+static void let_keys_go(void) {
+    NSArray<NSString *> *all = down_keys.allValues;
+    [down_keys removeAllObjects];
+    BNView *v = bn_focused();
+    for (NSString *text in all) bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .c = TAKEN_AWAY, .text = text});
 }
 
 /* The menu key opens the menu of the nearest view that has one, at its lower corner. */
@@ -331,8 +364,8 @@ BOOL bn_open_context(BNView *v) {
 
 /* Assistive tools ask with these for more or for less. */
 void bn_ask_for_key(BNView *v, NSString *name) {
-    push_key(v, nil, name, @"", 0, YES, NO);
-    push_key(v, nil, name, @"", 0, NO, NO);
+    push_key(v, nil, name, @"", 0, YES, NO, 0);
+    push_key(v, nil, name, @"", 0, NO, NO, 0);
 }
 
 /* ---- the selection in a text ---- */
@@ -405,7 +438,7 @@ static BOOL send_key(NSEvent *e, NSString *name, NSString *typed, uint32_t mods,
         }
     }
     if (down && ([name isEqual:@"ContextMenu"] || ([name isEqual:@"F10"] && mods == BN_SHIFT)) && bn_open_context(v)) return YES;
-    push_key(v, e, name, typed, mods, down, repeat);
+    push_key(v, e, name, typed, mods, down, repeat, 0);
     return NO;
 }
 
@@ -426,24 +459,43 @@ void bn_type_key(NSString *name, uint32_t mods) {
     send_key(nil, name, typed, mods, NO, NO);
 }
 
-/* A modifier comes with the flags as they are after it; the app gets those before. */
+/* A modifier comes with the flags as they are after it, which do not tell the left one from the right one: its number
+ * does. Caps Lock turns something on or off instead of being held. */
 static NSEventModifierFlags held;
+static NSMutableSet<NSNumber *> *held_codes;
 
 static void modifier_key(NSEvent *e) {
-    static const struct { NSEventModifierFlags flag; __unsafe_unretained NSString *name; } keys[] = {
-        {NSEventModifierFlagShift, @"Shift"}, {NSEventModifierFlagControl, @"Control"}, {NSEventModifierFlagOption, @"Alt"}, {NSEventModifierFlagCommand, @"Meta"}, {NSEventModifierFlagCapsLock, @"CapsLock"}};
+    static const struct { NSEventModifierFlags flag; __unsafe_unretained NSString *name; unsigned short left, right; } keys[] = {
+        {NSEventModifierFlagShift, @"Shift", 0x38, 0x3c}, {NSEventModifierFlagControl, @"Control", 0x3b, 0x3e}, {NSEventModifierFlagOption, @"Alt", 0x3a, 0x3d},
+        {NSEventModifierFlagCommand, @"Meta", 0x37, 0x36}, {NSEventModifierFlagCapsLock, @"CapsLock", 0x39, 0x39}, {NSEventModifierFlagFunction, @"Fn", 0x3f, 0x3f}};
     NSEventModifierFlags now = e.modifierFlags;
+    BOOL known = NO;
+    if (!held_codes) held_codes = [NSMutableSet set];
+#ifndef GNUSTEP
+    NSNumber *code = @(e.keyCode);
     for (size_t i = 0; i < sizeof keys / sizeof *keys; i++) {
+        if (e.keyCode != keys[i].left && e.keyCode != keys[i].right) continue;
+        known = YES;
+        BOOL on = (now & keys[i].flag) != 0, was = [held_codes containsObject:code], locks = keys[i].flag == NSEventModifierFlagCapsLock;
+        /* With the other one still held the flag stays. */
+        BOOL down = locks ? on : on && !was;
+        if (!locks) { if (down) [held_codes addObject:code]; else if (was) [held_codes removeObject:code]; else break; /* it went down elsewhere */ }
+        send_key(e, keys[i].name, @"", bn_mods(now), down, NO);
+    }
+#endif
+    /* What the number does not say the flags do. That one is held without its key for F1 and the arrows. */
+    for (size_t i = 0; i < sizeof keys / sizeof *keys && !known; i++) {
         BOOL down = (now & keys[i].flag) != 0;
-        if (down == ((held & keys[i].flag) != 0)) continue;
-        send_key(e, keys[i].name, @"", mods_of(down ? now & ~keys[i].flag : now | keys[i].flag), down, NO);
+        if (keys[i].flag == NSEventModifierFlagFunction || down == ((held & keys[i].flag) != 0)) continue;
+        send_key(e, keys[i].name, @"", bn_mods(now), down, NO);
     }
     held = now;
 }
 
 static void key_down(NSEvent *e) {
-    NSString *name = key_name(e);
-    uint32_t mods = mods_of(e.modifierFlags);
+    NSString *name = bn_key_name(e);
+    uint32_t mods = bn_mods(e.modifierFlags);
+    if (bn_types_elsewhere(e)) return;
     if (name && !send_key(e, name, typed_by(e, name), mods, YES, e.isARepeat)) after_key(name, mods);
 }
 
@@ -451,13 +503,18 @@ void bn_key(NSEvent *e) {
     if (e.type == NSEventTypeFlagsChanged) modifier_key(e);
     else if (e.type == NSEventTypeKeyDown) key_down(e);
     else if (e.type == NSEventTypeKeyUp) {
-        NSString *name = key_name(e);
-        if (name) send_key(e, name, typed_by(e, name), mods_of(e.modifierFlags), NO, NO);
+        NSString *name = bn_key_name(e);
+        if (name) send_key(e, name, typed_by(e, name), bn_mods(e.modifierFlags), NO, NO);
     }
 }
 
+void bn_send_waiting_key(NSEvent *e) {
+    NSString *name = bn_key_name(e);
+    push_key(bn_focused(), e, name, typed_by(e, name), bn_mods(e.modifierFlags), YES, e.isARepeat, WAITS);
+}
+
 BOOL bn_command_key(void) {
-    NSEvent *e = NSApp.currentEvent;
+    NSEvent *e = bn_event();
     if (e.type == NSEventTypeKeyDown) key_down(e);
     return YES;
 }
@@ -468,7 +525,7 @@ BOOL bn_command_key(void) {
  * methods work in it as in any text: what is typed comes from them, and only the keys they leave go to
  * the app as keys. The text itself is the app's, so they are told of nothing but what they compose. */
 
-static BOOL types(BNView *v) { return v && !v->edit && v->wants & BN_WANTS_TEXT; }
+BOOL bn_types(BNView *v) { return v && !v->edit && v->wants & BN_WANTS_TEXT; }
 
 static NSString *plain(id s) { return [s isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)s string] : s; }
 
@@ -512,7 +569,7 @@ static BOOL passed_on; /* the input method had no use for the key being handled 
 @end
 @implementation BNView (Typing)
 #ifndef GNUSTEP
-- (NSTextInputContext *)inputContext { return types(self) ? [super inputContext] : nil; }
+- (NSTextInputContext *)inputContext { return bn_types(self) ? [super inputContext] : nil; }
 #endif
 - (void)insertText:(id)s replacementRange:(NSRange)r {
     (void)r;
@@ -540,12 +597,12 @@ static BOOL passed_on; /* the input method had no use for the key being handled 
 @end
 
 static void type_key(BNView *v, NSEvent *e) {
-    if (!types(v)) { bn_key(e); return; }
+    if (!bn_types(v)) { bn_key(e); return; }
     BOOL shortcut = !v->marked && e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl);
     passed_on = NO;
 #ifdef GNUSTEP
     /* There are no input methods: letters are typed and the rest is left. */
-    NSString *t = typed_by(e, key_name(e));
+    NSString *t = typed_by(e, bn_key_name(e));
     if (!shortcut && t.length) [v insertText:t replacementRange:NSMakeRange(NSNotFound, 0)]; else passed_on = YES;
 #else
     if (shortcut || ![v.inputContext handleEvent:e]) passed_on = YES;
@@ -554,23 +611,23 @@ static void type_key(BNView *v, NSEvent *e) {
 }
 
 /* The menu of the app works in such a node, too. By keys these commands come as keys. */
-static BOOL by_menu(void) { return NSApp.currentEvent.type != NSEventTypeKeyDown; }
+static BOOL by_menu(void) { return bn_event().type != NSEventTypeKeyDown; }
 
-static void menu_key(BNView *v, NSString *name, uint32_t mods) {
-    push_key(v, nil, name, @"", mods | BN_SUPER, YES, NO);
-    push_key(v, nil, name, @"", mods | BN_SUPER, NO, NO);
+void bn_edit_by_key(BNView *v, NSString *name, uint32_t mods) {
+    push_key(v, nil, name, @"", mods | BN_SUPER, YES, NO, 0);
+    push_key(v, nil, name, @"", mods | BN_SUPER, NO, NO, 0);
 }
 
 /* ---- pointer ---- */
 
 static struct {
     __weak BNView *drags, *presses, *selects;
-    __weak BNView *wheel; /* takes the rest of a gesture on the trackpad */
     NSUInteger anchor;
     NSInteger clicks;
-    BOOL held;
+    uint32_t down;            /* a bit for each button, numbered as in BN_EV_POINTER */
     __weak BNView *inside;    /* a field or control that is scaled or turned */
     __weak BNView *carries;   /* moves the window once the pointer has moved */
+    __weak BNView *packed;    /* is dragged out with what it carries */
     NSPoint from;
 } pointer;
 static __weak BNView *linked; /* the text whose link was pressed */
@@ -580,7 +637,7 @@ static BOOL swallow; /* this press only closed an overlay */
 static BOOL pointer_in, stale;
 static NSPoint pointer_at; /* in the window, when it was last heard of */
 static NSArray<BNView *> *hovered; /* from the page to the node under the pointer */
-static __weak BNView *drop_on;     /* the node that something is dragged over */
+enum { MAIN = 1 }; /* the bit of the main button */
 
 void bn_set_hovered(BNView *v, BOOL on) {
     if (v->hovered == on || !(v->wants & BN_WANTS_HOVER)) return;
@@ -588,10 +645,30 @@ void bn_set_hovered(BNView *v, BOOL on) {
     bn_say(v, (BnEvent){.kind = BN_EV_HOVER, .a = on});
 }
 
-/* code: the phase in the low byte (0 down, 1 move, 2 up, 3 cancel, 4 hover), then the button. */
-static void push_pointer(BNView *v, uint32_t phase, NSPoint in_window, NSEventModifierFlags f, NSInteger clicks) {
+NSString *bn_place(NSPoint in_window) {
+    NSPoint p = on_stage(in_window);
+    return [NSString stringWithFormat:@"%.10g\x1f%.10g", p.x, p.y];
+}
+
+/* The first three buttons of AppKit are the left, the right and the middle one. */
+static uint32_t button_of(NSEvent *e) {
+    if (e.type == NSEventTypeRightMouseDown || e.type == NSEventTypeRightMouseUp || e.type == NSEventTypeRightMouseDragged) return 2;
+    if (e.type != NSEventTypeOtherMouseDown && e.type != NSEventTypeOtherMouseUp && e.type != NSEventTypeOtherMouseDragged) return 0;
+    return e.buttonNumber > 2 ? (uint32_t)MIN(e.buttonNumber, 7) : 1;
+}
+
+static void push_pointer(BNView *v, uint32_t phase, uint32_t button, NSPoint in_window, NSEventModifierFlags f, NSInteger clicks, NSEvent *e) {
     NSPoint p = bn_local(v, in_window);
-    bn_say(v, (BnEvent){.kind = BN_EV_POINTER, .a = p.x, .b = p.y, .c = (double)clicks, .mods = mods_of(f), .code = phase});
+    BnPen pen = bn_pen(e);
+    NSString *text = bn_place(in_window);
+    if (pen.what != BN_POINTS_MOUSE) text = [text stringByAppendingFormat:@"\x1f%.6g\x1f%.6g\x1f%.6g", pen.pressure, pen.tilt_x, pen.tilt_y];
+    bn_say(v, (BnEvent){.kind = BN_EV_POINTER, .a = p.x, .b = p.y, .c = (double)clicks, .mods = bn_mods(f), .code = phase | button << 8 | (uint32_t)pen.what << 16 | pointer.down << 24, .text = text});
+}
+
+/* The innermost view that follows the pointer. */
+static BNView *follower(BNView *v) {
+    while (v && !(v->wants & BN_WANTS_POINTER)) v = bn_parent(v);
+    return v;
 }
 
 /* The link of a text that is under the pointer, or nil. */
@@ -621,10 +698,10 @@ BOOL bn_press_link(BNView *v, NSString *link) {
 static void hover_at(NSPoint in_window, BOOL in) {
     if (in) pointer_at = in_window;
     NSMutableArray<BNView *> *now = [NSMutableArray array];
-    for (BNView *v = in ? usable(bn_hit(in_window)) : nil; v; v = bn_parent(v)) [now addObject:v];
+    for (BNView *v = in ? bn_usable(bn_hit(in_window)) : nil; v; v = bn_parent(v)) [now addObject:v];
     now = [now.reverseObjectEnumerator.allObjects mutableCopy];
     /* While a button is down only what was pressed, and what holds it, can be under the pointer. */
-    if (pointer.held) {
+    if (pointer.down & MAIN) {
         NSMutableSet *ours = [NSMutableSet set];
         for (BNView *v = pointer.presses ?: pointer.drags; v; v = bn_parent(v)) [ours addObject:v];
         for (NSUInteger i = now.count; i-- > 0;) if (![ours containsObject:now[i]] && ![hovered containsObject:now[i]]) [now removeObjectAtIndex:i];
@@ -632,7 +709,7 @@ static void hover_at(NSPoint in_window, BOOL in) {
     for (BNView *v in hovered.reverseObjectEnumerator) if (![now containsObject:v]) bn_set_hovered(v, NO);
     for (BNView *v in now) bn_set_hovered(v, YES);
     hovered = now;
-    bn_hint_for(pointer.held ? nil : now.lastObject);
+    bn_hint_for(pointer.down ? nil : now.lastObject);
 }
 
 void bn_hover_again(void) { stale = YES; }
@@ -650,12 +727,13 @@ void bn_forget(BNView *v) {
     if (pointer.drags == v) pointer.drags = nil;
     if (pointer.presses == v) pointer.presses = nil;
     if (pointer.selects == v) pointer.selects = nil;
-    if (pointer.wheel == v) pointer.wheel = nil;
+    if (pointer.packed == v) pointer.packed = nil;
+    bn_gesture_forget(v);
+    bn_goods_forget(v);
     if (pointer.inside == v) pointer.inside = nil;
     if (pointer.carries == v) pointer.carries = nil;
     if (linked == v) linked = nil;
     if (space_on == v) space_on = nil;
-    if (drop_on == v) drop_on = nil;
     if ([hovered containsObject:v]) {
         NSMutableArray *rest = [hovered mutableCopy];
         [rest removeObject:v];
@@ -675,7 +753,8 @@ void bn_unwanted(BNView *v) {
         if (space_on == v) space_on = nil;
     }
     if (!(told & BN_WANTS_POINTER) && pointer.drags == v) pointer.drags = nil;
-    if (!types(v)) bn_stop_composing(v);
+    if (!bn_types(v)) bn_stop_composing(v);
+    if (!(told & BN_WANTS_DROP)) bn_goods_forget(v);
     if (!on) bn_drop_focus(v);
     else if (bn_owner(bn_window.firstResponder) == v && !takes_focus(v) && !(v->text && v->text->head.selectable)) [bn_window makeFirstResponder:nil];
 }
@@ -707,14 +786,6 @@ static void select_to(BNView *v, NSEvent *e) {
     if (at < pointer.anchor) select_between(v, NSMaxRange(r), r.location); else select_between(v, r.location, NSMaxRange(r));
 }
 
-static void open_text_menu(BNView *v, NSEvent *e) {
-    NSMenu *m = [NSMenu new];
-    [m addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@""];
-    [m addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@""];
-    for (NSMenuItem *i in m.itemArray) i.target = v;
-    [NSMenu popUpContextMenu:m withEvent:e forView:v];
-}
-
 static BOOL context(NSEvent *e) {
     BNView *hit = bn_hit(e.locationInWindow);
     if (!hit || !bn_enabled(hit)) return NO;
@@ -724,7 +795,22 @@ static BOOL context(NSEvent *e) {
             bn_say(v, (BnEvent){.kind = BN_EV_CONTEXT, .a = p.x, .b = p.y});
             return YES;
         }
-        if (selectable(v)) { open_text_menu(v, e); return YES; }
+        if (selectable(v)) {
+            /* As in AppKit's own texts the word there is meant if nothing is selected there. */
+            NSRect in = bn_inside(v);
+            NSPoint p = bn_local(v, e.locationInWindow);
+            NSUInteger at = [v->text indexAt:NSMakePoint(p.x - in.origin.x, p.y - in.origin.y)];
+            invited = v;
+            [bn_window makeFirstResponder:v];
+            invited = nil;
+            if (!v->selected.length || !NSLocationInRange(at, NSMakeRange(v->selected.location, v->selected.length + 1))) {
+                NSRange word = [v->text wordAt:at clicks:2];
+                if (at < v->text.shown.length) select_between(v, word.location, NSMaxRange(word));
+            }
+            bn_open_text_menu(v, e);
+            return YES;
+        }
+        if (bn_types(v)) { bn_focus(v); bn_open_text_menu(v, e); return YES; }
         if (v->edit && bn_is_bent(v)) { bn_bent_menu(v, e); return YES; }
     }
     return NO;
@@ -740,22 +826,74 @@ static void click_title(void) {
 /* The release can go elsewhere, as when a menu opens or another app comes to the front. */
 static void let_go(NSPoint in_window, NSEventModifierFlags f) {
     BNView *d = pointer.drags, *p = pointer.presses;
-    pointer.drags = pointer.presses = pointer.selects = pointer.carries = linked = nil;
+    uint32_t button = pointer.down ? (uint32_t)__builtin_ctz(pointer.down) : 0;
+    pointer.drags = pointer.presses = pointer.selects = pointer.carries = pointer.packed = linked = nil;
     if (pointer.inside) bn_bent_up(pointer.inside, nil);
     pointer.inside = nil;
-    pointer.held = NO;
-    if (d) push_pointer(d, 3, in_window, f, 1);
+    pointer.down = 0;
+    if (d) push_pointer(d, BN_POINTER_CANCEL, button, in_window, f, 1, nil);
     if (p) set_active(p, NO);
 }
 
+void bn_let_go(NSPoint in_window) { let_go(in_window, NSEvent.modifierFlags); }
+
+void bn_take_finger(uint32_t finger, BNView *node) {
+    if (finger || !node || !pointer.down) return;
+    BNView *p = pointer.presses, *s = pointer.selects;
+    pointer.presses = pointer.selects = pointer.carries = pointer.packed = linked = nil;
+    if (p) set_active(p, NO);
+    if (s) select_between(s, pointer.anchor, pointer.anchor);
+}
+
+/* A press on an empty place beside a field ends its editing, so that a list hears its keys again. What can be pressed
+ * or dragged but does not take the focus leaves it on purpose, such as the choices below the field. */
+static void leave_field(BNView *hit) {
+    BNView *f = bn_focused();
+    if (!f || !f->edit) return;
+    BNView *own = overlay_of(f), *in = overlay_of(hit);
+    if (own != in) return;
+    for (BNView *v = hit; v; v = bn_parent(v)) if (v->wants & (BN_WANTS_PRESS | BN_WANTS_POINTER | BN_FOCUSABLE | BN_WINDOW_DRAG | BN_RESIZE_ANY) || (v->inner && !v->holder) || selectable(v)) return;
+    [bn_window makeFirstResponder:nil];
+}
+
+/* Buttons besides the main one press nothing: they are for who follows the pointer. Those at the side are for the
+ * whole window if nothing there wants them. */
+static void aux_down(NSEvent *e) {
+    uint32_t button = button_of(e);
+    if (pointer.down & 1u << button) let_go(e.locationInWindow, e.modifierFlags);
+    pointer.down |= 1u << button;
+    BNView *hit = bn_hit(e.locationInWindow), *to = pointer.drags;
+    if (!to && hit && bn_enabled(hit)) to = follower(hit);
+    if (!to && button >= 3) to = bn_find(1);
+    pointer.drags = to;
+    if (to) push_pointer(to, BN_POINTER_DOWN, button, e.locationInWindow, e.modifierFlags, e.clickCount, e);
+    if (button == 2) context(e);
+}
+
+static void aux_moved(NSEvent *e) {
+    if (pointer.drags) push_pointer(pointer.drags, BN_POINTER_MOVE, button_of(e), e.locationInWindow, e.modifierFlags, 1, e);
+}
+
+static void aux_up(NSEvent *e) {
+    uint32_t button = button_of(e);
+    BNView *d = pointer.drags;
+    if (!(pointer.down & 1u << button)) return; /* it was told that this one is up */
+    pointer.down &= ~(1u << button);
+    if (!pointer.down) pointer.drags = nil;
+    if (d) push_pointer(d, BN_POINTER_UP, button, e.locationInWindow, e.modifierFlags, 1, e);
+    stale = YES;
+}
+
 static void mouse_down(NSEvent *e) {
-    let_go(e.locationInWindow, e.modifierFlags);
+    if (pointer.down & MAIN || !pointer.down) let_go(e.locationInWindow, e.modifierFlags);
     if (e.modifierFlags & NSEventModifierFlagControl && context(e)) return;
-    BNView *claims = nil, *focus = nil, *hit = bn_hit(e.locationInWindow);
-    pointer.held = YES;
+    BNView *claims = nil, *focus = nil, *hit = bn_hit(e.locationInWindow), *follows = pointer.drags ?: follower(hit);
+    pointer.down |= MAIN;
+    pointer.from = e.locationInWindow;
     by_keys = by_tab = NO;
     /* A press on a disabled view is not meant for what is around it. */
-    if (!hit || !bn_enabled(hit)) return;
+    if (!hit) { leave_field(nil); return; }
+    if (!bn_enabled(hit)) return;
     /* One in a field or a control comes here only if that is scaled or turned, or beside it. */
     if (hit->inner && !hit->holder && bn_is_bent(hit)) { pointer.inside = hit; bn_bent_down(hit, e); return; }
     /* One between a field and its border is meant for the field. */
@@ -763,21 +901,25 @@ static void mouse_down(NSEvent *e) {
     BNView *carries = nil;
     for (BNView *v = hit; v && !claims; v = bn_parent(v)) {
         if (!focus && takes_focus(v) && !v->edit && v->kind != BN_KIND_CONTROL) focus = v;
+        if (v->carried && !pointer.packed) pointer.packed = v;
         link_down = link_at(v, e.locationInWindow);
-        if (link_down) { linked = v; if (focus) bn_focus(focus); return; }
-        if (selectable(v) || pressable(v) || v->wants & BN_WANTS_POINTER) claims = v;
+        if (link_down) linked = v;
+        if (link_down || selectable(v) || pressable(v) || (v->wants & BN_WANTS_POINTER && !v->shares)) claims = v;
         else if (v->wants & BN_WINDOW_DRAG && !carries) carries = v;
     }
+    for (BNView *v = claims; v && !pointer.packed; v = bn_parent(v)) if (v->carried) pointer.packed = v;
+    /* One that has the pointer for itself does not get what something further in is pressed with. */
+    if (follows && (follows->shares || claims == follows || follows == pointer.drags)) {
+        pointer.drags = follows;
+        push_pointer(follows, BN_POINTER_DOWN, 0, e.locationInWindow, e.modifierFlags, e.clickCount, e);
+    }
+    if (linked) { if (focus) bn_focus(focus); return; }
     /* A part of a title bar moves the window once the pointer moves. Until then it is a click, which
      * what is around it may want. */
     if (carries && e.clickCount == 2) { click_title(); return; }
     pointer.carries = carries;
-    pointer.from = e.locationInWindow;
-    if (claims && claims->wants & BN_WANTS_POINTER) {
-        pointer.drags = claims;
-        push_pointer(claims, 0, e.locationInWindow, e.modifierFlags, e.clickCount);
-    }
     if (focus) bn_focus(focus);
+    else if (!claims && !follows && !carries) leave_field(hit);
     if (claims && pressable(claims)) {
         pointer.presses = claims;
         set_active(claims, YES);
@@ -807,20 +949,30 @@ static void mouse_dragged(NSEvent *e) {
         return;
     }
     if (in) { bn_bent_moved(in, e); return; }
-    if (d) push_pointer(d, 1, e.locationInWindow, e.modifierFlags, 1);
+    if (pointer.packed && hypot(e.locationInWindow.x - pointer.from.x, e.locationInWindow.y - pointer.from.y) > 4) {
+        BNView *packed = pointer.packed;
+        pointer.packed = nil;
+        /* It leaves the window with what it carries, and the release never arrives. */
+        if (bn_carry(packed, e)) { let_go(e.locationInWindow, e.modifierFlags); return; }
+    }
+    if (d) push_pointer(d, BN_POINTER_MOVE, 0, e.locationInWindow, e.modifierFlags, 1, e);
     if (s) { [s autoscroll:e]; select_to(s, e); }
     hover_at(e.locationInWindow, NSPointInRect(on_stage(e.locationInWindow), bn_stage.bounds));
 }
 
 static void mouse_up(NSEvent *e) {
     BNView *d = pointer.drags, *p = pointer.presses, *l = linked, *in = pointer.inside;
-    pointer.drags = pointer.presses = pointer.selects = pointer.inside = pointer.carries = linked = nil;
-    pointer.held = NO;
+    pointer.presses = pointer.selects = pointer.inside = pointer.carries = pointer.packed = linked = nil;
+    BOOL was = (pointer.down & MAIN) != 0;
+    pointer.down &= ~(uint32_t)MAIN;
+    if (!pointer.down) pointer.drags = nil;
     if (in) bn_bent_up(in, e);
-    if (d) push_pointer(d, 2, e.locationInWindow, e.modifierFlags, 1);
+    if (d && was) push_pointer(d, BN_POINTER_UP, 0, e.locationInWindow, e.modifierFlags, 1, e);
     if (p) {
+        NSPoint at = bn_local(p, e.locationInWindow);
         set_active(p, NO);
-        if (contains(p, bn_local(p, e.locationInWindow)) && pressable(p) && bn_enabled(p)) bn_say(p, (BnEvent){.kind = BN_EV_PRESS, .a = (double)MAX(e.clickCount, 1), .mods = mods_of(e.modifierFlags)});
+        /* The mouse counts as finger 0. */
+        if (reaches(p, at) && pressable(p) && bn_enabled(p)) bn_say(p, (BnEvent){.kind = BN_EV_PRESS, .a = (double)MAX(e.clickCount, 1), .b = at.x, .c = at.y, .d = 1, .mods = bn_mods(e.modifierFlags), .text = bn_place(e.locationInWindow)});
     }
     /* A link opens where the button is let go, if that is still on it. */
     if (l && bn_enabled(l) && [link_down isEqual:link_at(l, e.locationInWindow)]) bn_press_link(l, link_down);
@@ -828,42 +980,17 @@ static void mouse_up(NSEvent *e) {
 }
 
 static void mouse_moved(NSEvent *e) {
-    if (pointer.held && e.type == NSEventTypeMouseMoved) let_go(e.locationInWindow, e.modifierFlags);
+    if (pointer.down && e.type == NSEventTypeMouseMoved) let_go(e.locationInWindow, e.modifierFlags);
     pointer_in = NSPointInRect(on_stage(e.locationInWindow), bn_stage.bounds);
     hover_at(e.locationInWindow, pointer_in);
     if (!pointer_in) return;
-    for (BNView *v = hovered.lastObject; v; v = bn_parent(v)) if (v->wants & BN_WANTS_POINTER) push_pointer(v, 4, e.locationInWindow, e.modifierFlags, 1);
+    BNView *v = follower(hovered.lastObject);
+    if (v) push_pointer(v, BN_POINTER_HOVER, 0, e.locationInWindow, e.modifierFlags, 1, e);
     bn_show_cursor();
 }
 
-/* One movement of the fingers belongs to the view it began on, to its last turn. */
 static void wheel(NSEvent *e) {
-    static BOOL busy;
-    if (busy) return; /* a scrolling view hands back what it cannot use */
-    BNView *to = nil;
-    BOOL gesture = e.phase != NSEventPhaseNone || e.momentumPhase != NSEventPhaseNone;
-    BOOL begins = e.phase & (NSEventPhaseBegan | NSEventPhaseMayBegin) || !gesture;
-    if (!begins) to = pointer.wheel;
-    if (!to && (begins || e.phase != NSEventPhaseNone)) {
-        BNView *first = nil;
-        for (BNView *v = usable(bn_hit(e.locationInWindow)); v && !to; v = bn_parent(v)) {
-            if (v->wants & BN_WANTS_WHEEL || bn_scrolls(v, e)) to = v;
-            if (!first && v->holder) first = v;
-        }
-        /* Nothing can move: the nearest one bounces. */
-        if (!to) to = first;
-    }
-    pointer.wheel = gesture ? to : nil;
-    if (!to) return;
-    if (to->wants & BN_WANTS_WHEEL) {
-        if (e.scrollingDeltaX == 0 && e.scrollingDeltaY == 0) return;
-        bn_say(to, (BnEvent){.kind = BN_EV_WHEEL, .a = 0 - e.scrollingDeltaX, .b = 0 - e.scrollingDeltaY, .c = e.hasPreciseScrollingDeltas, .mods = mods_of(e.modifierFlags)});
-        return;
-    }
-    to->glide_since = 0;
-    busy = YES;
-    [to->inner scrollWheel:e];
-    busy = NO;
+    bn_wheel((BnTurn){.at = e.locationInWindow, .dx = e.scrollingDeltaX, .dy = e.scrollingDeltaY, .precise = e.hasPreciseScrollingDeltas, .phase = e.phase, .momentum = e.momentumPhase, .mods = e.modifierFlags, .event = e});
 }
 
 /* ---- the cursor ---- */
@@ -916,52 +1043,6 @@ void bn_show_cursor(void) {
     [NSCursor.arrowCursor set];
 }
 
-/* ---- drops ---- */
-
-static void drag_over(BNView *v) {
-    BNView *was = drop_on;
-    if (was == v) return;
-    if (was) bn_say(was, (BnEvent){.kind = BN_EV_DRAG_OVER});
-    if (v) bn_say(v, (BnEvent){.kind = BN_EV_DRAG_OVER, .a = 1});
-    drop_on = v;
-}
-
-static BNView *drop_target(id<NSDraggingInfo> info) {
-    BNView *v = usable(bn_hit(info.draggingLocation));
-    while (v && !(v->wants & BN_WANTS_DROP)) v = bn_parent(v);
-    return v;
-}
-
-NSDragOperation bn_drag(id<NSDraggingInfo> info, BOOL over) {
-    drag_over(over ? drop_target(info) : nil);
-    return drop_on ? NSDragOperationCopy : NSDragOperationNone;
-}
-
-BOOL bn_drop(id<NSDraggingInfo> info) {
-    BNView *v = drop_target(info);
-    drag_over(nil);
-    if (!v) return NO;
-    NSPasteboard *board = info.draggingPasteboard;
-    NSPoint at = bn_local(v, info.draggingLocation);
-    NSMutableArray *paths = [NSMutableArray array];
-#ifdef GNUSTEP
-    [paths addObjectsFromArray:[board propertyListForType:NSFilenamesPboardType] ?: @[]];
-#else
-    for (NSURL *u in [board readObjectsForClasses:@[[NSURL class]] options:@{NSPasteboardURLReadingFileURLsOnlyKey: @(YES)}]) {
-        if (u.path) [paths addObject:u.path];
-    }
-#endif
-    if (paths.count) {
-        /* A name may hold a line break but never this. */
-        bn_say(v, (BnEvent){.kind = BN_EV_DROP_FILES, .a = at.x, .b = at.y, .text = [paths componentsJoinedByString:@"\x1f"]});
-        return YES;
-    }
-    NSString *text = [board stringForType:NSPasteboardTypeString];
-    if (!text) return NO;
-    bn_say(v, (BnEvent){.kind = BN_EV_DROP_TEXT, .a = at.x, .b = at.y, .text = text});
-    return YES;
-}
-
 /* ---- where AppKit hands things over ---- */
 
 @implementation BNView (Input)
@@ -972,40 +1053,56 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 - (void)mouseDragged:(NSEvent *)e { mouse_dragged(e); }
 - (void)mouseUp:(NSEvent *)e { mouse_up(e); }
 - (void)mouseMoved:(NSEvent *)e { mouse_moved(e); }
-- (void)rightMouseDown:(NSEvent *)e { context(e); }
-- (void)rightMouseUp:(NSEvent *)e { (void)e; }
+- (void)rightMouseDown:(NSEvent *)e { aux_down(e); }
+- (void)rightMouseDragged:(NSEvent *)e { aux_moved(e); }
+- (void)rightMouseUp:(NSEvent *)e { aux_up(e); }
+- (void)otherMouseDown:(NSEvent *)e { aux_down(e); }
+- (void)otherMouseDragged:(NSEvent *)e { aux_moved(e); }
+- (void)otherMouseUp:(NSEvent *)e { aux_up(e); }
+- (void)tabletProximity:(NSEvent *)e { bn_pen(e); }
+#ifndef GNUSTEP
+/* AppKit counts against the clock. */
+- (void)magnifyWithEvent:(NSEvent *)e { bn_pinch(e.locationInWindow, e.magnification, 0, e.phase, NO); }
+- (void)rotateWithEvent:(NSEvent *)e { bn_pinch(e.locationInWindow, 0, 0 - (double)e.rotation, e.phase, YES); }
+- (void)smartMagnifyWithEvent:(NSEvent *)e { bn_smart_zoom(e.locationInWindow); }
+#endif
 - (void)scrollWheel:(NSEvent *)e { wheel(e); }
 - (void)keyDown:(NSEvent *)e { type_key(self, e); }
 - (void)keyUp:(NSEvent *)e { bn_key(e); }
 - (void)flagsChanged:(NSEvent *)e { bn_key(e); }
-- (void)cut:(id)sender { (void)sender; menu_key(self, @"x", 0); }
+- (void)cut:(id)sender { (void)sender; bn_edit_by_key(self, @"x", 0); }
 - (void)paste:(id)sender {
     (void)sender;
+    if (typing.tells & (BN_TELLS_PASTE | BN_HOLDS_PASTE)) {
+        NSString *all = bn_goods_in(NSPasteboard.generalPasteboard, typing.paste_most);
+        if (all) bn_say(self, (BnEvent){.kind = BN_EV_PASTED, .text = all});
+        if (typing.tells & BN_HOLDS_PASTE) return;
+    }
     NSString *s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
     bn_say(self, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"")});
 }
-- (void)undo:(id)sender { (void)sender; menu_key(self, @"z", 0); }
-- (void)redo:(id)sender { (void)sender; menu_key(self, @"Z", BN_SHIFT); }
+- (void)undo:(id)sender { (void)sender; bn_edit_by_key(self, @"z", 0); }
+- (void)redo:(id)sender { (void)sender; bn_edit_by_key(self, @"Z", BN_SHIFT); }
 - (void)copy:(id)sender {
     (void)sender;
-    if (types(self)) { menu_key(self, @"c", 0); return; }
+    if (bn_types(self)) { bn_edit_by_key(self, @"c", 0); return; }
     if (!text || !selected.length) return;
     bn_copy([text.shown substringWithRange:selected]);
 }
 - (void)selectAll:(id)sender {
     (void)sender;
-    if (types(self)) { menu_key(self, @"a", 0); return; }
+    if (bn_types(self)) { bn_edit_by_key(self, @"a", 0); return; }
     across = -1;
     if (text) select_between(self, 0, text.shown.length);
 }
 /* These four are for an editor that the app draws. Elsewhere they are looked for further out, as
  * undoing in a field is, which the window does. */
 - (BOOL)respondsToSelector:(SEL)s {
-    if (sel_isEqual(s, @selector(cut:)) || sel_isEqual(s, @selector(paste:)) || sel_isEqual(s, @selector(undo:)) || sel_isEqual(s, @selector(redo:))) return types(self) && focused;
+    if (sel_isEqual(s, @selector(cut:)) || sel_isEqual(s, @selector(paste:)) || sel_isEqual(s, @selector(undo:)) || sel_isEqual(s, @selector(redo:))) return bn_types(self) && focused;
     return [super respondsToSelector:s];
 }
 - (BOOL)validateMenuItem:(NSMenuItem *)i {
-    if (types(self)) return by_menu();
+    if (bn_types(self)) return by_menu();
     if (sel_isEqual(i.action, @selector(copy:))) return text && selected.length > 0;
     if (sel_isEqual(i.action, @selector(selectAll:))) return text && text->head.selectable;
     return YES;
@@ -1054,7 +1151,7 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 - (void)mouseExited:(NSEvent *)e {
     (void)e;
     pointer_in = NO;
-    if (!pointer.held) hover_at(NSMakePoint(0, 0), NO);
+    if (!pointer.down) hover_at(NSMakePoint(0, 0), NO);
 }
 - (void)cursorUpdate:(NSEvent *)e { (void)e; bn_show_cursor(); }
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)info { return bn_drag(info, YES); }
@@ -1086,9 +1183,10 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
     case NSEventTypeScrollWheel: bn_hint_gone(nil); break;
     case NSEventTypeKeyDown:
         bn_hint_gone(nil);
+        if (bn_key_first(e)) return;
         /* The app may move the focus itself, as with the arrow keys in a menu. */
         if (!(e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl | NSEventModifierFlagOption))) by_keys = YES;
-        by_tab = is_plain_tab(key_name(e), mods_of(e.modifierFlags));
+        by_tab = is_plain_tab(bn_key_name(e), bn_mods(e.modifierFlags));
         break;
     case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged:
     case NSEventTypeLeftMouseUp: case NSEventTypeRightMouseUp: case NSEventTypeOtherMouseUp:
@@ -1105,19 +1203,8 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
     if (--_depth == 0) bn_focus_changed();
     return done;
 }
-/* The keys of the Edit menu, which AppKit asks the window about first. They belong to fields and to a
- * text with a selection. Elsewhere they are the app's: its editors and lists have their own way to copy
- * or to undo. */
-- (BOOL)performKeyEquivalent:(NSEvent *)e {
-    if ([super performKeyEquivalent:e]) return YES;
-    NSString *name = key_name(e);
-    BNView *v = bn_owner(self.firstResponder);
-    if (e.type != NSEventTypeKeyDown || (mods_of(e.modifierFlags) & ~(uint32_t)BN_SHIFT) != BN_SUPER || (v && v->edit)) return NO;
-    if (![@[@"a", @"c", @"v", @"x", @"z", @"Z"] containsObject:name]) return NO;
-    if (selectable(v) && ([name isEqual:@"a"] || ([name isEqual:@"c"] && v->selected.length))) return NO;
-    key_down(e);
-    return YES;
-}
+/* AppKit asks the window about keys with Command before the menus. */
+- (BOOL)performKeyEquivalent:(NSEvent *)e { return bn_key_first(e) || [super performKeyEquivalent:e]; }
 /* Keys while nothing has the focus. */
 - (void)keyDown:(NSEvent *)e { bn_key(e); }
 - (void)keyUp:(NSEvent *)e { bn_key(e); }
@@ -1132,6 +1219,7 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;
     held = NSEvent.modifierFlags;
+    [held_codes removeAllObjects];
     bn_push_env();
 }
 /* What is held down will be let go elsewhere. */
@@ -1139,6 +1227,8 @@ BOOL bn_drop(id<NSDraggingInfo> info) {
     (void)n;
     let_go(self.mouseLocationOutsideOfEventStream, 0);
     let_space_go();
+    let_keys_go();
+    [held_codes removeAllObjects];
     bn_hint_gone(nil);
     bn_stop_composing(bn_owner(self.firstResponder));
     bn_push_env();

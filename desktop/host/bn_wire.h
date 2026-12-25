@@ -801,12 +801,14 @@ typedef struct {
     uint8_t leaves;  /* BN_WAY_*: with `for_good`, a finger that goes there scrolls what is around the node after all */
     float long_ms;   /* holding it so long is a long press, 0 if it is none */
     uint8_t finds;   /* BN_FINDS_* */
+    uint8_t first;   /* a finger that goes one of its `ways` is not for what scrolls inside of it, even if that could */
 } BnTouch;
 static inline BnTouch bn_touch(BnIn *in) {
     BnTouch t;
     t.slop.top = bn_f32(in); t.slop.right = bn_f32(in); t.slop.bottom = bn_f32(in); t.slop.left = bn_f32(in);
     uint8_t w = bn_u8(in);
     t.ways = w & 15; t.leaves = w >> 4; t.for_good = bn_u8(in); t.long_ms = bn_f32(in); t.finds = bn_u8(in);
+    t.first = bn_more(in) ? bn_u8(in) : 0;
     return t;
 }
 

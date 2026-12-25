@@ -43,6 +43,7 @@ that is left.
 | `fling` | `0.0` | how much speed a fling keeps each millisecond; `0.0` for the platform's |
 | `bar_inset` | none | keeps the bars away from the edges |
 | `zoom_min`, `zoom_max` | `1.0` | see [Zoom](#zoom) |
+| `snap` | `.None` | where a finger leaves it: at `.Pages`, or at `.Every` length. Only on iOS and in browsers; `base.scroll_area` does it everywhere |
 | `drag_keyboard` | `.Stays` | what a finger that scrolls does with the keyboard on the screen: `.Hides`, `.Follows` |
 | `tap_keyboard` | `.Auto` | what a tap beside the focused field does: `.Hides`, `.HidesUnlessPressed`, `.Stays` |
 
@@ -53,11 +54,12 @@ The hosts read different parts of this. What a host does not read, it does as th
 | Linux, GTK | `by_user`, `bounce`, `wheel`, `smooth_wheel`, `fling`, `bar_inset`, the zoom |
 | Windows | `by_user`, `bounce`, `wheel`, `fling`, `bar_inset`, the zoom |
 | macOS | `by_user`, `bounce`, `wheel`, `smooth_wheel`, `fling`, `bar_inset`, the zoom |
-| iOS | `by_user`, `bounce`, `fling`, `bar_inset`, `drag_keyboard` |
-| Android, web | nothing |
+| iOS | `by_user`, `bounce`, `fling`, `bar_inset`, `drag_keyboard`, `tap_keyboard`, `snap` |
+| Web | all but `fling` |
+| Android | nothing |
 
-So `by_user: false` does not stop the user from scrolling on Android and in a browser. The Windows, macOS, iOS and
-Android hosts were never run on their own systems.
+So `by_user: false` does not stop the user from scrolling on Android. Of these hosts only the GTK one was run on its own
+system, and the web one in browsers on Linux.
 
 ```blood
 pub fn wide(mut v: native.View<Msg>) {
@@ -90,13 +92,14 @@ While you draw:
 
 `v.scroll_state(key)` tells whether a view is at rest, dragged or gliding, and how far it is pulled past an edge.
 `v.on_scrolling(key)` sends a message when that changes, and `v.on_pull(key, far, msg)` is for a pull that loads anew.
-The GTK, Windows and macOS hosts report this, and so does `rig`. The hosts for phones and the web do not yet, so there
-these stay silent. `base.scroll_area` has a pull to refresh of its own, which follows the pointer.
+The GTK, Windows, macOS and web hosts report this, and so does `rig`. The hosts for phones do not yet, so there
+these stay silent. In a browser a touchpad only glides, as no browser says when fingers rest on it. `base.scroll_area`
+has a pull to refresh of its own, which follows the pointer.
 
 ## Zoom
 
-`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. The GTK, Windows and
-macOS hosts zoom a scroll view; the others do not yet. To zoom what you draw yourself, use
+`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. The GTK, Windows,
+macOS and web hosts zoom a scroll view; the others do not yet. To zoom what you draw yourself, use
 [`v.on_pinch`](gestures.md#pinch).
 
 ## Scroll area of the components
@@ -126,14 +129,14 @@ time to load more.
 
 `style.new().sticky()` with an offset such as `.top(0.0)` keeps a box in view while what is around it scrolls. A host
 says whether it can with `native.CAN_STICK`, which `v.env().can` asks. Where it cannot, the box scrolls along. The GTK,
-Windows and macOS hosts say that they can.
+Windows, macOS and web hosts say that they can.
 
 ## What differs per platform
 
 - The speed, the bounce and the look of the bars are the platform's.
 - In a terminal all offsets are whole cells.
 - `base.scroll_area`'s pull to refresh needs a host that sends the pointer while the view is at its top. It was
-  tried with the test rig, not on a touch screen.
+  tried with the test rig and with made-up fingers in Chromium, not on a touch screen.
 
 ## Traps
 

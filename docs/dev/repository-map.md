@@ -7,7 +7,7 @@
 | `base/` | Components |
 | `app/` | What an app knows about itself on every platform: its settings from `app.toml` and the files it ships |
 | `console/` | Runs an app in a terminal |
-| `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
+| `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`; `mobile/android/` is a package of its own. |
 | `web/` | Runs an app in a browser, as a page of HTML elements |
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
 | `testing/` | Uses an app without a window as a person would, for tests |
@@ -44,13 +44,13 @@
 
 | Script | What it does |
 |---|---|
-| `scripts/check.sh` | Everything, or the parts you name: docs, types, lint, tests, real widgets, screen readers, the hosts, phones and browsers |
+| `scripts/check.sh` | Everything, or the parts you name: docs, types, lint, tests, real widgets, screen readers, the network, the hosts, phones and browsers |
 | `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
 | `scripts/check-uikit.sh` | The checks of the UIKit host on Linux, with an imitation of UIKit from `mobile/ios/checks` |
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
-| `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |
-| `scripts/docs_test.py` | Tests the check for a page and a gallery entry of each component |
+| `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, names and commands in the text and the pages of the components, and fills in the table below |
+| `scripts/docs_test.py` | Tests these checks |
 | `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it; `--check` compares |
 | `scripts/icons.py` | Writes the icons from Lucide's SVG files |
 | `scripts/style-with.py` | Writes `packages/style/with.blood` from the fields of the style structs |

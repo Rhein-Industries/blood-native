@@ -78,6 +78,7 @@ as it was, the box goes back. That is how you turn down an edit, limit a text or
 | Call | What it does |
 |---|---|
 | `cx.focus(path)`, `cx.reveal(path)`, `cx.select(path, from, to)` | focuses, shows or selects in the node at a path of keys |
+| `cx.press(path)` | presses the node, as the user would: opens a select, runs a button |
 | `cx.after(ms, msg, key)`, `cx.stop(key)` | sends a message later ([Background work](background-work.md)) |
 | `cx.call(path, name)` | has a component do what its documentation names, such as `"open"` and `"close"` of `base.select` |
 | `cx.title(text)`, `cx.resize(w, h)`, `cx.fullscreen(on)` | the window |
@@ -130,6 +131,32 @@ position and a running transition, and so does the state a component keeps for i
 - To start a view afresh, change its key: with `"form-${s.form_number}"`, each new number drops the focus and all that
   the form's components kept.
 - Wrapping a node in another container changes its path. It is made anew once.
+
+## Testing it
+
+State, `draw` and `on` need no window. `rig` runs them and does what a user would:
+
+```blood
+impl rig.App<Msg> for State {
+    fn draw(s: Self, mut v: native.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: Self, move msg: Msg, mut cx: native.Cx<Msg>) { on(mut s, move msg, mut cx) }
+}
+
+test "a note is added, ticked off and removed" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<State, Msg>(State {})
+        r.move_focus(native.id(["page", "draft"]))
+        r.type("Buy milk\n")
+        assert r.has_text("Buy milk") && r.has_text("1 to do")
+        r.send(native.id(["page", "note-1", "done"]), .Toggle(true))
+        assert r.has_text("0 to do")
+        r.press(["page", "note-1", "remove"])
+        assert !r.shows(["page", "note-1"])
+    }
+}
+```
+
+[Your first app](first-app.md#test-it) says where tests go, [Components](components.md#testing-one) what else the rig can do.
 
 ## Larger apps
 
@@ -225,11 +252,14 @@ pub fn on_draft(mut s: Draft, move msg: DraftMsg, mut cx: native.Cx<DraftMsg>) {
 |---|---|
 | a signal | a field of the state |
 | `computed`, a memo | a function of the state |
+| a linked signal | set both fields in `on`: the options, and the choice that goes with them |
+| `batch`, `untracked` | nothing: one message is one update, and reading a field subscribes to nothing |
 | an effect | the line in `on` that changes the value, or `v.on_change` |
 | a resource | a `work.Load` in the state ([Loading a value](background-work.md#loading-a-value)) |
 | a context | a parameter, or `v.hand_down` |
 | an error boundary | none: a mistake such as reading past the end of a list ends the app, so expected failures belong in the state |
 | cleanup when a component goes | nothing: state kept for a node goes with the node |
 
-A signal updates only what reads it. Here the whole tree is declared again and compared. That costs little for a
-window of a few thousand nodes. For long lists, `base.list` and `base.data_table` declare only the rows in view.
+A signal updates only what reads it. Here the whole tree is declared again and compared. A press took 36 ms
+with 10,000 nodes in the window and 550 ms with 100,000, without the drawing (`checks speed` on a shared cloud machine), so keep to a
+few thousand. For long lists, `base.list` and `base.data_table` declare only the rows in view.

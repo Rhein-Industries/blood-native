@@ -68,7 +68,7 @@ BLOOD_LOG=debug ./notes                  # every line from debug up
 BLOOD_LOG=warn,app=debug,net=off ./notes # the app itself in detail, and nothing of net
 ```
 
-`app=` stands for the app's own lines. A name counts for what is below it: `net` for `net` and `net.cache`. The longest one that fits
+`app=` stands for the app's own lines. A name counts for what is below it: `sync` for `sync` and `sync.files`. The longest one that fits
 decides. The words are `trace`, `debug`, `info`, `warn`, `error` and `off`.
 
 In a browser all lines but `trace` go to the console, which can hide them by level itself.

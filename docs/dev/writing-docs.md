@@ -13,8 +13,9 @@ A page is for a person who wants to get something done. The rules follow nsh's.
 - No advertising. A claim about speed or size needs a number, and one that you measured.
 - Say what does not work, where a reader would run into it. Never describe plans as if they were there.
 
-Every public name in the code has a `///` comment. `blood show NAME` prints it, so it has to make sense alone. Say
-what the name does not: the unit, the default, what happens at the edges.
+`blood show NAME` prints the `///` comment of a public name, so it has to make sense alone. Say what the name does not: the
+unit, the default, what happens at the edges. Many names in `packages/` have none yet, as they say it all or as nobody has
+written it.
 
 ## Samples
 
@@ -34,8 +35,10 @@ changes the library that a sample no longer fits.
   understands. Its first lines describe them.
 - A block that is no Blood, or is wrong on purpose, says `text`, `sh` or another language.
 
-The script also follows links and checks that files named in the text exist. `scripts/docs.py --web` asks other sites as well.
-`scripts/docs.py --app` makes the app of [Your first app](../first-app.md) in an empty folder and builds it.
+The script also follows links, and what the text says in code has to be there: files, public names such as `cx.after`, and the
+examples that commands run. `scripts/docs.py --web` asks other sites as well.
+`scripts/docs.py --app` makes the app of [Your first app](../first-app.md) in an empty folder with `blood-native`, then one with
+[the library beside the app](../project-structure.md#the-library-beside-the-app), and tests and builds both.
 
 ## Components
 

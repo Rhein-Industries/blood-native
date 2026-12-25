@@ -82,10 +82,9 @@ pub fn code(text: str, mut v: native.View<CodeMsg>) {
 }
 ```
 
-The GTK and macOS hosts also read `keyboard`, and those two and the Windows host `on_return`. A desktop has no keys on
-the screen of its own, so most of `keyboard` is a hint to the system's input methods there; `label` and `look` change
-nothing on Linux. Only the macOS host reads `autofill`. **The Android, iOS and web hosts skip all three.** `max_len` and
-`purpose` work. In a field of one line GTK holds no more than 65,534 bytes.
+The macOS, iOS and web hosts read `keyboard`, `autofill` and `on_return`. The GTK host reads `keyboard`, as a hint to the
+system's input methods and without `label` and `look`, and `on_return`; the Windows host reads `on_return` alone. **The
+Android host skips all three.** `max_len` and `purpose` work. In a field of one line GTK holds no more than 65,534 bytes.
 
 With `on_return: .Send` a field of several lines sends `v.on_submit` for Enter, and Shift or Alt with Enter breaks the
 line.
@@ -130,8 +129,10 @@ from `on`, `cx.blur()` takes it away. In a dialog (`base.dialog`) Tab stays insi
 
 - The fields are the platform's: input methods, selection, spelling and the context menu behave as there.
 - The keyboard on the screen and autofill matter on phones. The Android and iOS hosts were never run on a device.
-- The GTK, Windows and macOS hosts tell `v.on_caret`, `v.on_composing` and `v.on_typing`, and so does `rig`. The hosts
-  for phones and the web do not.
+- The GTK, Windows, macOS and web hosts tell `v.on_caret`, `v.on_composing` and `v.on_typing`, and so does `rig`. The hosts
+  for phones do not.
+- `autofocus` in `native.Field` gives a field the focus as it comes. An iPhone brings its keyboard for that only if a tap
+  opened what the field is in.
 - A browser keeps some keys for itself, and a terminal cannot tell some apart, such as Cmd.
 
 ## Traps

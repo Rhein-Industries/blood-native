@@ -7,12 +7,12 @@
                              Both fail if a component of base/ lacks a page in docs/elements/, a line in the
                              index there, or a use in the gallery.
     scripts/docs.py --web    also asks the web about links to other sites
-    scripts/docs.py --app    also makes the app of docs/first-app.md from the last commit, as a reader would,
-                             in a folder outside, and checks, tests and builds it
+    scripts/docs.py --app    also makes the apps of docs/first-app.md and docs/project-structure.md from the last
+                             commit, as a reader would, in folders outside, and tests and builds them
 
 A block marked `blood` in README.md or docs/ is a sample. The samples of a page become one package in
 docs/samples/, a member of the workspace, so `blood check` compiles them and `blood test` runs the tests
-among them like any other code. Its lines say which line of the page they come from.
+among them like any other code. Comments say under which heading of the page they stand.
 
 A sample holds whole definitions. What a reader does not need to see goes into comments of the page:
 
@@ -29,6 +29,9 @@ A sample holds whole definitions. What a reader does not need to see goes into c
 
     <!-- blood: needs Dep { name: "pty", source: .Blood, allow_ffi: true } -->
         A package that the script does not list by itself, or that needs more said. One line for each.
+
+What the text says in code is checked as well: `cx.after(...)`, `base.select` and `native.WANTS_DROP` have to be public names,
+`scripts/check.sh` a file, and the example of `blood run tasks.main` has to be there.
 
 A sample that begins with `Package {` or `Workspace {` is a manifest: what it names has to exist, and the
 dependencies have to cover the packages that the page uses. Code that does not compile, or is no Blood, is marked otherwise (`text`).
@@ -48,8 +51,8 @@ def problem(file, line, text):
 
 def tracked():
     """Every file of the repository, new ones included, so that a build folder cannot satisfy a link."""
-    out = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, text=True, capture_output=True, check=True)
-    return {p for p in out.stdout.splitlines() if (ROOT / p).exists()}
+    out = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=ROOT, text=True, capture_output=True, check=True)
+    return {p for p in out.stdout.split("\0") if p and (ROOT / p).exists()}
 
 
 def packages(files):
@@ -107,6 +110,10 @@ def parts_of(page):
                 problem(page, start + 1, "`blood: in` has to stand before a sample")
             elif lang == "":
                 problem(page, start + 1, "say what this block holds, `text` if nothing else fits")
+            elif lang.lower() == "blood":
+                problem(page, start + 1, f"write `blood` in small letters, or nobody compiles this `{lang}`")
+        elif re.match(r"\s*((>|[-*+]|\d+[.)])\s*)+(`{3,}|~{3,})", line):
+            problem(page, i + 1, "a block has to begin on a line of its own, or nobody compiles it")
         i += 1
     if wrap: problem(page, len(lines), "`blood: in` has no sample after it")
     return parts
@@ -135,6 +142,7 @@ def sample_package(page, known):
     code = "\n".join("\n".join(t) for k, _, _, t in parts if k == "code")
     if own := re.search(r"^namespace (\w+)", code, re.M): package = own.group(1)
     where, written, main = package, None, None
+    headings = [(n, m.group(1)) for n, l in prose_of(page) if (m := re.match(r"#+ +(.+?)\s*#*$", l))]
     for kind, wrap, line, text in parts:
         if kind == "new":
             where = f"{package}.{wrap}"
@@ -147,7 +155,9 @@ def sample_package(page, known):
             if not first and written != where: out.append(f"namespace {where}")
             written = first.group(1) if first else where
             if any(t.startswith("pub fn main(") for t in [wrap or "", *text]): main = written
-            out.append(f"// {at}:{line}")
+            # Not the number of the line: then a new sentence at the top would change every sample below it.
+            under = [title for n, title in headings if n < line]
+            out.append(f"// {at}" + (f", {under[-1]}" if under else ""))
             if wrap: out += [f"{wrap} {{", *(f"    {t}" if t else "" for t in text), "}"]
             else: out += text
         if kind not in ("new", "needs"): out.append("")
@@ -156,7 +166,8 @@ def sample_package(page, known):
         if "Workspace {" in text:
             # Whatever an app of the page needs has to be among the members.
             given = [m.removeprefix("blood-native/") for m in re.findall(r'"(blood-native/[^"]+)"', text)]
-            todo = sorted(used)
+            # And what those that are members need, whether the app uses them or not: Blood asks for it.
+            todo = sorted(used | {n for n, folder in known.items() if any(re.fullmatch(m.replace("*", "[^/]+"), folder) for m in given)})
             seen = set(todo)
             while todo:
                 folder = known[todo.pop()]
@@ -174,6 +185,7 @@ def sample_package(page, known):
         for dep, rest in deps.items():
             if ".Blood }" in rest: continue
             if dep not in known: problem(page, line, f"the repository has no package `{dep}`")
+            elif GRANTS.get(dep, "") not in rest: problem(page, line, f"an app that uses `{dep}` has to write{GRANTS[dep].removeprefix(',')}")
             elif (path := re.search(r'path: "([^"]+)"', rest)) and path.group(1) != known[dep]:
                 problem(page, line, f"`{dep}` is in {known[dep]}, not in {path.group(1)}")
         if code:
@@ -227,6 +239,92 @@ def write_packages(known, check):
     if new == old: return
     if check: problem(page, 1, "the table of packages is out of date: run scripts/docs.py")
     else: page.write_text(new)
+
+
+# ---- names, commands and versions in the text ----
+
+# What the pages call the things whose methods an app uses.
+THINGS = {"v": ("native", "View"), "cx": ("native", "Cx"), "r": ("rig", "Rig"), "t": ("work", "Task")}
+# `app.toml` is a file and no name of the package `app`.
+ENDINGS = {"toml", "json", "log", "js", "sh", "html", "wasm"}
+# On a page beside JavaScript, `app` is the app that its script started.
+OWN_APP = {"web/README.md"}
+
+
+def public_names(known):
+    """The public names of each package. Those of a type are written `Type.name`."""
+    out = {}
+    for name, folder in known.items():
+        names = out[name] = set()
+        for f in (ROOT / folder).glob("*.blood"):
+            if f.name.endswith("_tests.blood"): continue
+            names |= set(re.findall(r"^(?:@.*\) )?pub (?:shareable )?(?:extern )?(?:fn|struct|enum|const|service|layer|bundle|trait|type) ([\w.]+)", f.read_text(), re.M))
+    return out
+
+
+def check_names(pages, known, files):
+    """Whether what the text names in code is there: functions, constants, and what the commands run."""
+    public = public_names(known)
+    tops = {f.split("/")[0] for f in files if "/" in f}
+    folders = {"/".join(f.split("/")[:n]) for f in files for n in range(1, f.count("/") + 1)}
+    entries = {m for d in known.values() for m in re.findall(r'^    entry: "([^"]+)"', (ROOT / d / "package.blood").read_text(), re.M)}
+    # Those that a page has its reader make.
+    entries |= {m for page in FILES.values() for text in page.values() for m in re.findall(r'entry: "([^"]+)"', text)}
+    # The folders of the apps that readers make.
+    made = {"app"}
+    count = 0
+
+    def check_command(page, n, text):
+        nonlocal count
+        # Either a function that some package names as its `entry`, or a package by its folder.
+        for entry in re.findall(r"\bblood (?:run|build) ([\w./]*\w)", text):
+            count += 1
+            if entry not in entries and entry not in made and f"{entry}/package.blood" not in files: problem(page, n, f"`blood` finds no {entry}")
+
+    for page in pages:
+        for n, line in prose_of(page):
+            for code in re.findall(r"`([^`]+)`", line):
+                check_command(page, n, code)
+                # `base.select`, `cx.after(ms, msg)`, `blood show base.select`
+                m = re.match(r"(?:blood show )?([a-z]\w*)\.(\w+)(?:$|[^\w/.])", code)
+                if not m: continue
+                of, what = m.groups()
+                package, kind = THINGS.get(of, (of, ""))
+                if package not in public or what == "main" or what == "blood": continue
+                if (what in ENDINGS and not code[m.end(2):].startswith("(")) or (of == "app" and str(page.relative_to(ROOT)) in OWN_APP): continue
+                count += 1
+                if (f"{kind}.{what}" if kind else what) not in public[package]: problem(page, n, f"`{package}` has no public `{of}.{what}`")
+        for n, line in shell_of(page):
+            check_command(page, n, line)
+            for word in re.findall(r"(?<![\w./:$~-])([\w.-]+(?:/[\w.-]+)+)", line.split("#")[0]):
+                if word.split("/")[0] not in tops: continue
+                count += 1
+                if word not in files and word not in folders: problem(page, n, f"there is no {word}")
+    return count
+
+
+def shell_of(page):
+    """The lines of the `sh` blocks of a page, numbered."""
+    fence, shell = None, False
+    for n, line in enumerate(page.read_text().split("\n"), 1):
+        mark = re.match(r"\s*(`{3,}|~{3,})\s*(\S*)", line)
+        if fence:
+            if mark and line.strip().startswith(fence): fence = None
+            elif shell: yield n, line
+        elif mark: fence, shell = mark.group(1), mark.group(2) in ("sh", "bash")
+
+
+def check_versions(pages, files):
+    """The version of Blood that a page or a workflow names is the one in workspace.blood."""
+    pin = re.search(r'toolchain: "([^"]+)"', (ROOT / "workspace.blood").read_text()).group(1)
+    for page in pages:
+        for n, line in prose_of(page):
+            for said in re.findall(r"`(\d+\.\d+\.\d+)` at the moment", line):
+                if said != pin: problem(page, n, f"workspace.blood pins {pin}, not {said}")
+    for f in sorted(files):
+        if not f.startswith(".github/workflows/"): continue
+        for n, line in enumerate((ROOT / f).read_text().split("\n"), 1):
+            if (m := re.search(r"setup-blood@\S+ # v(\S+)", line)) and m.group(1) != pin: problem(ROOT / f, n, f"workspace.blood pins {pin}, not {m.group(1)}")
 
 
 # ---- a page and a gallery entry for each component ----
@@ -301,7 +399,10 @@ def check_links(pages, files):
     tops = {f.split("/")[0] for f in files if "/" in f} - {"app"}
     web, count = {}, 0
     for page in pages:
+        given = {m.lower() for _, line in prose_of(page) for m in re.findall(r"^\[([^\]]+)\]:", line)}
         for n, line in prose_of(page):
+            for text, to in re.findall(r"\[([^\[\]]+)\]\[([^\[\]]*)\]", re.sub(r"`[^`]*`", "``", line)):
+                if (to or text).lower() not in given: problem(page, n, f"nothing says where [{to or text}] leads")
             bare = re.sub(r"`[^`]*`", "``", line)
             found = re.findall(r"\]\(\s*<?([^)\s>]+)", bare) + re.findall(r"^\[[^\]]+\]:\s*(\S+)", bare)
             found += re.findall(r'(?:href|src)="([^"]+)"', bare) + re.findall(r"<(https?://[^>]+)>", bare)
@@ -341,25 +442,47 @@ def reach(url):
     return why
 
 
-def make_app(page):
-    """Follows the page: writes its files beside a copy of the last commit and runs the commands on them."""
-    with tempfile.TemporaryDirectory() as folder:
-        there = pathlib.Path(folder)
-        subprocess.run(["git", "clone", "-q", "--shared", ROOT, there / "blood-native"], check=True)
-        for name, text in FILES[page].items():
-            (there / name).parent.mkdir(parents=True, exist_ok=True)
-            (there / name).write_text(text)
-        for command in ("pkg lock", "check app", "test app", "build my_app.main -o counter"):
-            print(f"blood {command}", flush=True)
-            if subprocess.run(["blood", *command.split()], cwd=there).returncode:
-                return problem(page, 1, f"the app made from this page fails at `blood {command}`")
+def follow(page, folder, commands):
+    """Runs commands one after the other. The first that fails is a problem of the page."""
+    for command in commands:
+        print(" ".join(map(str, command)), flush=True)
+        if subprocess.run(command, cwd=folder).returncode:
+            problem(page, 1, f"the app made from this page fails at `{' '.join(map(str, command))}`")
+            return False
+    return True
+
+
+def write_files(there, texts):
+    for name, text in texts.items():
+        (there / name).parent.mkdir(parents=True, exist_ok=True)
+        (there / name).write_text(text)
+
+
+def make_app(folder, page):
+    """Makes the app of the page with `blood-native`, and puts the page's files into it."""
+    tool, app = folder / "blood-native", folder / "my_app"
+    if not follow(page, ROOT, [["blood", "build", "blood_native.main", "--dev", "-o", tool]]): return
+    # From this checkout instead of GitHub, so that it is this version of the library that is tried.
+    if not follow(page, folder, [[tool, "new", app, "--template", "counter", "--source", ROOT], [tool, "add", "base", "--app", app]]): return
+    write_files(app, FILES[page])
+    follow(page, app, [[tool, "test"], [tool, "check"], [tool, "package"]])
+
+
+def make_app_beside(there, page, first):
+    """Puts a copy of the last commit where the page has its submodule, with the app of the first page beside it."""
+    subprocess.run(["git", "clone", "-q", "--shared", ROOT, there / "blood-native"], check=True)
+    write_files(there, FILES[page] | {f"app/{name}": text for name, text in FILES[first].items()})
+    # The first page has no `main`, as the tool writes one. This is the page's.
+    start = next(t for kind, _, _, t in parts_of(page) if kind == "code" and t[0].startswith("pub fn main("))
+    write_files(there, {"app/start.blood": "\n".join(["namespace my_app", "", *start, ""])})
+    follow(page, there, [["blood", *c.split()] for c in ("pkg lock", "check app", "test app", "build my_app.main -o counter")])
 
 
 def main():
     ask = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ask.add_argument("--check", action="store_true", help="change nothing, fail if docs/samples/ is out of date")
     ask.add_argument("--web", action="store_true", help="also ask the web about links to other sites")
-    ask.add_argument("--app", action="store_true", help="make the app of docs/first-app.md from the last commit, and test and build it")
+    ask.add_argument("--app", action="store_true", help="make the apps of docs/first-app.md and docs/project-structure.md from the last commit, and test and build them")
     ask = ask.parse_args()
     files = tracked()
     known = packages(files)
@@ -368,6 +491,8 @@ def main():
     write_packages(known, ask.check)
     for file, text in check_components(ROOT): problem(file, 1, text)
     made = write_samples(ours, known, ask.check)
+    names = check_names(pages, known, files)
+    check_versions(ours, files)
     web, links = check_links(pages, tracked())
     asked = " not asked"
     if ask.web:
@@ -379,8 +504,12 @@ def main():
                     print(f"cannot tell: {url} turns programs away")
                 elif why: problem(page, n, f"{url} {why}")
         asked = f", {untold} of them not told" if untold else ""
-    if ask.app: make_app(ROOT / "docs/first-app.md")
-    print("\n".join(problems) or f"ok: samples of {made} pages, {links} links in {len(pages)} pages, {len(web)} other sites{asked}")
+    if ask.app:
+        with tempfile.TemporaryDirectory() as folder:
+            make_app(pathlib.Path(folder), ROOT / "docs/first-app.md")
+        with tempfile.TemporaryDirectory() as folder:
+            make_app_beside(pathlib.Path(folder), ROOT / "docs/project-structure.md", ROOT / "docs/first-app.md")
+    print("\n".join(problems) or f"ok: samples of {made} pages, {names} names and commands, {links} links in {len(pages)} pages, {len(web)} other sites{asked}")
     return 1 if problems else 0
 
 

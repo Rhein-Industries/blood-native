@@ -18,7 +18,7 @@ rm "$work/keeper/main_tests.blood"
 cp "$root/scripts/running/main.blood" "$work/keeper/main.blood"
 mkdir "$work/keeper/notes"
 echo 'hello from a file' >"$work/keeper/notes/hello.txt"
-sed -i.old -e 's|^version = .*|version = "2.3.4"\nbuild = 7|' -e 's|^assets = .*|assets = ["notes"]|' "$work/keeper/app.toml"
+sed -i.old -e 's|^version = .*|version = "2.3.4"|' -e 's|^build = .*|build = 7|' -e 's|^assets = .*|assets = ["notes"]|' "$work/keeper/app.toml"
 "$tool" add app appdata --app "$work/keeper"
 "$tool" check "$work/keeper"
 

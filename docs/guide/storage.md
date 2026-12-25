@@ -38,7 +38,7 @@ pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) needs { app.Stor
 | `app.Storage.get(key)`, `keys()` | read |
 | `app.Storage.set(key, value)`, `remove(key)`, `clear()` | change; `set` fails with `appdata.StorageFull` if there is no room |
 | `app.Storage.get_as<T>(key)`, `set_as(key, value)` | the same for any value with a JSON form |
-| `app.on_stored(mut v, key) { value => … }` | in `draw`: a message when the value is another one |
+| `app.on_stored(mut v, key) { move value => … }` | in `draw`: a message when the value is another one |
 
 `get_as` returns `.None` if the key is missing or does not hold such a value. For a struct, derive `std.Json` and give new fields
 a default, or an older value no longer reads.
@@ -55,7 +55,7 @@ asks next.
 pub enum Msg { Theme(str) }
 
 pub fn watch(mut v: native.View<Msg>) needs { app.Storage } {
-    app.on_stored(mut v, "theme") { theme => Msg.Theme(theme ?? "system") }
+    app.on_stored(mut v, "theme") { move theme => Msg.Theme(theme ?? "system") }
 }
 ```
 
@@ -162,24 +162,24 @@ file open for writing. It does not work in a browser, which has no files for it.
 A program that starts its app itself has two ways:
 
 - `app.Run` does all of the above: the head of `app/run.blood` shows the `main`.
-- `appdata.Storage` and `appdata.StorageFile` are the parts it is made of. `Storage` is a plain value for your state, and
+- `appdata.Storage` and `app.StorageFile` are the parts it is made of. `Storage` is a plain value for your state, and
   `StorageFile` writes it when you say so, in the thread that says so:
 
 <!-- blood: new parts -->
 ```blood
 test "a value is kept and read back" (_seed: u64) {
     provide { std.sys.MemFs } {
-        let opened = appdata.StorageFile.open("/data/notes")
+        let opened = app.StorageFile.open("/data/notes")
         opened.storage.set("theme", "dark")?
         opened.file.save(mut opened.storage)?
 
-        let again = appdata.StorageFile.open("/data/notes")
+        let again = app.StorageFile.open("/data/notes")
         assert again.storage.get("theme") == .Some("dark")
     }
 }
 ```
 
-`appdata.AppDirs.of(id, appdata.Platform.host())` gives the folders. `open` does not fail. Look at its `trouble`:
+`open` does not fail. Look at its `trouble`:
 
 - `SetAside`: the file was damaged. It is now `storage.json.corrupt`, and the app starts empty.
 - `OnlyMemory`: the files could not be read or set aside. They are never written, and what the app keeps lasts only as

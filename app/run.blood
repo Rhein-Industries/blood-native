@@ -83,7 +83,7 @@ pub fn Run.share(r: Run) -> Run { Run { inside: r.inside.share() } }
 priv struct Inside {
     priv storage: std.sync.Mutex<appdata.Storage>
     /// Only the thread that writes has it, until that is done.
-    priv file: std.sync.Mutex<Option<appdata.StorageFile>>
+    priv file: std.sync.Mutex<Option<StorageFile>>
     /// Says that there is something to write, and closes at the end.
     priv calls: std.sync.Channel<u8>
     /// Questions about files, as posts have them.
@@ -112,7 +112,7 @@ pub fn Run.start(mut about: Settings, options: RunOptions = RunOptions {}) -> Ru
     let from_sources = about.shipped is .Folder { only, .. } && !only.is_empty()
     let (levels, odd) = levels_asked(from_sources)
     let run = Inside {
-        storage: std.sync.Mutex.new(appdata.Storage.new()), file: std.sync.Mutex.new<Option<appdata.StorageFile>>(.None), calls: std.sync.Channel.new(1)
+        storage: std.sync.Mutex.new(appdata.Storage.new()), file: std.sync.Mutex.new<Option<StorageFile>>(.None), calls: std.sync.Channel.new(1)
         reads: std.sync.Channel.unbounded(), unread: std.sync.Atomic.new(0), mail: std.sync.Channel.unbounded(), log: std.sync.Mutex.new<Option<LogFile>>(.None), levels, note: .None, shares: !about.single_instance
     }
     if folders is .Some(dirs) {
@@ -122,9 +122,9 @@ pub fn Run.start(mut about: Settings, options: RunOptions = RunOptions {}) -> Ru
             run.note = leave_note(dirs.logs)
             if about.crash is .Some(c) { run.say(.Warn, "app.run", if c.why.is_empty() { "the last run did not come to its end" } else { "the last run did not come to its end: ${c.why}" }) }
         }
-        let kept = appdata.StorageFile.open(dirs.data)
+        let kept = StorageFile.open(dirs.data)
         if kept.trouble is .Some(t) { run.say(.Error, "app.storage", "$t") }
-        let appdata.KeptStorage { storage, file, .. } = move kept
+        let KeptStorage { storage, file, .. } = move kept
         run.storage.with { mut s => std.mem.swap(mut s, mut storage) }
         give_back(run, move file)
     }
@@ -311,8 +311,8 @@ priv fn Inside.keep_up(r: Inside, ring: () -> ()) needs { std.sys.Fs, std.sys.Cl
     }
 }
 
-priv fn give_back(r: Inside, move file: appdata.StorageFile) {
-    let kept = Option<appdata.StorageFile>.Some(move file)
+priv fn give_back(r: Inside, move file: StorageFile) {
+    let kept = Option<StorageFile>.Some(move file)
     r.file.with { mut f => std.mem.swap(mut f, mut kept) }
 }
 
@@ -349,7 +349,7 @@ priv fn Inside.read_files(r: Inside, tell: ([u8]) -> ()) needs { std.sys.Fs } {
     while true {
         let asked = try r.reads.recv()
         let .Ok(bytes) = asked else { return }
-        if appdata.FileRead.decode(bytes) is .Some(q) { let answer = q.answer().encode(); tell(answer) }
+        if appdata.FileRead.decode(bytes) is .Some(q) { let answer = answer_to(q).encode(); tell(answer) }
         let _ = r.unread.fetch_sub(1, .AcqRel)
     }
 }
@@ -365,13 +365,8 @@ priv fn Inside.takes(r: Inside, post: native.Post) -> bool {
 /// Stands around the window and hands what the app asks for to the threads of `run`. What is not for them goes on to what is
 /// provided besides.
 pub layer Beside(run: view Run): native.Outside needs { native.Outside } {
-    fn opened() { native.Outside.opened() }
     fn send(post: native.Post) { if !run.inside.with({ r => r.takes(post) }) { native.Outside.send(post) } }
-    fn takes_url(url: str) -> bool { native.Outside.takes_url(url) }
-    fn next() -> Option<native.Post> { native.Outside.next() }
-    fn settled() { native.Outside.settled() }
-    fn shown(scene: native.Scene) { native.Outside.shown(scene) }
-    fn patience() -> f64 { native.Outside.patience() }
+    ..
 }
 
 /// Keeps a post until [[Within]] is asked for one. For the threads of an app in the terminal, which nobody can wake:
@@ -388,13 +383,10 @@ priv const LATER: f64 = 1000.0
 
 /// [[Beside]] for the terminal, which hands over what the threads left with [[Run.put_by]].
 pub layer Within(run: view Run): native.Outside needs { native.Outside } {
-    fn opened() { native.Outside.opened() }
     fn send(post: native.Post) { if !run.inside.with({ r => r.takes(post) }) { native.Outside.send(post) } }
-    fn takes_url(url: str) -> bool { native.Outside.takes_url(url) }
     fn next() -> Option<native.Post> { if run.inside.with({ r => r.mail.try_recv().ok() }) is .Some(p) { .Some(p.clone()) } else { native.Outside.next() } }
-    fn settled() { native.Outside.settled() }
-    fn shown(scene: native.Scene) { native.Outside.shown(scene) }
     fn patience() -> f64 { if run.inside.with({ r => r.unread.load(.Acquire) > 0 || r.mail.len() > 0 }) { SOON } else { LATER } }
+    ..
 }
 
 // ---- phones ----
@@ -439,6 +431,24 @@ pub layer KeptBy(run: u64): Storage needs { std.sys.Fs, std.sys.Clock, Output } 
 priv fn save_now(run: u64) needs { std.sys.Fs, std.sys.Clock, Output } { let _ = std.hot.try_with_box<Run, ()>(run) { x => x.inside.with { r => r.save_now() } } }
 
 priv fn Inside.save_now(r: Inside) needs { std.sys.Fs, std.sys.Clock, Output } { if r.save(false) is .Err(why) { r.say(.Error, "app.storage", "the storage could not be written: $why") } }
+
+/// The answer to a post in which the app asks for a file, and `.None` for any other post. For iOS, where no thread could read it while
+/// the app goes on: the program that `blood-native` writes reads it in the step of the app, and nothing moves meanwhile. Shipped files are
+/// next to the program in the app's bundle. On Android `blood.host.Reads` does this.
+pub fn read_here(post: native.Post) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    if post.of != appdata.FILES { return .None }
+    let q = appdata.FileRead.decode(post.bytes)?
+    q.address = place_in_bundle(q.address)
+    .Some(answer_to(q).encode())
+}
+
+/// The path of a shipped file, and any other address as it is.
+priv fn place_in_bundle(address: str) -> str needs { std.sys.Process } {
+    if !address.starts_with(ASSET) { return address.clone() }
+    let program: Option<str> = try std.sys.Process.self_path()
+    let folder: Option<str> = try std.path.parent(program ?? "")
+    "${folder ?? ""}/${address[ASSET.len()..]}"
+}
 
 /// The log of an app on a phone: Console on iOS, logcat on Android.
 pub layer LoggedBy(run: u64): std.Log needs { std.sys.Fs, std.sys.Clock, Output } {

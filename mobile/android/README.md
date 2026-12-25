@@ -37,7 +37,7 @@ Android gives each app a folder for its data and one that it empties when it run
 puts both into the environment before the app starts, so `appdata` finds them:
 
     let dirs = appdata.AppDirs.of("todo", .Android)
-    if dirs is .Some(d) { let kept = appdata.StorageFile.open(d.data) }
+    if dirs is .Some(d) { let kept = app.StorageFile.open(d.data) }
 
 `XDG_DATA_HOME` and `HOME` name the first, `XDG_CACHE_HOME` and `TMPDIR` the second.
 `NativeProgram.setFolders` puts others in their place.

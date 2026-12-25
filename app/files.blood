@@ -18,12 +18,13 @@ pub fn read_file<Msg>(mut cx: native.Cx<Msg>, name: str, address: str, most: u64
 /// Sends a message with a file that [[read_file]] asked for: its bytes, or why there are none. Declare it wherever the app is
 /// ready for it, as an answer that nobody listens for is lost.
 ///
-///     app.on_file(mut v, "import") { r => Msg.Imported(r) }
-pub fn on_file<Msg>(mut v: native.View<Msg>, name: str, send: (Result<Vec<u8>, appdata.FileProblem>) -> Msg) {
+///     app.on_file(mut v, "import") { move r => Msg.Imported(move r) }
+pub fn on_file<Msg>(mut v: native.View<Msg>, name: str, send: (move Result<Vec<u8>, appdata.FileProblem>) -> Msg) {
     let .Some(p) = v.post(appdata.FILES) else { return }
-    let .Some(a) = appdata.FileContents.decode(p.bytes) else { return }
+    let .Some(a) = move appdata.FileContents.decode(p.bytes) else { return }
     if a.name != name { return }
-    v.send(send(a.result.clone()))
+    let appdata.FileContents { result, .. } = move a
+    v.send(send(move result))
     v.stop()
 }
 
@@ -35,5 +36,29 @@ pub fn text_of_file(read: Result<Vec<u8>, appdata.FileProblem>) -> Result<str, a
     match read {
         .Ok(bytes) => if (try std.text.from_utf8_slice(bytes)) is .Ok(text) { .Ok(text.clone()) } else { .Err(.Failed("the file is no text")) }
         .Err(e) => .Err(e.clone())
+    }
+}
+
+/// Reads the file at a path as a question asks. This waits for the disk.
+fn answer_to(q: appdata.FileRead) -> appdata.FileContents needs { std.sys.Fs } { appdata.FileContents { name: q.name.clone(), result: read_up_to(q.address, q.most) } }
+
+priv fn read_up_to(path: str, most: u64) -> Result<Vec<u8>, appdata.FileProblem> needs { std.sys.Fs } {
+    try {
+        // Without waiting: a pipe that nobody writes to would hold it up for ever.
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) { return .Err(if st.kind is .Dir { .Failed("this is a folder") } else { .NotFound }) }
+        if st.len > most { return .Err(.TooLarge) }
+        let out = std.bytes.Bytes.new()
+        // Some files do not know how long they are, and others grow.
+        while true {
+            let n = std.sys.Fs.read_some_max(fd, mut out, std.num.min<u64>(1024 * 1024, std.num.min(most, 1 << 40) - out.len() + 1))?
+            if n == 0 { break }
+            if out.len() > most { return .Err(.TooLarge) }
+        }
+        .Ok(out.into_vec())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(match kind { .NotFound => .NotFound, .Denied => .Denied, .IsDir => .Failed("this is a folder"), other => .Failed("$other") }),
     }
 }

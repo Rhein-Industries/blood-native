@@ -1,0 +1,447 @@
+// Ported from nsh crates/nsh-js/src/web/format/locale.rs and crates/nsh-i18n/src/lib.rs (Apache-2.0,
+// Copyright 2026 Longbridge), changed.
+namespace i18n
+
+/// The languages that are part of this package. Others are written as American English, unless an app
+/// adds them to `Languages`.
+pub const BUILT_IN: [str; 19] = ["de", "en", "es", "fa", "fr", "hi", "id", "it", "ja", "ko", "nl", "pl", "pt", "ru", "sv", "th", "tr", "vi", "zh"]
+
+/// Whether the language of `tag` is built in.
+pub fn has_language(tag: str) -> bool {
+    match Locale.parse(tag) { .Some(l) => in_list(BUILT_IN, l.language()), .None => false }
+}
+
+/// What numbers are written with in the language of `tag` (`de-CH`, `fa-u-nu-latn`, `pt_BR.UTF-8`).
+pub fn Numbers.of(tag: str) -> Numbers { numbers_for(asked_by(tag)) }
+
+/// What dates and times are written with in the language of `tag`.
+pub fn Dates.of(tag: str) -> Dates { dates_in(asked_by(tag)) }
+
+/// The formats of `tag`, or of `en-US` when its language is not built in.
+pub fn Formats.of(tag: str) -> Formats { formats_for(asked_by(tag)) }
+
+/// The formats for the user's languages, by `Settings.languages`.
+pub fn Formats.for_languages(languages: Vec<Locale>) -> Formats {
+    for l in languages {
+        if has_language(l.text) { return Formats.of(l.text) }
+    }
+    Formats.of("en-US")
+}
+
+/// What a tag asks for.
+priv struct Asked {
+    locale: Locale = Locale {}
+    language: str = "en"
+    /// The region, or the one the script implies: Taiwan for traditional Chinese.
+    place: str = "US"
+    system: Option<Numbering> = .None
+    calendar: Option<Calendar> = .None
+    hour_cycle: Option<HourCycle> = .None
+    /// The separators of `marks_tag`.
+    decimal: Option<str> = .None
+    group: Option<str> = .None
+}
+
+priv fn asked_by(tag: str) -> Asked {
+    let .Some(locale) = Locale.parse(tag) else { return Asked {} }
+    if in_list(BUILT_IN, locale.language()) { asked_of(locale, tag) } else { Asked {} }
+}
+
+priv fn asked_of(locale: Locale, tag: str) -> Asked {
+    let out = Asked { locale: locale.clone(), language: locale.language(), place: region_of(locale) }
+    if tag.len() == locale.text.len() { return out }
+    if keyword(tag, "nu") is .Some(name) { out.system = Numbering.named(name) }
+    if keyword(tag, "ca") is .Some(name) { out.calendar = Calendar.named(name) }
+    if keyword(tag, "hc") is .Some(name) { out.hour_cycle = HourCycle.parse(name) }
+    out.decimal = mark_in(tag, "dec")
+    out.group = mark_in(tag, "grp")
+    out
+}
+
+/// The region of a tag, or the one its script implies: Taiwan for traditional Chinese.
+priv fn region_of(l: Locale) -> str {
+    match l.region() {
+        .Some(place) => place.clone()
+        .None => if l.script() == .Some("Hant") { "TW" } else { "" }
+    }
+}
+
+/// `tag` with the separators the user has chosen for all numbers, for a system that lets them. They
+/// go with the tag as private use, which this package and those that read its data understand:
+/// `de-DE-x-dec2e-grp27` writes `12'345.5`. A separator is one character, and an empty group writes
+/// no separators.
+pub fn with_marks(tag: str, decimal: str, group: str) -> str {
+    let out = tag.clone()
+    let own = if (try tag.find("-x-")).ok().is_some() { "" } else { "-x" }
+    for (name, mark) in [("dec", decimal.clone()), ("grp", group.clone())] {
+        let codes = scalars(mark)
+        if codes.len() != 1 && !(name == "grp" && codes.is_empty()) { continue }
+        out.push(own)
+        own = ""
+        out.push("-$name${if codes.is_empty() { "0" } else { hex_of(codes[0]) }}")
+    }
+    out
+}
+
+priv fn hex_of(code: u32) -> str {
+    let out = ""
+    let rest = code
+    while rest > 0 {
+        let digit = rest % 16
+        out = "${if digit < 10 { "$digit" } else { ["a", "b", "c", "d", "e", "f"][(digit - 10).to_u64()].clone() }}$out"
+        rest = rest / 16
+    }
+    out
+}
+
+/// The separator `with_marks` put into a tag.
+priv fn mark_in(tag: str, name: str) -> Option<str> {
+    let at = (try tag.find("-x-")).ok() ?? return .None
+    let rest: str = tag[at + 3..].clone()
+    for part in rest.split("-") {
+        if part.len() <= 3 || part.len() > 9 || !part.starts_with(name) { continue }
+        let code: u32 = 0
+        for i in 3..part.len() {
+            let c: u8 = part.byte(i)
+            let digit: u8 = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else { return .None }
+            code = code * 16 + digit.to_u32()
+        }
+        // Half of a pair of UTF-16 is no letter, nor is what is past the last.
+        if code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return .None }
+        let out = ""
+        if code > 0 { out.push_scalar(code) }
+        return .Some(out)
+    }
+    .None
+}
+
+priv fn formats_for(a: Asked) -> Formats {
+    Formats {
+        locale: a.locale.clone(), name: name_of(a), calendar: a.calendar, hour_cycle: a.hour_cycle
+        numbers: numbers_for(a), dates: dates_in(a)
+        tables: Tables { lists: lists_of(a.language), relative: relative_of(a.language), units: units_for(a.language, a.place) }
+    }
+}
+
+priv fn name_of(a: Asked) -> str {
+    match a.system { .Some(s) => "${a.locale.text}-u-nu-${s.system}", .None => a.locale.text.clone() }
+}
+
+priv fn numbers_for(a: Asked) -> Numbers {
+    let n = numbers_of(a.language, a.place)
+    n.money = [money_in(a.language, a.place), money_of(a.language), MONEY]
+    n.plural_tag = plural_tag(a.language, a.place)
+    if a.system is .Some(system) {
+        if system.system != n.numbering.system { put_digits_of(mut n, a.language, a.place, system) }
+    }
+    put_marks(mut n, a)
+    n
+}
+
+priv fn plural_tag(language: str, place: str) -> str { if place.is_empty() { language.clone() } else { "$language-$place" } }
+
+/// Puts the user's own separators in place of the language's.
+priv fn put_marks(mut n: Numbers, a: Asked) {
+    if a.decimal is .Some(mark) {
+        n.decimal = mark.clone()
+        n.currency_decimal = .None
+    }
+    if a.group is .Some(mark) {
+        n.group = mark.clone()
+        n.currency_group = .None
+    }
+}
+
+/// Writes the numbers of a language with other digits than its own: the symbols are the language's
+/// for Latin digits, then CLDR's for the system, then the language's and the region's own for it,
+/// each over the one before.
+priv fn put_digits_of(mut n: Numbers, language: str, place: str, system: Numbering) {
+    let arab = system.system == "arab"
+    let arabext = system.system == "arabext"
+    n.numbering = system.clone()
+    if language == "fa" { latin_digits_fa(mut n) }
+    if arab { put_arab(mut n) }
+    if arabext { put_arabext(mut n) }
+    match language {
+        "fa" => if arab {
+            n.percent = "٪"
+            n.exponential = "E"
+            n.currency_before = true
+            n.currency_space = ""
+            n.currency_mark = "\u{200e}"
+        }
+        "fr" => if arab { n.plus = "\u{200f}+" }
+        "ko" => if arab {
+            n.plus = "\u{200f}+"
+            n.minus = "\u{200f}-"
+        }
+        "nl" => if arab { n.percent = "\u{a0}٪\u{61c}" }
+        "sv" => if arab {
+            n.group = "\u{a0}"
+            n.minus = "\u{61c}\u{2212}"
+            n.exponential = "×۱۰^"
+        } else if arabext {
+            n.decimal = ","
+            n.group = "\u{a0}"
+            n.minus = "\u{200e}\u{2212}\u{200e}"
+        }
+        "zh" => if in_list(["TW", "HK", "MO"], place) {
+            if arab { n.minus = "-" }
+            if arabext { n.plus = "+\u{200e}" }
+        } else if arab {
+            n.currency_before = true
+            n.currency_space = ""
+        }
+        _ => {}
+    }
+}
+
+/// Persian's own symbols for Latin digits.
+priv fn latin_digits_fa(mut n: Numbers) {
+    n.decimal = "."
+    n.group = ","
+    n.percent = "%"
+    n.exponential = "E"
+    n.currency_space = "\u{a0}"
+}
+
+/// The symbols CLDR gives every language that has none of its own for these digits. The others have
+/// the symbols of Latin digits.
+priv fn put_arab(mut n: Numbers) {
+    n.decimal = "٫"
+    n.group = "٬"
+    n.minus = "\u{61c}-"
+    n.plus = "\u{61c}+"
+    n.percent = "٪\u{61c}"
+    n.percent_before = false
+    n.exponential = "اس"
+    n.currency_before = false
+    n.currency_space = "\u{a0}"
+    n.currency_mark = ""
+    n.currency_group = .None
+    n.currency_decimal = .None
+}
+
+priv fn put_arabext(mut n: Numbers) {
+    n.decimal = "٫"
+    n.group = "٬"
+    n.minus = "\u{200e}-\u{200e}"
+    n.plus = "\u{200e}+\u{200e}"
+    // The language's pattern stays, so only the sign in it changes.
+    n.percent = n.percent.replace("%", "٪")
+    n.exponential = "×۱۰^"
+    n.currency_group = .None
+    n.currency_decimal = .None
+}
+
+priv fn numbers_of(language: str, place: str) -> Numbers {
+    match language {
+        "de" => numbers_de(place)
+        "es" => numbers_es(place)
+        "fa" => numbers_fa(place)
+        "fr" => numbers_fr(place)
+        "hi" => numbers_hi(place)
+        "id" => numbers_id(place)
+        "it" => numbers_it(place)
+        "ja" => numbers_ja(place)
+        "ko" => numbers_ko(place)
+        "nl" => numbers_nl(place)
+        "pl" => numbers_pl(place)
+        "pt" => numbers_pt(place)
+        "ru" => numbers_ru(place)
+        "sv" => numbers_sv(place)
+        "th" => numbers_th(place)
+        "tr" => numbers_tr(place)
+        "vi" => numbers_vi(place)
+        "zh" => numbers_zh(place)
+        _ => numbers_en(place)
+    }
+}
+
+priv fn dates_in(a: Asked) -> Dates { dates_of(a.language, a.place) }
+
+priv fn dates_of(language: str, place: str) -> Dates {
+    match language {
+        "de" => dates_de(place)
+        "es" => dates_es(place)
+        "fa" => dates_fa(place)
+        "fr" => dates_fr(place)
+        "hi" => dates_hi(place)
+        "id" => dates_id(place)
+        "it" => dates_it(place)
+        "ja" => dates_ja(place)
+        "ko" => dates_ko(place)
+        "nl" => dates_nl(place)
+        "pl" => dates_pl(place)
+        "pt" => dates_pt(place)
+        "ru" => dates_ru(place)
+        "sv" => dates_sv(place)
+        "th" => dates_th(place)
+        "tr" => dates_tr(place)
+        "vi" => dates_vi(place)
+        "zh" => dates_zh(place)
+        _ => dates_en(place)
+    }
+}
+
+priv fn lists_of(language: str) -> str {
+    match language {
+        "de" => LISTS_DE
+        "es" => LISTS_ES
+        "fa" => LISTS_FA
+        "fr" => LISTS_FR
+        "hi" => LISTS_HI
+        "id" => LISTS_ID
+        "it" => LISTS_IT
+        "ja" => LISTS_JA
+        "ko" => LISTS_KO
+        "nl" => LISTS_NL
+        "pl" => LISTS_PL
+        "pt" => LISTS_PT
+        "ru" => LISTS_RU
+        "sv" => LISTS_SV
+        "th" => LISTS_TH
+        "tr" => LISTS_TR
+        "vi" => LISTS_VI
+        "zh" => LISTS_ZH
+        _ => LISTS_EN
+    }
+}
+
+priv fn relative_of(language: str) -> str {
+    match language {
+        "de" => RELATIVE_DE
+        "es" => RELATIVE_ES
+        "fa" => RELATIVE_FA
+        "fr" => RELATIVE_FR
+        "hi" => RELATIVE_HI
+        "id" => RELATIVE_ID
+        "it" => RELATIVE_IT
+        "ja" => RELATIVE_JA
+        "ko" => RELATIVE_KO
+        "nl" => RELATIVE_NL
+        "pl" => RELATIVE_PL
+        "pt" => RELATIVE_PT
+        "ru" => RELATIVE_RU
+        "sv" => RELATIVE_SV
+        "th" => RELATIVE_TH
+        "tr" => RELATIVE_TR
+        "vi" => RELATIVE_VI
+        "zh" => RELATIVE_ZH
+        _ => RELATIVE_EN
+    }
+}
+
+/// The units of a region and of its language, and those of English.
+priv fn units_for(language: str, place: str) -> [str; 3] { [units_in(language, place), units_of(language), UNITS_EN] }
+
+priv fn units_of(language: str) -> str {
+    match language {
+        "de" => UNITS_DE
+        "es" => UNITS_ES
+        "fa" => UNITS_FA
+        "fr" => UNITS_FR
+        "hi" => UNITS_HI
+        "id" => UNITS_ID
+        "it" => UNITS_IT
+        "ja" => UNITS_JA
+        "ko" => UNITS_KO
+        "nl" => UNITS_NL
+        "pl" => UNITS_PL
+        "pt" => UNITS_PT
+        "ru" => UNITS_RU
+        "sv" => UNITS_SV
+        "th" => UNITS_TH
+        "tr" => UNITS_TR
+        "vi" => UNITS_VI
+        "zh" => UNITS_ZH
+        _ => UNITS_EN
+    }
+}
+
+priv fn units_in(language: str, place: str) -> str {
+    match language {
+        "de" => units_in_de(place)
+        "es" => units_in_es(place)
+        "fr" => units_in_fr(place)
+        "pt" => units_in_pt(place)
+        "zh" => units_in_zh(place)
+        "en" => units_in_en(place)
+        _ => ""
+    }
+}
+
+priv fn money_of(language: str) -> str {
+    match language {
+        "de" => MONEY_DE
+        "es" => MONEY_ES
+        "fa" => MONEY_FA
+        "fr" => MONEY_FR
+        "hi" => MONEY_HI
+        "id" => MONEY_ID
+        "it" => MONEY_IT
+        "ja" => MONEY_JA
+        "ko" => MONEY_KO
+        "nl" => MONEY_NL
+        "pl" => MONEY_PL
+        "ru" => MONEY_RU
+        "sv" => MONEY_SV
+        "th" => MONEY_TH
+        "tr" => MONEY_TR
+        "vi" => MONEY_VI
+        "zh" => MONEY_ZH
+        "en" => MONEY_EN
+        _ => ""
+    }
+}
+
+priv fn money_in(language: str, place: str) -> str {
+    match language {
+        "de" => money_in_de(place)
+        "es" => money_in_es(place)
+        "fr" => money_in_fr(place)
+        "zh" => money_in_zh(place)
+        "en" => money_in_en(place)
+        _ => ""
+    }
+}
+
+/// How most languages write the currencies: the symbol by ISO 4217 code and, where it differs, the
+/// short one. The tables of a language and of a region have those they write in another way.
+priv const MONEY: str = """
+    AFN AFN|؋
+    ARS ARS|$$
+    AUD AU$$|$$
+    BRL R$$
+    CAD CA$$|$$
+    CHF CHF|Fr.
+    CLP CLP|$$
+    CNY CN¥|¥
+    COP COP|$$
+    DKK DKK|kr
+    EUR €
+    GBP £
+    HKD HK$$|$$
+    IDR IDR|Rp
+    ILS ₪
+    INR ₹
+    JPY JP¥|¥
+    KRW ₩
+    MXN MX$$|$$
+    MYR MYR|RM
+    NGN NGN|₦
+    NOK NOK|kr
+    NZD NZ$$|$$
+    PHP PHP|₱
+    PLN PLN|zł
+    RUB RUB|₽
+    SEK SEK|kr
+    SGD SGD|$$
+    THB ฿
+    TRY TRY|₺
+    TWD NT$$
+    UAH UAH|₴
+    USD US$$|$$
+    VND ₫
+    ZAR ZAR|R
+    """

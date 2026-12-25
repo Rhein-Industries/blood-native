@@ -83,6 +83,8 @@ priv fn pixels_up(x: f64, scale: f64) -> f64 { (x * scale - 0.015625).ceil() / s
 priv layer Measured(nodes: view Vec<Node>, part: view Vec<u64>, skip: u64, sizes: view Sizes): layout.Measure needs { Gauge } {
     fn leaf(at: u64, known_w: Option<f64>, known_h: Option<f64>, room_w: layout.Space, room_h: layout.Space) -> layout.LeafSize {
         let n = nodes[part[at - skip]]
+        if n.content is .Native(e) { return layout.LeafSize { w: known_w ?? e.size.w, h: known_h ?? e.size.h, baseline: e.size.h } }
+        if n.content is .Image(i) && i.size != (layout.Size {}) { return size_of_picture(i.size, known_w, known_h) }
         if n.stamp == 0 { return layout.LeafSize { w: known_w ?? 0.0, h: known_h ?? 0.0 } }
         let scale = sizes.scale
         let w = match known_w { .Some(x) => pixels_down(x, scale), .None => UNKNOWN }
@@ -252,13 +254,31 @@ priv fn sides(e: layout.Edges, of: f64) -> layout.Sides {
     layout.Sides { top: points(e.top, of), right: points(e.right, of), bottom: points(e.bottom, of), left: points(e.left, of) }
 }
 
+/// Whether the lines that do not fit into the box stay in it, and do not make what is around it scroll further:
+/// those of a field, which scrolls them itself, and of a wrapping text, where a height is set.
+priv fn keeps_its_lines(n: Node) -> bool {
+    let wraps = match n.content { .Field(_) => true, .Text(t) => t.wrap, _ => false }
+    wraps && (n.box.height != .Auto || n.box.max_height != .Auto)
+}
+
+priv fn whole_pixels(mut e: layout.Edges, scale: f64) {
+    e.top = whole_pixel(e.top, scale)
+    e.right = whole_pixel(e.right, scale)
+    e.bottom = whole_pixel(e.bottom, scale)
+    e.left = whole_pixel(e.left, scale)
+}
+
+priv fn whole_pixel(x: layout.Length, scale: f64) -> layout.Length {
+    match x { .Px(w) if w > 0.0 => .Px(std.f64.max((w * scale + 1.0 / 64.0).floor(), 1.0) / scale), other => other }
+}
+
 priv fn is_leaf(n: Node) -> bool { match n.kind { .View | .Scroll => false, _ => true } }
 
 /// Hashes what the host sizes, unless the node had the same content before.
 priv fn stamp_contents(mut nodes: Vec<Node>, old: Vec<Node>, from: Vec<u64>) {
     let blob = std.bytes.Bytes.new()
     for i in 0..nodes.len() {
-        if nodes[i].content is .None | .Scroll(_) | .Canvas { .. } { continue }
+        if nodes[i].content is .None | .Scroll(_) | .Canvas { .. } | .Native(_) { continue }
         let o = from[i]
         if o != NONE && old[o].stamp != 0 && Content.same(old[o].content, nodes[i].content) {
             nodes[i].stamp = old[o].stamp
@@ -296,6 +316,9 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
     let layers: Vec<Vec<u64>> = [Vec.with_capacity(count)]
     // Whether each node or one around it is hidden.
     let veiled: Vec<bool> = Vec.with_capacity(count)
+    // When the overlay that each node is in, or is, was opened.
+    let turns: Map<u64, u64> = Map.new()
+    let opened: Vec<u64> = Vec.with_capacity(count)
     for i in 0..count {
         let alone = nodes[i].parent == 0
         let l = if i == 0 { 0 } else if alone { layers.len() } else { layer_of[nodes[i].up] }
@@ -303,7 +326,12 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
         layer_of.push(l)
         local.push(layers[l].len())
         layers[l].push(i)
-        if is_leaf(nodes[i]) { leaves += 1 }
+        if is_leaf(nodes[i]) {
+            leaves += 1
+            if keeps_its_lines(nodes[i]) { nodes[i].box.clip = true }
+        }
+        // A border is whole pixels, at least one, so that it stays sharp.
+        if !env.is_terminal() && env.scale > 0.0 { whole_pixels(mut nodes[i].box.border, env.scale) }
         if nodes[i].box.display == .None { nodes[i].look.hidden = true }
         // An overlay hangs in the window, but it comes and goes with the view that it was declared in: hidden
         // with that, it asks for nothing. The focus goes back, and what is behind it can be reached.
@@ -312,13 +340,20 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             nodes[i].wants = nodes[i].wants & ~(MODAL | TAKES_FOCUS) | PASSIVE
         }
         veiled.push(nodes[i].look.hidden || (i > 0 && veiled[nodes[i].up]))
+        let turn = if i == 0 { 0 } else { opened[nodes[i].up] }
+        if i > 0 && alone && nodes[i].anchor.is_some() && !nodes[i].look.hidden {
+            turn = match s.mem.turns.lookup(nodes[i].id) { .Some(t) => t, .None => { s.mem.opened += 1; s.mem.opened } }
+            turns.insert(nodes[i].id, turn)
+        }
+        opened.push(turn)
+        if nodes[i].rank == 2 { nodes[i].turn = turn }
         let n = nodes[i]
-        if n.wants & MODAL != 0 && i > 0 && n.look.z >= nodes[modal].look.z { modal = i }
+        if n.wants & MODAL != 0 && i > 0 && n.is_before(nodes[modal]) { modal = i }
         places.push(Place {
             id: n.id, up: if alone { NONE } else { n.up }, kind: n.kind, clips: n.look.clip || n.kind == .Scroll,
             out: n.look.hidden || n.look.inert || n.wants & NO_POINTER != 0, hidden: n.look.hidden,
             finds: n.touch.finds, slop: n.touch.slop, rank: n.rank,
-            modal: n.wants & MODAL != 0, z: n.depth(),
+            modal: n.wants & MODAL != 0, z: n.depth(), turn: n.turn,
         })
         if n.look.effects is .Some(e) && e.view().shape is .Some(shape) {
             places[i].shaped = true
@@ -328,6 +363,7 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
     s.mem.index = move index
     s.mem.places = move places
     s.mem.modal = modal
+    s.mem.turns = move turns
     s.mem.shapes = move shapes
     s.mem.extents.clear()
     s.mem.spots.clear()
@@ -377,13 +413,13 @@ priv fn Scene.place(mut s: Scene, mut nodes: Vec<Node>, move index: Map<u64, u64
             let corner = if up == NONE { layout.Point {} } else { sharp[up] }
             let x = around.x + f.x
             let y = around.y + f.y
-            let x0 = raster.x(x)
-            let y0 = raster.y(y)
+            let (x0, x1) = raster.across(x, f.w)
+            let (y0, y1) = raster.down(y, f.h)
             raw[i] = layout.Point { x, y }
             sharp[i] = layout.Point { x: x0, y: y0 }
             // Every edge goes to the pixel nearest to where it is in the window, so that lines stay
             // sharp, neighbours touch and no error adds up.
-            nodes[i].frame = layout.Rect { x: x0 - corner.x, y: y0 - corner.y, w: raster.right(x0, x + f.w, f.w) - x0, h: raster.bottom(y0, y + f.h, f.h) - y0 }
+            nodes[i].frame = layout.Rect { x: x0 - corner.x, y: y0 - corner.y, w: x1 - x0, h: y1 - y0 }
             s.mem.places[i].frame = nodes[i].frame
             if nodes[i].look.needs_size() {
                 nodes[i].look = (std.mem.replace(mut nodes[i].look, style.Look {})).sized(layout.Size { w: nodes[i].frame.w, h: nodes[i].frame.h })
@@ -629,8 +665,12 @@ priv fn Scene.show<S: Storable, Msg: Storable>(
         }
         pairs = pair(s.nodes, drawn.nodes, drawn.index)
         // What is remembered of the user's hands belongs to a view, not to a name.
-        if !s.mem.states.is_empty() || !s.mem.scrolls.is_empty() {
-            for i in 0..drawn.nodes.len() { if pairs.from[i] == NONE { s.mem.renew(drawn.nodes[i].id) } }
+        if !s.mem.states.is_empty() || !s.mem.scrolls.is_empty() || !s.mem.own_sizes.is_empty() || !s.mem.loads.is_empty() {
+            for i in 0..drawn.nodes.len() {
+                if pairs.from[i] != NONE { continue }
+                s.mem.renew(drawn.nodes[i].id)
+                if drawn.nodes[i].content is .Native(e) { drawn.nodes[i].content = .Native(Element { size: layout.Size {}, ..e.clone() }) }
+            }
         }
         if spot_at is .Some(at) { s.spot = s.nearest_to(at, drawn.index) }
         stamp_contents(mut drawn.nodes, s.nodes, pairs.from)
@@ -755,15 +795,23 @@ priv fn Scene.follow_overlays(mut s: Scene) {
     }
     s.holders = move open
     if into is .Some(overlay) {
-        s.focus_on = .Some(s.stops(overlay).get(0) ?? overlay)
+        let first = s.stops(overlay).get(0) ?? overlay
+        // A phone would raise its keyboard for a field: there the overlay itself takes the focus.
+        s.focus_on = .Some(if s.mem.env.os is .Ios | .Android && s.types_into(first) { overlay } else { first })
     } else if back is .Some(id) && s.find(id) is .Some(i) {
         // If the user moved the focus out of the overlay, it stays where it is. One that opened along with
         // another that has just gone never had it.
         let to = if s.nodes[i].wants & (MODAL | TAKES_FOCUS) != 0 { s.stops(id).get(0) ?? id } else { id }
-        if stays.is_none() && !s.lands { s.focus_on = .Some(to) }
+        if stays.is_none() && !s.lands { s.focus_on = .Some(to); s.mem.returned = to }
     }
     s.lands = false
     if std.mem.replace(mut s.mem.past, .None) is .Some(p) { if s.stop_past(p.0, p.1) is .Some(id) { s.focus_on = .Some(id) } }
+}
+
+/// Whether focusing the node `id` brings up the keyboard of a phone.
+priv fn Scene.types_into(s: Scene, id: u64) -> bool {
+    let .Some(i) = s.find(id) else { return false }
+    s.nodes[i].content is .Field(_) || s.nodes[i].wants & WANTS_TEXT != 0
 }
 
 /// Follows a press outside of overlays, which each of them hears in turn, up to what it lands on.
@@ -919,6 +967,7 @@ pub fn Scene.asked(mut s: Scene) -> Vec<Command> {
     let to = std.mem.replace(mut s.focus_on, .None)
     if to is .Some(id) && !moves_focus(out) {
         out.push(.Focus(id))
+        if s.find(id) is .Some(i) && s.nodes[i].kind == .Native { out.push(.FocusInto { id, back: s.mem.links.back }) }
         out.push(.Reveal(id))
     }
     move out
@@ -937,7 +986,7 @@ pub fn Scene.add_asked(mut s: Scene, mut u: Update) {
     }
     for c in move s.asked() {
         if c is .Quit { u.quit = true }
-        if !(settled && c is .Focus(_)) { u.commands.push(move c) }
+        if !(settled && c is .Focus(_) | .FocusInto { .. }) { u.commands.push(move c) }
     }
     s.find_places(mut u.commands)
     // Only there the last selection is a thing of its own.
@@ -980,7 +1029,7 @@ priv fn Scene.key_path(s: Scene) -> Vec<u64> {
     let out: Vec<u64> = []
     let top: u64 = 0
     for i in 1..s.nodes.len() {
-        if s.nodes[i].parent == 0 && s.nodes[i].wants & PASSIVE == 0 && s.nodes[i].look.z >= s.nodes[top].look.z { top = i }
+        if s.nodes[i].parent == 0 && s.nodes[i].wants & PASSIVE == 0 && s.nodes[i].is_before(s.nodes[top]) { top = i }
     }
     let modal = false
     while top != 0 {
@@ -1046,7 +1095,11 @@ pub fn Scene.send<S: Storable, Msg: Storable>(
         if has_it { s.enter_links(event.id) }
     }
     if event.input is .Hover(false) { s.leave_links(event.id) }
+    if event.input is .Leaves { back } && s.mem.focused() == .Some(event.id) { let _ = s.tab(back, false) }
     let hand = touched(event.input, s.mem.hand_on(event.id))
+    // A host that says which hand it is knows better than a pointer that it can only call a mouse, as GTK does
+    // with a finger.
+    if s.mem.around.tells_hand && s.mem.env.last_input == .Touch && event.input is .Pointer(p) && p.kind == .Mouse { hand = .None }
     let other_hand = hand != .None && hand != s.mem.env.last_input
     if other_hand {
         s.mem.around.last_input = hand

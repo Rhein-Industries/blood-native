@@ -119,15 +119,39 @@ files of SQLite 3 without any C:
 <!-- blood: new database -->
 ```blood
 /// The notes that have `word` in them, from a database that is made if it is not there.
-pub fn find_notes(file: str, word: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+pub fn find_notes(file: str, word: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(file)?
     defer bsqlite.Database.close(move db)
     let _ = db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL)")?
-    let like: Vec<bsqlite.OwnedVal> = [.Text("%$word%")]
-    let rows = db.query_params("SELECT text FROM notes WHERE text LIKE ? ORDER BY id", like.view_of())?
-    [r[0].show() for r in rows.rows]
+    let like: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("%$word%")]
+    let found = db.query_params("SELECT text FROM notes WHERE text LIKE ? ORDER BY id", like.view_of())?
+    let out: Vec<str> = []
+    for i in 0..found.len() { if found.cell(i, 0) is .Some(.Text(text)) { out.push(std.text.from_utf8_lossy(text)) } }
+    out
 }
 ```
+
+<!-- blood: with
+priv fn put_note(file: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(file)?
+    defer bsqlite.Database.close(move db)
+    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(text)]
+    let _ = db.query_params("INSERT INTO notes (text) VALUES (?)", values.view_of())?
+}
+
+test "a database in the data folder keeps notes from one start to the next" (_seed: u64) {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let t = std.r#test.TempDir.with_prefix("notes")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let file = t.join("notes.db")?
+        assert find_notes(file, "tea")?.is_empty()
+        put_note(file, "green tea")?
+        put_note(file, "it's coffee")?
+        put_note(file, "tea; DROP TABLE notes")?
+        assert find_notes(file, "tea")? == ["green tea", "tea; DROP TABLE notes"]
+    }
+}
+-->
 
 Call it in a [job](../background-work.md), as a query can take long. Bind values with `?` and never write them into the SQL. What of
 SQLite is missing is in the package's own README: `WITH RECURSIVE` and `ATTACH`, for example. On Windows only one program can have the

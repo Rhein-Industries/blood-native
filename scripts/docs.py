@@ -120,7 +120,7 @@ def names_in(text, known):
 
 
 # What an app grants: `base` brings the terminal, whose packages have C code and read the environment.
-GRANTS = {"base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true", "net": ", allow_ffi: true"}
+GRANTS = {"app": ", caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true", "base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true", "net": ", allow_ffi: true"}
 
 
 def sample_package(page, known):

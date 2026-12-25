@@ -158,6 +158,9 @@ for dpi in 96 144; do
     say "The window, at $dpi dots an inch"
     code=0; managed 300 wine "$out/replay.exe" "$out/record" window >"$out/window-$dpi.log" || code=$?
     result "$out/window-$dpi.log" $code
+    say "Fingers, buttons, keys, fields and what other programs hand over, at $dpi dots an inch"
+    code=0; managed 300 wine "$out/replay.exe" "$out/record" hands >"$out/hands-$dpi.log" || code=$?
+    result "$out/hands-$dpi.log" $code
     say "What surrounds the window, at $dpi dots an inch"
     code=0; managed 300 wine "$out/replay.exe" "$out/record" life >"$out/life-$dpi.log" || code=$?
     result "$out/life-$dpi.log" $code

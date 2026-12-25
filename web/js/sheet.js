@@ -78,7 +78,7 @@ export const SHEET = `
 .bn-bar.bn-shown { opacity: 1; pointer-events: auto; }
 .bn-bar.bn-shown:hover, .bn-bar.bn-held { background-color: color-mix(in srgb, currentColor 70%, transparent); }
 .bn-bar-y { right: 0; width: 10px; }
-.bn-bar-x { bottom: 0; height: 10px; }
+.bn-bar-x { left: 0; bottom: 0; height: 10px; }
 
 .bn-image { display: block; position: absolute; width: 100%; height: 100%; pointer-events: none; }
 .bn-inside { position: absolute; }

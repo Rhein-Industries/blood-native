@@ -1457,11 +1457,180 @@ async function checkRoles(browser) {
   await page.context().close()
 }
 
+/** The page of the check app for what was repaired after a review. */
+async function openRepairs(browser, options = {}, before = () => {}) {
+  const page = await open(browser, options)
+  await page.evaluate(before)
+  await page.evaluate(() => { app.exports.check_repairs(app.handle); app.tellEnv() })
+  await wait(page)
+  return page
+}
+
+/** What a review found, part by part. */
+async function checkRepairs(browser) {
+  let page = await openRepairs(browser)
+  await click(page, 'page/long')
+  await page.keyboard.press('End')
+  await page.keyboard.press('Backspace')
+  check('a text of the app over the limit of its field is not cut by a deletion', [(await field(page, 'page/long')).split('|')[0], (await log(page)).filter((l) => l.startsWith('long'))], ['abcdefghi', ['long abcdefghi']])
+  await page.keyboard.type('x')
+  check('  and takes no more', (await field(page, 'page/long')).split('|')[0], 'abcdefghi')
+
+  const prevented = await page.evaluate(() => {
+    const e = new KeyboardEvent('keydown', { key: '\u0444', code: 'KeyA', ctrlKey: true, bubbles: true, cancelable: true })
+    view('page/long').field.dispatchEvent(e)
+    return e.defaultPrevented
+  })
+  check('Ctrl+A in a field on a Russian keyboard is the field\'s', [prevented, await page.evaluate(() => String(getSelection()).includes('Row'))], [false, false])
+
+  await click(page, 'page/menu/inmenu')
+  await log(page)
+  await page.keyboard.press('Shift+F10')
+  check('the menu key in a field leaves the field its own menu', (await log(page)).filter((l) => l.startsWith('menu context')), [])
+
+  await log(page)
+  await click(page, 'page/chat')
+  check('a field that selects on focus does so', await page.evaluate(() => { const f = view('page/chat').field; return [f.selectionStart, f.selectionEnd] }), [0, 5])
+  await page.keyboard.press('Enter')
+  check('  Enter sends in one of several lines that asks for it', [(await log(page)).includes('sent'), await page.evaluate(() => view('page/chat').field.value)], [true, 'draft'])
+  await page.keyboard.press('End')
+  await page.evaluate(() => { window.broke = 0; view('page/chat').field.addEventListener('beforeinput', (e) => { if (e.inputType === 'insertLineBreak') broke++ }) })
+  await page.keyboard.press('Shift+Enter')
+  check('  and with Shift breaks the line', [(await log(page)).includes('sent'), await page.evaluate(() => broke)], [false, 1])
+
+  await click(page, 'page/lines')
+  await wait(page)
+  check('a field that comes to have several lines keeps its name', await page.evaluate(() => [view('page/grows').field.localName, view('page/grows').field.getAttribute('aria-label')]), ['textarea', 'Grows'])
+
+  await page.keyboard.press('Tab')
+  await click(page, 'page/edit')
+  await page.evaluate(() => view('page/long').field.setSelectionRange(2, 2))
+  await page.evaluate(() => app.views.focus(view('page/long')))
+  check('a Tab before a click does not select the field that gets the focus later', await field(page, 'page/long'), 'abcdefghi|2')
+
+  await page.evaluate(() => { window.opened = []; window.open = (url) => { opened.push(url); return null } })
+  await click(page, 'page/spotify')
+  check('an address for another program is opened', await page.evaluate(() => opened), ['spotify:track:1'])
+
+  check('a value that the content says is not said twice', await page.evaluate(() => ['value', 'other-value'].map((k) => view(`page/${k}`).el.getAttribute('aria-description'))), [null, 'Pear'])
+
+  check('an alpha outside 0 to 1 is left out', await page.evaluate(() => view('page/canvas').canvas.getContext('2d').getImageData(0, 0, 1, 1).data[3]), 128)
+
+  const sel = await box(page, 'page/sel')
+  await page.mouse.move(sel.x + 2, sel.y + sel.h / 2)
+  await page.mouse.down()
+  await page.mouse.move(sel.x + 40, sel.y + sel.h / 2, { steps: 3 })
+  await page.mouse.up()
+  await page.keyboard.press('Control+a')
+  check('Ctrl+A with a selection in selectable text selects that text alone', await page.evaluate(() => String(getSelection())), 'Select me alone')
+
+  await page.evaluate(() => { app.announce('File saved'); app.announce('3 items left') })
+  await page.waitForTimeout(200)
+  const said = () => page.evaluate(() => app.sayings[0].textContent)
+  const heard = await said()
+  await page.waitForTimeout(7300)
+  check('what was announced is all said, and does not stay on the page', [heard, await said()], ['File saved\n3 items left', ''])
+
+  const folder = await page.evaluate(() => {
+    const items = [
+      { kind: 'file', getAsFile: () => new File([], 'Photos'), webkitGetAsEntry: () => ({ isDirectory: true }) },
+      { kind: 'file', getAsFile: () => new File(['a'], 'a.png'), webkitGetAsEntry: () => ({ isDirectory: false }) },
+    ]
+    const sent = []
+    const { send, wanting, local } = app.input
+    app.input.send = (e) => sent.push(e.text)
+    app.input.wanting = () => ({ id: 1n })
+    app.input.local = () => [0, 0]
+    app.input.dropEvent({ type: 'drop', target: document.body, preventDefault() {}, dataTransfer: { types: ['Files'], items, files: items.map((i) => i.getAsFile()) } })
+    Object.assign(app.input, { send, wanting, local })
+    return sent.map((t) => t.split('\x1f').map((u) => u.split('#')[1]))
+  })
+  check('a folder that is dropped is left out', folder, [['a.png']])
+  await page.context().close()
+
+  // Two apps in one page: each tells of its own selection alone.
+  page = await openRepairs(browser)
+  check('an app does not tell of the cursor in a field that is not its own', await page.evaluate(() => {
+    const outside = document.body.appendChild(document.createElement('div'))
+    const field = outside.appendChild(document.createElement('input'))
+    const posted = []
+    const { send } = app.input
+    const { of } = app.views
+    app.input.send = (e) => posted.push(e.kind)
+    // What the elements of another app on the page say of themselves.
+    app.views.of = () => ({ id: 1n, el: outside, field, wants: 0x80000 })
+    field.focus()
+    app.input.selected()
+    app.views.of = of
+    app.input.send = send
+    return posted.length
+  }), 0)
+  await page.context().close()
+
+  // A browser in Arabic, and a page that says nothing about its direction.
+  page = await openRepairs(browser, { locale: 'ar-EG' })
+  check('the direction follows the language where the page sets none', await page.evaluate(() => [app.env.rtl, getComputedStyle(view('page/sel').el).direction]), [true, 'rtl'])
+  await page.evaluate(() => { document.documentElement.dir = 'ltr' })
+  await wait(page)
+  check('  and the page where it sets one', await page.evaluate(() => app.env.rtl), false)
+  await page.context().close()
+
+  page = await openRepairs(browser, {}, () => { document.documentElement.dir = 'rtl' })
+  if (await page.evaluate(() => view('page/across').bars?.own)) {
+    await page.evaluate(() => { view('page/across').scroller.scrollLeft = 200; view('page/across').bars.show() })
+    await wait(page)
+    check('a bar of our own that goes sideways stays in its view from right to left', await page.evaluate(() => {
+      const bar = view('page/across').el.querySelector('.bn-bar-x').getBoundingClientRect()
+      const box = view('page/across').el.getBoundingClientRect()
+      return bar.left >= box.left - 1 && bar.right <= box.right + 1
+    }), true)
+  }
+  await page.context().close()
+
+  page = await openRepairs(browser)
+  if (await page.evaluate(() => view('page/list').bars.own)) {
+    const list = await box(page, 'page/list')
+    await page.mouse.move(list.x + 50, list.y + 30)
+    await page.waitForTimeout(1300)
+    const shown = () => page.evaluate(() => view('page/list').el.querySelector('.bn-bar-y').classList.contains('bn-shown'))
+    const faded = await shown()
+    await page.mouse.move(list.x + list.w - 4, list.y + 12)
+    check('a faded scroll bar comes back under the mouse', [faded, await shown()], [false, true])
+  }
+  await page.context().close()
+
+  if (!isChromium) return
+  page = await openRepairs(browser, { hasTouch: true })
+  const cdp = await page.context().newCDPSession(page)
+  const touch = (type, x, y) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: type === 'touchEnd' ? [] : [{ x, y }] })
+  const drag = async (path, dx, dy, held = 0) => {
+    const [x, y] = await center(page, path)
+    await touch('touchStart', x, y)
+    if (held) await page.waitForTimeout(held)
+    for (let i = 1; i <= 6; i++) await touch('touchMove', x + dx * i, y + dy * i)
+    await touch('touchEnd')
+    await page.waitForTimeout(400)
+  }
+  const top = () => page.evaluate(() => { const s = view('page/list').scroller; const at = s.scrollTop; s.scrollTop = 0; return at })
+  await log(page)
+  await drag('page/list/row-3', 0, -15)
+  check('a finger scrolls a list whose rows can be held down', await top() > 20, true)
+  await log(page)
+  await drag('page/list/row-2', 15, 0)
+  check('  a row that goes sideways is swiped', [(await log(page)).includes('swiped true'), await top()], [true, 0])
+  await drag('page/list/row-2', 0, -15)
+  check('  and scrolls the list otherwise', await top() > 20, true)
+  await log(page)
+  await drag('page/list/row-4', 0, 12, 800)
+  check('  one that took a finger held on it keeps it', [(await log(page)).includes('dragged'), await top()], [true, 0])
+  await page.context().close()
+}
+
 async function main() {
   await new Promise((done) => server.listen(0, done))
   const browser = await engine.launch(isChromium ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {})
   console.log(`${name} ${browser.version()}`)
-  const parts = { typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, embedded: checkEmbedded, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, escape: checkEscape, asked: checkAsked, two: checkTwo, end: checkEnd }
+  const parts = { repairs: checkRepairs, typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, embedded: checkEmbedded, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, escape: checkEscape, asked: checkAsked, two: checkTwo, end: checkEnd }
   for (const [name, part] of Object.entries(parts)) if (!process.env.ONLY || process.env.ONLY.split(',').includes(name)) await part(browser)
   await browser.close()
   server.close()

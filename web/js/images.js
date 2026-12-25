@@ -22,9 +22,9 @@ export class Images {
         this.changed(uri)
         for (const f of i.done.splice(0)) f(true)
       }
-      // Asked for again the next time something wants it.
+      // Stays as failed, so that a drawing that moves does not ask with every frame: see `retry`.
       el.onerror = () => {
-        this.known.delete(uri)
+        i.failed = true
         console.warn(`native: no image at ${uri.slice(0, 200)}`)
         for (const f of i.done.splice(0)) f(false)
       }
@@ -42,14 +42,19 @@ export class Images {
   /** Calls `f` once it is known whether the image can be shown. */
   whenDone(uri, f) {
     const i = this.get(uri)
-    if (i.ready) f(true)
+    if (i.ready || i.failed) f(!!i.ready)
     else i.done.push(f)
+  }
+
+  /** Has one that could not be loaded asked for again, for whoever shows it anew. */
+  retry(uri) {
+    if (this.known.get(uri)?.failed) this.known.delete(uri)
   }
 
   drop() {
     for (const [uri, i] of this.known) {
       if (this.known.size <= MOST) return
-      if (i.ready) this.known.delete(uri)
+      if (i.ready || i.failed) this.known.delete(uri)
     }
   }
 }

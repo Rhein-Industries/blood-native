@@ -43,10 +43,13 @@ pub struct Entry {
     pub max_len: u64 = 0
     /// Enter sends, and breaks the line only with Shift or Alt.
     pub sends: bool = false
+    /// Where the rows stand, and whether the user's language starts at the right.
+    pub align: style.TextAlign = .Start
+    pub rtl: bool = false
 }
 
-pub fn Rules.of(f: native.Field) -> Rules {
-    Rules { multiline: f.multiline, password: f.purpose == .Password, read_only: f.read_only, max_len: f.max_len.to_u64(), sends: !f.multiline || f.on_return is .Send | .SendAndLeave }
+pub fn Rules.of(f: native.Field, rtl: bool = false) -> Rules {
+    Rules { align: f.style.align, rtl, multiline: f.multiline, password: f.purpose == .Password, read_only: f.read_only, max_len: f.max_len.to_u64(), sends: !f.multiline || f.on_return is .Send | .SendAndLeave }
 }
 
 pub fn Entry.new(text: str) -> Entry { Entry { text: text.clone(), anchor: text.len(), caret: text.len(), agreed: text.clone(), agreed_at: text.len() } }
@@ -245,7 +248,10 @@ pub fn word_at(text: str, at: u64) -> (u64, u64) {
 // Rows on the screen.
 
 /// A field's text as it stands on the screen, `cols` wide.
-pub struct Lines { pub flow: Flow, pub rows: Vec<Row>, pub password: bool }
+pub struct Lines { pub flow: Flow, pub rows: Vec<Row>, pub password: bool, priv cols: u64, priv align: style.TextAlign, priv rtl: bool }
+
+/// The columns left of a row that is aligned to the middle or the right.
+fn Lines.lead(l: Lines, row: u64) -> u64 { indent(l.align, l.cols.to_i64(), l.rows[row].width.to_i64(), l.rtl).to_u64() }
 
 pub fn Entry.lines(e: Entry, rules: Rules, cols: u64, method: ui.tokens.WidthMethod) -> Lines { lines_of(e.text, rules, cols, method) }
 
@@ -254,11 +260,11 @@ pub fn lines_of(text: str, rules: Rules, cols: u64, method: ui.tokens.WidthMetho
     if rules.password { for g in mut flow.glyphs { g.width = 1; g.kind = .Ink } }
     if rules.multiline {
         let rows = field_rows(flow, cols)
-        return Lines { flow: move flow, rows: move rows, password: rules.password }
+        return Lines { flow: move flow, rows: move rows, password: rules.password, cols, align: rules.align, rtl: rules.rtl }
     }
     let row = Row { to: flow.glyphs.len() }
     for g in flow.glyphs { row.width += g.width.to_u64() }
-    Lines { flow: move flow, rows: [row], password: rules.password }
+    Lines { flow: move flow, rows: [row], password: rules.password, cols, align: rules.align, rtl: rules.rtl }
 }
 
 /// The row and column where the character at byte `at` starts.
@@ -272,7 +278,7 @@ pub fn Lines.spot(l: Lines, at: u64) -> (u64, u64) {
     }
     let r: u64 = 0
     for k in 0..l.rows.len() { if l.rows[k].from <= i { r = k } }
-    let x: u64 = 0
+    let x = l.lead(r)
     for k in l.rows[r].from..i { x += l.flow.glyphs[k].width.to_u64() }
     (r, x)
 }
@@ -280,8 +286,9 @@ pub fn Lines.spot(l: Lines, at: u64) -> (u64, u64) {
 /// The byte before which the caret goes for a click on `col` of `row`: on the second half of a
 /// wide character that is the one after it.
 pub fn Lines.hit(l: Lines, row: u64, col: u64) -> u64 {
-    let r = l.rows[std.num.min(row, l.rows.len() - 1)]
-    let x: u64 = 0
+    let at = std.num.min(row, l.rows.len() - 1)
+    let r = l.rows[at]
+    let x = l.lead(at)
     for k in r.from..r.to {
         let g = l.flow.glyphs[k]
         let w = g.width.to_u64()
@@ -342,8 +349,8 @@ pub fn Entry.drag(mut e: Entry, at: u64) {
 priv fn Entry.climb(mut e: Entry, l: Lines, rows: i64, extend: bool) {
     let (r, x) = l.spot(e.caret)
     let col = e.goal ?? x
-    let to = r.to_i64() + rows
-    let at = if to < 0 { 0 } else if to >= l.rows.len().to_i64() { e.text.len() } else { l.hit(to.to_u64(), col) }
+    let to = std.num.clamp(r.to_i64() + rows, 0, l.rows.len().to_i64() - 1)
+    let at = l.hit(to.to_u64(), col)
     e.caret = at
     if !extend { e.anchor = at }
     e.goal = .Some(col)
@@ -374,8 +381,8 @@ pub struct Desk {
 }
 
 priv fn Entry.kill(mut e: Entry, to: u64, rules: Rules, mut desk: Desk) -> Typed {
-    let a = std.num.min(to, e.caret)
-    let b = std.num.max(to, e.caret)
+    // What is selected is killed, wherever the key would have gone.
+    let (a, b) = if e.anchor != e.caret { e.range() } else { (std.num.min(to, e.caret), std.num.max(to, e.caret)) }
     if a == b || rules.read_only { return .Moved }
     if !rules.password { desk.killed = e.text[a..b].clone() }
     e.anchor = e.caret
@@ -435,19 +442,19 @@ pub fn Entry.key(mut e: Entry, k: native.Key, l: Lines, rules: Rules, height: u6
     match k.key {
         "Enter" => {
             if rules.multiline && (plain || alt) && (alt || shift || !rules.sends) { return done(e.insert("\n", rules)) }
-            return if plain && !shift { .Submit } else { .No }
+            return if plain && (!shift || !rules.multiline) { .Submit } else { .No }
         }
         "Tab" | "Escape" => return .No
         "Backspace" => {
             if (plain || (ctrl && shift)) { return done(e.erase(before(e.text, e.caret), rules)) }
-            if ctrl || alt { return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { 0 } else { word_before(e.text, e.caret) }; e.kill(to, rules, mut desk) } }
+            if ctrl || alt { return e.kill(if rules.password { 0 } else { word_before(e.text, e.caret) }, rules, mut desk) }
             if command { return e.kill(home, rules, mut desk) }
             return .No
         }
         "Delete" => {
             if shift && plain { return e.cut(rules, mut desk) }
             if plain { return done(e.erase(after(e.text, e.caret), rules)) }
-            if ctrl || alt { return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { n } else { word_after(e.text, e.caret) }; e.kill(to, rules, mut desk) } }
+            if ctrl || alt { return e.kill(if rules.password { n } else { word_after(e.text, e.caret) }, rules, mut desk) }
             return .No
         }
         "Insert" => {
@@ -496,7 +503,7 @@ pub fn Entry.key(mut e: Entry, k: native.Key, l: Lines, rules: Rules, height: u6
             "h" => return done(e.erase(before(e.text, e.caret), rules))
             "k" => return e.kill(if end == e.caret && rules.multiline { after(e.text, e.caret) } else { end }, rules, mut desk)
             "u" => return e.kill(home, rules, mut desk)
-            "w" => return if e.anchor != e.caret { done(e.erase(0, rules)) } else { let to = if rules.password { 0 } else { blank_before(e.text, e.caret) }; e.kill(to, rules, mut desk) }
+            "w" => return e.kill(if rules.password { 0 } else { blank_before(e.text, e.caret) }, rules, mut desk)
             "y" => return done(e.insert(desk.killed, rules))
             "t" => return done(e.swap(rules))
             "_" | "/" => return done(e.undo(rules))

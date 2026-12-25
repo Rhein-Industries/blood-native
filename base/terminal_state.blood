@@ -100,6 +100,8 @@ priv const TERMINAL_FRAME: f64 = 16.0
 priv const TERMINAL_FRICTION: f64 = 325.0
 /// How much typed text is kept for an input method that changes it, in bytes.
 priv const TERMINAL_TYPED: u64 = 4096
+/// How long the committed text may take to follow the end of its composition, in milliseconds.
+priv const TERMINAL_COMMIT: f64 = 100.0
 
 pub struct TerminalState {
     priv view: termview.View
@@ -119,6 +121,9 @@ pub struct TerminalState {
     /// What was typed since the last Enter. The model wants all of it, for input methods that change what
     /// they had committed.
     priv typed: str = ""
+    /// A composition that was sent as it changed has ended. Its committed text may follow, and until this time
+    /// it is not taken for cancelled.
+    priv ending: Option<f64> = .None
     priv find: Option<TerminalFind> = .None
     priv found: termview.Findings = termview.Findings { current: 0, count: 0 }
     /// Where the pointer was last, with which keys held.
@@ -183,7 +188,9 @@ pub fn TerminalState.focus(mut s: TerminalState) { s.wants = .Some(.Text) }
 /// phone's keyboard composes only what comes next.
 pub fn TerminalState.clear_input(mut s: TerminalState) {
     s.typed = ""
-    let _ = s.view.clear_input()
+    if s.ending.take().is_some() { let _ = s.view.compose(.None, s.now) }
+    // The input is emptied right here, so it is reported as emptied right away.
+    if !s.view.clear_input().is_empty() { let _ = s.view.input("", s.now) }
 }
 pub fn TerminalState.is_focused(s: TerminalState) -> bool { s.view.is_focused() }
 
@@ -266,6 +273,13 @@ priv fn TerminalState.search(mut s: TerminalState, move f: TerminalFind) {
 /// Works off what `terminal` sent.
 pub fn TerminalState.update<Msg>(mut s: TerminalState, move step: TerminalStep, mut cx: native.Cx<Msg>) -> Vec<TerminalEvent> {
     let now = cx.env.now
+    // What comes of the user now comes after a composition that was cancelled.
+    let first: Vec<termview.Event> = if step is .Key(_) | .Pasted(_) | .Dropped(_) | .Pointer(_) | .Secondary(_) || (step is .Composed(t) && !t.is_empty()) {
+        s.end_composition(now)
+    } else {
+        []
+    }
+    let cancelled = s.settle(move first, mut cx)
     let events: Vec<termview.Event> = match move step {
         .Look(look) => s.take_look(move look)
         .Laid { id, was, room, cell } => {
@@ -309,11 +323,18 @@ pub fn TerminalState.update<Msg>(mut s: TerminalState, move step: TerminalStep, 
             if reply.used { s.wheeled = now }
             reply.events.clone()
         }
-        .Tick => { s.glide(now); s.view.tick(now) }
+        .Tick => {
+            s.glide(now)
+            let out = if s.ending is .Some(t) && now >= t { s.end_composition(now) } else { [] }
+            out.append_move(s.view.tick(now))
+            move out
+        }
         .First(line) => { let _ = s.view.scroll_to(line); [] }
         .Search(what) => { s.take_search(move what); [] }
     }
-    s.settle(move events, mut cx)
+    let out = move cancelled
+    out.append_move(s.settle(move events, mut cx))
+    move out
 }
 
 /// What to ask the app before it pastes `text`, if anything.
@@ -341,7 +362,7 @@ priv fn TerminalState.take_look(mut s: TerminalState, move l: TerminalLook) -> V
         word_characters: l.words.clone()
     }
     // The model forgets it then, too.
-    if l.read_only { s.typed = "" }
+    if l.read_only { s.typed = ""; s.ending = .None }
     s.look = .Some(move l)
     s.view.update(move options)
 }
@@ -390,6 +411,7 @@ priv fn TerminalState.refresh(mut s: TerminalState) {
     }
     s.due = s.view.next_tick(s.now)
     if s.flash is .Some(t) { s.due = .Some((s.due ?? t).min(t)) }
+    if s.ending is .Some(t) { s.due = .Some((s.due ?? t).min(t)) }
     if s.glides is .Some(t) { s.due = .Some((s.due ?? t + TERMINAL_FRAME).min(t + TERMINAL_FRAME)) }
 }
 
@@ -398,14 +420,32 @@ priv fn TerminalState.take_typed(mut s: TerminalState, text: str, now: f64) -> V
     if s.view.options().read_only { return [] }
     s.typed = "${s.typed}$text"
     let out = s.view.input(s.typed, now)
+    // This was the commit: what it left as it was composed is not sent again.
+    if s.ending.take().is_some() { out.append_move(s.view.compose(.None, now)) }
     if s.typed.len() > TERMINAL_TYPED { out.append_cloned(s.view.clear_input()) }
     out
 }
 
+/// Ends a composition that no text followed: what it sent is erased.
+priv fn TerminalState.end_composition(mut s: TerminalState, now: f64) -> Vec<termview.Event> {
+    if s.ending.take().is_none() { return [] }
+    let out = s.view.input(s.typed, now)
+    out.append_move(s.view.compose(.None, now))
+    move out
+}
+
 priv fn TerminalState.take_composed(mut s: TerminalState, text: str, now: f64) -> Vec<termview.Event> {
+    // Sent as it changes, the composed text is with the program. Hosts tell the end before they hand over what
+    // was committed, so the end alone takes nothing back.
+    let live = if s.look is .Some(l) { l.composes } else { false }
+    if live && text.is_empty() && s.view.is_composing() {
+        s.ending = .Some(now + TERMINAL_COMMIT)
+        return []
+    }
+    s.ending = .None
     let out = s.view.compose(if text.is_empty() { .None } else { .Some(text.clone()) }, now)
     // The program gets what is composed as if it stood in an input behind what was typed.
-    if s.look is .Some(l) && l.composes { out.append_cloned(s.view.input("${s.typed}$text", now)) }
+    if live { out.append_cloned(s.view.input("${s.typed}$text", now)) }
     out
 }
 
@@ -435,14 +475,18 @@ priv fn TerminalState.take_key(mut s: TerminalState, k: native.Key, now: f64) ->
 priv fn terminal_does(view: termview.View, k: native.Key, apple: bool) -> Option<TerminalAction> {
     if !k.down { return .None }
     let name = terminal_name(k)
-    let scrolls = view.modes().screen == .Primary
+    let primary = view.modes().screen == .Primary
     // Nothing else hears these keys then.
-    if view.options().read_only && k.mods == 0 && scrolls {
+    if view.options().read_only && k.mods == 0 && primary {
         return match name {
             "ArrowUp" => .Some(.Rows(-1)), "ArrowDown" => .Some(.Rows(1)), "PageUp" => .Some(.Pages(-1)), "PageDown" => .Some(.Pages(1))
             "Home" => .Some(.Top), "End" => .Some(.End), _ => .None
         }
     }
+    // The program gets the keys that scroll while there is nothing to scroll to, or it asked to hear every key
+    // as itself.
+    let z = view.scrolled()
+    let scrolls = primary && (view.options().read_only || (z.lines > z.shown && view.keyboard().kitty.is_empty()))
     if apple {
         if k.mods != native.SUPER { return .None }
         return match name {

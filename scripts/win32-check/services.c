@@ -854,6 +854,31 @@ static void page_dialogs(void) {
         free(there);
     } else skip("there is no drive Q: of a network");
 
+    /* What Windows tells while it moves a file there. Wine has no IFileOperation, so it is told here. */
+    TrashSink sink;
+    trash_sink(&sink);
+    IShellItem *item = NULL;
+    SHCreateItemFromParsingName(a, NULL, &IID_IShellItem, (void **)&item);
+    HRESULT lets = sink.face.lpVtbl->PreDeleteItem(&sink.face, 0x80, item);
+    check("what goes to the bin is let go", lets == S_OK && !sink.refused, "%lx", lets);
+    sink.face.lpVtbl->PostDeleteItem(&sink.face, 0x80, item, E_FAIL, item);
+    sink.face.lpVtbl->PostDeleteItem(&sink.face, 0x80, item, S_OK, NULL);
+    check("what did not go there, or nobody knows where, has no place", !sink.went, "%ls", sink.went);
+    sink.face.lpVtbl->PostDeleteItem(&sink.face, 0x80, item, S_OK, item);
+    check("and what did is where Windows says", sink.went && _wcsicmp(sink.went, a) == 0, "%ls", sink.went ? sink.went : L"nowhere");
+    free(sink.went);
+    lets = sink.face.lpVtbl->PreDeleteItem(&sink.face, 0, item);
+    check("what would be gone for good is not", lets == E_ABORT && sink.refused, "%lx", lets);
+    DROP(item);
+    /* The older call, which is all Wine has, does not say where: the answer is that it is done, and no path. */
+    WCHAR *asked_where = in_folder(L"where.txt");
+    make_file(asked_where, "x");
+    char *aw = narrow(asked_where);
+    o = ask(BN_ASK_TRASH, "t"), out_text(&o, aw), out_u8(&o, 1);
+    s = asked(&o, "t");
+    check("where nobody says where a file went, none is made up", is_done(s) || strncmp(s, "files <", 7) == 0, "%s", s);
+    free(asked_where), free(aw);
+
     o = ask(BN_ASK_TRASH, "t"), out_text(&o, na);
     s = asked(&o, "t");
     check("a file goes to the Recycle Bin", is_done(s) && GetFileAttributesW(a) == INVALID_FILE_ATTRIBUTES, "%s", s);

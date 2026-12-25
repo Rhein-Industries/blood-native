@@ -50,9 +50,13 @@ The library draws again and changes only the native views that differ.
 7. [The window](window.md): its keys and size, a title bar of your own, what is dropped on it
 8. [The desktop around the window](system.md): dialogs, notifications, the panel, links, media keys, displays
 9. [Networking](networking.md): requests, streams, WebSockets, tests without a network
+10. [Pictures and fonts](pictures-and-fonts.md): from files and from memory, how loading stands, a PNG of what shows
+11. [Views of the platform's own](native-elements.md): a map, a camera or a widget that you have as part of an app
+12. [Languages](languages.md): translations, formats, a language chosen in the app, time zones
 
 Then:
 
+- [The components of `base`](elements/README.md): one page for each, with a sample, options, messages and keys
 - [Architecture](architecture.md): how an update travels from your state to the screen
 - [What works where](../README.md#what-works-where): the state of each platform
 - `examples/`: a counter, a task list, an app that works in the background, and a gallery of all components

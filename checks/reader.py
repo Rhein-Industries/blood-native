@@ -121,6 +121,12 @@ def look(process):
     check("and by the lines that the app drew", around(5, Atspi.TextGranularity.LINE) == ("word\nand more", 4, 17), around(5, Atspi.TextGranularity.LINE))
     check("the caret is where it says", text.get_caret_offset(field) == 4 and text.get_n_selections(field) == 0, text.get_caret_offset(field))
 
+    box = said("Color", "combo box")
+    inside = [n for n in walk(box) if role(n) == "text"]
+    check("a field with a list is in a combo box, and both have its name", [n.get_name() for n in inside] == ["Color"], [describe(n) for n in inside])
+    color = inside[0]
+    check("a field with a list says that it is open", has(color, "EXPANDED") and has(color, "EDITABLE"), (has(color, "EXPANDED"), has(color, "EDITABLE")))
+    check("and has its text", text.get_text(color, 0, 4) == "Blue", text.get_text(color, 0, 4))
     group = said("Rust", "grouping")
     said("x + 1", "grouping")
     check("code and figures are read by their names", group is not None)
@@ -156,10 +162,11 @@ def look(process):
     guests = said("Guests", "spin button")
     value.set_current_value(guests, 3)
     check("or the action that it has for that", until(lambda: told.get_name() == "25 increment"), told.get_name())
-    seats = said("Seats", "text")
-    around_it = seats.get_parent()
-    check("a field for a number is in a spin button", role(around_it) == "spin button" and value.get_current_value(around_it) == 7 and value.get_maximum_value(around_it) == 9, describe(around_it))
-    value.set_current_value(around_it, 8)
+    seats = said("Seats", "spin button")
+    check("a field for a number is in a spin button", value.get_current_value(seats) == 7 and value.get_maximum_value(seats) == 9, describe(seats))
+    inside = [n for n in walk(seats) if role(n) == "text"]
+    check("and both have its name", [n.get_name() for n in inside] == ["Seats"], [describe(n) for n in inside])
+    value.set_current_value(seats, 8)
     check("which can be asked for more", until(lambda: told.get_name() == "28 ArrowUp"), told.get_name())
     poem = said("Poem", "text")
     lines = [text.get_string_at_offset(poem, at, Atspi.TextGranularity.LINE).content for at in (0, 5, 6, 10)]

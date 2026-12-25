@@ -1,0 +1,126 @@
+// Ported from nsh crates/nsh-testing/src/trace.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// A record of what each step made the platform send, and what the app asked for in return. Reads
+/// from top to bottom, and is the first thing to look at when a test does something unexpected.
+namespace testing
+
+/// How many steps are kept. The oldest go first.
+priv const KEPT_STEPS: u64 = 500
+
+priv struct Log { steps: Vec<Logged> = [], dropped: u64 = 0 }
+
+priv struct Logged { name: str, items: Vec<Item> = [] }
+
+priv struct Item { text: str, times: u64 = 1 }
+
+priv fn begin(mut log: Log, name: str) {
+    log.steps.push(Logged { name: name.clone() })
+    if log.steps.len() > KEPT_STEPS { log.steps.drop_front(1); log.dropped += 1 }
+}
+
+/// Adds a line to the present step. The same line again only counts.
+priv fn note(mut log: Log, move text: str) {
+    if log.steps.len() == 0 { log.steps.push(Logged { name: "open" }) }
+    let last = log.steps.len() - 1
+    let n = log.steps[last].items.len()
+    if n > 0 && log.steps[last].items[n - 1].text == text { log.steps[last].items[n - 1].times += 1; return }
+    log.steps[last].items.push(Item { text: move text })
+}
+
+priv fn written(log: Log) -> str {
+    let lines: Vec<str> = []
+    if log.dropped > 0 { lines.push("── ${log.dropped} steps before these") }
+    for s in log.steps {
+        lines.push("── ${s.name}")
+        for i in s.items { lines.push(if i.times == 1 { "   ${i.text}" } else { "   ${i.text}, ${i.times} times" }) }
+    }
+    std.text.join(lines, "\n")
+}
+
+/// `x` with at most two digits after the point.
+priv fn shown_number(x: f64) -> str {
+    if x.abs() >= 1000000000000.0 { return "$x" }
+    let r = std.f64.round(x * 100.0) / 100.0
+    if r == std.f64.trunc(r) { std.text.fmt_f64_fixed(if r == 0.0 { 0.0 } else { r }, 0) } else { "$r" }
+}
+
+priv fn shown_point(p: layout.Point) -> str { "${shown_number(p.x)}, ${shown_number(p.y)}" }
+
+priv fn shown_mods(mods: u32) -> str {
+    let out = ""
+    if mods & native.CTRL != 0 { out.push("ctrl+") }
+    if mods & native.ALT != 0 { out.push("alt+") }
+    if mods & native.SHIFT != 0 { out.push("shift+") }
+    if mods & native.SUPER != 0 { out.push("super+") }
+    move out
+}
+
+/// An event in the words of a trace, such as `press page/save`.
+priv fn event_line(s: Screen, scene: native.Scene, e: native.Event) -> str {
+    let on = match scene.find(e.id) { .Some(i) => path_of(s, scene.nodes, i), .None => "view:${e.id}, which is gone" }
+    match e.input {
+        .Press { mods, clicks, .. } => if clicks == 1 { "${shown_mods(mods)}press $on" } else { "${shown_mods(mods)}press $on for the ${nth(clicks)} time" }
+        .Context(at) => "context menu at ${shown_point(at)} in $on"
+        .Hover(on_it) => if on_it { "pointer enters $on" } else { "pointer leaves $on" }
+        .Active(down) => if down { "button goes down on $on" } else { "button comes up on $on" }
+        .Focus { on: got, .. } => if got { "$on gets the focus" } else { "$on loses the focus" }
+        .Key(k) => "key ${shown_mods(k.mods)}${if k.key == " " { "space" } else { k.key }} ${if k.down { "down" } else { "up" }} in $on"
+        .Pointer(p) => "pointer ${match p.phase { .Down => "down", .Move => "moves", .Up => "up", .Cancel => "cancelled", .Hover => "passes" }} at ${shown_point(p.at)} in $on"
+        .Wheel(w) => "wheel by ${shown_number(w.dx)}, ${shown_number(w.dy)}${if w.precise { "" } else { " steps" }} in $on"
+        .Text(t) => "$on now holds ${quoted(t)}"
+        .Select { from, to } => "$from to $to selected in $on"
+        .Submit => "submit $on"
+        .Number(x) => "$on moves to ${shown_number(x)}"
+        .Toggle(v) => if v { "$on turns on" } else { "$on turns off" }
+        .Scroll(at) => "$on scrolls to ${shown_point(at)}"
+        .DragOver(over) => if over { "something is dragged over $on" } else { "nothing is dragged over $on any more" }
+        .Drop { what, at, .. } => "drop ${match what { .Files(paths) => screen_texts(paths), .Text(t) => quoted(t), .Item { kind, value } => "$kind ${quoted(value)}" }} at ${shown_point(at)} on $on"
+        .Link(url) => "press the link $url in $on"
+        .Typed(t) => "${quoted(t)} typed into $on"
+        .Compose { text, .. } => if text.is_empty() { "composing ends in $on" } else { "composing ${quoted(text)} in $on" }
+        .Paste(t) => "paste ${quoted(t)} into $on"
+        .Loaded(ok) => if ok { "the picture of $on is there" } else { "the picture of $on cannot be read" }
+        .Picture(state) => "the picture of $on: $state"
+        .Snapshot(s) => match s { .Png(_) => "a picture was made of $on", .Failed(why) => "no picture of $on: $why" }
+        .Tells { name, .. } => "$on tells ${quoted(name)}"
+        .OwnSize(own) => "$on is ${shown_number(own.w)} by ${shown_number(own.h)} by itself"
+        .Leaves { back } => if back { "the keyboard goes back out of $on" } else { "the keyboard goes on from $on" }
+        .Carried(taken) => if taken { "something took what $on carried" } else { "nothing took what $on carried" }
+        .Post(p) => "post from ${shown_post(p)}"
+        .Ended => "the look of $on has settled"
+        .Action(name) => "the action $name of $on"
+        .Back(b) => if b.phase == .Commit { "back in $on" } else { "back, ${b.phase}, in $on" }
+        .Call { name, .. } => "$name is asked of $on"
+        .Life(_) => "something happens to the app"
+        .LongPress(_) => "long press $on"
+        .AuxClick(p) => "${shown_mods(p.mods)}press $on with button ${p.button}"
+        .Offer { at, .. } => "something is offered at ${shown_point(at)} to $on"
+        .Pasted(g) => "paste ${shown_goods(g)} into $on"
+        .Pan(_) => "a drag goes on in $on"
+        .Pinch(_) => "a pinch goes on in $on"
+        .Scrolling(_) => "$on scrolls in another way"
+        .Zoomed(z) => "$on shows ${shown_number(z)} times its size"
+        .Caret(at) => "the caret of $on is at ${shown_number(at.x)}, ${shown_number(at.y)}"
+        .Composing(t) => if t.is_empty() { "composing ends in $on" } else { "composing ${quoted(t)} in $on" }
+        .Typing(k) => "${quoted(k)} goes to $on"
+        .Edit(what) => "$what in $on"
+        .MenuItem { name, .. } => "$name chosen in the menu of $on"
+        .Dismiss { outside, on: pressed } => if outside { "dismiss $on, for a press ${pressed_at(s, scene, pressed)}" } else { "dismiss $on" }
+    }
+}
+
+/// What was pasted, in a few words.
+priv fn shown_goods(g: native.Goods) -> str {
+    let all: Vec<str> = []
+    if !g.text.is_empty() { all.push(quoted(g.text)) }
+    if !g.html.is_empty() { all.push("HTML") }
+    for l in g.links { all.push(l.clone()) }
+    for f in g.files { all.push(if f.name.is_empty() { f.path.clone() } else { f.name.clone() }) }
+    if all.len() == 0 { "nothing" } else { std.text.join(all, ", ") }
+}
+
+/// Where a press beside an overlay went.
+priv fn pressed_at(s: Screen, scene: native.Scene, id: u64) -> str {
+    match index_of(scene, id) { .Some(i) => "on ${path_of(s, scene.nodes, i)}", .None => "outside" }
+}
+
+priv fn nth(n: u32) -> str { match n { 1 => "first", 2 => "second", 3 => "third", _ => "${n}th" } }

@@ -11,6 +11,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "curl_api.h"
@@ -66,6 +67,10 @@ static CURLSH *kept;         // cookies and TLS sessions
 static CURL *cookie_hand;    // reaches the cookies outside of any call
 static bool forget_cookies;
 static const char *missing;  // why there is no library
+static bool leaving;         // the program ends
+static bool left;            // the thread is done
+static pthread_t thread;
+static pthread_cond_t gone_quiet = PTHREAD_COND_INITIALIZER;
 
 static void load(void) {
     static const char *names[] = {"libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.4.dylib", "/usr/lib/libcurl.4.dylib"};
@@ -196,6 +201,13 @@ static int on_reached(void *of, char *a, char *b, int c, int d) {
     return 0;
 }
 
+// Programs that the app starts must not keep a connection open that it has closed.
+static int on_socket(void *none, int fd, int what) {
+    (void)none, (void)what;
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return 0;
+}
+
 static bool names_header(struct call *c, const char *name) {
     for (struct line *l = c->headers; l; l = l->next) if (!strncasecmp(l->text, name, strlen(name)) && l->text[strlen(name)] == ':') return true;
     return false;
@@ -221,6 +233,7 @@ static void start(struct call *c) {
     // To end a call that still looks for its host without waiting for the answer.
     SET(e, CURLOPT_QUICK_EXIT, 1L);
     SET(e, CURLOPT_TCP_KEEPALIVE, 1L);
+    SET(e, CURLOPT_SOCKOPTFUNCTION, on_socket);
     SET(e, CURLOPT_SSLVERSION, (long)CURL_SSLVERSION_TLSv1_2);
     SET(e, CURLOPT_CONNECTTIMEOUT_MS, c->connect_ms);
     SET(e, CURLOPT_SHARE, c->no_cookies ? NULL : kept);
@@ -235,6 +248,10 @@ static void start(struct call *c) {
     if (c->kind != A_REQUEST) {
         SET(e, CURLOPT_CONNECT_ONLY, 1L);
         SET(e, CURLOPT_HTTPPROXYTUNNEL, 1L);
+        // Within TLS a server is offered HTTP/2, and most take it. A WebSocket begins with HTTP/1.1, and
+        // what a bare connection carries is no HTTP at all.
+        if (c->kind == A_WEBSOCKET) SET(e, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
+        else SET(e, CURLOPT_SSL_ENABLE_ALPN, 0L);
     } else {
         SET(e, CURLOPT_WRITEFUNCTION, on_data);
         SET(e, CURLOPT_WRITEDATA, c);
@@ -261,7 +278,16 @@ static void start(struct call *c) {
             SET(e, CURLOPT_NOBODY, 1L);
         }
         SET(e, CURLOPT_CUSTOMREQUEST, c->method);
+        char *own = NULL;
         for (struct line *l = c->headers; l; l = l->next) {
+            // Those of the app and those that were kept have to stand in one header.
+            if (!strncasecmp(l->text, "Cookie:", 7)) {
+                const char *value = l->text + 7 + strspn(l->text + 7, " ");
+                size_t had = own ? strlen(own) : 0;
+                own = need(realloc(own, had + strlen(value) + 3));
+                snprintf(own + had, strlen(value) + 3, "%s%s", had ? "; " : "", value);
+                continue;
+            }
             // An empty value has to be written with a semicolon, or it would take the header away.
             size_t n = strlen(l->text);
             const char *colon = strchr(l->text, ':');
@@ -275,6 +301,8 @@ static void start(struct call *c) {
                 h->headers = curl.slist_append(h->headers, l->text);
             }
         }
+        if (own && *own) SET(e, CURLOPT_COOKIE, own);
+        free(own);
         SET(e, CURLOPT_HTTPHEADER, h->headers);
     }
 #undef SET
@@ -290,8 +318,11 @@ static uint8_t why_of(int code, long os) {
     case CURLE_SSL_CONNECT_ERROR: case CURLE_SSL_CERTPROBLEM: case CURLE_SSL_CIPHER: case CURLE_PEER_FAILED_VERIFICATION:
     case CURLE_SSL_CACERT_BADFILE: case CURLE_SSL_ISSUER_ERROR: return BN_NET_WHY_TLS;
     case CURLE_OPERATION_TIMEDOUT: return BN_NET_WHY_TIME;
-    case CURLE_PARTIAL_FILE: case CURLE_GOT_NOTHING: case CURLE_SEND_ERROR: case CURLE_RECV_ERROR: return BN_NET_WHY_DROPPED;
-    case CURLE_UNSUPPORTED_PROTOCOL: case CURLE_URL_MALFORMAT: case CURLE_READ_ERROR: return BN_NET_WHY_ASKED;
+    case CURLE_PARTIAL_FILE: case CURLE_GOT_NOTHING: case CURLE_SEND_ERROR: case CURLE_RECV_ERROR:
+    case CURLE_HTTP2: case CURLE_HTTP2_STREAM: return BN_NET_WHY_DROPPED;
+    // The scheme of every address is known, so this one is about the answer.
+    case CURLE_UNSUPPORTED_PROTOCOL: case CURLE_WEIRD_SERVER_REPLY: case CURLE_BAD_CONTENT_ENCODING: return BN_NET_WHY_PROTOCOL;
+    case CURLE_URL_MALFORMAT: case CURLE_READ_ERROR: return BN_NET_WHY_ASKED;
     default: return BN_NET_WHY_OTHER;
     }
 }
@@ -303,6 +334,9 @@ static void say_failure(struct call *c, int code) {
     uint8_t why = why_of(code, os);
     // The answer of a proxy to CONNECT.
     if (strstr(h->words, "CONNECT")) why = why == BN_NET_WHY_TIME ? why : BN_NET_WHY_PROXY;
+    // This is what libcurl says of more than 1 MiB before the body, or of a header beyond its limit. From 8.6
+    // on it is 100, CURLE_TOO_LARGE. Memory that really is missing ends the program elsewhere.
+    if (code == CURLE_OUT_OF_MEMORY || code == 100) return fail(c, BN_NET_WHY_ASKED, "The address or a header is too long");
     fail(c, why, h->words[0] ? h->words : curl.easy_strerror(code));
 }
 
@@ -397,6 +431,13 @@ static void *work(void *none) {
         // Only this thread takes calls out of the list, and new ones come in front.
         struct call *gone = NULL;
         LOCK();
+        if (leaving) {
+            left = true;
+            pthread_cond_signal(&gone_quiet);
+            UNLOCK();
+            free(fds);
+            return NULL;
+        }
         bool forget = forget_cookies;
         forget_cookies = false;
         for (struct call **at = &calls; *at;) {
@@ -449,6 +490,22 @@ static void *work(void *none) {
     return NULL;
 }
 
+// The TLS library takes itself apart when the program ends, and the thread would fall into it. This is
+// said to the system after the library has said its own, so it comes before that.
+static void leave(void) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 2;
+    LOCK();
+    leaving = true;
+    curl.multi_wakeup(multi);
+    while (!left && !pthread_cond_timedwait(&gone_quiet, &lock, &until)) {}
+    bool done = left;
+    UNLOCK();
+    // The TLS library clears up behind a thread while that ends, so this has to be over as well.
+    if (done) pthread_join(thread, NULL);
+}
+
 // Starts the thread at the first call. It stays until the program ends. The lock is held.
 static void start_thread(void) {
     static bool started;
@@ -460,9 +517,8 @@ static void start_thread(void) {
     sigset_t all, before;
     sigfillset(&all);
     pthread_sigmask(SIG_SETMASK, &all, &before);
-    pthread_t thread;
     if (pthread_create(&thread, NULL, work, NULL)) missing = "The system has no thread left";
-    else pthread_detach(thread);
+    else atexit(leave);
     pthread_sigmask(SIG_SETMASK, &before, NULL);
 }
 

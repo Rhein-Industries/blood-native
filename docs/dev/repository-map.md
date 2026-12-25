@@ -13,7 +13,7 @@
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `net/` | Requests, WebSockets and TCP. The hosts in C are in `net/host/`, checks with servers in `net/checks/`. |
 | `packages/` | Models and other packages without platform code, listed below |
-| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/notebook` for the browser, `examples/webreader`, and `examples/gallery` with a page for each component |
+| `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/languages`, `examples/notebook` for the browser, `examples/webreader`, and `examples/gallery` with a page for each component |
 | `checks/` | A program that drives real widgets, checks of the GTK host in C, and measurements of speed and memory |
 | `docs/` | These pages. `docs/samples/` is written from them by a script. |
 | `scripts/` | Checks and generators |
@@ -34,6 +34,7 @@
 | `native/life.blood` | Start, closing, the end, and going on after a mistake |
 | `native/moments.blood` | Timers, changed values, nodes that come and go, ends of transitions |
 | `native/surroundings.blood` | What a host tells about the system, and what the app sets in its place |
+| `native/speech.blood` | The language that the app speaks, and its formats |
 | `native/parts.blood` | Modules, state and values of components, calls to a component |
 | `native/zoom.blood`, `native/ask.blood`, `native/back.blood` | Text size and zoom; appearance, announcements, haptics and more; going back |
 | `native/post.blood` | Messages from and to code outside the window |
@@ -47,6 +48,7 @@
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
 | `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, and fills in the table below |
+| `scripts/docs_test.py` | Tests the check for a page and a gallery entry of each component |
 | `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it; `--check` compares |
 | `scripts/icons.py` | Writes the icons from Lucide's SVG files |
 | `scripts/style-with.py` | Writes `packages/style/with.blood` from the fields of the style structs |
@@ -74,6 +76,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/docks` | Areas of panels in tabs that split, move, dock to the sides and are saved |
 | `packages/draw` | What a canvas paints, as a list of operations that every host can replay |
 | `packages/editing` | Text fields and code editors as models: a rope, selections, undo, movement, commands, keys, languages and input-method text |
+| `packages/hostwire` | Reads what `native` writes for a host with the C header that hosts read it with, and says it in words |
 | `packages/i18n` | Translations with plurals, and numbers, dates, lists and units written in the user's language |
 | `packages/icons` | Lucide's icons as shapes to draw, so they look the same on every platform |
 | `packages/images` | Images and icons: natural size, fitting, loading, caching, animation timing, SVG and an icon set |
@@ -101,6 +104,7 @@ Files that a script wrote say so in their first line. Change the source and run 
 | `packages/tables` | A data table's model: columns, sorting, selection, scrolling, editing and copying, without drawing |
 | `packages/tailwind` | Turns Tailwind CSS classes, such as `flex items-center gap-2 bg-primary/90 hover:bg-primary`, into a typed `style.Style`, by the state, the window and the theme of the moment |
 | `packages/termview` | The model of a terminal view |
+| `packages/texts` | Turns the translation files of an app into Blood code that the compiler checks, and finds their gaps |
 | `packages/textview` | What a text view knows besides drawing: a document's texts with their marks, the selection across them, and what an update leaves as it was |
 | `packages/theme` | Design tokens with a light and a dark value, themes in shadcn's format, Tailwind's scales, and the ready-made look of the base controls |
 | `packages/updater` | Signed self-updates for packaged apps: feeds, downloads, patches, installation, the prompt |

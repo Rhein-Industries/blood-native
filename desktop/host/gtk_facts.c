@@ -110,6 +110,8 @@ static void apply_look(void) {
     } else if (light_theme) {
         gtk_settings_reset_property(s, "gtk-theme-name");
         light_theme = FALSE;
+        /* The desktop may have another one by now. */
+        read_theme(s);
     }
     g_object_get(s, DARK_SETTING, &is, NULL);
     if (is != dark) g_object_set(s, DARK_SETTING, dark, NULL);
@@ -117,10 +119,26 @@ static void apply_look(void) {
     setting--;
 }
 
+static struct { gboolean dark, contrast, still; } told_look;
+
+static void note_look(void) {
+    told_look.dark = bn_system_dark();
+    told_look.contrast = bn_system_contrast();
+    told_look.still = less_motion;
+}
+
+/* What the environment says of it goes to the app if it is another now. */
+static void look_changed(void) {
+    apply_look();
+    if (told_look.dark == bn_system_dark() && told_look.contrast == bn_system_contrast() && told_look.still == less_motion) return;
+    note_look();
+    bn_push_env();
+}
+
 void bn_force_look(uint8_t look) {
     if (look == forced || look > 2) return;
     forced = look;
-    apply_look();
+    look_changed();
 }
 
 static void on_look(GObject *o, GParamSpec *p, gpointer data) {
@@ -128,8 +146,7 @@ static void on_look(GObject *o, GParamSpec *p, gpointer data) {
     if (setting) return;
     if (strcmp(p->name, DARK_SETTING) == 0) g_object_get(o, DARK_SETTING, &own_dark, NULL);
     else read_theme(GTK_SETTINGS(o));
-    apply_look();
-    bn_push_env();
+    look_changed();
 }
 
 /* ---- what the settings portal says ---- */
@@ -169,19 +186,6 @@ static void portal_says(const char *space, const char *key, GVariant *boxed) {
     g_variant_unref(v);
 }
 
-static struct { gboolean dark, contrast, still; } told_look;
-
-/* The rest of what the portal says is in the environment. */
-static void look_changed(void) {
-    tell();
-    apply_look();
-    if (told_look.dark == bn_system_dark() && told_look.contrast == bn_system_contrast() && told_look.still == less_motion) return;
-    told_look.dark = bn_system_dark();
-    told_look.contrast = bn_system_contrast();
-    told_look.still = less_motion;
-    bn_push_env();
-}
-
 static void on_setting(GDBusConnection *c, const char *from, const char *path, const char *iface, const char *signal, GVariant *args, gpointer data) {
     (void)c, (void)from, (void)path, (void)iface, (void)signal, (void)data;
     if (!g_variant_is_of_type(args, G_VARIANT_TYPE("(ssv)"))) return;
@@ -190,6 +194,7 @@ static void on_setting(GDBusConnection *c, const char *from, const char *path, c
     g_variant_get(args, "(&s&sv)", &space, &key, &value);
     portal_says(space, key, value);
     g_variant_unref(value);
+    tell();
     look_changed();
 }
 
@@ -214,6 +219,7 @@ static void on_settings(GObject *o, GAsyncResult *r, gpointer data) {
     }
     g_variant_iter_free(spaces);
     g_variant_unref(v);
+    tell();
     look_changed();
 }
 
@@ -341,8 +347,10 @@ static char *zone;     /* the computer's, as the desktop said last; NULL to look
 static int alarm_fd = -1;
 static guint alarm_source;
 
-/* The name of a time zone, out of a path to its file if it is one. NULL for a rule such as CET-1CEST. */
+/* The name of a time zone, out of a path to its file if it is one. NULL for a rule such as CET-1CEST, but some names
+ * read like one. */
 static const char *zone_name(const char *s) {
+    static const char *const like_rules[] = {"EST5EDT", "CST6CDT", "MST7MDT", "PST8PDT", "GMT0", "GMT+0", "GMT-0", NULL};
     if (*s == ':') s++;
     const char *in = strstr(s, "zoneinfo/");
     if (in) s = in + strlen("zoneinfo/");
@@ -353,7 +361,7 @@ static const char *zone_name(const char *s) {
         if (!g_ascii_isalnum(*c) && !strchr("/_+-", *c)) return NULL;
         digits |= g_ascii_isdigit(*c);
     }
-    return digits && !strchr(s, '/') ? NULL : s;
+    return digits && !strchr(s, '/') && !g_strv_contains(like_rules, s) ? NULL : s;
 }
 
 static char *current_zone(void) {
@@ -389,9 +397,22 @@ static void set_alarm(GTimeZone *z, gint64 now, gint32 offset) {
     timerfd_settime(alarm_fd, TFD_TIMER_ABSTIME | TFD_TIMER_CANCEL_ON_SET, &at, NULL);
 }
 
+/* The clock of a process whose TZ is a rule goes by that, though there is no name to tell. */
+static GTimeZone *rule_zone(void) {
+    const char *tz = g_getenv("TZ");
+    if (!tz || !*tz || strchr(tz, '/') || zone_name(tz)) return NULL;
+    GTimeZone *z = g_time_zone_new_identifier(tz);
+    if (z) return z;
+    /* GLib does not read all of them. */
+    time_t now = time(NULL);
+    struct tm t;
+    return localtime_r(&now, &t) ? g_time_zone_new_offset((gint32)t.tm_gmtoff) : NULL;
+}
+
 static void tell_clock(void) {
     char *name = current_zone(), s[64];
-    GTimeZone *z = *name ? g_time_zone_new_identifier(name) : NULL;
+    GTimeZone *z = rule_zone();
+    if (!z && *name) z = g_time_zone_new_identifier(name);
     if (!z) z = g_time_zone_new_local();
     gint64 now = g_get_real_time();
     gint32 offset = g_time_zone_get_offset(z, g_time_zone_find_interval(z, G_TIME_TYPE_UNIVERSAL, now / G_USEC_PER_SEC));
@@ -482,8 +503,74 @@ static void on_reader_read(GObject *o, GAsyncResult *r, gpointer data) {
 
 static gboolean ending; /* the session may end: a good moment to save, whatever the window shows */
 
+/* On Wayland a window that nobody sees gets no more frames. If one was on its way by then GTK before 4.18 waits for it
+ * without end, and keeps to itself what the desktop says next, such as that the window is suspended. So one that has
+ * painted, and that the user is not in, is asked for another frame some seconds later. If none comes it is hidden. */
+enum { REST_MS = 4000, FRAME_MS = 1000, MISSED = 2 };
+static GdkFrameClock *beat; /* the window's, on Wayland */
+static gint64 painted, asked_at; /* when it painted last, and which frame it was at when it was asked */
+static guint beat_timer;
+static int missed;
+static gboolean stands;
+
+static gboolean on_beat(gpointer data);
+
+static gboolean ask_beat(gpointer data) {
+    (void)data;
+    gint64 rested = (g_get_monotonic_time() - painted) / 1000;
+    beat_timer = 0;
+    if (gtk_window_is_active(GTK_WINDOW(bn_window)) || !gtk_widget_get_mapped(bn_window)) return G_SOURCE_REMOVE;
+    if (rested < REST_MS) { beat_timer = g_timeout_add((guint)(REST_MS - rested + 1), ask_beat, NULL); return G_SOURCE_REMOVE; }
+    missed = 0;
+    asked_at = gdk_frame_clock_get_frame_counter(beat);
+    gdk_frame_clock_request_phase(beat, GDK_FRAME_CLOCK_PHASE_UPDATE);
+    beat_timer = g_timeout_add(FRAME_MS, on_beat, NULL);
+    return G_SOURCE_REMOVE;
+}
+
+/* It has more than one chance, as a program that was busy finds this due together with the frame. */
+static gboolean on_beat(gpointer data) {
+    (void)data;
+    if (gdk_frame_clock_get_frame_counter(beat) == asked_at && ++missed < MISSED) return G_SOURCE_CONTINUE;
+    beat_timer = 0;
+    stands = missed == MISSED;
+    if (stands) bn_life_changed();
+    return G_SOURCE_REMOVE;
+}
+
+static void on_painted(GdkFrameClock *c, gpointer data) {
+    (void)c, (void)data;
+    painted = g_get_monotonic_time();
+    if (!beat_timer && !gtk_window_is_active(GTK_WINDOW(bn_window))) beat_timer = g_timeout_add(REST_MS, ask_beat, NULL);
+}
+
+static void on_frame_begins(GdkFrameClock *c, gpointer data) {
+    (void)c, (void)data;
+    if (!stands) return;
+    stands = FALSE;
+    bn_life_changed();
+}
+
+static void watch_beat(void) {
+    stands = FALSE;
+    if (strcmp(G_OBJECT_TYPE_NAME(gtk_widget_get_display(bn_window)), "GdkWaylandDisplay") != 0) return;
+    beat = g_object_ref(gtk_widget_get_frame_clock(bn_window));
+    g_signal_connect(beat, "before-paint", G_CALLBACK(on_frame_begins), NULL);
+    g_signal_connect(beat, "paint", G_CALLBACK(on_painted), NULL);
+}
+
+static void leave_beat(void) {
+    if (beat_timer) g_source_remove(beat_timer);
+    beat_timer = 0;
+    if (!beat) return;
+    g_signal_handlers_disconnect_by_func(beat, on_frame_begins, NULL);
+    g_signal_handlers_disconnect_by_func(beat, on_painted, NULL);
+    g_clear_object(&beat);
+}
+
 static gboolean is_hidden(void) {
     if (!gtk_widget_get_visible(bn_window)) return bn_is_shown() || bn_starts_hidden();
+    if (stands) return TRUE;
     GdkSurface *s = gtk_native_get_surface(GTK_NATIVE(bn_window));
     /* The second is for one that lies behind others or in another workspace, where the desktop says so. */
     return GDK_IS_TOPLEVEL(s) && gdk_toplevel_get_state(GDK_TOPLEVEL(s)) & (GDK_TOPLEVEL_STATE_MINIMIZED | GDK_TOPLEVEL_STATE_SUSPENDED);
@@ -563,6 +650,7 @@ void bn_facts_open(void) {
     tell_customs();
     tell_version();
     tell_clock();
+    watch_beat();
     bn_tell_text_scale();
     bn_life_changed();
     g_bus_get(G_BUS_TYPE_SESSION, going, on_session, NULL);
@@ -573,9 +661,7 @@ void bn_facts_open(void) {
     guint timer = g_timeout_add(100, on_late, &late);
     while (!portal_answered && !late) g_main_context_iteration(NULL, TRUE);
     if (!late) g_source_remove(timer);
-    told_look.dark = bn_system_dark();
-    told_look.contrast = bn_system_contrast();
-    told_look.still = less_motion;
+    note_look();
     tell();
 }
 
@@ -591,6 +677,7 @@ void bn_facts_close(void) {
     g_cancellable_cancel(going);
     g_clear_object(&going);
     bn_session_close();
+    leave_beat();
     unlisten(&session, &session_ears);
     unlisten(&machine, &machine_ears);
     if (alarm_source) g_source_remove(alarm_source);

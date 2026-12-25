@@ -45,7 +45,8 @@ def walk(node):
 
 
 def role(node):
-    return node.get_role_name().removeprefix("push ")
+    """What it is. GTK before 4.18 calls a group a panel."""
+    return {"push button": "button", "panel": "grouping"}.get(node.get_role_name(), node.get_role_name())
 
 
 def has(node, state):
@@ -65,10 +66,13 @@ def main():
     process = subprocess.Popen([sys.argv[1], "reader"], stderr=subprocess.PIPE, text=True)
     try:
         look(process)
-        check("the app is still there", process.poll() is None)
+        code = process.poll()
+        check("the app is still there", code is None, f"it ended with {code}")
     finally:
         process.kill()
         said = process.communicate()[1]
+        if failed:
+            print(said[-3000:], flush=True)
     complaints = [line for line in said.splitlines() if re.match(r"\s+(Gtk|GLib|GObject|Gdk|Pango)\b.*:", line) or "Sanitizer" in line]
     check("GTK had nothing to complain about", not complaints, "\n       ".join(complaints[:5]))
     return 1 if failed else 0
@@ -120,8 +124,8 @@ def look(process):
     color = said("Color", "text")
     check("a field with a list says that it is open", has(color, "EXPANDED") and has(color, "EDITABLE"), (has(color, "EXPANDED"), has(color, "EDITABLE")))
     check("and has its text", text.get_text(color, 0, 4) == "Blue", text.get_text(color, 0, 4))
-    group = said("Rust", "panel")
-    said("x + 1", "panel")
+    group = said("Rust", "grouping")
+    said("x + 1", "grouping")
     check("code and figures are read by their names", group is not None)
     page = said("Page 2", "link")
     check("the page that is open says so", "current page" in page.get_description(), page.get_description())
@@ -130,12 +134,12 @@ def look(process):
     check("and what else there is to say", menu.get_description() == "Has six entries, Opens the menu", menu.get_description())
     letter = said("A letter", "list item")
     check("the app's own actions are offered in words", {a.split(".")[-1] for a in actions(letter)} == {"Put it away", "delete"}, actions(letter))
-    card = said("The whole card", "panel")
+    card = said("The whole card", "grouping")
     check("what is read as one hides what is in it", card.get_child_count() == 0 and find("Inside") is None, card.get_child_count())
     said("Anna 3 letters", "list item")
     said("Results", "heading")
     rows = next((n for n in walk(app) if n.get_name() == "Rows"), None)
-    check("rows have a group", rows is not None and role(rows) not in ("filler", "panel", "unknown"), rows and describe(rows))
+    check("rows have a group", rows is not None and role(rows) not in ("filler", "unknown"), rows and describe(rows))
     slider = said("Volume", "slider")
     value = Atspi.Value
     check("a slider that the app draws has a number", (value.get_current_value(slider), value.get_maximum_value(slider)) == (30.0, 100.0), value.get_current_value(slider))
@@ -152,6 +156,18 @@ def look(process):
     value.set_current_value(slider, 29)
     check("and one for less", until(lambda: told.get_name() == "13 ArrowDown"), told.get_name())
 
+    guests = said("Guests", "spin button")
+    value.set_current_value(guests, 3)
+    check("or the action that it has for that", until(lambda: told.get_name() == "25 increment"), told.get_name())
+    seats = said("Seats", "text")
+    around_it = seats.get_parent()
+    check("a field for a number is in a spin button", role(around_it) == "spin button" and value.get_current_value(around_it) == 7 and value.get_maximum_value(around_it) == 9, describe(around_it))
+    value.set_current_value(around_it, 8)
+    check("which can be asked for more", until(lambda: told.get_name() == "28 ArrowUp"), told.get_name())
+    poem = said("Poem", "text")
+    lines = [text.get_string_at_offset(poem, at, Atspi.TextGranularity.LINE).content for at in (0, 5, 6, 10)]
+    check("a caret at the end of a line is in that line, whatever the letters", lines == ["Zwölf", "Zwölf", "שלום", "שלום"], lines)
+
     steps = find("Steps")
 
     def hears(step, want):
@@ -167,14 +183,26 @@ def look(process):
     check("or at once, if it says so", hears("urgent", ("Third message", 2)), heard)
     check("the app says something at once", hears("announce at once", ("Said at once", 2)), heard)
     check("or when there is time", hears("announce", ("Said politely", 1)), heard)
+    check("what is added to a live part is read", hears("add", ("New here", 1)), heard)
     heard.clear()
     act(steps, "read heading")
     heading = find("Results")
     until(lambda: heard or has(heading, "FOCUSED"))
     # GTK before 4.18 has no focus for screen readers alone.
-    check("a screen reader goes on from a heading", has(heading, "FOCUSED") or [h[0] for h in heard] == ["Results"], heard)
+    alone = has(heading, "FOCUSED")
+    check("a screen reader goes on from a heading" + (", which has its focus" if alone else ""), alone != ([h[0] for h in heard] == ["Results"]), heard)
     act(steps, "read field")
     check("and from a field with the keyboard", until(lambda: told.get_name() == "4 focus" or has(field, "FOCUSED")), told.get_name())
+    check("which leaves the heading then", until(lambda: not has(heading, "FOCUSED")))
+    # GTK takes this from 4.22 on.
+    try:
+        takes = text.set_caret_offset(poem, 8)
+    except GLib.Error:
+        takes = False
+    if takes:
+        check("a reader moves the caret", until(lambda: told.get_name() == "26 selects 11 11"), told.get_name())
+        text.add_selection(poem, 6, 8) or text.set_selection(poem, 0, 6, 8)
+        check("and selects", until(lambda: told.get_name() == "26 selects 7 11"), told.get_name())
     changes.clear()
     act(steps, "type")
     until(lambda: any("caret" in c[0] for c in changes))

@@ -116,11 +116,7 @@ static void stop(BnView *v) {
     m->rests_at = 0;
 }
 
-static gboolean can_move(BnView *v) {
-    gboolean on = TRUE;
-    g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-enable-animations", &on, NULL);
-    return on && gtk_widget_get_mapped(GTK_WIDGET(v)) && gtk_widget_get_frame_clock(GTK_WIDGET(v));
-}
+static gboolean can_move(BnView *v) { return bn_moves() && gtk_widget_get_mapped(GTK_WIDGET(v)) && gtk_widget_get_frame_clock(GTK_WIDGET(v)); }
 
 static void show_zoom(BnView *v, float zoom) {
     if (zoom == v->zoom) return;

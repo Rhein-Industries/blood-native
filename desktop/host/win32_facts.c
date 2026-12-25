@@ -199,18 +199,27 @@ static void clock_time(void) {
 
 /* ---- what the computer is ---- */
 
-static void version(void) {
+static BOOL read_version(OSVERSIONINFOW *v) {
     /* The other functions lie to programs that do not know the version they run on. */
     typedef LONG (WINAPI *Get)(OSVERSIONINFOW *);
-    OSVERSIONINFOW v;
     Get get;
-    char s[40];
     HMODULE m = GetModuleHandleW(L"ntdll.dll");
     FARPROC p = m ? GetProcAddress(m, "RtlGetVersion") : NULL;
     memcpy(&get, &p, sizeof get);
-    memset(&v, 0, sizeof v);
-    v.dwOSVersionInfoSize = sizeof v;
-    if (!get || get(&v) != 0) return;
+    memset(v, 0, sizeof *v);
+    v->dwOSVersionInfoSize = sizeof *v;
+    return get && get(v) == 0;
+}
+
+DWORD bn_build(void) {
+    OSVERSIONINFOW v;
+    return read_version(&v) ? v.dwBuildNumber : 0;
+}
+
+static void version(void) {
+    OSVERSIONINFOW v;
+    char s[40];
+    if (!read_version(&v)) return;
     snprintf(s, sizeof s, "%lu.%lu.%lu", v.dwMajorVersion, v.dwMinorVersion, v.dwBuildNumber);
     fact("version", s);
 }
@@ -464,7 +473,7 @@ void bn_facts_start(HWND w) {
     static BOOL asked;
     for (int i = 0; i < MOST_FACTS; i++) { free(known[i].value); known[i].name = NULL; known[i].value = NULL; }
     char can[60];
-    snprintf(can, sizeof can, "hide tray%s%s", bn_access_can_announce() ? " announce" : "", is_package() ? " app-settings" : "");
+    snprintf(can, sizeof can, "hide tray stick%s%s", bn_access_can_announce() ? " announce" : "", is_package() ? " app-settings" : "");
     fact("can", can);
     fact("device", "desktop");
     version();

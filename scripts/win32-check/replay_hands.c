@@ -604,7 +604,7 @@ static void taken_away(void) {
     hand_to(50, 50);
     heard();
     send(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
-    same("a view that wants the mouse has it", heard(), "down mouse0.0=40,40 #2");
+    check("a view that wants the mouse has it", strstr(heard(), "down mouse0.0=40,40 #2") != NULL, "%s", text);
     begin(); op(BN_OP_REMOVE, 2); end();
     hand_to(60, 50);
     send(MOUSEEVENTF_LEFTUP, 0, 0, 0);

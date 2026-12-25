@@ -124,10 +124,19 @@ final class Services {
     // ---- requests ----
 
     static boolean takes(String of) {
-        return of.equals(SYSTEM) || of.equals(ANDROID);
+        return of.equals(SYSTEM) || of.equals(ANDROID) || of.equals(Reads.FILES);
     }
 
     void ask(String of, byte[] ask) {
+        if (of.equals(Reads.FILES)) {
+            Program to = view.program();
+            Context app = context().getApplicationContext();
+            worker.execute(() -> {
+                byte[] answer = Reads.answer(app, ask);
+                if (answer != null) tell(to, of, answer);
+            });
+            return;
+        }
         Wire in = new Wire(ask);
         int kind;
         String tag;

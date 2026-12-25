@@ -183,6 +183,7 @@ const offers = {
 export const tells = {
   location: (page) => page.host.site.here,
   data: (page) => page.data,
+  log: (page, [level, line]) => { console[level](line) },
   offers: (page, [what]) => (offers[what]?.() ? '1' : ''),
   say: (page, [name, isText], bytes) => (page.sockets.send(name, isText ? text.decode(bytes) : bytes) ? '1' : ''),
   unsent: (page, [name]) => String(page.sockets.unsent(name)),

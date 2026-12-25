@@ -72,7 +72,8 @@ enum {
     BN_ASK_SAVE = 2,
     BN_ASK_OPEN_PATH = 3, /* text path */
     BN_ASK_REVEAL = 4,    /* text path */
-    BN_ASK_TRASH = 5,     /* text path */
+    /* text path; flag "say where it went": then FILES with that one path, where the system says it, else DONE */
+    BN_ASK_TRASH = 5,
     BN_ASK_OPEN_URL = 6,  /* text URL, one that is safe to open: Blood refuses `file:` and the like */
     /* text title, text, texts buttons, u32 cancel button, u32 preferred one; flag "field", and if it is 1 text
      * content, text shown while it is empty, flag "hidden", flag "needed"; u32 the button that loses something; flag "as a list of

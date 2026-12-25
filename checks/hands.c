@@ -245,6 +245,11 @@ static void zooms(void) {
     Got w = {0};
     while (w.kind != BN_EV_WHEEL && (w = next(300)).kind) {}
     check(w.kind == BN_EV_WHEEL && w.id == 3 && w.b == -1 && !strcmp(w.text, "50\x1f" "50\x1f" "370\x1f" "50"), "which goes to a view that asks for pinches, with its place");
+    begin(); wants(2, BN_WANTS_WHEEL); tell(BN_OP_ZOOM_TO); u64(1); f32(1); f32(0); f32(0); u8(0); end(); heard(NULL);
+    x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Control_L), 1, 0); point_at(2, 50, 50); turn(-1); x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Control_L), 0, 0); XSync(screen, False);
+    for (w.kind = 0; w.kind != BN_EV_WHEEL && (w = next(300)).kind;) {}
+    check(w.kind == BN_EV_WHEEL && w.id == 2 && w.mods == BN_CTRL && bn_find(1)->zoom == 1, "or to one further in that asks for the wheel, and what is around it does not zoom");
+    heard(NULL);
     bn_pad_pinch(BN_PINCH_START, 340, 50, 1, 0); bn_pad_pinch(BN_PINCH_MOVE, 340, 50, 1.5, 10); bn_pad_pinch(BN_PINCH_MOVE, 340, 50, 2, 5); bn_pad_pinch(BN_PINCH_END, 340, 50, 1, 0);
     expect("3 pinch 0 1.00 0, 3 pinch 1 2.00 15, 3 pinch 2 2.00 15", "a pinch on a touchpad comes with how far it turned");
     bn_pad_pinch(BN_PINCH_START, 150, 150, 1, 0); bn_pad_pinch(BN_PINCH_MOVE, 150, 150, 0.01, 0); bn_pad_pinch(BN_PINCH_END, 150, 150, 1, 0);
@@ -330,6 +335,19 @@ static void settings(void) {
     begin(); typing(1, (Ways){.flags = 2}); end();
     drain(50); point_at(1, 20, 20); click(1); spin(100);
     check(gtk_editable_get_selection_bounds(GTK_EDITABLE(t), NULL, NULL), "also from a press");
+    int from = 0, to = 0;
+    for (int with_shift = 0; with_shift < 2; with_shift++) {
+        begin(); tell(BN_OP_BLUR); end();
+        gtk_editable_select_region(GTK_EDITABLE(t), 0, 0); rest();
+        if (with_shift) { x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 1, 0); XSync(screen, False); }
+        point_at(1, 20, 20); button(1, TRUE); spin(100);
+        if (!with_shift) { point_at(1, 35, 20); spin(50); }
+        button(1, FALSE); spin(100);
+        if (with_shift) { x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 0, 0); XSync(screen, False); }
+        gtk_editable_get_selection_bounds(GTK_EDITABLE(t), &from, &to);
+        if (with_shift) check(from == 0 && to > 0 && to < 5, "or with Shift goes on from where the caret was");
+        else check(from > 0 && to > from, "but one that selects by itself keeps what it took");
+    }
     clear();
 }
 
@@ -402,6 +420,11 @@ static void menus(void) {
     g_value_init(&v, G_TYPE_STRING);
     check(p && gdk_content_provider_get_value(p, &v, NULL) && !g_strcmp0(g_value_get_string(&v), "read"), "a copy without a field takes what is selected on the page");
     g_value_unset(&v);
+    begin(); tell(BN_OP_MENU); u64(1); u16(1); str("snake_case"); str("Find snake_case"); end();
+    m = gtk_text_get_extra_menu(GTK_TEXT(bn_find(1)->edit));
+    char *shown = NULL;
+    check(g_menu_model_get_item_attribute(m, 0, "label", "s", &shown) && !strcmp(shown, "Find snake__case"), "an underscore in the name of one is shown, and is no sign of a key");
+    g_free(shown);
     begin(); tell(BN_OP_MENU); u64(1); u16(0); end();
     check(!gtk_text_get_extra_menu(GTK_TEXT(bn_find(1)->edit)), "items can be taken back");
     clear();
@@ -478,6 +501,18 @@ static void held_down(void) {
     heard(NULL);
     type(XF86XK_AudioPlay, 0); type(XF86XK_AudioRaiseVolume, 0); type(XF86XK_Forward, 0);
     expect("1 key MediaPlayPause, 1 key AudioVolumeUp, 1 key BrowserForward", "keys for music, the volume and the browser have their names");
+    unsigned code = XKeysymToKeycode(screen, GDK_KEY_F9);
+    KeySym was = GDK_KEY_F9, odd[] = {GDK_KEY_dead_acute, GDK_KEY_ISO_Level3_Shift, GDK_KEY_Multi_key, GDK_KEY_Meta_L, 0x1008ff45};
+    const char *const say[] = {"1 key Dead", "1 key AltGraph", "1 key Compose", "1 key Alt", "1 key Unidentified"};
+    gboolean all = TRUE;
+    for (int i = 0; i < 5; i++) {
+        XChangeKeyboardMapping(screen, (int)code, 1, &odd[i], 1); XSync(screen, False); spin(200);
+        x_key(screen, code, 1, 0); x_key(screen, code, 0, 0); XSync(screen, False);
+        const char *got = heard(NULL);
+        if (strcmp(got, say[i])) { all = FALSE; fprintf(stderr, "      %s, not %s\n", got, say[i]); }
+    }
+    XChangeKeyboardMapping(screen, (int)code, 1, &was, 1); XSync(screen, False); spin(300);
+    check(all, "one that types nothing by itself is a key as well");
     clear();
     one_field(FALSE, "", (Ways){0});
     type(GDK_KEY_a, 0);

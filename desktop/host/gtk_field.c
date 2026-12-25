@@ -29,6 +29,8 @@ static gboolean selection_of(BnView *v, int *from, int *to) {
     return some;
 }
 
+gboolean bn_field_has_selection(BnView *v) { int from, to; return v->edit && selection_of(v, &from, &to); }
+
 gboolean bn_field_writes(BnView *v) {
     return v->edit && gtk_widget_is_sensitive(v->edit) && (is_line(v) ? gtk_editable_get_editable(GTK_EDITABLE(v->edit)) : gtk_text_view_get_editable(GTK_TEXT_VIEW(v->edit)));
 }
@@ -339,7 +341,11 @@ void bn_view_set_items(BnView *v, BnIn *in) {
     for (; n && !in->bad; n--) {
         BnAction a = bn_action(in);
         char *name = bn_dup(a.name), *label = bn_dup(a.label);
-        GMenuItem *one = g_menu_item_new(*label ? label : name, NULL);
+        /* GTK takes a single _ for the sign of a letter to press. */
+        GString *shown = g_string_new(*label ? label : name);
+        g_string_replace(shown, "_", "__", 0);
+        GMenuItem *one = g_menu_item_new(shown->str, NULL);
+        g_string_free(shown, TRUE);
         g_menu_item_set_action_and_target(one, "items.item", "s", name);
         g_menu_append_item(all, one);
         g_object_unref(one);

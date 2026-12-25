@@ -120,15 +120,23 @@ static BnView *focus_view(void) {
 }
 
 typedef struct { uint64_t id; guint64 born; } Asked;
-static gpointer asked_of(BnView *v) { Asked a = {v->id, v->born}; return g_memdup2(&a, sizeof a); }
 
-static gboolean on_select_all(gpointer data) {
-    Asked *a = data;
-    BnView *v = bn_find(a->id);
-    if (v && v->born == a->born && v == focus_view()) bn_field_select_all(v);
-    g_free(a);
+/* The field that a press has brought the focus to, and that selects all then. That waits until the press is over, as
+ * one that goes on selects by itself. */
+static Asked fills;
+static guint lifting;
+
+static gboolean on_lifted(gpointer data) {
+    (void)data;
+    lifting = 0;
+    BnView *v = fills.id ? bn_find(fills.id) : NULL;
+    if (v && v->born == fills.born && v == focus_view() && !bn_field_has_selection(v)) bn_field_select_all(v);
+    fills.id = 0;
     return G_SOURCE_REMOVE;
 }
+
+/* GTK's widget sees the release after this, and may get the focus only then. */
+void bn_pointer_lifted(void) { if (!lifting) lifting = g_idle_add(on_lifted, NULL); }
 
 void bn_focus_moved(void) {
     if (bn_applying || !bn_window) return;
@@ -137,6 +145,7 @@ void bn_focus_moved(void) {
     type_into(v && v->wants & BN_WANTS_TEXT ? v : NULL);
     if (v == old) return;
     bn_reader_leaves();
+    fills.id = 0;
     focused = v ? v->id : 0;
     focused_born = v ? v->born : 0;
     if (space_on && old && old->id == space_on) bn_set_active(old, FALSE);
@@ -147,8 +156,7 @@ void bn_focus_moved(void) {
     if (v && v->wants & BN_WANTS_FOCUS) bn_push((BnEvent){.kind = BN_EV_FOCUS, .id = v->id, .a = 1, .b = told_ring});
     if (!v || !v->edit) return;
     bn_field_caret(v);
-    /* The press that brought the focus still sets the caret. */
-    if (v->typing.select_on_focus && bn_mouse_is_down()) g_idle_add(on_select_all, asked_of(v));
+    if (v->typing.select_on_focus && bn_is_pressing()) fills = (Asked){v->id, v->born};
 }
 
 /* A ring goes with a click and comes with a key, also while the focus stays where it is. */
@@ -676,7 +684,7 @@ gboolean bn_press_beside(GtkWidget *hit, BnView *on, gboolean leaves) {
 
 /* ---- keys ---- */
 
-/* The names are those of KeyboardEvent.key on the web. */
+/* The names are those of KeyboardEvent.key on the web. Alt with Shift is Meta on most keyboards of X11. */
 static const char *key_name(guint key, char buf[8]) {
     static const struct { guint key; const char *name; } names[] = {
         {GDK_KEY_Return, "Enter"}, {GDK_KEY_KP_Enter, "Enter"}, {GDK_KEY_ISO_Enter, "Enter"}, {GDK_KEY_Tab, "Tab"}, {GDK_KEY_KP_Tab, "Tab"}, {GDK_KEY_ISO_Left_Tab, "Tab"},
@@ -686,7 +694,7 @@ static const char *key_name(guint key, char buf[8]) {
         {GDK_KEY_Home, "Home"}, {GDK_KEY_End, "End"}, {GDK_KEY_Page_Up, "PageUp"}, {GDK_KEY_Page_Down, "PageDown"},
         {GDK_KEY_KP_Home, "Home"}, {GDK_KEY_KP_End, "End"}, {GDK_KEY_KP_Page_Up, "PageUp"}, {GDK_KEY_KP_Page_Down, "PageDown"},
         {GDK_KEY_Shift_L, "Shift"}, {GDK_KEY_Shift_R, "Shift"}, {GDK_KEY_Control_L, "Control"}, {GDK_KEY_Control_R, "Control"},
-        {GDK_KEY_Alt_L, "Alt"}, {GDK_KEY_Alt_R, "Alt"}, {GDK_KEY_Super_L, "Meta"}, {GDK_KEY_Super_R, "Meta"}, {GDK_KEY_Menu, "ContextMenu"},
+        {GDK_KEY_Alt_L, "Alt"}, {GDK_KEY_Alt_R, "Alt"}, {GDK_KEY_Meta_L, "Alt"}, {GDK_KEY_Meta_R, "Alt"}, {GDK_KEY_ISO_Level3_Shift, "AltGraph"}, {GDK_KEY_Multi_key, "Compose"}, {GDK_KEY_Super_L, "Meta"}, {GDK_KEY_Super_R, "Meta"}, {GDK_KEY_Menu, "ContextMenu"},
         {GDK_KEY_Caps_Lock, "CapsLock"}, {GDK_KEY_Num_Lock, "NumLock"}, {GDK_KEY_Scroll_Lock, "ScrollLock"}, {GDK_KEY_Print, "PrintScreen"}, {GDK_KEY_Pause, "Pause"}, {GDK_KEY_Help, "Help"},
         {GDK_KEY_Clear, "Clear"}, {GDK_KEY_Undo, "Undo"}, {GDK_KEY_Redo, "Redo"}, {GDK_KEY_Cut, "Cut"}, {GDK_KEY_Copy, "Copy"}, {GDK_KEY_Paste, "Paste"},
         {GDK_KEY_ZoomIn, "ZoomIn"}, {GDK_KEY_ZoomOut, "ZoomOut"}, {GDK_KEY_Eject, "Eject"}, {GDK_KEY_MonBrightnessUp, "BrightnessUp"}, {GDK_KEY_MonBrightnessDown, "BrightnessDown"},
@@ -698,10 +706,16 @@ static const char *key_name(guint key, char buf[8]) {
     for (size_t i = 0; i < G_N_ELEMENTS(names); i++) if (names[i].key == key) return names[i].name;
     if (key >= GDK_KEY_F1 && key <= GDK_KEY_F24) { g_snprintf(buf, 8, "F%u", key - GDK_KEY_F1 + 1); return buf; }
     gunichar c = gdk_keyval_to_unicode(key);
-    if (!c || g_unichar_iscntrl(c)) return NULL;
+    const char *own = gdk_keyval_name(key);
+    /* The app may still know it by its place. */
+    if (own && g_str_has_prefix(own, "dead_")) return "Dead";
+    if (!c || g_unichar_iscntrl(c)) return "Unidentified";
     buf[g_unichar_to_utf8(c, buf)] = 0;
     return buf;
 }
+
+/* A key that says nothing by itself: an input method may make something of it. */
+static gboolean is_nameless(const char *name) { return !strcmp(name, "Dead") || !strcmp(name, "Compose") || !strcmp(name, "Unidentified"); }
 
 /* The key's place, as the web names it. X11 and Wayland number keys as the kernel does, from 8. */
 static const char *place_name(guint code) {
@@ -759,7 +773,7 @@ static void base_text(GtkEventControllerKey *k, guint code, char buf[8]) {
 }
 
 static gboolean is_modifier(const char *name) {
-    return !strcmp(name, "Shift") || !strcmp(name, "Control") || !strcmp(name, "Alt") || !strcmp(name, "Meta") || !strcmp(name, "CapsLock");
+    return !strcmp(name, "Shift") || !strcmp(name, "Control") || !strcmp(name, "Alt") || !strcmp(name, "Meta") || !strcmp(name, "AltGraph") || !strcmp(name, "CapsLock");
 }
 
 /* What is held once a key went down or up. GTK tells what was held before. */
@@ -1041,7 +1055,7 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
     uint32_t mods = name ? mods_after(name, state, TRUE) : bn_mods_from(state);
     if (!answered) repeats = goes_down(code);
     gboolean writes = v && (v->edit || v == typed_into), composes = v && (v->composing || (v == typed_into && composed));
-    if (writes && name && !answered && !composes && !v->typing.secret && !is_modifier(name) && is_taken(k, code, name, mods)) {
+    if (writes && name && !answered && !composes && !v->typing.secret && !is_modifier(name) && !is_nameless(name) && is_taken(k, code, name, mods)) {
         note_key(name, mods);
         waiting = gdk_event_ref(gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(k)));
         char *text = key_text(k, code, name, mods);
@@ -1057,12 +1071,14 @@ static gboolean on_key_first(GtkEventControllerKey *k, guint key, guint code, Gd
         /* GTK would put the menu of a field where nobody sees it. */
         if ((!strcmp(name, "ContextMenu") || (!strcmp(name, "F10") && mods == BN_SHIFT)) && !is_in_window(v)) return TRUE;
         if (!strcmp(name, "Enter") && bn_field_sends(v, mods)) {
+            /* An input method may choose a word with it, also when it shows none in the field. */
+            if (gtk_text_view_im_context_filter_keypress(GTK_TEXT_VIEW(v->edit), gtk_event_controller_get_current_event(GTK_EVENT_CONTROLLER(k)))) return TRUE;
             bn_field_typed(v, name);
             if (!repeats) bn_field_submit(v);
             return TRUE;
         }
         gboolean apps = is_plain_tab(name, mods) || (!strcmp(name, "Backspace") && !mods && bn_field_at_start(v)) || sends_field(v, name, mods);
-        if (v->edit && !is_modifier(name) && !is_plain_tab(name, mods) && !(mods & (BN_CTRL | BN_ALT | BN_SUPER))) bn_field_typed(v, name);
+        if (v->edit && !is_modifier(name) && !is_nameless(name) && !is_plain_tab(name, mods) && !(mods & (BN_CTRL | BN_ALT | BN_SUPER))) bn_field_typed(v, name);
         if (!apps || answered) return FALSE;
     } else if (answered) return TRUE;
     send_key(k, code, name, mods, TRUE, repeats);
@@ -1203,6 +1219,9 @@ void bn_input_close(void) {
     drop_events();
     set_pressed(NULL);
     bn_touch_close();
+    if (lifting) g_source_remove(lifting);
+    lifting = 0;
+    fills.id = 0;
     forget_waiting();
     typing_goal = 0;
     leave_nowhere();

@@ -240,6 +240,8 @@ void bn_push_wheel(BnView *v, double x, double y, double dx, double dy, gboolean
 /* The core says whose a finger is, or with 0 that it may scroll. */
 void bn_finger_given(uint32_t id, uint64_t to);
 gboolean bn_mouse_is_down(void);
+gboolean bn_is_pressing(void);     /* the main button or a finger is down, and Shift is not */
+void bn_pointer_lifted(void);
 graphene_point_t bn_pointer_place(void);
 /* The view that has the press of the main button for itself, or NULL. */
 BnView *bn_mouse_raw(void);
@@ -278,6 +280,7 @@ void bn_reveal(BnView *v);
 void bn_field_set(BnView *v, BnIn *in);
 void bn_field_restyle(BnView *v);
 void bn_field_release(BnView *v);
+gboolean bn_field_has_selection(BnView *v);
 gboolean bn_field_writes(BnView *v);
 gboolean bn_field_at_start(BnView *v);
 gboolean bn_field_way(BnView *v, double dy); /* whether it can scroll that way itself */

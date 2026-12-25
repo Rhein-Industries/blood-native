@@ -103,6 +103,9 @@ static struct {
 
 gboolean bn_mouse_is_down(void) { return mouse.down != 0; }
 
+static gboolean any_finger(void);
+gboolean bn_is_pressing(void) { return (mouse.down & 1 || any_finger()) && !(mods_now & BN_SHIFT); }
+
 BnView *bn_mouse_raw(void) {
     BnView *v = mouse.down & 1 ? held(mouse.raw[MAIN]) : NULL;
     return v && !v->shares ? v : NULL;
@@ -162,7 +165,7 @@ static void ends(uint32_t button, uint32_t phase) {
     tell_mouse(button, phase, 1);
     mouse.raw[button] = (Ref){0, 0};
     for (uint32_t i = 0; button == mouse.moves && i < BUTTONS; i++) if (mouse.down & 1u << i) { mouse.moves = i; break; }
-    if (button == MAIN) let_go(&mouse.gesture);
+    if (button == MAIN) { let_go(&mouse.gesture); bn_pointer_lifted(); }
 }
 
 void bn_mouse_up(uint32_t button, double x, double y) {
@@ -208,6 +211,11 @@ typedef struct {
 } Finger;
 
 static Finger fingers[FINGERS];
+
+static gboolean any_finger(void) {
+    for (int i = 0; i < FINGERS; i++) if (fingers[i].key) return TRUE;
+    return FALSE;
+}
 
 /* Two fingers that zoom a view: how far they were apart, and what of the content was between them. */
 static struct { double span, zoom; graphene_point_t of; } pinch;
@@ -518,6 +526,7 @@ static void goes_up(Finger *f, int phase, double now) {
     let_go(&f->gesture);
     g_free(f->link);
     memset(f, 0, sizeof *f);
+    bn_pointer_lifted();
 }
 
 gboolean bn_finger(gpointer key, int phase, double x, double y, double now) {
@@ -587,15 +596,19 @@ void bn_finger_given(uint32_t id, uint64_t to) {
 static struct { Ref on; double scale, turn, zoom; graphene_point_t of; } pad;
 
 /* Whoever is nearest: a view that asks for pinches, or one that zooms by itself. */
-static BnView *pinched(double x, double y) {
+static BnView *pinched(double x, double y, gboolean by_wheel) {
     GtkWidget *hit;
-    for (BnView *v = view_at(x, y, &hit); v; v = around(v)) if ((v->wants & BN_WANTS_PINCH && !(v->wants & BN_DISABLED)) || (bn_zooms(v) && v->how.by_user)) return v;
+    for (BnView *v = view_at(x, y, &hit); v; v = around(v)) {
+        if ((v->wants & BN_WANTS_PINCH && !(v->wants & BN_DISABLED)) || (bn_zooms(v) && v->how.by_user)) return v;
+        /* One further in that asks for the wheel gets it with Ctrl, too. */
+        if (by_wheel && v->wants & BN_WANTS_WHEEL && !(v->wants & BN_DISABLED)) return NULL;
+    }
     return NULL;
 }
 
 gboolean bn_pad_pinch(uint32_t phase, double x, double y, double scale, double turn) {
     if (phase == BN_PINCH_START) {
-        BnView *v = pinched(x, y);
+        BnView *v = pinched(x, y, FALSE);
         pad.on = ref(v);
         pad.turn = 0;
         if (!v) return FALSE;
@@ -632,7 +645,7 @@ void bn_push_wheel(BnView *v, double x, double y, double dx, double dy, gboolean
 }
 
 gboolean bn_wheel_zooms(double x, double y, double dx, double dy, gboolean precise) {
-    BnView *v = pinched(x, y);
+    BnView *v = pinched(x, y, TRUE);
     if (!v) return FALSE;
     if (v->wants & BN_WANTS_PINCH) { bn_push_wheel(v, x, y, dx, dy, precise); return TRUE; }
     graphene_point_t p = inside(v, x, y);

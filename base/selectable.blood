@@ -58,9 +58,12 @@ pub fn selectable_with<Msg>(
 
 priv fn select_in<Msg>(mut v: native.View<Msg>, key: str, move o: SelectableOptions, body: (mut native.View<Msg>) -> ()) -> Option<TextSelection> {
     let SelectableOptions { enabled, label, menu, menu_rows, menu_icons, usual_rows, orders, tint, style: own } = move o
-    let a = open_area(mut v, key, move own, enabled, false, menu, native.Access { role: .Group, label: move label })
+    // One that is off selects nothing and still hears what is pressed in it, links above all.
+    let a = open_area(mut v, key, move own, enabled, !enabled, menu, native.Access { role: .Group, label: move label })
     body(mut v)
-    close_area(mut v, a, AreaEnd { menu, usual: usual_rows, rows: move menu_rows, icons: move menu_icons, orders, tint })
+    // The app's rows are for what is selected: one that is off has none of them.
+    let rows = if enabled { move menu_rows } else { [] }
+    close_area(mut v, a, AreaEnd { menu, usual: usual_rows, rows: move rows, icons: move menu_icons, orders, tint })
 }
 
 /// An open area. What is declared until `close_area` is part of it.
@@ -127,7 +130,8 @@ priv fn open_area<Msg>(
         // On a touch screen this is also the finger that rests on a word to select it.
         if menu || (selects && v.env().touch) { wants |= native.WANTS_CONTEXT }
     }
-    if selects { wants |= native.FOCUSABLE | native.TAB_STOP | native.WANTS_KEYS | native.WANTS_FOCUS }
+    // Tab stops at an area only while something in it is selected, which its keys then go by.
+    if selects { wants |= native.FOCUSABLE | native.WANTS_KEYS | native.WANTS_FOCUS | (if area.selection.is_empty() { 0 } else { native.TAB_STOP }) }
     let look = if selects { style.new().cursor(.Text).with(own) } else { move own }
     let _ = v.open(key, if area.touched { move look } else { ring(move look, v.mem.state(id), v.colors()) }, wants, move access)
     // A finger only taps and rests on the text. One that moves scrolls.
@@ -253,6 +257,7 @@ priv fn found<Msg>(mut v: native.View<Msg>, id: u64, move a: textview.Area) -> t
     let .Some(p) = v.point_in(line, layout.Point { x: at.x - f.x, y: at.y - f.y }) else { return move a }
     let inside = at.x >= f.x && at.x < f.x + f.w && at.y >= f.y && at.y < f.y + f.h
     a.find(w.act, textview.Spot { text: line, byte: p.byte, letter: if inside { p.letter } else { .None } })
+    if a.click is .Some(c) { a.click = .Some(textview.Click { at, ..c }) }
     if w.act is .Rest {
         let was = a.hover
         a.hover = .Some(textview.Spot { text: line, byte: p.byte, letter: if inside { p.letter } else { .None } })
@@ -268,12 +273,20 @@ priv fn close_area<Msg>(mut v: native.View<Msg>, o: AreaOpen, move end: AreaEnd)
     let .Some(area) = area_now(mut v) else { v.close(); return .None }
     if !o.selects {
         area.lines = lines_in(mut v, o.id)
+        // Turned off: what was selected goes, and the app hears of that.
+        let gone: Option<TextSelection> = .None
+        if area.selection.is_set() || !area.told.is_empty() {
+            area.selection.clear()
+            if area.news("", layout.Rect {}) { gone = .Some(TextSelection {}) }
+        }
         let _ = area_menu(mut v, o, mut area, end)
         v.close()
         keep_area(mut v, o.id, move area)
-        return .None
+        return move gone
     }
     let parts = v.texts_in(o.id)
+    // Their selection is the area's: a text in it never runs one of its own.
+    for p in parts { v.unselectable(p) }
     area.lines = lines_in(mut v, o.id)
     area.selection.follow(area.lines)
     let shown = false
@@ -283,6 +296,8 @@ priv fn close_area<Msg>(mut v: native.View<Msg>, o: AreaOpen, move end: AreaEnd)
     if !area.selection.is_empty() && !area.dragging && v.mem.focused() is .Some(on) && on != o.id {
         let there = area_place(mut v, on)
         if v.model(there) is .Some(m) { area.selection.clear(); v.keep(there, .Model(m.clone())) }
+        // So does a press into a field elsewhere.
+        else if v.is_field(on) && !v.holds(o.id, on) { area.selection.clear() }
     }
     let given = (end.orders.select_all, end.orders.clear)
     if area.orders is .Some(was) && was != given {
@@ -323,7 +338,7 @@ priv fn close_area<Msg>(mut v: native.View<Msg>, o: AreaOpen, move end: AreaEnd)
         v.ask(.CopySelected(if area.copy is .Some(own) { own.clone() } else { text.clone() }))
     }
     let bounds = selection_bounds(mut v, area, ranges)
-    if (bounds.is_some() && area.news(text)) || chosen.is_some() {
+    if (bounds is .Some(at) && area.news(text, at)) || chosen.is_some() {
         let copy = if area.copy is .Some(own) { own.clone() } else { text.clone() }
         news = .Some(TextSelection { text, copy, bounds: bounds ?? layout.Rect {}, dragging: area.told_dragging, chosen: (move chosen) ?? "" })
     }
@@ -395,7 +410,8 @@ priv fn lines_in<Msg>(mut v: native.View<Msg>, id: u64) -> Vec<textview.Line> {
         let text = v.text_of(p)
         if p.mark { marker = if text.char_count() <= 6 { text.replace(FROM_RIGHT, "") } else { "" }; continue }
         if p.apart { marker = ""; continue }
-        out.push(textview.Line { id: p.id, text: move text, marker: std.mem.take(mut marker) })
+        let instead = [textview.Instead { from: c.from, to: c.to, text: c.text.clone() } for c in v.copies_in(p)]
+        out.push(textview.Line { id: p.id, text: move text, marker: std.mem.take(mut marker), instead: move instead })
     }
     move out
 }
@@ -519,7 +535,7 @@ priv fn area_menu<Msg>(mut v: native.View<Msg>, o: AreaOpen, mut a: textview.Are
     items.append_move(rows.clone())
     items.push(menus.separator())
     items.append_move(end.rows.clone())
-    let enabled = end.menu && !a.shut && items.len() > 3
+    let enabled = end.menu && !a.shut && items.any({ i => !(i.kind is .Separator) })
     a.shut = false
 
     let root = v.bounds_of(o.id) ?? layout.Rect {}

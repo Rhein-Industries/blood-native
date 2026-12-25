@@ -78,13 +78,30 @@ static void on_text(gpointer source, gpointer data) {
     g_free(t);
 }
 
+/* A line that is pressed on what is selected in it is about to drag that, and GTK ends the program if nothing is
+ * selected any more when the pointer moves. A key or the app can have taken it away since. */
+static void end_drag(GtkWidget *line) {
+    GListModel *all = gtk_widget_observe_controllers(line);
+    GtkEventController *drag = NULL;
+    gboolean by_pointer = FALSE;
+    for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
+        GtkEventController *c = g_list_model_get_item(all, i);
+        if (GTK_IS_GESTURE(c) && gtk_event_controller_get_current_event(c)) by_pointer = TRUE;
+        if (GTK_IS_GESTURE_DRAG(c)) drag = c;
+        g_object_unref(c); /* the line has it */
+    }
+    g_object_unref(all);
+    if (drag && !by_pointer && gtk_gesture_is_active(GTK_GESTURE(drag))) gtk_event_controller_reset(drag);
+}
+
 static void on_select(GObject *o, GParamSpec *p, gpointer data) {
     (void)o, (void)p;
     BnView *v = data;
     bn_field_caret(v);
-    if (bn_applying || !(v->wants & BN_WANTS_SELECT)) return;
     int from = 0, to = 0;
-    selection_of(v, &from, &to);
+    gboolean some = selection_of(v, &from, &to);
+    if (!some && is_line(v)) end_drag(v->edit);
+    if (bn_applying || !(v->wants & BN_WANTS_SELECT)) return;
     char *t = text_of(v);
     bn_push((BnEvent){.kind = BN_EV_SELECT, .id = v->id, .a = (double)(g_utf8_offset_to_pointer(t, from) - t), .b = (double)(g_utf8_offset_to_pointer(t, to) - t)});
     g_free(t);
@@ -466,6 +483,9 @@ static void set_ways(BnView *v, BnField f) {
     /* 0 would be the system's color. This cannot be seen either. */
     if (v->typing.hide_caret) f.letters.caret = 1;
     bn_view_rule(v, bn_rule(f.style, &f.letters, f.hint_color));
+    char *spoken = bn_dup(f.letters.lang);
+    pango_context_set_language(gtk_widget_get_pango_context(v->edit), *spoken ? bn_language_of(spoken) : bn_language());
+    g_free(spoken);
     v->max_len = f.max_len;
     set_hint(v, f, hint);
     /* GTK itself passes over what stays the same in the rest. */

@@ -1,0 +1,159 @@
+namespace texts
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } { std.sys.Fs.write(path, std.bytes.of_str(text)) ?? () }
+
+/// An app with two languages, in memory.
+priv fn make_app() needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/app/locales/more") ?? ()
+    std.sys.Fs.make_dir_all("/zones/Asia") ?? ()
+    put("/app/package.blood", "/// name: \"other\"\nPackage {\n    name: \"my-app\"\n    entry: \"my_app.main\"\n    deps: [Dep { name: \"i18n\" }]\n}\n")
+    put("/app/locales/en.yml", "hello: Hello\n")
+    put("/app/locales/pt_BR.yml", "hello: Olá\n")
+    put("/app/locales/more/shop.yml", "_version: 2\nbuy:\n  en: Buy\n  pt-br: Comprar\n")
+    put("/app/locales/notes.txt", "not a text")
+    put("/zones/Asia/Kolkata", "TZif2${"\0".repeat(39)}")
+}
+
+test "an app's folder becomes code, once" {
+    provide { std.sys.MemFs } {
+        make_app()
+        let u = update("/app")?
+        assert u.changed == ["/app/texts.blood"] && u.problems.is_empty()
+        assert std.text.join(u.contents.translations.locales(), " ") == "en pt-BR"
+        let code = std.sys.Fs.read_text("/app/texts.blood")?
+        assert code.contains("\nnamespace my_app\n") && code.contains("\"Comprar\"")
+        // Nothing has changed since.
+        assert update("/app")?.changed.is_empty()
+        put("/app/locales/en.yml", "hello: Hi\n")
+        assert update("/app", "Text", true)?.changed == ["/app/texts.blood"]
+        assert std.sys.Fs.read_text("/app/texts.blood")? == code
+        assert update("/app")?.changed.len() == 1
+        assert std.sys.Fs.read_text("/app/texts.blood")?.contains("\"Hi\"")
+    }
+}
+
+test "a file that somebody wrote stays" {
+    provide { std.sys.MemFs } {
+        make_app()
+        put("/app/texts.blood", "namespace my_app\n")
+        let said = try { let _ = update("/app")?; "" } catch { Failure { message } => message }
+        assert said == "/app/texts.blood is not a file that was written here: rename it"
+        assert std.sys.Fs.read_text("/app/texts.blood")? == "namespace my_app\n"
+    }
+}
+
+test "what cannot be read is said, and the rest is used" {
+    provide { std.sys.MemFs } {
+        make_app()
+        put("/app/locales/fr.yml", "hello: [\n")
+        put("/app/locales/settings.yml", "title: Settings\n")
+        std.sys.Fs.write("/app/locales/ja.yml", b"\xff\xfe")?
+        put("/app/app.toml", "time_zones = [\"asia/kolkata\", \"Mars/Base\", 3]\n")
+        let u = update("/app", "Text", false, "/zones")?
+        let said = std.text.join(u.problems, "\n")
+        assert said.contains("locales/fr.yml: ")
+        assert said.contains("locales/ja.yml cannot be read as UTF-8 text")
+        assert said.contains("locales/settings.yml: `settings` is no language")
+        assert said.contains("app.toml: time_zones: /zones has no zone \"Mars/Base\"")
+        assert said.contains("app.toml: time_zones takes names as texts")
+        assert u.changed == ["/app/texts.blood"]
+    }
+}
+
+test "the zones that an app lists come with it" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists("${dates.ZONEINFO_DIR}/Europe/Berlin") ?? false) { return }
+        let dir = std.r#test.TempDir.with_prefix("texts")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        // Zone files of its own: not every system has the old names, such as US/Eastern.
+        let zones = "${dir.path()}/zones"
+        for (from, to) in [("Europe/Berlin", "Europe/Berlin"), ("America/New_York", "US/Eastern")] {
+            std.sys.Fs.make_dir_all("$zones/${to.split("/")[0]}")?
+            std.sys.Fs.write("$zones/$to", std.sys.Fs.read("${dates.ZONEINFO_DIR}/$from")?)?
+        }
+        let at = "${dir.path()}/app"
+        std.sys.Fs.make_dir_all(at)?
+        std.sys.Fs.write("$at/package.blood", b"Package { name: \"cal\", deps: [Dep { name: \"dates\" }] }")?
+        std.sys.Fs.write("$at/app.toml", b"time_zones = [\"europe/berlin\", \"US/Eastern\"]")?
+        let u = update(at, "", false, zones)?
+        assert u.problems.is_empty() && u.changed == ["$at/zones.blood"]
+        assert [z.0.clone() for z in u.contents.zones] == ["Europe/Berlin", "US/Eastern"]
+        assert dates.Zone.unpack("x", u.contents.zones[1].1).is_some()
+        let code = std.sys.Fs.read_text("$at/zones.blood")?
+        assert code.contains("namespace cal\n") && code.contains("[(str, str); 2]")
+    }
+}
+
+test "a folder without texts is a mistake" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/app")?
+        let said = try { let _ = update("/app")?; "" } catch { Failure { message } => message }
+        assert said.starts_with("/app has no package.blood")
+        put("/app/package.blood", "Package { name: \"x\", version: \"1.0.0\", deps: [] }")
+        let said = try { let _ = update("/app")?; "" } catch { Failure { message } => message }
+        assert said.starts_with("/app has no translations")
+    }
+}
+
+test "the namespace of an app" {
+    assert namespace_of("Package { name: \"tasks\", entry: \"tasks.main\" }") == "tasks"
+    assert namespace_of("Package {\n  name: \"a\"\n  version: \"1\"\n  deps: [Dep { name: \"b\" }]\n}") == "a"
+    assert namespace_of("Package {\n  name: \"my-tool\"\n  entry: \"my.tool.main\"\n}") == "my.tool"
+}
+
+test "options are read" {
+    let o = read_options(["--watch", "--live", "/tmp/x.json", "app/", "--name", "Words"]) ?? Options {}
+    assert o.watch && !o.check && o.live == "/tmp/x.json" && o.folder == "app" && o.name == "Words"
+    for bad in ["", "--live", "--what app", "app other", "--check --watch app"] {
+        assert read_options([w.clone() for w in bad.split(" ") if !w.is_empty()]).is_none()
+    }
+}
+
+test "a system without zone files keeps the zones that were written elsewhere" {
+    provide { std.sys.MemFs } {
+        make_app()
+        put("/app/app.toml", "time_zones = [\"asia/kolkata\"]\n")
+        put("/app/zones.blood", write_zones([("Asia/Kolkata", "19800=IST ||IST-5:30")], "my_app"))
+        let _ = update("/app", "", false, "/nothing")?
+        let u = update("/app", "", false, "/nothing")?
+        assert u.changed.is_empty() && !u.problems.any { p => p.contains("time_zones") } && u.contents.zones[0].0 == "Asia/Kolkata"
+        put("/app/app.toml", "time_zones = [\"Asia/Kolkata\", \"Asia/Tokyo\"]\n")
+        assert update("/app", "", false, "/nothing")?.problems.any { p => p.contains("has no zone \"Asia/Tokyo\"") }
+    }
+}
+
+test "words that changed are told from keys that did" {
+    provide { std.sys.MemFs } {
+        make_app()
+        assert !has_texts("/zones") && has_texts("/app")
+        assert !update("/app")?.only_words
+        put("/app/locales/en.yml", "hello: Hi\n")
+        assert update("/app", "", true)?.only_words && update("/app")?.only_words
+        assert !update("/app")?.only_words
+        put("/app/locales/en.yml", "hello: Hi, %{name}\n")
+        assert !update("/app")?.only_words
+        put("/app/locales/de.yml", "hello: Hallo, %{name}\n")
+        assert !update("/app")?.only_words
+    }
+}
+
+test "the enum keeps the name it was given" {
+    provide { std.sys.MemFs } {
+        make_app()
+        let _ = update("/app", "Words")?
+        put("/app/locales/en.yml", "hello: Hi\n")
+        let _ = update("/app")?
+        assert std.sys.Fs.read_text("/app/texts.blood")?.contains("pub enum Words {")
+        let _ = update("/app", "Say")?
+        assert std.sys.Fs.read_text("/app/texts.blood")?.contains("pub enum Say {")
+    }
+}
+
+test "a running app gets the texts as a whole" {
+    provide { std.sys.MemFs } {
+        make_app()
+        write_live("/app/live.json", update("/app")?.contents.translations)?
+        let back = i18n.Translations.from_json(std.sys.Fs.read_text("/app/live.json")?)?
+        assert back.own("pt-BR", "buy") is .Some("Comprar") && !(std.sys.Fs.exists("/app/live.json.new")?)
+    }
+}

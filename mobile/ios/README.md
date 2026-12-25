@@ -90,7 +90,7 @@ pub fn step(app: u64, event: [u8], now: f64) -> f64 needs { mobile.Host, system.
 
 | `system.Ask` | On iOS |
 |---|---|
-| `Alert` | A message box, with a line of text to fill in if it has an `input`. With `sheet` a list of actions from below, which on an iPad is a bubble that points at `at`. |
+| `Alert` | A message box, with a line of text to fill in if it has an `input`. With `sheet` a list of actions from below, which on an iPad is a bubble that points at `at`. Give one a `cancel` button: on an iPhone there is no other way out. `CloseAlert` takes either away. |
 | `Pictures` | The photo picker, which needs no permission. Upright, scaled and as JPEG unless you keep the format. |
 | `Files`, `.Open` | The document picker. You get copies in a temporary folder. A folder is no copy: the app may look into it until it ends. |
 | `Files`, all else | Refused. Write a file and `Share` it: “Save to Files” is among what iOS offers then. |
@@ -99,7 +99,7 @@ pub fn step(app: u64, event: [u8], now: f64) -> f64 needs { mobile.Host, system.
 | `Clipboard`, `CopyFiles`, `CopyData`, `PasteData` | Text with HTML, pictures, files and data. iOS may ask the user before the app reads what another one copied, and a no is `Failed` as `.Denied`. Asking what is there never asks. |
 | `Notify`, `Withdraw`, `WithdrawAll`, `MayNotify`, `Badge` | Notifications, also for later with `at`. Ask for the permission first. A `sound` is the name of a file in the app's package. |
 | `Push`, `PushDone`, `InFront`, `WithdrawThread` | What your server sends through Apple: see below. |
-| `Media` | The player on the lock screen. iOS shows it only while the app itself plays sound. |
+| `Media` | The player on the lock screen. iOS shows it only while the app itself plays sound. From the first `Playing` on, the app's sound silences that of others, until you ask with an empty `Media`. |
 | `Handoff` | An address the user can go on with on another device. |
 | `KeepAwake`, `LetSleep` | The screen stays on. |
 | `Perform` | `Cut`, `Copy`, `Paste` and `SelectAll`, for whatever has the focus. |
@@ -113,9 +113,9 @@ What `Info.plist` has to say (`services/Info.plist` has all but the last):
   `apple-app-site-association` on the site. They come as `Event.Link`, too. So does what the user goes on with from
   another device. For addresses that are not web pages add `$(PRODUCT_BUNDLE_IDENTIFIER).url` to `NSUserActivityTypes`.
 - **Files your app opens**: `CFBundleDocumentTypes`. The app gets a copy as `Event.Open`.
-- **The languages of your texts**: `CFBundleLocalizations`. VoiceOver's words for states (checked, expanded) and
-  the buttons that iOS adds follow the one iOS picks. It has English, Chinese, Japanese and Korean words, and says the
-  English ones in any other language.
+- **The languages of your texts**: `CFBundleLocalizations`. The buttons that iOS adds follow the one iOS picks, and so
+  do VoiceOver's words for states (checked, expanded) until the app chooses a language with `cx.language`. They are
+  there in English, Chinese, Japanese and Korean, and in English for any other language.
 - **Remote notifications**: the capability *Push Notifications*, and `remote-notification` among `UIBackgroundModes`
   if the server wakes the app to fetch something, or else `BNRemoteNotifications` set to true. Without either the
   app has no delegate methods for them, and `Push` is refused.
@@ -126,6 +126,41 @@ with `PushDone` within half a minute. Those of `Notify` come as `NoticePressed` 
 made itself the delegate of the notification center before the app has started, it keeps that, and the app hears of none.
 
 There is no camera, location or speech here yet: use posts and code of your own for them.
+
+## Fingers, the keyboard and scrolling
+
+All of this is written as on every other platform, and `input/` is an app that has each of it on a page and says what it
+hears. Build it like the example, and try it first when something feels wrong.
+
+- **Drags share a finger with what scrolls.** `v.on_pan("row", native.PanOptions { way: .Horizontal }) { p => … }` on a row
+  of a list gets the fingers that go to the side, and the list the others. In a sheet with a list in it the list goes first
+  and the sheet once that is at its top, and back again with the same finger. `v.on_pinch`, `v.on_long_press` and fingers one
+  by one (`WANTS_POINTER`) work beside each other. A slider in such a row keeps its fingers.
+- **A pencil** says how hard it is pressed and how it leans (`native.Pointer`), and a node that wants the pointer for itself
+  hears of each place that it was at, not just of one for each frame.
+- **`v.press_area`** makes what is small easier to hit.
+- **A bar over the keyboard** is a row at the lower end of the page, over `env().insets.keyboard`. Everything that moves
+  because of the keyboard moves along with it. Give the page `env().keyboard_transition()` if it also changes in other
+  ways at that moment. A finger that takes the keyboard along (`drag_keyboard: .Follows`) takes the bar along as well.
+- **Fields** say with `keyboard`, `autofill`, `on_return`, `caret`, `selection`, `hide_caret` and `select_on_focus` what
+  iOS is told: the keys, what the return key says and does, codes out of messages, passwords, capitals, corrections, and
+  with these quotes and dashes. iOS has one color for the caret, its handles and the selection: that of the caret, or else
+  that of the selection. A code, a password and a name that iOS shall save also need the capability *Associated Domains*
+  with `webcredentials:example.com`.
+- **A field tells** where its caret is, what is composed, which key it gets, and what is pasted, pictures and files
+  included, to whoever asks with `v.on_caret`, `v.on_composing`, `v.on_typing` and `v.on_paste`. iOS asks the user before
+  an app reads what another one copied, unless they paste with the system's own menu. `v.on_selection_item` adds to that menu.
+- **Shortcuts on a keyboard that is attached** go to the app first where the app asks for them, also while a field has the focus.
+- **An editor that the app draws** gets what is typed and composed, the keyboard that `v.use_keyboard` asks for, and arrow
+  keys while the user moves the caret by holding the space bar.
+- **Scrolling** zooms with `zoom_max`, comes to rest at places with `snap`, tells with `v.on_scrolling` and
+  `v.scroll_state` who moves it and how far it is pulled, and calls `v.on_pull` for a list that loads anew. Nodes with
+  `sticky` stay in the same frame. Where something floats over the upper or lower edge, say with `bar_inset` how far it
+  reaches: from iOS 26 on what scrolls under it fades out there.
+- `v.on_drop` takes what is dragged over from another app, and `v.carry` gives files and texts to one.
+
+Two fingers in one window that do different things have a limit: once a node has one of them for a drag, no other scroll
+view starts to scroll until all fingers are up.
 
 ## What your app should do on a phone
 
@@ -147,7 +182,7 @@ There is no camera, location or speech here yet: use posts and code of your own 
 A long press comes as `Context`, as the right mouse button does. In a node with `WANTS_TEXT` that does
 not ask for it, one opens the system's edit menu: what is pasted comes as `Paste`, and Cut, Copy and
 Select All come as the keys Command+X, C and A. A finger that moves in a scrolling
-node scrolls it, unless it started on a node with `WANTS_POINTER`.
+node scrolls it, unless it started on a node with `WANTS_POINTER`, which can leave some ways to it with `v.leave_ways`.
 
 If the app fails (a trap in Blood), it goes on as it was before the event, with a new view, and hears of it
 in `v.on_failure`. What it had asked iOS for, such as a dark look, still holds. The reason goes to the log. The
@@ -164,15 +199,18 @@ the user comes back to it.
 | `uikit_controller.m` | the notch, the keyboard, dark mode, language, the status bar, turning |
 | `uikit_system.m` | the user's settings, the network and the clock as the app hears of them, taps for the hand |
 | `uikit.m` | the queue of events, the clock, and the changes from the app |
-| `uikit_view.m`, `uikit_scroll.m` | the view of a node, easing, scrolling |
-| `uikit_field.m`, `uikit_control.m` | text fields, buttons, switches, sliders, progress |
-| `uikit_touch.m`, `uikit_keys.m` | fingers, going back, mice, trackpads, keyboards, focus |
+| `uikit_view.m`, `uikit_scroll.m` | the view of a node, easing, what stays in sight, scrolling and zooming |
+| `uikit_field.m`, `uikit_typing.m` | the text in fields; the keyboard, what the system fills in, menus and pasting |
+| `uikit_control.m` | buttons, switches, sliders, progress |
+| `uikit_touch.m`, `uikit_keys.m` | fingers and whose they are, going back, mice, trackpads, keyboards, focus |
+| `uikit_goods.m` | what is dropped, pasted and dragged out |
 | `uikit_access.m` | VoiceOver |
 | `uikit_app.m` | the app's delegate: why it started, links, files, remote notifications |
 | `uikit_ask.m`, `uikit_alert.m`, `uikit_pick.m`, `uikit_clipboard.m` | what the package `system` asks for |
 | `uikit_shared.m` | notifications, the player, Handoff and scaled pictures: `system/host/apple*.m`, which macOS has as well |
 | `uikit_look.m`, `uikit_text.m`, `uikit_canvas.m` | borders, text and drawing: `desktop/host/appkit_*.m` compiled for UIKit, with the names in `uikit_names.h` and the declarations in `desktop/host/appkit_shared.h` |
 | `uikit_post.m` | posts: `desktop/host/post.c` |
+| `checks/` | the declarations and the imitation of UIKit for `scripts/check-uikit.sh`, and what it checks; no part of an app |
 | `library.sh`, `app.sh` | build the library, and an app without Xcode's projects |
 
 `../host/mobile_host.h` is the border between the host and the library. `../run.blood` is the other
@@ -182,3 +220,8 @@ side of it, and it is not about iOS: a host for another system can use the same 
 
 `blood test mobile` runs the library side against a host that shows nothing. `mobile/checks/run.sh`
 builds the example as a static library for the machine you are on and drives it from C, as this host does.
+
+`scripts/check-uikit.sh` runs this host on Linux with the app in `services/`, against the imitation of UIKit in
+`checks/`: every request with its answers, links, remote notifications, sheets that come and go at a bad moment, and
+requests of random bytes. With `--types` it only checks the types. What it shows is that the host does what it should if
+UIKit behaves as the imitation does, which was written from Apple's documentation.

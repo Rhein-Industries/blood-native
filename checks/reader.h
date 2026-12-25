@@ -1,6 +1,6 @@
 /* Views for checks/reader.py, which looks at them the way a screen reader does. */
 
-enum { SAID_ONE = 0x2000, SAID_LIVE = 0x4000, SAID_CURRENT = 0x8000, SAID_POPUP = 0x10000, SAID_MORE = 0x20000, SAID_ACTS = 0x40000, SAID_ID = 0x80000, SAID_TEXT = 0x100000 };
+enum { SAID_HIDDEN = 2, SAID_SKIPPED = 0x1000, SAID_ONE = 0x2000, SAID_LIVE = 0x4000, SAID_CURRENT = 0x8000, SAID_POPUP = 0x10000, SAID_MORE = 0x20000, SAID_ACTS = 0x40000, SAID_ID = 0x80000, SAID_TEXT = 0x100000 };
 
 /* A view with a role, which is said when it is made. */
 static void shown(uint64_t id, uint64_t parent, uint64_t after, uint32_t kind, uint8_t role) {
@@ -32,6 +32,11 @@ static void later(uint8_t what) {
     case 5: tell(BN_OP_READER_FOCUS); u64(4); break;
     case 6: drawn_text(4, "One more word\nand more", 4, 8); break;
     case 7: shown(27, 20, 21, BN_KIND_TEXT, 0); letters(27, 0, FALSE, "New here"); break;
+    case 8:
+        shown(40, 0, 39, BN_KIND_VIEW, BN_ROLE_ALERT); said(40, BN_ROLE_ALERT, 0, "", "", "");
+        shown(41, 40, 0, BN_KIND_TEXT, 0); letters(41, 0, FALSE, "*"); said(41, 0, SAID_HIDDEN, "", "", "");
+        shown(42, 40, 41, BN_KIND_TEXT, 0); letters(42, 0, FALSE, "Disk full");
+        break;
     default: break;
     }
     end();
@@ -72,7 +77,7 @@ static int reader_views(void) {
     /* A field for a number. */
     shown(28, 0, 26, BN_KIND_INPUT, BN_ROLE_SPIN_BUTTON); field(28, FALSE, "7"); said(28, BN_ROLE_SPIN_BUTTON, 1024, "Seats", "", ""); f64(7); f64(1); f64(9);
     /* Each does something that the script wants to hear of. */
-    static const char *const steps[] = {"polite", "urgent", "announce at once", "announce", "read heading", "read field", "type", "add"};
+    static const char *const steps[] = {"polite", "urgent", "announce at once", "announce", "read heading", "read field", "type", "add", "alarm"};
     shown(30, 0, 28, BN_KIND_VIEW, BN_ROLE_GROUP);
     said(30, BN_ROLE_GROUP, SAID_ACTS, "Steps", "", "");
     u16(G_N_ELEMENTS(steps));
@@ -82,6 +87,16 @@ static int reader_views(void) {
     /* A field with a list that is open. */
     shown(32, 0, 31, BN_KIND_INPUT, BN_ROLE_COMBOBOX); field(32, FALSE, "Blue"); wants(32, BN_FOCUSABLE);
     tell(BN_OP_ACCESS); u64(32); u8(BN_ROLE_COMBOBOX); u32(0); u8(0); u8(0); u8(2); u8(0); str("Color"); str(""); str("");
+    /* A chart: a picture with a number for each of its points, which a reader goes through. */
+    shown(33, 0, 32, BN_KIND_VIEW, BN_ROLE_IMAGE); wants(33, BN_FOCUSABLE | BN_WANTS_KEYS); said(33, BN_ROLE_IMAGE, SAID_ACTS, "Sales", "", "May 4"); u16(2); str("increment"); str(""); str("decrement"); str("");
+    shown(34, 0, 33, BN_KIND_VIEW, BN_ROLE_IMAGE_BUTTON); wants(34, BN_WANTS_PRESS); said(34, BN_ROLE_IMAGE_BUTTON, 0, "Delete", "", "");
+    shown(35, 0, 34, BN_KIND_VIEW, BN_ROLE_SCROLL_BAR); said(35, BN_ROLE_SCROLL_BAR, 1024, "Position", "", ""); f64(5); f64(0); f64(10);
+    /* Left out itself, while what is inside is read. */
+    shown(36, 0, 35, BN_KIND_VIEW, 0); said(36, 0, SAID_SKIPPED | SAID_MORE, "Wrapper", "", ""); str("Not to be heard");
+    shown(37, 36, 0, BN_KIND_TEXT, 0); letters(37, 0, FALSE, "Still read");
+    /* What is said after the name, one sentence after the other. */
+    shown(38, 0, 36, BN_KIND_VIEW, BN_ROLE_BUTTON); wants(38, BN_WANTS_PRESS); said(38, BN_ROLE_BUTTON, SAID_MORE, "Password", "Required", ""); str("At least 8 characters.");
+    shown(39, 0, 38, BN_KIND_VIEW, BN_ROLE_BUTTON); wants(39, BN_WANTS_PRESS); said(39, BN_ROLE_BUTTON, SAID_MORE, "Kennwort", "Required", ""); str("\xe3\x80\x82");
     end();
     for (Got g = next(-1); g.kind != BN_EV_CLOSE; g = next(-1)) {
         char *heard_it = NULL;

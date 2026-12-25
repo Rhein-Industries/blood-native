@@ -53,8 +53,11 @@ web/build.sh --base /notes/ my_app out     # or --base / for a site of its own
 | Netlify, Cloudflare Pages | `/notes/*  /notes/index.html  200` in `_redirects` |
 | GitHub Pages | a copy of `index.html` as `404.html` |
 
+The lines for nginx and Caddy were tried with an app opened at deeper addresses, the others were not.
+
 A program on a server can write a whole document for each address, which search engines read without the app:
-`web_html.document(state, env, draw, base: "https://example.com/notes/")`. The script then takes it over. The style of
+`web_html.document(state, env, draw, base: "https://example.com/notes/")`. The script then takes it over. Links, pictures
+and the script are looked for in the folder of `base`, and `data` is what `web.start_data` then has. The style of
 such a document is in itself, so a content policy needs `style-src 'unsafe-inline'` or its hash.
 
 ## In a page of your own

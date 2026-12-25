@@ -193,6 +193,7 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
             case BN_ASK_PICTURES: sys_pictures(tag, in); break;
             case BN_ASK_RECENT: sys_recent(tag, in); break;
             case BN_ASK_ALERT: sys_alert(tag, in); break;
+            case BN_ASK_CLOSE_ALERT: sys_alert_close(tag); break;
             case BN_ASK_COPY: case BN_ASK_COPY_IMAGE: case BN_ASK_COPY_FILES: case BN_ASK_COPY_DATA: case BN_ASK_PASTE: case BN_ASK_PASTE_IMAGE:
             case BN_ASK_PASTE_FILES: case BN_ASK_PASTE_DATA: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE: sys_clipboard(kind, tag, in); break;
             case BN_ASK_NOTIFY: case BN_ASK_WITHDRAW: case BN_ASK_WITHDRAW_ALL: case BN_ASK_MAY_NOTIFY: case BN_ASK_IN_FRONT: case BN_ASK_WITHDRAW_THREAD: sys_notices(kind, tag, in); break;

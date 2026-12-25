@@ -70,6 +70,11 @@ async function bodyOf(host, file, form, bytes) {
   return bytes.length ? bytes : undefined
 }
 
+const NOBODY = 'the server cannot be reached, or does not allow this page to ask it'
+
+/** What went wrong with a `fetch`. Of the network every browser says something else, and none what it is. */
+const told = ({ message }) => (/^(Failed to fetch|NetworkError|Load failed|network error)/i.test(message) ? NOBODY : message)
+
 /** Asks a server. `say(status, body, head, stage, done, total)` tells the app, and `stop` ends it. */
 export async function request(host, stop, args, bytes, say) {
   const [method, url, credentials, redirect, cache, stream, progress, limit, outlives, file, count] = args
@@ -77,7 +82,8 @@ export async function request(host, stop, args, bytes, say) {
   let at = 11
   for (let i = 0; i < Number(count); i++, at += 2) headers.push([args[at], args[at + 1]])
   let late = 0
-  if (Number(limit) > 0) late = setTimeout(() => stop.abort(new Error(`no answer within ${Number(limit)} milliseconds`)), Number(limit))
+  // A browser takes no longer one, and would call at once.
+  if (Number(limit) > 0) late = setTimeout(() => stop.abort(new Error(`no answer within ${Number(limit)} milliseconds`)), Math.min(Number(limit), 2 ** 31 - 1))
   try {
     const target = host.resolve(url)
     const body = await bodyOf(host, file, args.slice(at), bytes)
@@ -98,7 +104,7 @@ export async function request(host, stop, args, bytes, say) {
     say(answer.status, null, head, Stage.DONE)
   } catch (error) {
     // A limit has a reason of its own; what the app itself gave up nobody hears.
-    say(0, (stop.signal.reason instanceof DOMException ? null : stop.signal.reason?.message) ?? error.message, [], Stage.DONE)
+    say(0, (stop.signal.reason instanceof DOMException ? null : stop.signal.reason?.message) ?? told(error), [], Stage.DONE)
   } finally {
     clearTimeout(late)
   }
@@ -120,7 +126,7 @@ function watched(url, { method, credentials, redirect, headers, body }, signal, 
       if (redirect === 'error' && x.responseURL !== new URL(url, location.href).href.split('#')[0]) end(0, 'the server sent the request on', [], Stage.DONE)
       else end(x.status, x.response, head(), Stage.DONE)
     }
-    x.onerror = () => end(0, 'the server cannot be reached, or does not allow this page to ask it', [], Stage.DONE)
+    x.onerror = () => end(0, NOBODY, [], Stage.DONE)
     x.onabort = () => end(0, signal.reason?.message ?? 'given up', [], Stage.DONE)
     if (signal.aborted) { x.onabort(); return }
     signal.addEventListener('abort', () => x.abort())
@@ -178,7 +184,8 @@ export class Sockets {
   disconnect(name, code, reason) {
     const socket = this.open.get(name)
     // The browser takes only these codes from a page, and a reason of 123 bytes.
-    try { socket?.close(code === 1000 || (code >= 3000 && code < 5000) ? code : 1000, reason) } catch { socket.close() }
+    const short = new TextDecoder().decode(new TextEncoder().encode(reason).subarray(0, 123)).replace(/\ufffd+$/, '')
+    socket?.close(code === 1000 || (code >= 3000 && code < 5000) ? code : 1000, short)
   }
 
   /** Ends a connection of which nobody wants to hear any more. */

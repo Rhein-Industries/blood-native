@@ -252,6 +252,33 @@ static void blurred(void) {
     remove_all();
 }
 
+/* At 144 dots an inch, a clip can end in the middle of a row. Which side gets the row must not depend
+ * on where the part that is painted begins, not even in something that is drawn apart to be faded. */
+static void cut_between_dots(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, W, H); ground(1, 0xffffffff);
+    create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, 21, 21, 101, 101);
+    /* The shadow reaches far above it, so that what is drawn apart begins where the part does. */
+    op(BN_OP_LOOK, 2); put32(1 | 16 | 64 | 128); put32(0x3366ccff); put16(1); putf(0); putf(0); putf(12); putf(0); put32(0x00000040); put8(0); putf(0.5);
+    create(3, 2, 0, BN_KIND_VIEW, 0); frame(3, -10, -10, 121, 121); ground(3, 0x000000ff);
+    create(4, 1, 2, BN_KIND_VIEW, 0); frame(4, 60, 0, 10, 10);
+    end();
+    int wrong = 0, partly = 0, at = 0, x = 0, y = 0;
+    for (int i = 0; i < 30 && !wrong; i++) {
+        /* The first picture after a whole one is whole, too. */
+        for (int k = 0; k < 2; k++) {
+            begin(); frame(4, 60, i, 10, 10); ground(4, k ? 0x00ff0001 : 0xff000001); /* hardly to be seen */ end(); paint();
+        }
+        partly += bn_painted < 1;
+        BnPixmap bits = on_window(0, 0, W, H), whole = shot(0, 0, W, H);
+        for (int k = bits.w * bits.h - 1; k >= 0; k--) if (!is_like(bits.bits[k], whole.bits[k])) { wrong++; x = k % bits.w; y = k / bits.w; at = i; }
+        free(bits.bits);
+        free(whole.bits);
+    }
+    check("where a clip ends does not depend on what is painted", !wrong && partly > 20, "%d dots differ, the first at %d,%d, in picture %d; %d painted in part", wrong, x, y, at, partly);
+    remove_all();
+}
+
 void page_parts(void) {
     wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != NULL;
     SetForegroundWindow(bn_host.window);
@@ -260,6 +287,7 @@ void page_parts(void) {
     small_changes();
     half_covered();
     inside_areas();
+    cut_between_dots();
     random_pictures();
     blurred();
 }

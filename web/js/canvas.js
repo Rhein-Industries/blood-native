@@ -74,11 +74,12 @@ export function replay(cx, r, at, image) {
       case 19: cx.miterLimit = r.f32(); break
       case 20: {
         cx.lineDashOffset = r.f32()
-        const dash = r.floats(r.u16()).map((d) => Math.max(d, 0))
-        cx.setLineDash(dash.some((d) => d > 0) ? dash : [])
+        // As with a canvas of the page, a list with a length below zero is left out.
+        const dash = r.floats(r.u16())
+        cx.setLineDash(dash.every((d) => d === 0) ? [] : dash)
         break
       }
-      case 21: cx.globalAlpha = Math.min(1, Math.max(0, r.f32())); break
+      case 21: cx.globalAlpha = r.f32(); break
       case 22: cx.globalCompositeOperation = BLENDS[r.u8()] ?? 'source-over'; break
       case 23: {
         // The canvas leaves its transform out of shadows.

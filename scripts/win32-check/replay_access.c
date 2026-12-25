@@ -570,7 +570,7 @@ static void said_whole(void) {
     same("what a press opens, and which one is meant", text_of(numbered(31), UIA_AriaPropertiesPropertyId), "busy=true;current=page;haspopup=menu");
     IRangeValueProvider *r = pattern(numbered(33), UIA_RangeValuePatternId);
     r->lpVtbl->SetValue(r, 6);
-    same("a range without an end can be stepped through", said(MAIN), "key #33=ArrowUp|");
+    same("a range without an end can be stepped through", said(MAIN), "key #33=ArrowUp|; key #33=ArrowUp| up");
     remove_all();
 }
 
@@ -625,9 +625,9 @@ void said_more(void) {
 
     IRangeValueProvider *r = pattern(numbered(11), UIA_RangeValuePatternId);
     r->lpVtbl->SetValue(r, 4);
-    same("asked for more it gets a key", said(MAIN), "key #11=ArrowUp|");
+    same("asked for more it gets a key, down and up", said(MAIN), "key #11=ArrowUp|; key #11=ArrowUp| up");
     r->lpVtbl->SetValue(r, 1);
-    same("and for less", said(MAIN), "key #11=ArrowDown|");
+    same("and for less", said(MAIN), "key #11=ArrowDown|; key #11=ArrowDown| up");
     r = pattern(numbered(13), UIA_RangeValuePatternId);
     BOOL fixed = FALSE;
     r->lpVtbl->get_IsReadOnly(r, &fixed);

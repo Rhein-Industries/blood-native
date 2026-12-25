@@ -7,7 +7,7 @@
 
 /* ---- photos ---- */
 
-@interface BNPhotos : NSObject <PHPickerViewControllerDelegate> {
+@interface BNPhotos : NSObject <PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate> {
 @public
     NSString *tag;
     SysPick pick;
@@ -51,8 +51,15 @@ static void nothing_picked(NSString *tag) { sys_tell_pictures(tag, @[], 0); }
         sys_tell_pictures(t, in_order, asked);
     });
 }
-/* The picker was taken away unanswered, as when the user pulls it down. */
-- (void)dealloc { if (!over) nothing_picked(tag); }
+- (void)nothing {
+    if (over) return;
+    over = YES;
+    nothing_picked(tag);
+}
+/* The user pulled it down. */
+- (void)presentationControllerDidDismiss:(UIPresentationController *)c { (void)c; [self nothing]; }
+/* It was taken away. */
+- (void)dealloc { [self nothing]; }
 @end
 
 void sys_pictures(NSString *tag, In *in) {
@@ -67,12 +74,12 @@ void sys_pictures(NSString *tag, In *in) {
     if (d->pick.limit > 1) c.selection = PHPickerConfigurationSelectionOrdered;
     PHPickerViewController *p = [[PHPickerViewController alloc] initWithConfiguration:c];
     p.delegate = d;
-    sys_present(p, d);
+    sys_present(p, d, nil);
 }
 
 /* ---- documents ---- */
 
-@interface BNDocuments : NSObject <UIDocumentPickerDelegate> {
+@interface BNDocuments : NSObject <UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate> {
 @public
     NSString *tag;
     BOOL folders, over;
@@ -88,6 +95,7 @@ void sys_pictures(NSString *tag, In *in) {
 }
 - (void)documentPicker:(UIDocumentPickerViewController *)c didPickDocumentsAtURLs:(NSArray<NSURL *> *)files { (void)c; [self picked:files]; }
 - (void)documentPickerWasCancelled:(UIDocumentPickerViewController *)c { (void)c; [self picked:@[]]; }
+- (void)presentationControllerDidDismiss:(UIPresentationController *)c { (void)c; [self picked:@[]]; }
 - (void)dealloc { [self picked:@[]]; }
 @end
 
@@ -113,5 +121,5 @@ void sys_files(uint8_t kind, NSString *tag, In *in) {
     p.delegate = d;
     p.allowsMultipleSelection = several;
     if (folder.length) p.directoryURL = [NSURL fileURLWithPath:folder isDirectory:YES];
-    sys_present(p, d);
+    sys_present(p, d, nil);
 }

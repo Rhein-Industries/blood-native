@@ -712,6 +712,194 @@ static void typing_goal(void) {
     remove_all();
 }
 
+/* A finger that stops what comes back from past an edge, and does nothing else, must not leave it there. */
+static void caught_past_an_edge(void) {
+    remove_all();
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0); frame(1, 0, 0, 300, 200); wants(1, BN_WANTS_SCROLL_STATE); scroller(1, 0, 1, 300, 900);
+    create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, 0, 0, 300, 900); wants(2, BN_WANTS_PRESS);
+    end();
+    BnView *v = bn_find(1);
+    for (int given = 0; given < 2; given++) {
+        bn_finger(1, 0, 100, 50, NULL);
+        drag_by(1, 100, 50, 100, 150);
+        Sleep(80);
+        bn_finger(1, 2, 100, 150, NULL);
+        Sleep(20);
+        bn_next(0);
+        bn_finger(1, 0, 100, 60, NULL);
+        double held = v->past_y;
+        Sleep(60);
+        bn_next(0);
+        check("a finger on what comes back holds it", held < -5 && v->past_y == held, "%g, then %g", held, v->past_y);
+        if (given) finger_to(1, 2);
+        bn_finger(1, 2, 100, 60, NULL);
+        heard_for(900);
+        check(given ? "one that the core gave to a view lets it go, too" : "and lets it go on when it is lifted", v->past_y == 0 && !bn_scroll_moves(v), "%g", v->past_y);
+    }
+    remove_all();
+}
+
+static void contact(uint32_t id, UINT msg, BOOL pen, uint32_t flags, int change, float x, float y) {
+    BnContact c = {.id = id, .msg = msg, .flags = flags, .change = change, .pen = pen, .x = x, .y = y, .how = {pen ? BN_POINTS_PEN : BN_POINTS_TOUCH, 0.5f, 0, 0}};
+    bn_contact(&c);
+}
+
+/* What the messages of a touch screen and a pen come to. Wine has none, so they are made here from what Windows says in them. */
+static void contacts(void) {
+    enum { ON = POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, NEAR_BY = POINTER_FLAG_INRANGE, TAKEN = POINTER_FLAG_CANCELED };
+    remove_all();
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 540, 400);
+    create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, 0, 0, 540, 40); wants(2, BN_WINDOW_DRAG);
+    create(3, 1, 2, BN_KIND_VIEW, 0); frame(3, 0, 100, 200, 100); wants(3, BN_WANTS_PRESS | BN_WANTS_CONTEXT);
+    create(4, 1, 3, BN_KIND_VIEW, 0); frame(4, 0, 250, 200, 100); wants(4, BN_WANTS_POINTER);
+    end();
+    bn_hand(BN_HAND_TOUCH);
+    heard();
+    contact(20, WM_POINTERDOWN, FALSE, ON, 0, 50, 150);
+    contact(20, WM_POINTERUP, FALSE, 0, 0, 50, 150);
+    same("a finger that is put down and lifted presses", heard(), "press *1 by 1 at 50,50 #3");
+    contact(21, WM_POINTERDOWN, FALSE, ON, 0, 50, 150);
+    contact(21, WM_POINTERUP, FALSE, TAKEN, 0, 50, 150);
+    same("one that Windows takes back, as from a hand that rests, does not", heard(), "");
+    contact(22, WM_POINTERDOWN, FALSE, ON, 0, 50, 300);
+    contact(22, WM_POINTERCAPTURECHANGED, FALSE, 0, 0, 0, 0);
+    same("one that Windows takes away is cancelled where it was", heard(), "down touch1.0=50,50 #4; cancel touch1.0=50,50 #4");
+    check("and is forgotten", !bn_is_finger(22), "%d", bn_is_finger(22));
+    contact(23, WM_POINTERDOWN, FALSE, ON, 0, 300, 20);
+    check("one on the title that the app draws is left to Windows", !bn_is_finger(23), "%d", bn_is_finger(23));
+    contact(24, WM_POINTERDOWN, FALSE, ON, 0, 50, 300);
+    BnContact move = {.id = 23, .msg = WM_POINTERUPDATE, .flags = ON, .x = 310, .y = 20};
+    check("to the end, whatever other fingers do", !bn_contact(&move), "%d", 1);
+    contact(24, WM_POINTERUP, FALSE, 0, 0, 50, 300);
+    move.msg = WM_POINTERUP;
+    check("also when it is lifted", !bn_contact(&move), "%d", 1);
+    heard();
+    contact(30, WM_POINTERUPDATE, TRUE, NEAR_BY, 0, 50, 310);
+    same("a pen that is only near", heard(), "hover pen0.0=50,60 #4");
+    contact(30, WM_POINTERUPDATE, TRUE, NEAR_BY, POINTER_CHANGE_SECONDBUTTON_DOWN, 50, 150);
+    contact(24, WM_POINTERDOWN, FALSE, ON, 0, 50, 300);
+    contact(24, WM_POINTERUP, FALSE, 0, 0, 50, 300);
+    contact(30, WM_POINTERUPDATE, TRUE, NEAR_BY, POINTER_CHANGE_SECONDBUTTON_UP, 50, 150);
+    const char *s = heard();
+    check("its button is the second one of a mouse", strstr(s, "context =50,50 #3") != NULL, "%s", s);
+    check("and takes nothing from a finger", strstr(s, "down touch1.0=50,50 #4") && strstr(s, "up touch1.0=50,50 #4") && !bn_is_finger(24), "%s", s);
+    contact(30, WM_POINTERDOWN, TRUE, ON, POINTER_CHANGE_FIRSTBUTTON_DOWN, 50, 300);
+    contact(30, WM_POINTERUP, TRUE, NEAR_BY, POINTER_CHANGE_FIRSTBUTTON_UP, 50, 300);
+    s = heard();
+    check("the pen writes on afterwards", strstr(s, "down pen1.0=50,50 #4") && strstr(s, "up pen1.0=50,50 #4"), "%s", s);
+    remove_all();
+}
+
+/* Two hands on one view that zooms, and fingers on a second one. */
+static void four_fingers(void) {
+    remove_all();
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 540, 400);
+    for (uint64_t i = 0; i < 2; i++) {
+        create(2 + 2 * i, 1, i ? 2 : 0, BN_KIND_SCROLL, 0); frame(2 + 2 * i, 0, 200 * (double)i, 540, 200); scroller(2 + 2 * i, 0, 8, 540, 200);
+        create(3 + 2 * i, 2 + 2 * i, 0, BN_KIND_VIEW, 0); frame(3 + 2 * i, 0, 0, 540, 200);
+    }
+    end();
+    BnView *a = bn_find(2), *b = bn_find(4);
+    bn_finger(1, 0, 200, 100, NULL);
+    bn_finger(2, 0, 300, 100, NULL);
+    bn_finger(3, 0, 200, 300, NULL);
+    bn_finger(4, 0, 220, 300, NULL);
+    bn_finger(2, 1, 400, 100, NULL);
+    check("two fingers zoom their view while others are on the next one", fabsf(a->zoom - 2) < 0.01f && b->zoom == 1, "%g and %g", a->zoom, b->zoom);
+    bn_finger(4, 1, 240, 300, NULL);
+    check("and those zoom that one", fabsf(a->zoom - 2) < 0.01f && fabsf(b->zoom - 2) < 0.01f, "%g and %g", a->zoom, b->zoom);
+    bn_finger(5, 0, 100, 150, NULL);
+    bn_finger(6, 0, 110, 150, NULL);
+    bn_finger(6, 1, 200, 150, NULL);
+    bn_finger(2, 1, 400, 101, NULL);
+    check("two more on the same view change nothing", fabsf(a->zoom - 2) < 0.05f, "%g", a->zoom);
+    for (uint32_t i = 1; i <= 6; i++) bn_finger(i, 2, 100, 100, NULL);
+    heard();
+    remove_all();
+}
+
+/* What a field does with keys that are held, that change nothing, or that are for the text beside it. */
+static void more_in_fields(void) {
+    one_field(FALSE, "one", (Typing){.tells = BN_TELLS_TYPING});
+    key(VK_RETURN, FALSE); key(VK_RETURN, FALSE); key(VK_RETURN, FALSE); key(VK_RETURN, TRUE);
+    const char *s = heard();
+    const char *sent = strstr(s, "submit #1");
+    check("Enter that is held down sends once", sent && !strstr(sent + 1, "submit"), "%s", s);
+    type(VK_ESCAPE);
+    s = heard();
+    check("Escape is told as a key of the field and goes on to the app", strstr(s, "typing =Escape #1") && strstr(s, "key =Escape #1"), "%s", s);
+    begin();
+    op(BN_OP_CONTENT, 1);
+    size_t at = open_part();
+    put8(0); put8(0); put8(0); put8(1); put32(0); put32(0x888888ff); style(0, 0); puts_("hint"); puts_("one");
+    close_part(at);
+    end();
+    heard();
+    check("the field can only be read now", bn_edit_readonly(bn_find(1)), "%d", bn_edit_readonly(bn_find(1)));
+    type(VK_BACK); type(VK_DELETE); type(VK_RETURN);
+    same("one that can only be read tells of no typing but sends", heard(), "typing =Enter #1; submit #1");
+    type('A');
+    same("and leaves its letters to the app", heard(), "key =a #1; key up =a #1");
+    remove_all();
+
+    begin();
+    create(1, 0, 0, BN_KIND_INPUT, 0); frame(1, 10, 100, 200, 30); field(1, FALSE, "mine"); wants(1, BN_FOCUSABLE);
+    create(2, 0, 1, BN_KIND_TEXT, 0); frame(2, 10, 10, 200, 30);
+    op(BN_OP_CONTENT, 2);
+    at = open_part();
+    put8(0); put32(0); put8(1); put8(1); put32(1); puts_("Beside"); puts_(""); style(0x202020ff, 14);
+    close_part(at);
+    op(BN_OP_FOCUS, 1);
+    end();
+    heard();
+    Sleep(600);
+    hand_to(30, 20);
+    for (int i = 0; i < 2; i++) { send(MOUSEEVENTF_LEFTDOWN, 0, 0, 0); send(MOUSEEVENTF_LEFTUP, 0, 0, 0); }
+    heard();
+    check("a text beside a field is selected and the field keeps the keys", bn_host.focus && bn_host.focus->id == 1, "%d", bn_host.focus != NULL);
+    with(VK_CONTROL, 'C');
+    heard();
+    same("Ctrl+C copies what is selected there if nothing is in the field", clipboard(), "Beside");
+    with(VK_CONTROL, 'A');
+    with(VK_CONTROL, 'C');
+    heard();
+    same("and what is selected in the field otherwise", clipboard(), "mine");
+    remove_all();
+}
+
+/* A button may be about the text that is selected, such as one that copies it. */
+static void selection_kept(void) {
+    remove_all();
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0); frame(1, 0, 0, 300, 300); scroller(1, 0, 1, 300, 900);
+    create(2, 1, 0, BN_KIND_TEXT, 0); frame(2, 10, 10, 200, 30);
+    op(BN_OP_CONTENT, 2);
+    size_t at = open_part();
+    put8(0); put32(0); put8(1); put8(1); put32(1); puts_("Quoted"); puts_(""); style(0x202020ff, 14);
+    close_part(at);
+    create(3, 1, 2, BN_KIND_VIEW, 0); frame(3, 10, 60, 100, 30); wants(3, BN_WANTS_PRESS | BN_FOCUSABLE);
+    create(4, 1, 3, BN_KIND_VIEW, 0); frame(4, 10, 100, 100, 30); wants(4, BN_FOCUSABLE | BN_WANTS_KEYS);
+    end();
+    static const struct { float x, y; BOOL finger, kept; const char *what; } presses[] = {
+        {50, 75, FALSE, TRUE, "a press on a button leaves a text selected"}, {50, 75, TRUE, TRUE, "so does a tap on one"}, {294, 20, FALSE, TRUE, "and taking hold of the scroll bar"},
+        {50, 115, FALSE, FALSE, "one on what takes the keys ends it"}, {50, 200, FALSE, FALSE, "as one beside everything does"}, {50, 200, TRUE, FALSE, "and a tap there"}};
+    for (size_t i = 0; i < ARRAYSIZE(presses); i++) {
+        Sleep(600);
+        hand_to(30, 20);
+        for (int k = 0; k < 2; k++) { send(MOUSEEVENTF_LEFTDOWN, 0, 0, 0); send(MOUSEEVENTF_LEFTUP, 0, 0, 0); }
+        heard();
+        if (presses[i].finger) { bn_finger(1, 0, presses[i].x, presses[i].y, NULL); bn_finger(1, 2, presses[i].x, presses[i].y, NULL); } else click_at(presses[i].x, presses[i].y);
+        heard();
+        UINT32 from = 0, to = 0;
+        BOOL is = bn_para_selection(bn_find(2)->para, &from, &to) && to - from == 6;
+        check(presses[i].what, is == presses[i].kept, "%u to %u", from, to);
+    }
+    remove_all();
+}
+
 /* ---- what comes from other programs ---- */
 
 static HGLOBAL memory(const void *p, size_t n) {
@@ -862,6 +1050,66 @@ static DWORD drag(const Form *forms, int n, double x, double y, BOOL refused) {
     return effect;
 }
 
+static uint32_t next_of(size_t n) {
+    static uint32_t x = 12345;
+    x = x * 1664525 + 1013904223;
+    return (x >> 8) % (uint32_t)n;
+}
+
+/* Other programs, and what they put into their formats, are not to be trusted. */
+static void broken_goods(void) {
+    static IDataObjectVtbl v = {data_query, data_count, data_count, data_get, data_here, data_has, data_like, data_set, data_list, data_watch, data_unwatch, data_watches};
+    const WCHAR *const formats[] = {CFSTR_INETURLW, CFSTR_INETURLA, CFSTR_FILEDESCRIPTORW, CFSTR_FILECONTENTS, L"HTML Format", L"PNG", L"JFIF"};
+    enum { NAMED = ARRAYSIZE(formats), ALL = NAMED + 4 };
+    CLIPFORMAT all[ALL] = {CF_UNICODETEXT, CF_DIB, CF_DIBV5, CF_HDROP};
+    for (int i = 0; i < NAMED; i++) all[4 + i] = (CLIPFORMAT)RegisterClipboardFormatW(formats[i]);
+    int wrong = 0, some = 0;
+    for (int round = 0; round < 1500; round++) {
+        Form f[3];
+        int n = 1 + (int)(next_of(3));
+        for (int i = 0; i < n; i++) {
+            BYTE bytes[700];
+            size_t len = 1 + next_of(sizeof bytes);
+            for (size_t k = 0; k < len; k++) bytes[k] = (BYTE)(next_of(3) ? next_of(256) : 0);
+            CLIPFORMAT kind = all[next_of(ALL)];
+            /* Often it begins as it should. */
+            if (next_of(4)) {
+                BITMAPINFOHEADER h = {sizeof h, (LONG)(next_of(40000)), (LONG)(next_of(40000)) - 20000, 1, (WORD)(1u << next_of(6)), next_of(4), 0, 0, 0, next_of(300), 0};
+                const DROPFILES d = {sizeof d, {0, 0}, FALSE, TRUE};
+                char html[120];
+                snprintf(html, sizeof html, "Version:0.9\r\nStartFragment:%u\r\nEndFragment:%u\r\n<b>", next_of(900), next_of(900));
+                if (kind == CF_DIB || kind == CF_DIBV5) memcpy(bytes, &h, min(len, sizeof h));
+                if (kind == CF_HDROP) { memcpy(bytes, &d, min(len, sizeof d)); memset(bytes + len - min(len, 4), 0, min(len, 4)); }
+                if (kind == all[8]) memcpy(bytes, html, min(len, strlen(html)));
+                if (kind == all[9]) memcpy(bytes, "\x89PNG\r\n\x1a\n", min(len, 8));
+            }
+            /* The system reads this list itself, and looks for its end. */
+            if (kind == CF_HDROP && len < sizeof(DROPFILES) + 4) kind = CF_UNICODETEXT;
+            if (kind == CF_HDROP) { bytes[0] = sizeof(DROPFILES); bytes[1] = bytes[2] = bytes[3] = 0; memset(bytes + len - 4, 0, 4); }
+            Form one = {kind, -1, memory(bytes, len)};
+            f[i] = one;
+        }
+        Data d = {&v, f, n};
+        BOOL plain;
+        bn_has_goods((IDataObject *)&d, &plain);
+        for (int how = BN_LOOK; how <= BN_READ; how++) {
+            char *goods = bn_goods((IDataObject *)&d, how, round % 3 ? 0 : 50);
+            some += *goods != 0;
+            BOOL files = TRUE;
+            /* Each part is of a kind that there is, and files come first. */
+            for (const char *p = goods; *p;) {
+                size_t part = strcspn(p, "\x1e");
+                if (!strchr("fthlk", *p) || !part || (*p == BN_GOODS_FILE && !files)) wrong++;
+                files &= *p == BN_GOODS_FILE;
+                p += part + (p[part] != 0);
+            }
+            free(goods);
+        }
+        for (int i = 0; i < n; i++) GlobalFree(f[i].data);
+    }
+    check("broken things from other programs do no harm", !wrong && some > 500, "%d wrong of %d", wrong, some);
+}
+
 static void dropped(void) {
     static const WCHAR address[] = L"https://example.org/a?b", words[] = L"example";
     begin();
@@ -950,7 +1198,13 @@ void page_hands(void) {
     first_keys();
     own_items();
     typing_goal();
+    caught_past_an_edge();
+    contacts();
+    four_fingers();
+    more_in_fields();
+    selection_kept();
     pasted();
+    broken_goods();
     dropped();
     carried();
     said_drawn();

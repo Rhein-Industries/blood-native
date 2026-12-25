@@ -1127,31 +1127,36 @@ static void press(BnEdit *e, UINT vk, uint32_t mods) {
 }
 
 /* Enter breaks the line, sends, or is left to the app. */
-static BOOL enter(BnEdit *e, uint32_t mods) {
+static BOOL enter(BnEdit *e, uint32_t mods, BOOL repeat) {
     BnView *v = e->view;
     uint8_t does = v->typing.on_return;
     BOOL many = e->field.multiline != 0, sends = !many || does == BN_DOES_SEND || does == BN_DOES_SEND_AND_LEAVE;
     /* With Alt it breaks the line only where it would send without. */
     if (many && !(mods & (BN_CTRL | BN_SUPER)) && (sends ? mods & (BN_SHIFT | BN_ALT) : !(mods & BN_ALT))) {
+        if (e->field.read_only) return TRUE;
         tell_typing(e, "Enter");
-        if (!e->field.read_only) insert(e, L"\n");
+        insert(e, L"\n");
         return TRUE;
     }
     if (mods || !sends) return FALSE;
+    if (repeat) return TRUE; /* a key that is held down sends once */
     tell_typing(e, "Enter");
     BnEvent ev = {.kind = BN_EV_SUBMIT, .id = v->id};
     bn_push(ev);
     return TRUE;
 }
 
-BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods) {
+BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods, BOOL repeat) {
     BnEdit *e = v->edit;
     BOOL ctrl = (mods & BN_CTRL) != 0, shift = (mods & BN_SHIFT) != 0, many = e->field.multiline != 0;
     if (!e->services) return FALSE;
     if (composing(e) && (vk == VK_RETURN || vk == VK_ESCAPE)) { end_composing(vk == VK_RETURN ? CPS_COMPLETE : CPS_CANCEL); return TRUE; }
-    if (vk == VK_RETURN) return enter(e, mods);
+    if (vk == VK_RETURN) return enter(e, mods, repeat);
     if (mods & (BN_ALT | BN_SUPER)) return FALSE;
     switch (vk) {
+    case VK_ESCAPE:
+        if (!mods && !repeat) tell_typing(e, "Escape");
+        return FALSE;
     case VK_UP: case VK_DOWN: case VK_PRIOR: case VK_NEXT:
         if (!many) return FALSE;
         press(e, vk, mods);
@@ -1160,7 +1165,7 @@ BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods) {
         press(e, vk, mods);
         return TRUE;
     case VK_BACK: case VK_DELETE:
-        tell_typing(e, vk == VK_BACK ? "Backspace" : "Delete");
+        if (!e->field.read_only) tell_typing(e, vk == VK_BACK ? "Backspace" : "Delete");
         if (vk == VK_DELETE && shift && !ctrl) act(e, WM_CUT);
         else if (!e->field.read_only) press(e, vk, mods & ~(uint32_t)BN_SHIFT);
         return TRUE;
@@ -1207,8 +1212,10 @@ void bn_edit_char(BnView *v, WCHAR c) {
     }
 }
 
-/* The services look for mistakes only in words whose letters follow a key. The key itself writes nothing. */
+/* The services look for mistakes only in words whose letters follow a key. The key itself writes nothing, except with
+ * Ctrl or Alt: those make shortcuts of the services' own of what AltGr types. */
 void bn_edit_typed(BnView *v, UINT vk, LPARAM info) {
+    if (GetKeyState(VK_CONTROL) < 0 || GetKeyState(VK_MENU) < 0) return;
     if (v->edit->services && v->typing.spelling != 1 && !v->typing.secret && !bn_edit_password(v)) send(v->edit, WM_KEYDOWN, vk, info);
 }
 
@@ -1479,6 +1486,13 @@ void bn_edit_show(BnView *v, int at) {
     to.y = max(to.y + (up < 0 ? up : down), 0);
     send(e, EM_SETSCROLLPOS, 0, (LPARAM)&to);
     redraw(e);
+}
+
+BOOL bn_edit_selects(BnView *v) {
+    int from, to;
+    if (!v->edit->services) return FALSE;
+    selection(v->edit, &from, &to);
+    return to > from;
 }
 
 BOOL bn_edit_search(const BnView *v) { return v->edit->field.purpose == 6; }

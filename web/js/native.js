@@ -273,7 +273,8 @@ export class App {
     this.leaving = on ? new AbortController() : null
     if (!on) return
     window.addEventListener('beforeunload', (e) => {
-      this.mayEnd = true
+      // An app that cannot be asked, as it is in the middle of something, has not said that it may.
+      this.mayEnd = false
       this.post({ kind: Ev.LEAVING })
       if (this.mayEnd) return
       e.preventDefault()
@@ -320,6 +321,8 @@ export class App {
     this.root.replaceChildren()
     this.root.classList.remove('bn-root', 'bn-full', 'bn-choose', 'bn-light', 'bn-dark')
     for (const name of ['--bn-dir', '--bn-start', '--bn-end', '--bn-pixel']) this.root.style.removeProperty(name)
+    if (this.outer) for (const [name, value] of Object.entries(this.outer)) { if (value) this.root[name] = value; else this.root.removeAttribute(name) }
+    this.outer = null
   }
 
   // ---- surroundings ----
@@ -347,7 +350,7 @@ export class App {
     document.addEventListener('freeze', () => this.rest(true), { signal })
     document.addEventListener('resume', () => this.rest(false), { signal })
     document.addEventListener('fullscreenchange', tell, { signal })
-    window.addEventListener('languagechange', () => { this.tellLocale(); this.tellFacts() }, { signal })
+    window.addEventListener('languagechange', () => { this.tellLocale(); this.tellFacts(); this.tellEnv() }, { signal })
     // A keyboard on screen covers part of the page without changing its size.
     window.visualViewport?.addEventListener('resize', tell, { signal })
     window.visualViewport?.addEventListener('scroll', () => { if (this.insets() !== this.inset) tell() }, { signal })
@@ -367,11 +370,34 @@ export class App {
     if (this.exports) this.tellEnv()
   }
 
+  /**
+   * The language that the app is in: for the forms of letters, where lines break and the voice of a screen reader, and `rtl` for
+   * the side on which its texts start. Without a `tag` those of the page are back.
+   */
+  setLanguage(tag, rtl) {
+    const { root } = this
+    this.outer ??= { lang: root.lang, dir: root.dir }
+    const lang = tag || this.outer.lang, dir = tag ? (rtl ? 'rtl' : 'ltr') : this.outer.dir
+    if (!tag) this.outer = null
+    if (root.lang === lang && root.dir === dir) return
+    root.lang = lang
+    root.dir = dir
+    if (!lang) root.removeAttribute('lang')
+    if (!dir) root.removeAttribute('dir')
+    this.fontCame()
+  }
+
+  /** Whether the page around the app is written from right to left, whatever the app is. */
+  pageRtl() {
+    if (!this.outer) return getComputedStyle(this.root).direction === 'rtl'
+    return this.outer.dir ? this.outer.dir === 'rtl' : getComputedStyle(this.root.parentElement ?? document.documentElement).direction === 'rtl'
+  }
+
   tellLocale() { this.post({ kind: Ev.LOCALE, text: navigator.language || 'en' }) }
 
   /** Tells the app what surrounds it besides the window: see BN_EV_FACTS in desktop/host/bn_wire.h. */
   tellFacts(more = {}) {
-    const all = facts(this.root, { background: document.hidden || this.resting ? 1 : 0, device: this.device, can: `announce restart${this.site.on ? ' back' : ''}`, ...more })
+    const all = facts(this.root, { background: document.hidden || this.resting ? 1 : 0, device: this.device, can: `announce restart language${this.site.on ? ' back' : ''}`, ...more })
     this.post({ kind: Ev.FACTS, text: Object.entries(all).flat().join('\x1f') })
   }
 
@@ -409,7 +435,10 @@ export class App {
     this.lookAgain(shown)
     const [dark, still, contrast, touch] = this.media.map((m) => m.matches)
     const theme = this.root.classList.contains('bn-dark') || (dark && !this.root.classList.contains('bn-light'))
-    const rtl = getComputedStyle(this.root).direction === 'rtl'
+    // A page that says nothing about its direction leaves it to the user's language.
+    const styled = getComputedStyle(this.root).direction === 'rtl'
+    const rtl = styled || (!saysDirection(this.root) && rightToLeft(navigator.language || 'en'))
+    box.dir = rtl && !styled ? 'rtl' : ''
     if (this.env.dark !== undefined && this.env.dark !== theme) this.views.redraw()
     // As on every page, with a mouse all text can be selected.
     this.root.classList.toggle('bn-choose', !touch && this.options.selection !== false)
@@ -418,7 +447,7 @@ export class App {
     const active = document.hasFocus() && !document.hidden
     const apple = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform)
     this.env = { still, rtl, dark: theme, apple }
-    const mods = Env.CORE_KEYS | (document.fullscreenElement ? Env.FULLSCREEN : 0) | (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (rtl ? Env.RTL : 0)
+    const mods = Env.CORE_KEYS | (document.fullscreenElement ? Env.FULLSCREEN : 0) | (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (this.pageRtl() ? Env.RTL : 0)
       | (active ? Env.ACTIVE : 0) | (touch ? Env.TOUCH : 0) | (apple ? Env.APPLE : 0)
     this.post({ kind: Ev.ENV, a: width, b: height, c: window.devicePixelRatio || 1, d: this.changes, mods, code: Env.OS_WEB, text: (this.inset = this.insets()) })
   }
@@ -476,6 +505,9 @@ export class App {
       queueMicrotask(() => {
         place.textContent = place.textContent === place.bnSaid ? `${place.bnSaid}\u00a0` : place.bnSaid
         place.bnSaid = ''
+        // Whoever reads the page later does not come upon it.
+        clearTimeout(place.bnClear)
+        place.bnClear = setTimeout(() => { place.textContent = '' }, ANNOUNCE_CLEAR)
       })
     }
   }
@@ -504,11 +536,11 @@ export class App {
     done?.catch((error) => console.warn(`native: ${error.message}`))
   }
 
-  /** Files dropped on the app get an address it can show an image from. The name is behind the `#`. */
-  keepFile(file) {
+  /** Files dropped on the app get an address it can show an image from. The `name` is behind the `#`. */
+  keepFile(file, name = file.name) {
     const url = URL.createObjectURL(file)
     this.files.set(url, file)
-    return `${url}#${encodeURIComponent(file.name)}`
+    return `${url}#${encodeURIComponent(name.toWellFormed?.() ?? name.replace(/\p{Surrogate}/gu, '\ufffd'))}`
   }
 
   /** The file behind an address the app got from `keepFile`. */
@@ -518,6 +550,29 @@ export class App {
     const address = url.split('#')[0]
     if (this.files.delete(address)) URL.revokeObjectURL(address)
   }
+}
+
+/** How long what was announced stays on the page, in milliseconds. */
+const ANNOUNCE_CLEAR = 7000
+
+/** Whether something around `el`, or `el` itself, has a `dir`. */
+function saysDirection(el) {
+  for (; el; el = el.parentElement ?? el.getRootNode().host) if (el.hasAttribute('dir')) return true
+  return false
+}
+
+/** Whether the script of `locale` is written from right to left. */
+function rightToLeft(locale) {
+  try {
+    const l = new Intl.Locale(locale)
+    const info = l.getTextInfo?.() ?? l.textInfo
+    if (info?.direction) return info.direction === 'rtl'
+    const { script } = l.maximize()
+    if (script) return ['Arab', 'Hebr', 'Thaa', 'Syrc', 'Nkoo', 'Adlm', 'Rohg'].includes(script)
+  } catch {
+    // No such tag.
+  }
+  return /^(ar|he|iw|fa|ur|ps|sd|ug|yi|dv|ckb|syr)(-|$)/i.test(locale)
 }
 
 /**

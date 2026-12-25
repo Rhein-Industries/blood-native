@@ -53,17 +53,29 @@ static void take_commands(void) {
 /* iOS shows the player only of an app whose sound is its own, and that takes over from others, so only once
  * something plays. One that has chosen how its sound mixes keeps that. */
 static BOOL claimed;
+static NSString *before; /* what the sound was like, if this has changed it */
 static void claim_sound(void) {
     if (claimed) return;
     claimed = YES;
     AVAudioSession *s = AVAudioSession.sharedInstance;
-    if (([s.category isEqual:AVAudioSessionCategorySoloAmbient] || [s.category isEqual:AVAudioSessionCategoryAmbient]) && [s setCategory:AVAudioSessionCategoryPlayback error:NULL]) [s setActive:YES error:NULL];
+    NSString *was = s.category;
+    if (([was isEqual:AVAudioSessionCategorySoloAmbient] || [was isEqual:AVAudioSessionCategoryAmbient]) && [s setCategory:AVAudioSessionCategoryPlayback error:NULL]) {
+        [s setActive:YES error:NULL];
+        before = was;
+    }
     [UIApplication.sharedApplication beginReceivingRemoteControlEvents];
 }
 static void give_back_sound(void) {
     if (!claimed) return;
     claimed = NO;
     [UIApplication.sharedApplication endReceivingRemoteControlEvents];
+    /* What played before in other apps may go on. Not if other code has chosen something else by now. */
+    AVAudioSession *s = AVAudioSession.sharedInstance;
+    if (before && [s.category isEqual:AVAudioSessionCategoryPlayback]) {
+        [s setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];
+        [s setCategory:before error:NULL];
+    }
+    before = nil;
 }
 static void set_state(MPNowPlayingPlaybackState s) { (void)s; /* iOS goes by the sound itself */ }
 #else
@@ -110,6 +122,7 @@ void sys_media_stop(void) {}
 
 #ifndef GNUSTEP
 static NSUserActivity *going_on;
+static NSString *offered; /* its address */
 static NSString *const address_key = @"url";
 
 /* The kind of an address of the app's own scheme, which the package of the app has to name. */
@@ -124,10 +137,13 @@ NSString *sys_continued(NSUserActivity *a) {
 void sys_handoff_stop(void) {
     [going_on invalidate];
     going_on = nil;
+    offered = nil;
 }
 
 void sys_handoff(NSString *tag, In *in) {
     NSString *address = sys_maybe_text(in);
+    /* The same again only comes to the front: what another device shows of it stays. */
+    if (address && [address isEqual:offered]) { [going_on becomeCurrent]; sys_done(tag); return; }
     sys_handoff_stop();
     if (!address) { sys_done(tag); return; }
     NSURL *u = [NSURL URLWithString:address];
@@ -147,6 +163,7 @@ void sys_handoff(NSString *tag, In *in) {
     }
     going_on.eligibleForHandoff = YES;
     [going_on becomeCurrent];
+    offered = address;
     sys_done(tag);
 }
 #else

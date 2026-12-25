@@ -1,0 +1,490 @@
+// Ported from nsh crates/nsh-engine/src/{storage,logging}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What stands beside an app while it runs: its storage with the thread that writes it, its log, and the note by which the
+/// next start knows whether this one came to its end.
+///
+/// The programs that `blood-native` makes do all of this. A program that starts its app itself does it so:
+///
+///     pub fn main() -> u8 {
+///         provide { std.sys.Host, std.tasks.PoolTasks, desktop.Host, desktop.Bell, app.Machine, app.SystemLog } {
+///             let about = app.open(SETTINGS)
+///             let run = app.Run.start(mut about)
+///             let code = scope {
+///                 let keeper = fork { run.keep_up({ => desktop.Bell.post(app.NEWS, []) }) }
+///                 let reader = fork { run.read_files({ answer => desktop.Bell.post(appdata.FILES, answer) }) }
+///                 let code = provide { app.Known(about), app.Kept(run.share()), app.Logged(run.share()), desktop.Alone, app.Beside(run) } {
+///                     desktop.run_in<State, Msg>(about.title(), 480.0, 640.0, start(), draw, on)
+///                 }
+///                 run.finish()
+///                 std.tasks.Task.join_ok(move keeper)
+///                 std.tasks.Task.join_ok(move reader)
+///                 code
+///             }
+///             run.close()
+///             code
+///         }
+///     }
+namespace app
+
+/// The system's side of the log: `host/log.c`.
+pub shareable extern service Machine {
+    /// A line for the system's log, a debugger and standard error. `level` is `std.log.Level.severity`.
+    fn write(level: u32, target: [u8], text: [u8]) = "bn_log_write"
+    /// Has standard error go into this file as well. Call it again when the file is another one. `0` if it does not.
+    fn lead_errors(path: [u8]) -> u32 = "bn_log_lead_errors"
+    fn leave_errors() = "bn_log_leave_errors"
+}
+
+/// Where lines go besides the app's file, and standard error into it.
+pub shareable service Output {
+    fn write(level: std.log.Level, target: str, text: str)
+    /// Has standard error go into this file as well. Asked again when the file is another one.
+    fn lead_errors(path: str)
+    fn leave_errors()
+}
+
+/// The system's own places: its log, a debugger, standard error.
+pub layer SystemLog: Output needs { Machine } {
+    fn write(level: std.log.Level, target: str, text: str) { Machine.write(level.severity().to_u32(), target, text) }
+    fn lead_errors(path: str) { let _ = Machine.lead_errors(path) }
+    fn leave_errors() { Machine.leave_errors() }
+}
+
+/// Nobody hears the lines and standard error stays as it is: for tests, and for the terminal, where the app is on the
+/// screen and `console` has a place for them.
+pub layer Quiet: Output {
+    fn write(_level: std.log.Level, _target: str, _text: str) {}
+    fn lead_errors(_path: str) {}
+    fn leave_errors() {}
+}
+
+/// The name of the post that wakes the app when another program changed its storage.
+pub const NEWS: str = "app.news"
+
+/// How often a program looks whether another one of the same app changed the storage.
+priv const LOOK_NS: u64 = 1_000_000_000
+/// And after how long it tries again to write what it could not.
+priv const RETRY_LOOKS: u64 = 10
+
+/// How the last run of the app ended, if that was not by itself.
+@derive(Eq, Show) pub struct Crash {
+    /// What it said last, such as `blood trap: bounds_check in ...`. Empty if it said nothing: it was ended from outside, or
+    /// the power went.
+    pub why: str = ""
+    /// When it had started, in milliseconds since 1970.
+    pub started: f64 = 0.0
+}
+
+/// See the head of this file. Several threads and layers may hold the same run: see `share`.
+pub struct Run { priv inside: std.sync.Shared<Inside> }
+
+/// Another hold on the run, for a layer that ends before [[Run.close]].
+pub fn Run.share(r: Run) -> Run { Run { inside: r.inside.share() } }
+
+priv struct Inside {
+    priv storage: std.sync.Mutex<appdata.Storage>
+    /// Only the thread that writes has it, until that is done.
+    priv file: std.sync.Mutex<Option<StorageFile>>
+    /// Says that there is something to write, and closes at the end.
+    priv calls: std.sync.Channel<u8>
+    /// Questions about files, as posts have them.
+    priv reads: std.sync.Channel<Vec<u8>>
+    /// How many of them have no answer yet.
+    priv unread: std.sync.Atomic<u64>
+    /// Posts for an app that nobody can wake: see [[Run.put_by]].
+    priv mail: std.sync.Channel<native.Post>
+    priv log: std.sync.Mutex<Option<LogFile>>
+    priv levels: Levels
+    /// The note, which is locked as long as the app runs.
+    priv note: Option<(i32, str)>
+    /// Others may have the same files.
+    priv shares: bool
+}
+
+@derive(Copy) pub struct RunOptions {
+    /// Writes no log file: on a phone, where the system keeps the log.
+    pub no_file: bool = false
+}
+
+/// Opens the storage and the log of an app with these settings, and puts into them where the log is and how the last run
+/// ended. Where the system has no folder for apps, or the app has no id, everything stays in memory.
+pub fn Run.start(mut about: Settings, options: RunOptions = RunOptions {}) -> Run needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Output } {
+    let folders = if about.id.is_empty() { Option<appdata.AppDirs>.None } else { about.folders() }
+    let from_sources = about.shipped is .Folder { only, .. } && !only.is_empty()
+    let (levels, odd) = levels_asked(from_sources)
+    let run = Inside {
+        storage: std.sync.Mutex.new(appdata.Storage.new()), file: std.sync.Mutex.new<Option<StorageFile>>(.None), calls: std.sync.Channel.new(1)
+        reads: std.sync.Channel.unbounded(), unread: std.sync.Atomic.new(0), mail: std.sync.Channel.unbounded(), log: std.sync.Mutex.new<Option<LogFile>>(.None), levels, note: .None, shares: !about.single_instance
+    }
+    if folders is .Some(dirs) {
+        if !options.no_file && begin_log(run, dirs.logs) {
+            about.log = log_path(dirs.logs)
+            about.crash = find_crash(dirs.logs)
+            run.note = leave_note(dirs.logs)
+            if about.crash is .Some(c) { run.say(.Warn, "app.run", if c.why.is_empty() { "the last run did not come to its end" } else { "the last run did not come to its end: ${c.why}" }) }
+        }
+        let kept = StorageFile.open(dirs.data)
+        if kept.trouble is .Some(t) { run.say(.Error, "app.storage", "$t") }
+        let KeptStorage { storage, file, .. } = move kept
+        run.storage.with { mut s => std.mem.swap(mut s, mut storage) }
+        give_back(run, move file)
+    }
+    for x in odd { run.say(.Warn, "app.log", "`$x` in $LOG_VARIABLE is no level and no target=level") }
+    Run { inside: std.sync.Shared.new(move run) }
+}
+
+/// Opens the log file, and has standard error go there. Returns whether there is one.
+priv fn begin_log(run: Inside, folder: str) -> bool needs { std.sys.Fs, std.sys.Clock, Output } {
+    let f = LogFile { folder: folder.clone() }
+    if (try f.start()).is_err() { return false }
+    Output.lead_errors(f.path())
+    let opened = Option<LogFile>.Some(move f)
+    run.log.with { mut l => std.mem.swap(mut l, mut opened) }
+    true
+}
+
+// ---- notes ----
+//
+// Each run has a note `run-PID` in the folder of the logs, which it locks and takes away at its end. One that is there and
+// not locked is from a run that did not come to its end.
+
+priv const NOTE: str = "run-"
+
+priv fn leave_note(folder: str) -> Option<(i32, str)> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let path = std.path.join(folder, "$NOTE${std.sys.Process.pid()}")
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 0o600)
+    match move opened {
+        .None => .None
+        .Some(fd) => {
+            // A lock that the system does not have would make every run look as if it crashed.
+            if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() || (try std.sys.Fs.write_all(fd, "${std.sys.Clock.wall().ns / 1_000_000}")).is_err() {
+                std.sys.Fs.close_quiet(move fd)
+                let _ = try std.sys.Fs.remove(path)
+                return .None
+            }
+            .Some((std.os.into_raw(move fd), path))
+        }
+    }
+}
+
+/// Reads and takes away the notes of runs that are over. Of several the last counts.
+priv fn find_crash(folder: str) -> Option<Crash> needs { std.sys.Fs } {
+    let out: Option<Crash> = .None
+    for e in std.sys.Fs.list(folder) ?? [] {
+        if !e.name.starts_with(NOTE) { continue }
+        let path = std.path.join(folder, e.name)
+        let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadWriteNoFollow)
+        match move opened {
+            .None => {}
+            .Some(fd) => {
+                let over = (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok()
+                let text = std.bytes.Bytes.new()
+                let _ = try std.sys.Fs.read_at(fd, 0, 32, mut text)
+                std.sys.Fs.close_quiet(move fd)
+                // One without a time belongs to a run that starts at this moment and has not locked it yet.
+                if !over || text.is_empty() { continue }
+                let _ = try std.sys.Fs.remove(path)
+                let started = std.num.parse_f64(std.text.from_utf8_lossy(text.view_of()).trim()) ?? 0.0
+                if out is .Some(c) && c.started >= started { continue }
+                out = .Some(Crash { started })
+            }
+        }
+    }
+    if out is .Some(c) {
+        // The file may have been put aside just before.
+        let why = last_words(end_of_file(log_path(folder)))
+        return .Some(Crash { why: move why, started: c.started })
+    }
+    .None
+}
+
+// ---- the log ----
+
+/// Writes a line, whatever the levels say.
+priv fn Inside.say(r: Inside, level: std.log.Level, target: str, message: str) needs { std.sys.Fs, std.sys.Clock, Output } {
+    let ns = std.sys.Clock.wall().ns
+    let line = log_line(ns, level, target, message)
+    let fresh = r.log.with { mut l => if l is .Some(f) { let file = f.clone(); let out = file.add(line, ns); l = .Some(move file); out } else { false } }
+    if fresh {
+        let path = r.log.with { mut l => if l is .Some(f) { f.path() } else { "" } }
+        Output.lead_errors(path)
+    }
+    Output.write(level, if target.is_empty() { OWN_LINES } else { target }, message)
+}
+
+/// The log of an app that runs: a file, the system's log and standard error. `BLOOD_LOG` in the environment says which lines are
+/// kept: see [[Levels.parse]].
+///
+///     std.Log.info("signed in")
+///     std.Log.log(.Warn, "sync", "the server is slow", [.Int("ms", 5200)])
+///
+/// Spans are not recorded: what they enclose runs as it is.
+pub layer Logged(move run: Run): std.Log needs { std.sys.Fs, std.sys.Clock, Output } {
+    let held: Run = move run
+    defer let_go(move held)
+
+    fn enabled(level: std.log.Level, target: str) -> bool { held.inside.with { r => r.levels.keep(level, target) } }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = with_fields(msg, fields)
+        held.inside.with { r => if r.levels.keep(level, target) { r.say(level, target, line) } }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+// ---- the storage ----
+
+/// The storage of an app that runs.
+pub layer Kept(move run: Run): Storage {
+    let held: Run = move run
+    defer let_go(move held)
+
+    fn get(key: str) -> Option<str> { held.inside.with { r => r.get(key) } }
+    fn set(key: str, value: str) fails { appdata.StorageFull } {
+        let done: Result<(), appdata.StorageFull> = held.inside.with { r => try r.set(key, value) }
+        if done is .Err(e) { fail e }
+    }
+    fn remove(key: str) { held.inside.with { r => r.remove(key) } }
+    fn clear() { held.inside.with { r => r.clear() } }
+    fn keys() -> Vec<str> { held.inside.with { r => r.keys() } }
+}
+
+priv fn Inside.get(r: Inside, key: str) -> Option<str> { r.storage.with { mut s => s.get(key) } }
+priv fn Inside.keys(r: Inside) -> Vec<str> { r.storage.with { mut s => s.keys() } }
+
+priv fn Inside.set(r: Inside, key: str, value: str) fails { appdata.StorageFull } {
+    let done: Result<(), appdata.StorageFull> = r.storage.with { mut s => try s.set(key, value) }
+    if done is .Err(e) { fail e }
+    r.call()
+}
+
+priv fn Inside.remove(r: Inside, key: str) {
+    let had = r.storage.with { mut s => s.remove(key) }
+    if had { r.call() }
+}
+
+priv fn Inside.clear(r: Inside) {
+    r.storage.with { mut s => s.clear() }
+    r.call()
+}
+
+/// One hold less.
+priv fn let_go(move run: Run) {
+    let Run { inside } = move run
+    std.sync.Shared.release_with(move inside) { move x => drop_inside(move x) }
+}
+
+/// What is left if nobody closed the run, which only a mistake leads to.
+priv fn drop_inside(move x: Inside) {
+    let Inside { storage, file, calls, reads, mail, log, .. } = move x
+    let _ = std.sync.Mutex.into_inner(move storage)
+    let _ = std.sync.Mutex.into_inner(move file)
+    let _ = std.sync.Mutex.into_inner(move log)
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reads)
+    std.sync.Channel.release(move mail)
+}
+
+/// Wakes the thread that writes.
+priv fn Inside.call(r: Inside) { let _ = r.calls.try_send(1) }
+
+/// Writes what changed until [[Run.finish]], and looks for what other programs of the same app changed: then `ring` wakes the
+/// app. This is for a thread of its own.
+pub fn Run.keep_up(r: Run, ring: () -> ()) needs { std.sys.Fs, std.sys.Clock, Output } { r.inside.with { x => x.keep_up(ring) } }
+
+priv fn Inside.keep_up(r: Inside, ring: () -> ()) needs { std.sys.Fs, std.sys.Clock, Output } {
+    let looks: u64 = 0
+    // After a failure, how many looks to let pass.
+    let rests: u64 = 0
+    while true {
+        let called = r.calls.recv_timeout(LOOK_NS)
+        if called is .Err(.Closed) { return }
+        looks += 1
+        if rests > 0 && called is .Err(_) { rests -= 1; continue }
+        let changed = r.file.with { mut f => if f is .Some(file) { r.shares && file.was_changed() } else { false } }
+        match r.save(true) {
+            .Ok(_) => rests = 0
+            .Err(why) => {
+                if rests == 0 { r.say(.Error, "app.storage", "the storage could not be written, and is tried again: $why") }
+                rests = RETRY_LOOKS
+            }
+        }
+        if changed { ring() }
+    }
+}
+
+priv fn give_back(r: Inside, move file: StorageFile) {
+    let kept = Option<StorageFile>.Some(move file)
+    r.file.with { mut f => std.mem.swap(mut f, mut kept) }
+}
+
+/// Writes what changed, and says why it could not. The storage is only held in between, so that the app never waits for the
+/// disk.
+priv fn Inside.save(r: Inside, waits: bool) -> Result<(), str> needs { std.sys.Fs } {
+    let held = r.file.with { mut f => std.mem.replace(mut f, .None) }
+    let .Some(file) = move held else { return .Ok(()) }
+    let out: Result<(), str> = .Ok(())
+    let unsaved = r.storage.with { mut s => s.has_unsaved() }
+    if unsaved || file.is_behind() || (r.shares && file.was_changed()) {
+        let turn = file.begin()
+        let w = r.storage.with { mut s => file.prepare(turn, mut s) }
+        match (try file.write(w, waits)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                r.storage.with { mut s => s.put_back(w.changes) }
+                out = .Err("$e")
+            }
+        }
+        turn.end()
+    }
+    give_back(r, move file)
+    out
+}
+
+// ---- files ----
+
+/// Reads the files that the app asks for with [[read_file]] until [[Run.finish]], and gives each answer to `tell`, which posts it to
+/// the app as `appdata.FILES`. This is for a thread of its own.
+pub fn Run.read_files(r: Run, tell: ([u8]) -> ()) needs { std.sys.Fs } { r.inside.with { x => x.read_files(tell) } }
+
+priv fn Inside.read_files(r: Inside, tell: ([u8]) -> ()) needs { std.sys.Fs } {
+    while true {
+        let asked = try r.reads.recv()
+        let .Ok(bytes) = asked else { return }
+        if appdata.FileRead.decode(bytes) is .Some(q) { let answer = answer_to(q).encode(); tell(answer) }
+        let _ = r.unread.fetch_sub(1, .AcqRel)
+    }
+}
+
+/// Hands a question on to the thread that reads. `false` if it is none about a file.
+priv fn Inside.takes(r: Inside, post: native.Post) -> bool {
+    if post.of != appdata.FILES { return false }
+    let _ = r.unread.fetch_add(1, .AcqRel)
+    if r.reads.try_send(post.bytes.clone()) is .Err(_) { let _ = r.unread.fetch_sub(1, .AcqRel) }
+    true
+}
+
+/// Stands around the window and hands what the app asks for to the threads of `run`. What is not for them goes on to what is
+/// provided besides.
+pub layer Beside(run: view Run): native.Outside needs { native.Outside } {
+    fn send(post: native.Post) { if !run.inside.with({ r => r.takes(post) }) { native.Outside.send(post) } }
+    ..
+}
+
+/// Keeps a post until [[Within]] is asked for one. For the threads of an app in the terminal, which nobody can wake:
+/// `run.keep_up({ => run.put_by(app.NEWS, []) })`.
+pub fn Run.put_by(r: Run, of: str, bytes: [u8]) {
+    let p = native.Post { of: of.clone(), bytes: bytes.to_vec() }
+    r.inside.with { x => let _ = x.mail.try_send(p.clone()) }
+}
+
+/// How long an app in the terminal waits before it looks for the answer about a file, and for news from other programs, in
+/// milliseconds.
+priv const SOON: f64 = 20.0
+priv const LATER: f64 = 1000.0
+
+/// [[Beside]] for the terminal, which hands over what the threads left with [[Run.put_by]].
+pub layer Within(run: view Run): native.Outside needs { native.Outside } {
+    fn send(post: native.Post) { if !run.inside.with({ r => r.takes(post) }) { native.Outside.send(post) } }
+    fn next() -> Option<native.Post> { if run.inside.with({ r => r.mail.try_recv().ok() }) is .Some(p) { .Some(p.clone()) } else { native.Outside.next() } }
+    fn patience() -> f64 { if run.inside.with({ r => r.unread.load(.Acquire) > 0 || r.mail.len() > 0 }) { SOON } else { LATER } }
+    ..
+}
+
+// ---- phones ----
+//
+// The system owns the loop there and calls the app for each event, so a run lives in a box between the calls.
+
+/// Opens the storage of an app on a phone and returns the settings with a number for [[KeptBy]] and [[LoggedBy]]. The log is the
+/// system's there, and it is the system that knows of crashes.
+pub fn start_on_phone(move about: Settings) -> OnPhone needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, Output } {
+    let s = move about
+    let run = Run.start(mut s, RunOptions { no_file: true })
+    match move std.hot.try_box_new<Run>(move run) {
+        .Ok(number) => OnPhone { about: s, run: number }
+        // Tens of thousands of boxes are in use.
+        .Err(back) => { back.close(); OnPhone { about: s } }
+    }
+}
+
+/// An app that starts on a phone.
+pub struct OnPhone { pub about: Settings, pub run: u64 = 0 }
+
+/// The storage of an app on a phone. Each change is written at once, though it does not wait for the disk: that is quick, and it
+/// is there when the system ends the app a moment later.
+pub layer KeptBy(run: u64): Storage needs { std.sys.Fs, std.sys.Clock, Output } {
+    fn get(key: str) -> Option<str> { std.hot.try_with_box<Run, Option<str>>(run) { x => x.inside.with { r => r.get(key) } } ?? .None }
+    fn set(key: str, value: str) fails { appdata.StorageFull } {
+        let done = std.hot.try_with_box<Run, Result<(), appdata.StorageFull>>(run) { x => x.inside.with { r => try r.set(key, value) } }
+        if done is .Some(.Err(e)) { fail e }
+        save_now(run)
+    }
+    fn remove(key: str) {
+        let _ = std.hot.try_with_box<Run, ()>(run) { x => x.inside.with { r => r.remove(key) } }
+        save_now(run)
+    }
+    fn clear() {
+        let _ = std.hot.try_with_box<Run, ()>(run) { x => x.inside.with { r => r.clear() } }
+        save_now(run)
+    }
+    fn keys() -> Vec<str> { std.hot.try_with_box<Run, Vec<str>>(run) { x => x.inside.with { r => r.keys() } } ?? [] }
+}
+
+priv fn save_now(run: u64) needs { std.sys.Fs, std.sys.Clock, Output } { let _ = std.hot.try_with_box<Run, ()>(run) { x => x.inside.with { r => r.save_now() } } }
+
+priv fn Inside.save_now(r: Inside) needs { std.sys.Fs, std.sys.Clock, Output } { if r.save(false) is .Err(why) { r.say(.Error, "app.storage", "the storage could not be written: $why") } }
+
+/// The answer to a post in which the app asks for a file, and `.None` for any other post. For iOS, where no thread could read it while
+/// the app goes on: the program that `blood-native` writes reads it in the step of the app, and nothing moves meanwhile. Shipped files are
+/// next to the program in the app's bundle. On Android `blood.host.Reads` does this.
+pub fn read_here(post: native.Post) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
+    if post.of != appdata.FILES { return .None }
+    let q = appdata.FileRead.decode(post.bytes)?
+    q.address = place_in_bundle(q.address)
+    .Some(answer_to(q).encode())
+}
+
+/// The path of a shipped file, and any other address as it is.
+priv fn place_in_bundle(address: str) -> str needs { std.sys.Process } {
+    if !address.starts_with(ASSET) { return address.clone() }
+    let program: Option<str> = try std.sys.Process.self_path()
+    let folder: Option<str> = try std.path.parent(program ?? "")
+    "${folder ?? ""}/${address[ASSET.len()..]}"
+}
+
+/// The log of an app on a phone: Console on iOS, logcat on Android.
+pub layer LoggedBy(run: u64): std.Log needs { std.sys.Fs, std.sys.Clock, Output } {
+    fn enabled(level: std.log.Level, target: str) -> bool { std.hot.try_with_box<Run, bool>(run) { x => x.inside.with { r => r.levels.keep(level, target) } } ?? false }
+    fn emit(level: std.log.Level, target: str, _ctx: Option<std.log.SpanContext>, msg: str, fields: [std.log.Field]) {
+        let line = with_fields(msg, fields)
+        let _ = std.hot.try_with_box<Run, ()>(run) { x => x.inside.with { r => if r.levels.keep(level, target) { r.say(level, target, line) } } }
+    }
+    fn begin_span(_level: std.log.Level, _target: str, _parent: Option<std.log.SpanContext>, _name: str, _fields: [std.log.Field]) -> Option<std.log.SpanOpen> { .None }
+    fn end_span(move open: std.log.SpanOpen, _status: std.log.SpanStatus, _fields: [std.log.Field]) { let _ = std.log.SpanOpen.into_parts(move open) }
+}
+
+// ---- the end ----
+
+/// The app is over: the threads end once they have done what is waiting.
+pub fn Run.finish(r: Run) { r.inside.with { x => x.calls.close(); x.reads.close() } }
+
+/// Writes what is left, and takes the note away: this run came to its end. The threads have to be done.
+pub fn Run.close(move run: Run) needs { std.sys.Fs, std.sys.Clock, Output } {
+    let Run { inside } = move run
+    std.sync.Shared.release_with(move inside) { move x => close_inside(move x) }
+}
+
+priv fn close_inside(move r: Inside) needs { std.sys.Fs, std.sys.Clock, Output } {
+    if r.save(true) is .Err(why) { r.say(.Error, "app.storage", "the storage could not be written: $why") }
+    let Inside { storage, file, calls, reads, mail, log, note, .. } = move r
+    let entries = std.sync.Mutex.into_inner(move storage)
+    if std.sync.Mutex.into_inner(move file) is .Some(f) { let kept = f.clone(); let _ = try kept.fold(entries) }
+    std.sync.Channel.release(move calls)
+    std.sync.Channel.release(move reads)
+    std.sync.Channel.release(move mail)
+    if std.sync.Mutex.into_inner(move log) is .Some(f) { let file = f.clone(); file.shut() }
+    if note is .Some((raw, path)) {
+        std.sys.Fs.close_quiet(move std.os.from_raw(raw))
+        let _ = try std.sys.Fs.remove(path)
+    }
+    Output.leave_errors()
+}

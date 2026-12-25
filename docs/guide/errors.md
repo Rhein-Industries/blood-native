@@ -42,7 +42,7 @@ pub fn do_job(move job: Job, mut _t: work.Task<Msg>) -> Msg needs { std.sys.Fs }
 ```
 
 `work.Load` keeps the value, the error and whether a load runs. The old value stays while another one loads, and after a
-failure. `Load.again` returns `false` while a load runs, so two presses do not load twice. See
+failure. `Load.again` replaces a load that runs, so start the work under the same name, which replaces its work. See
 [Loading a value](../background-work.md#loading-a-value).
 
 ## What the errors say
@@ -92,10 +92,10 @@ A trap, such as an index that is too large, is a bug in the app. What happens th
 
 | Platform | What happens |
 |---|---|
-| Linux, macOS, Windows | the program ends, with the reason on standard error |
-| Terminals | the same; the text is printed after the terminal is back |
+| Linux, macOS, Windows | the program ends, with the reason on standard error and in the [log](log.md#crashes) |
+| Terminals | the same; the text is also printed after the terminal is back |
 | iOS, Android | the app goes on as it was before the event, and hears `v.on_failure` |
-| Web | the app stops; the page hears the error |
+| Web | the app stops; the page hears the error, and the console has it |
 
 `v.on_failure` is how an app on a phone tells the user. It never fires elsewhere:
 

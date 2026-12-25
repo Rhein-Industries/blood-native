@@ -17,7 +17,7 @@ static BnDwrite *dwrite;
 static BnFonts *fonts;
 static WCHAR ui_family[LF_FACESIZE];
 static float ui_size;
-static WCHAR locale[LOCALE_NAME_MAX_LENGTH];
+static WCHAR locale[LOCALE_NAME_MAX_LENGTH], app_language[LOCALE_NAME_MAX_LENGTH];
 static UINT32 epoch = 1; /* counts changes of the system's font */
 
 /* ---- fonts ---- */
@@ -26,6 +26,11 @@ static BOOL has_family(const WCHAR *name) {
     UINT32 at;
     BOOL there = FALSE;
     return fonts && SUCCEEDED(fonts->v->FindFamilyName(fonts, name, &at, &there)) && there;
+}
+
+void bn_text_language(BnStr tag) {
+    int n = tag.len < LOCALE_NAME_MAX_LENGTH ? MultiByteToWideChar(CP_UTF8, 0, tag.p, (int)tag.len, app_language, LOCALE_NAME_MAX_LENGTH - 1) : 0;
+    app_language[n] = 0;
 }
 
 BOOL bn_text_settings(BOOL installed) {
@@ -50,6 +55,9 @@ BOOL bn_text_settings(BOOL installed) {
     static const WCHAR *const others[] = {L"Segoe UI", L"Tahoma", L"Arial"};
     for (int i = 0; i < 3 && !has_family(ui_family); i++) wcscpy(ui_family, others[i]);
     if (!GetUserDefaultLocaleName(locale, ARRAYSIZE(locale))) wcscpy(locale, L"en-us");
+    /* The user's own says more of the same language: "de-AT" for an app in "de". */
+    size_t same = wcslen(app_language);
+    if (same && (_wcsnicmp(locale, app_language, same) != 0 || (locale[same] && locale[same] != L'-'))) wcscpy(locale, app_language);
     BOOL other = installed || size != ui_size || wcscmp(family, ui_family) != 0 || wcscmp(old_locale, locale) != 0;
     if (other) epoch++;
     return other;
@@ -75,7 +83,7 @@ static const WCHAR *known_name(const WCHAR *name) {
 }
 
 /* Families that texts fall back to, by a number from 1 on. */
-static struct { WCHAR name[LF_FACESIZE]; BnFont *font; UINT32 epoch; } fallbacks[256];
+static struct { WCHAR name[LF_FACESIZE]; BnOneFont *font; UINT32 epoch; } fallbacks[256];
 static int n_fallbacks = 1;
 
 static uint8_t fallback_number(const WCHAR *name) {
@@ -85,11 +93,11 @@ static uint8_t fallback_number(const WCHAR *name) {
     return (uint8_t)n_fallbacks++;
 }
 
-static BnFont *font_of(const WCHAR *family) {
+static BnOneFont *font_of(const WCHAR *family) {
     UINT32 at;
     BOOL there = FALSE;
     BnFamily *f = NULL;
-    BnFont *font = NULL;
+    BnOneFont *font = NULL;
     if (!fonts || FAILED(fonts->v->FindFamilyName(fonts, family, &at, &there)) || !there || FAILED(fonts->v->GetFontFamily(fonts, at, &f))) return NULL;
     if (FAILED(f->v->GetFirstMatchingFont(f, 400, 5, 0, &font))) font = NULL;
     BN_FREE(f);
@@ -104,7 +112,7 @@ static BOOL can_write(int number, UINT32 letter) {
         fallbacks[number].font = font_of(fallbacks[number].name);
         fallbacks[number].epoch = epoch;
     }
-    BnFont *f = fallbacks[number].font;
+    BnOneFont *f = fallbacks[number].font;
     return f && SUCCEEDED(f->v->HasCharacter(f, letter, &has)) && has;
 }
 
@@ -166,7 +174,7 @@ BnFontInfo bn_font_info(const BnTextStyle *t) {
         UINT32 at;
         BOOL there = FALSE;
         BnFamily *family = NULL;
-        BnFont *font = NULL;
+        BnOneFont *font = NULL;
         unit.ascent = 0.9f;
         unit.descent = 0.25f;
         if (fonts && SUCCEEDED(fonts->v->FindFamilyName(fonts, f.family, &at, &there)) && there && SUCCEEDED(fonts->v->GetFontFamily(fonts, at, &family)) &&

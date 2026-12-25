@@ -9,32 +9,42 @@ static NSMutableData *chosen(NSString *tag, uint32_t button, NSString *text) {
     return o;
 }
 
-/* While nothing is in a field that is needed only the cancel button works. */
-@interface BNNeeded : NSObject
-@end
-@implementation BNNeeded {
-    __weak UIAlertController *_alert;
-    BNAnswer *_answer;
-    BOOL _needed;
+/* A message box as long as it lives. */
+@interface BNBox : NSObject {
+@public
+    __weak UIAlertController *alert;
+    BNAnswer *answer;
 }
-- (instancetype)initFor:(UIAlertController *)alert answer:(BNAnswer *)answer needed:(BOOL)needed {
-    if (!(self = [super init])) return nil;
-    _alert = alert;
-    _answer = answer;
-    _needed = needed;
-    if (needed) {
-        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(typed:) name:UITextFieldTextDidChangeNotification object:alert.textFields.firstObject];
-        [self typed:nil];
-    }
-    return self;
+@end
+
+/* The latest of each tag. */
+static NSMapTable<NSString *, BNBox *> *boxes;
+
+@implementation BNBox
+/* While nothing is in a field that is needed only the cancel button works. */
+- (void)needs {
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(typed:) name:UITextFieldTextDidChangeNotification object:alert.textFields.firstObject];
+    [self typed:nil];
 }
 - (void)typed:(NSNotification *)n {
     (void)n;
-    BOOL empty = !_alert.textFields.firstObject.text.length;
-    for (UIAlertAction *a in _alert.actions) a.enabled = !empty || a.style == UIAlertActionStyleCancel;
+    BOOL empty = !alert.textFields.firstObject.text.length;
+    for (UIAlertAction *a in alert.actions) a.enabled = !empty || a.style == UIAlertActionStyleCancel;
 }
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 @end
+
+void sys_alert_close(NSString *tag) {
+    BNBox *box = [boxes objectForKey:tag];
+    if (!box || ![box->answer give:chosen(tag, BN_SYS_NONE, nil)]) { sys_failed(tag, BN_NO_MISSING, @"no message box of this name is open"); return; }
+    sys_dismiss(box->alert);
+    sys_done(tag);
+}
+
+void sys_alert_stop(void) {
+    for (BNBox *box in boxes.objectEnumerator.allObjects) { [box->answer forget]; sys_dismiss(box->alert); }
+    [boxes removeAllObjects];
+}
 
 void sys_alert(NSString *tag, In *in) {
     NSString *title = sys_text(in), *text = sys_text(in);
@@ -46,6 +56,7 @@ void sys_alert(NSString *tag, In *in) {
     uint32_t loses = sys_u32(in);
     BOOL sheet = sys_u8(in) != 0;
     CGRect at = sys_rect(in);
+    BOOL selected = asks && sys_u8(in);
     if (sheet && asks) { sys_failed(tag, BN_NO_INVALID, @"a list of actions has no field"); return; }
 
     UIAlertController *a = [UIAlertController alertControllerWithTitle:title.length ? title : nil message:text.length ? text : nil
@@ -71,7 +82,17 @@ void sys_alert(NSString *tag, In *in) {
         }];
     }
     if (sheet) sys_point(a, at);
-    sys_present(a, [[BNNeeded alloc] initFor:a answer:answer needed:needed]);
+    BNBox *box = [BNBox new];
+    box->alert = a;
+    box->answer = answer;
+    if (needed) [box needs];
+    if (!boxes) boxes = [NSMapTable strongToWeakObjectsMapTable];
+    [boxes setObject:box forKey:tag];
+    /* The field has the keyboard by then. Selecting as a command would bring up the edit menu as well. */
+    sys_present(a, box, !selected ? nil : ^{
+        UITextField *f = shown.textFields.firstObject;
+        f.selectedTextRange = [f textRangeFromPosition:f.beginningOfDocument toPosition:f.endOfDocument];
+    });
 }
 
 /* ---- sharing ---- */
@@ -123,5 +144,5 @@ void sys_share(NSString *tag, In *in) {
         if (completed || !type) [answer give:ended(tag, completed, completed ? type : nil)];
     };
     sys_point(c, at);
-    sys_present(c, nil);
+    sys_present(c, nil, nil);
 }

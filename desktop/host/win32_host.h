@@ -17,7 +17,7 @@
 typedef struct BnView BnView;
 typedef struct BnPara BnPara;
 typedef struct BnEdit BnEdit;
-typedef struct BnPicture BnPicture;
+typedef struct BnShown BnShown;
 typedef struct BnProvider BnProvider;
 typedef struct BnCarry BnCarry;
 
@@ -99,7 +99,7 @@ struct BnView {
     uint8_t *content;
     size_t content_len;
     BnPara *para;       /* text */
-    BnPicture *picture; /* image */
+    BnShown *picture; /* image */
     BnEdit *edit;       /* field */
     BnControlBox *control;
     BnBitmap *drawing;  /* canvas, as last drawn */
@@ -154,7 +154,8 @@ typedef struct {
     UINT dpi;              /* of the screen it is on */
     float scale;           /* pixels per point */
     int width, height;     /* pixels */
-    BOOL dark, contrast, still, rtl, active;
+    BOOL dark, contrast, still, active;
+    BOOL rtl, system_rtl; /* from which side texts start: in the app's language, and in the system's */
     BOOL system_dark;      /* what the user set, where the app may want `dark` otherwise */
     uint8_t appearance;    /* what the app wants: 0 the system's, 1 light, 2 dark */
     BOOL dirty;            /* the picture is out of date */
@@ -291,17 +292,19 @@ BnBrush *bn_gradient(const BnGradient *g, float w, float h);
 BnBrush *bn_stops_brush(int kind, const float *v, const BnStop *stops, int n);
 uint32_t bn_color_at(const BnStop *s, int n, float t);
 
-BnPicture *bn_picture(BnStr path);
-void bn_picture_free(BnPicture *p);
+BnShown *bn_shown(BnStr path);
+void bn_picture_free(BnShown *p);
 BOOL bn_picture_size(BnStr path, int *w, int *h);
 /* With a tint, its opacity in that color. The bitmap stays the picture's. */
-BOOL bn_picture_good(BnPicture *p); /* it can be shown */
-BnBitmap *bn_picture_bitmap(BnPicture *p, uint32_t tint, int *w, int *h);
+BOOL bn_picture_good(BnShown *p); /* it can be shown */
+BnBitmap *bn_picture_bitmap(BnShown *p, uint32_t tint, int *w, int *h);
 
 /* ---- win32_text.c: DirectWrite ---- */
 
 BOOL bn_text_start(void);
 void bn_text_stop(void);
+/* The language that the app is in, for the forms of letters: from the next `bn_text_settings` on. Empty for the user's. */
+void bn_text_language(BnStr tag);
 BOOL bn_text_settings(BOOL installed); /* whether the system's font is another now; `installed`: look for new ones */
 BnPara *bn_para(BnIn *in);
 void bn_para_free(BnPara *p);
@@ -417,6 +420,7 @@ void bn_press_at(BnView *v, float x, float y, int clicks, int finger); /* 0: the
 int bn_count_clicks(float x, float y, int button);
 void bn_leave_field(const BnView *hit);
 void bn_select_none(void);
+void bn_selection_ends(const BnView *hit); /* the user pressed there, which ends it unless that is a control */
 BOOL bn_open_menu(BnView *hit, float x, float y); /* the innermost one around what was hit */
 BnView *bn_bar_at(BnView *v, float x, float y, BOOL *across);
 BnView *bn_hears_pointer(BnView *hit); /* the innermost view around it that is told of this press */
@@ -468,7 +472,12 @@ void bn_finger(uint32_t pointer, int phase, float x, float y, const BnHow *how);
 BOOL bn_touch_step(double now);
 void bn_finger_given(uint32_t finger, uint64_t to); /* it belongs to this view alone, or with 0 it may scroll */
 void bn_touch_forget(BnView *v);
-BOOL bn_pointer_message(HWND w, UINT msg, WPARAM wp, LPARAM lp); /* whether it was one of a finger or a pen, and used */
+BOOL bn_is_finger(uint32_t pointer); /* it is down */
+/* What a message of Windows says of a finger or a pen: POINTER_FLAG_* and POINTER_CHANGE_*, and a place in points. */
+typedef struct { uint32_t id; UINT msg; uint32_t flags; int change; BOOL pen, barrel; float x, y; BnHow how; } BnContact;
+BOOL bn_contact(const BnContact *c); /* whether it was used */
+BOOL bn_pointer_message(HWND w, UINT msg, WPARAM wp, LPARAM lp); /* the same for a message */
+void bn_touch_stop(void); /* the window closes */
 
 /* ---- win32_type.c ---- */
 
@@ -506,7 +515,7 @@ void bn_edit_free(BnEdit *e);
 void bn_edit_draw(BnView *v, BnBox inside);
 void bn_edit_focus(BnView *v, BOOL on); /* with NULL, no field has the keys */
 void bn_edit_select_all(BnView *v);
-BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods); /* whether the field used it */
+BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods, BOOL repeat); /* whether the field used it */
 void bn_edit_char(BnView *v, WCHAR c);
 void bn_edit_typed(BnView *v, UINT vk, LPARAM info); /* a key went down whose characters follow */
 void bn_edit_type(BnView *v, const WCHAR *text);   /* in place of what is selected */
@@ -528,6 +537,7 @@ void bn_edit_show(BnView *v, int at);
 BOOL bn_edit_search(const BnView *v);
 BOOL bn_edit_password(const BnView *v);
 BOOL bn_edit_readonly(const BnView *v);
+BOOL bn_edit_selects(BnView *v); /* something in it is selected */
 const WCHAR *bn_edit_hint(const BnView *v);
 BOOL bn_edit_blink(BnView *v); /* whether its cursor blinks */
 void bn_edit_menu(BnView *v, float x, float y);

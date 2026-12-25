@@ -9,6 +9,10 @@ beside it are the reference: another host does the same things and sends the sam
 - `desktop/host/bn_wire.h` has the buffer: every operation, property, flag and event, and a decoder for C. The end of the
   file says what a host has to take care of.
 - `native/wire.blood` writes the buffer. If you change one side, change the other and raise the version in both.
+- `desktop/host/bn_element.h` is for [views that an app or a library makes](../native-elements.md). `element.c` beside it does what is the
+  same on all hosts, and the end of the header says what is left for a host.
+- `packages/hostwire` reads with the C header what `native/wire.blood` writes, and says it in words for its tests. Add to them what you
+  add to the wire.
 - `desktop/package.blood` lists the C files, headers and libraries for each system.
 
 A buffer comes from our own core, but treat it as foreign: check every length, and ignore a node you do not know.
@@ -31,6 +35,7 @@ A buffer comes from our own core, but treat it as foreign: check every length, a
 | `checks/window.sh` | presses the window's keys on a real app | Openbox, xdotool, xprop, Xvfb |
 | `checks/wayland.sh` | moves, sizes and enlarges a window on Wayland, with a mouse that the compositor takes for a real one; `checks/host.sh` runs it where it can | labwc, wl-clipboard, D-Bus |
 | `scripts/check-gnustep.sh` | runs the checks of the AppKit host on Linux, against GNUstep; `--types` checks the parts that only a Mac compiles | see the top of the script |
+| `scripts/check-uikit.sh` | runs the UIKit host on Linux with the services of the system, against an imitation of UIKit; `--types` only checks its types | see the top of the script |
 | `scripts/first-mac.sh` | everything on a Mac, and a list of what to look at by hand | a Mac |
 | `scripts/win32-check/run.sh` | builds the Win32 host with MinGW-w64 and runs it under Wine | see the top of the script |
 | `web/checks/check.sh` | drives an app in Chromium | Node with Playwright |

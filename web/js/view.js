@@ -3,9 +3,9 @@
 
 import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, readTyping, indexOfByte } from './wire.js'
 import { borderUsed, borderWithin, lookCss } from './look.js'
-import { fillText, textSlack, textCss, safeUrl } from './text.js'
+import { fillText, textSlack, textCss, openableUrl } from './text.js'
 import { makeControl, setControl } from './control.js'
-import { clearAccess, setAccess, setHidden } from './access.js'
+import { clearAccess, describe, setAccess, setHidden } from './access.js'
 import { replay } from './canvas.js'
 import { Bars } from './bars.js'
 import { limit } from './field.js'
@@ -66,6 +66,17 @@ class View {
   get own() { return !!(this.field || this.control) }
 }
 
+/** What the browser may still do with a finger on a view that hears of it: see BN_OP_TOUCH. A way of a finger (1 left, 2 right,
+ * 4 up, 8 down) is named by CSS for where it scrolls to, which is the other side. */
+function touchAction(t) {
+  // One that did not say has its fingers for itself. Otherwise it leaves them all the ways it is not dragged.
+  const free = !t ? 0 : t.own ? t.leaves : 15 & ~t.ways
+  if (free === 15) return ''
+  const x = ['', 'pan-right', 'pan-left', 'pan-x'][free & 3]
+  const y = ['', 'pan-down', 'pan-up', 'pan-y'][free >> 2]
+  return `touch-action:${`${x} ${y}`.trim() || 'none'};`
+}
+
 export class Views {
   constructor(host) {
     this.host = host
@@ -75,6 +86,7 @@ export class Views {
     this.drawn = 0
     /** Views that others name in ARIA, which takes an `id` on their elements. One that goes may come back, as the rows of long lists do. */
     this.named = new Set()
+    this.valued = new Set()
     /** An overlay came, went, or keeps the rest of the page out now. */
     this.layered = false
   }
@@ -109,9 +121,18 @@ export class Views {
       const op = r.op()
       // What was behind a dialog has to be there again before it gets the focus.
       if ((op === 0 || op >= 20) && this.layered) this.shutOut()
-      if (op === 0) return
+      // What is in a view may have come or gone since it was described.
+      if (op === 0) { this.describeAgain(); return }
       this.change(op, r)
       r.next()
+    }
+  }
+
+  /** Looks again which of the values are said by what their views show. */
+  describeAgain() {
+    for (const v of this.valued) {
+      if (v.gone || !v.access.value) this.valued.delete(v)
+      else describe(v, v.access)
     }
   }
 
@@ -143,7 +164,7 @@ export class Views {
   change(op, r) {
     // The operations up to 19 change views, the ones from 20 are commands.
     if (op === 1) return this.create(r)
-    if (op <= 9 || op === 11 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
+    if (op <= 11 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
       const v = this.find(r.u64())
       switch (op) {
         case 2: if (v) this.remove(v); return
@@ -154,6 +175,12 @@ export class Views {
         case 7: { const w = r.u32(); if (v) this.setWants(v, w); return }
         case 8: { const a = readAccess(r); if (v) { v.access = a; this.setAccess(v) } return }
         case 9: { const e = r.floats(2); if (v) this.setExtent(v, e); return }
+        case 10: {
+          r.floats(4)
+          const ways = r.u8(), own = r.flag()
+          if (v) { v.touch = { ways: ways & 15, leaves: ways >> 4, own }; this.style(v) }
+          return
+        }
         case 11: { const t = readTyping(r); if (v) v.typed = t; return }
         case 20: if (v) this.focus(v); return
         case 22: if (v) this.reveal(v); return
@@ -168,13 +195,16 @@ export class Views {
       case 21: this.blur(); return
       case 25: this.host.setTitle(r.text()); return
       case 26: this.host.copy(r.text()); return
-      case 27: { const url = safeUrl(this.host.site.asset(r.text())); if (url) window.open(url, '_blank', 'noopener'); return }
+      case 27: { const url = openableUrl(this.host.site.asset(r.text())); if (url) window.open(url, '_blank', 'noopener'); return }
       case 28: this.host.resize(r.f32(), r.f32()); return
       // A page has no say over the browser's window.
       case 29: case 30: return
       case 31: this.host.fullscreen(r.flag()); return
       case 37: this.host.setAppearance(r.u8()); return
+      case 58: { const rtl = r.flag(); this.host.setLanguage(r.text(), rtl); return }
       case 38: { const now = r.flag(); this.host.announce(r.text(), now); return }
+      // A node has a finger to itself now, or gives it back.
+      case 47: { r.u32(); if (r.u64()) this.host.input.keptFinger = true; return }
       // The others are for what a page has not, or for later hosts.
     }
   }
@@ -291,7 +321,7 @@ export class Views {
     const border = v.line ? this.squeeze(v.line, w, h) : NONE
     let css = `left:${x - left}px;top:${y - top}px;width:${Math.max(0, w)}px;height:${Math.max(0, h)}px;${v.lookCss}`
     if (v.line && border.some((b, i) => b !== borderUsed(v.line[i]))) css += `border-width:${border.map((b) => `${b}px`).join(' ')};`
-    if (v.wants & Wants.POINTER) css += 'touch-action:none;'
+    if (v.wants & Wants.POINTER) css += touchAction(v.touch)
     if (v.wants & Wants.NO_POINTER) css += 'pointer-events:none;'
     v.el.style.cssText = css
     if (border.every((b, i) => b === v.border[i])) return
@@ -352,7 +382,7 @@ export class Views {
       case Kind.CONTROL: this.setControl(v, readControl(r)); break
       case Kind.SCROLL: v.axes = { x: r.flag(), y: r.flag(), bars: r.flag() }; this.setBars(v); break
       // Read when it is drawn, which happens at most once for each frame.
-      case Kind.CANVAS: v.drawing = bytes.slice(); if (!v.inside) this.setCanvas(v); this.drawSoon(v); break
+      case Kind.CANVAS: v.drawing = bytes.slice(); v.fresh = true; if (!v.inside) this.setCanvas(v); this.drawSoon(v); break
     }
   }
 
@@ -386,6 +416,7 @@ export class Views {
       el.style.objectFit = FITS[i.fit] ?? 'contain'
       if (uri !== i.uri || !el.src) el.src = this.host.resolve(i.uri)
     }
+    if (uri !== i.uri) this.host.images.retry(i.uri)
     this.sizeImage(v)
     if (uri !== i.uri) this.tellLoaded(v)
   }
@@ -431,6 +462,7 @@ export class Views {
       this.host.input.watchField(v)
       this.setTarget(v)
       this.fit(v)
+      if (v.access) this.setAccess(v)
     }
     const el = v.field
     if (!f.multiline) {
@@ -551,6 +583,7 @@ export class Views {
     if (!v.access) return
     if (v.role === 11) this.retag(v, `h${Math.min(6, v.access.level || 2)}`)
     setAccess(v, v.access, this)
+    if (v.access.value) this.valued.add(v)
     // What is read as one has nothing in it for a reader.
     if (v.one !== v.access.one) {
       v.one = v.access.one
@@ -678,10 +711,15 @@ export class Views {
     if (!(w > 0 && h > 0)) return
     const cs = getComputedStyle(this.host.root)
     const d = v.drawing
+    // What a new drawing shows that could not be loaded is tried once more.
+    const fresh = v.fresh
+    v.fresh = false
     const at = { scale, ink: cs.color, font: { size: parseFloat(cs.fontSize), family: cs.fontFamily } }
     replay(v.canvas.getContext('2d'), new Reader(d.buffer, d.byteOffset, d.length), at, (uri) => {
+      if (fresh) this.host.images.retry(uri)
       const i = this.host.images.get(uri)
       if (i.ready) return i.el
+      if (i.failed) return null
       i.el.addEventListener('load', () => !v.gone && this.drawSoon(v), { once: true })
       return null
     })

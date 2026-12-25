@@ -77,7 +77,8 @@ enum {
     BN_ASK_OPEN_URL = 6,  /* text URL, one that is safe to open: Blood refuses `file:` and the like */
     /* text title, text, texts buttons, u32 cancel button, u32 preferred one; flag "field", and if it is 1 text
      * content, text shown while it is empty, flag "hidden", flag "needed"; u32 the button that loses something; flag "as a list of
-     * actions", for systems that have those; flag, and if it is 1 the f64 x, y, width and height it points at -> CHOSEN */
+     * actions", for systems that have those; flag, and if it is 1 the f64 x, y, width and height it points at; flag "the
+     * content is selected" -> CHOSEN */
     BN_ASK_ALERT = 7,
     BN_ASK_COPY = 8,      /* text, flag, and if it is 1 text HTML */
     BN_ASK_COPY_IMAGE = 9, /* u32 length, the bytes of an image file */
@@ -145,6 +146,9 @@ enum {
      * setting; flag, and if it is 1 u8 of BN_SHOW_*. None takes the setting back. */
     BN_ASK_IN_FRONT = 46,
     BN_ASK_WITHDRAW_THREAD = 47, /* text: the thread whose notifications of others go */
+    /* The message box with this tag goes, and is answered with CHOSEN and no button before this is with DONE. MISSING if
+     * it is not open. */
+    BN_ASK_CLOSE_ALERT = 48,
 };
 
 /* A menu is a count and so many entries, each after the submenu it is in:

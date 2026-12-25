@@ -366,17 +366,56 @@ static void places(void) {
     clear();
 }
 
-/* Typed letters outlive a change of fonts. */
-static void refont(void) {
-    one_field(FALSE, "ab", (Ways){0});
-    type(GDK_KEY_End, 0); type(GDK_KEY_c, 0); heard(NULL);
+static void font(const char *name) { g_object_set(gtk_settings_get_default(), "gtk-font-name", name, NULL); drain(50); }
+
+/* The first and the last selected letter of field 1, or where its caret is, twice. */
+static gboolean selects(gboolean many, int from, int to) {
+    int a = -1, z = -1;
+    if (many) {
+        GtkTextIter i, k;
+        gtk_text_buffer_get_selection_bounds(gtk_text_view_get_buffer(GTK_TEXT_VIEW(bn_find(1)->edit)), &i, &k);
+        a = gtk_text_iter_get_offset(&i);
+        z = gtk_text_iter_get_offset(&k);
+    } else gtk_editable_get_selection_bounds(GTK_EDITABLE(bn_find(1)->edit), &a, &z);
+    if (a != from || z != to) fprintf(stderr, "      selected %d to %d\n", a, z);
+    return a == from && z == to;
+}
+
+/* What was typed, the caret and what is selected outlive a change of fonts. */
+static void refont(gboolean many) {
+    one_field(many, "ab", (Ways){0});
+    choose(2, 2);
+    type(GDK_KEY_c, 0); type(GDK_KEY_d, 0); type(GDK_KEY_Left, 0); type(GDK_KEY_Left, 0); heard(NULL);
     char *was;
     g_object_get(gtk_settings_get_default(), "gtk-font-name", &was, NULL);
-    g_object_set(gtk_settings_get_default(), "gtk-font-name", "Serif 15", NULL); drain(50);
-    check(shows(" abc|3"), "what was typed stays when the system's font changes");
-    g_object_set(gtk_settings_get_default(), "gtk-font-name", was, NULL); drain(50);
+    font("Serif 15");
+    check(shows(" abcd|2") && selects(many, 2, 2), many ? "a field of several lines keeps its text and caret when the system's font changes" : "a line keeps its text and caret when the system's font changes");
+    type(GDK_KEY_Right, GDK_KEY_Shift_L); heard(NULL);
+    font("Sans 9");
+    check(selects(many, 2, 3) && gtk_widget_is_focus(bn_find(1)->edit), "and what is selected, and the keys");
+    type(GDK_KEY_x, 0); drain(50);
+    check(shows(" abxd|3"), "so that typing goes on there");
+    font(was);
     g_free(was);
     clear();
+}
+
+/* GTK gives up when a line that is about to drag what is selected in it has nothing selected any more. */
+static void taken_away(void) {
+    one_field(FALSE, "some words", (Ways){0});
+    for (int by_key = 0; by_key < 2; by_key++) {
+        begin(); field(1, FALSE, by_key ? "other words" : "some words"); end();
+        choose(0, 10); drain(20);
+        point_at(1, 20, 30); button(1, TRUE); drain(20);
+        if (by_key) type(GDK_KEY_x, 0); else { begin(); field(1, FALSE, "none"); end(); }
+        drain(20);
+        point_at(1, 90, 30); drain(50);
+        check(gtk_widget_is_focus(bn_find(1)->edit), by_key ? "and so may a key" : "the app may take the selected text away while the pointer holds it");
+        button(1, FALSE); drain(20);
+    }
+    point_at(1, 5, 30); button(1, TRUE); drain(20); point_at(1, 150, 30); drain(20); button(1, FALSE); drain(20);
+    check(gtk_editable_get_selection_bounds(GTK_EDITABLE(bn_find(1)->edit), NULL, NULL), "after which the pointer selects as before");
+    begin(); remove_it(1); end(); drain(0);
 }
 
 static void menus(void) {
@@ -534,7 +573,7 @@ int main(int argc, char **argv) {
     if (!has_input()) { fprintf(stderr, "libXtst.so.6 and an X server are needed for a real mouse and keyboard\n"); return 2; }
     if (all || !strcmp(part, "fingers")) { taps(); shared(); for_itself(); found(); buttons(); }
     if (all || !strcmp(part, "scrolling")) { pulled(); zooms(); }
-    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); refont(); menus(); }
+    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); refont(FALSE); refont(TRUE); taken_away(); menus(); }
     if (all || !strcmp(part, "keys")) { first(); nowhere(); held_down(); }
     if (all || !strcmp(part, "paste")) { pastes(FALSE); pastes(TRUE); }
     bn_close();

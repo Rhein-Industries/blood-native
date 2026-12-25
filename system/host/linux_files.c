@@ -1,7 +1,12 @@
 /* Ported from nsh crates/nsh-platform-linux/src/file_requests.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
  * File dialogs, opening things, message boxes and recent files, through GTK, which goes through the
  * desktop's portal where there is one. */
+#define _DEFAULT_SOURCE /* realpath */
 #include "linux.h"
+#include <glib/gstdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static GFile *file_or_null(const char *path) { return *path ? g_file_new_for_path(path) : NULL; }
 
@@ -250,10 +255,78 @@ static void on_revealed(GObject *launcher, GAsyncResult *result, gpointer tag) {
     g_clear_error(&error);
     gtk_file_launcher_launch(next, app_window(), NULL, on_path, tag);
 }
-static void on_trashed(GObject *file, GAsyncResult *result, gpointer tag) {
+/* GIO does not say where a file went. The trash specification does where it can go: below the user's data for the disk
+ * that has them, else at the top of its own disk. Moving it there renames it, so it is the file with the same number,
+ * and the note beside it names the place that it came from. */
+typedef struct {
+    char *tag, *from; /* `from` with the links of its folders followed, or NULL if the app did not ask where */
+    dev_t disk;
+    ino_t number;
+} Trashed;
+
+static char *real_folder_of(const char *path) {
+    g_autofree char *folder = g_path_get_dirname(path), *name = g_path_get_basename(path);
+    char *real = realpath(folder, NULL), *whole = g_build_filename(real ? real : folder, name, NULL);
+    free(real);
+    return whole;
+}
+
+/* Adds what lies in this trash and is that file. `top` is what the notes there write their relative paths from. */
+static void look_in(const char *trash, const char *top, const Trashed *t, GPtrArray *found) {
+    g_autofree char *files = g_build_filename(trash, "files", NULL);
+    GDir *dir = g_dir_open(files, 0, NULL);
+    for (const char *name; dir && (name = g_dir_read_name(dir));) {
+        g_autofree char *at = g_build_filename(files, name, NULL);
+        GStatBuf st;
+        if (g_lstat(at, &st) || st.st_dev != t->disk || st.st_ino != t->number) continue;
+        g_autofree char *called = g_strconcat(name, ".trashinfo", NULL), *note = g_build_filename(trash, "info", called, NULL);
+        g_autoptr(GKeyFile) info = g_key_file_new();
+        if (!g_key_file_load_from_file(info, note, G_KEY_FILE_NONE, NULL)) continue;
+        g_autofree char *written = g_key_file_get_string(info, "Trash Info", "Path", NULL);
+        g_autofree char *path = written ? g_uri_unescape_string(written, NULL) : NULL;
+        if (!path) continue;
+        g_autofree char *whole = g_path_is_absolute(path) ? g_strdup(path) : g_build_filename(top, path, NULL);
+        g_autofree char *real = real_folder_of(whole);
+        if (!strcmp(real, t->from)) g_ptr_array_add(found, g_steal_pointer(&at));
+    }
+    if (dir) g_dir_close(dir);
+}
+
+/* Where the file lies now, or NULL if that cannot be said for certain, as with a trash that a portal keeps. */
+static char *where_it_went(const Trashed *t) {
+    g_autoptr(GPtrArray) found = g_ptr_array_new_with_free_func(g_free);
+    g_autofree char *home = g_build_filename(g_get_user_data_dir(), "Trash", NULL);
+    look_in(home, g_get_user_data_dir(), t, found);
+    /* The top of its disk: the last folder above it that is on the same one. */
+    g_autofree char *top = g_path_get_dirname(t->from);
+    for (;;) {
+        g_autofree char *above = g_path_get_dirname(top);
+        GStatBuf st;
+        if (!strcmp(above, top) || g_stat(above, &st) || st.st_dev != t->disk) break;
+        g_free(top);
+        top = g_steal_pointer(&above);
+    }
+    g_autofree char *user = g_strdup_printf("%u", (unsigned)getuid()), *own = g_strconcat(".Trash-", user, NULL);
+    g_autofree char *shared = g_build_filename(top, ".Trash", user, NULL), *alone = g_build_filename(top, own, NULL);
+    look_in(shared, top, t, found);
+    look_in(alone, top, t, found);
+    return found->len == 1 ? g_strdup(found->pdata[0]) : NULL;
+}
+
+static void on_trashed(GObject *file, GAsyncResult *result, gpointer data) {
+    Trashed *t = data;
     GError *error = NULL;
     gboolean ok = g_file_trash_finish(G_FILE(file), result, &error);
-    tell_whether(tag, ok, error);
+    g_autofree char *went = ok && t->from ? where_it_went(t) : NULL;
+    if (went) {
+        Out *o = event(BN_TELL_FILES, t->tag);
+        out_u32(o, 1);
+        out_text(o, went);
+        tell(o);
+        g_free(t->tag);
+    } else tell_whether(t->tag, ok, error);
+    g_free(t->from);
+    g_free(t);
 }
 
 void files_ask(uint8_t kind, const char *tag, In *in) {
@@ -279,7 +352,16 @@ void files_ask(uint8_t kind, const char *tag, In *in) {
         return;
     }
     if (kind == BN_ASK_TRASH) {
-        g_file_trash_async(file, G_PRIORITY_DEFAULT, NULL, on_trashed, g_strdup(tag));
+        Trashed *t = g_new0(Trashed, 1);
+        t->tag = g_strdup(tag);
+        GStatBuf st;
+        /* A flag behind the path: whether the app wants to know where it lies then. */
+        if (in_u8(in) && !g_lstat(what, &st)) {
+            t->from = real_folder_of(what);
+            t->disk = st.st_dev;
+            t->number = st.st_ino;
+        }
+        g_file_trash_async(file, G_PRIORITY_DEFAULT, NULL, on_trashed, t);
         return;
     }
     g_autoptr(GtkFileLauncher) launcher = gtk_file_launcher_new(file);
@@ -289,8 +371,21 @@ void files_ask(uint8_t kind, const char *tag, In *in) {
 
 /* --- Message boxes --- */
 
+/* The latest open one of each tag, with what takes it away. */
+static GHashTable *boxes;
+
+typedef struct {
+    char *tag;
+    GCancellable *cancel;
+} Box;
+
 static void on_chosen(GObject *dialog, GAsyncResult *result, gpointer data) {
-    g_autofree char *tag = data;
+    Box *box = data;
+    g_autofree char *tag = box->tag;
+    if (g_hash_table_lookup(boxes, tag) == box->cancel) g_hash_table_remove(boxes, tag);
+    gboolean taken = g_cancellable_is_cancelled(box->cancel);
+    g_object_unref(box->cancel);
+    g_free(box);
     g_autoptr(GError) error = NULL;
     int button = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dialog), result, &error);
     /* A box without a cancel button that is closed gives an error, and one without buttons only closes. */
@@ -299,6 +394,13 @@ static void on_chosen(GObject *dialog, GAsyncResult *result, gpointer data) {
     out_u32(o, error || button < 0 || !buttons || !buttons[0] ? BN_SYS_NONE : (uint32_t)button);
     out_text(o, "");
     tell(o);
+    if (taken) done(tag);
+}
+
+void alert_close(const char *tag) {
+    GCancellable *c = boxes ? g_hash_table_lookup(boxes, tag) : NULL;
+    if (c && !g_cancellable_is_cancelled(c)) g_cancellable_cancel(c);
+    else failed(tag, BN_NO_MISSING, "no message box of this name is open");
 }
 
 void alert_ask(const char *tag, In *in) {
@@ -326,7 +428,11 @@ void alert_ask(const char *tag, In *in) {
         for (guint i = count; (preferred >= count || preferred == destructive) && i-- > 0;) preferred = i;
     }
     if (preferred < count) gtk_alert_dialog_set_default_button(dialog, (int)preferred);
-    gtk_alert_dialog_choose(dialog, app_window(), NULL, on_chosen, g_strdup(tag));
+    Box *box = g_new(Box, 1);
+    *box = (Box){g_strdup(tag), g_cancellable_new()};
+    if (!boxes) boxes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_hash_table_insert(boxes, g_strdup(tag), box->cancel);
+    gtk_alert_dialog_choose(dialog, app_window(), box->cancel, on_chosen, box);
 }
 
 /* --- Recent files: the list that GTK's and most other desktops' apps share --- */

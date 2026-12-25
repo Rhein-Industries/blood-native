@@ -42,6 +42,7 @@ static void stops(void) {
 
 #include <limits.h>
 #include "looks.h"
+#include "given.h"
 
 static void look(void) {
     uint32_t f = g_rand_int(dice) & 0x3fff;
@@ -114,6 +115,7 @@ static void content(uint32_t kind) {
         u8((uint8_t)roll(7)); f64(v); f64(one_in(9) ? (double)number() : 0); f64(one_in(9) ? (double)number() : 1); str(words());
         break;
     }
+    case BN_KIND_NATIVE: given_name(); break;
     default: break;
     }
     GByteArray *part = out;
@@ -148,7 +150,7 @@ static void change(void) {
     if (one_in(8)) { change_ways(); return; }
     switch (roll(20)) {
     case 0: case 1: case 2: case 3: {
-        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
+        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 8);
         kinds[id] = kind;
         tell(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((uint8_t)kind); u32(one_in(6) ? roll(3) : 0); u8((uint8_t)roll(50));
         break;
@@ -164,7 +166,9 @@ static void change(void) {
     case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(9)) {
+        switch (roll(10)) {
+        /* Each measures every text anew. */
+        case 9: if (one_in(9)) { static const char *const tags[] = {"", "ja", "zh-Hant-HK", "fa", "x", "\xff-"}; uint32_t n = roll(6); tell(BN_OP_LANGUAGE); u8(n == 3); str(tags[n]); } break;
         case 7: tell(BN_OP_CARRY); u64(id); { uint32_t n = roll(3); u16((uint16_t)n); while (n--) str("/tmp/x"); str(words()); } break;
         case 8: if (one_in(9)) { tell(BN_OP_WINDOW); u8((uint8_t)roll(9)); f32((float)roll(400)); f32((float)roll(400)); } break;
         case 0: tell(BN_OP_FOCUS); u64(id); break;
@@ -177,7 +181,8 @@ static void change(void) {
         }
         break;
     default:
-        if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
+        if (one_in(2)) hand_over(id);
+        else if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
         else if (one_in(20)) { tell(BN_OP_RESIZE); f32(100 + (float)roll(400)); f32(100 + (float)roll(400)); }
         else if (one_in(10)) { tell(BN_OP_COPY); str(words()); if (one_in(2)) str(words()); }
         /* One of a later version, and a known one with more in it. */
@@ -845,6 +850,19 @@ static void giant_letters(void) {
     drain(0);
 }
 
+/* An app that lets a field grow out of nothing starts with letters of next to no size. */
+static void tiny_letters(void) {
+    int before = complaints;
+    begin();
+    for (uint64_t i = 0; i < 4; i++) { create(1 + i, 0, i, BN_KIND_INPUT, 0); place(1 + i, 0, 40 * (float)i, 100, 30); field_of(1 + i, i % 2, "Hg\xf0\x9f\x98\x80", i < 2 ? 1e-30f : 0.001f); }
+    create(5, 0, 4, BN_KIND_TEXT, 0); place(5, 0, 160, 100, 30); letters_of(5, 0, TRUE, "Hg\xf0\x9f\x98\x80", 1e-30f);
+    end();
+    drain(100);
+    check(complaints == before, "letters of next to no size have a font, too");
+    begin(); for (uint64_t i = 1; i < 6; i++) remove_it(i); end();
+    drain(0);
+}
+
 /* ---- memory ---- */
 
 static long resident(void) {
@@ -1074,12 +1092,115 @@ static void writing(void) {
     check(fine && left > 30 && right < 5, "a text ends where it should");
 }
 
+static void big_blocks(void) {
+    op(24); u32(0); f32(30); u16(400); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    op(25); u8(0); u8(1);
+}
+
+/* Whether a pixel is covered and more blue than red. */
+static gboolean bluish(uint32_t c) { return (c & 255) > 200 && (c >> 8 & 255) > (c >> 24) + 60; }
+
+static void as_a_canvas_does(void) {
+    for (uint8_t stroke = 0; stroke < 2; stroke++) {
+        begin_drawing();
+        big_blocks();
+        for (uint8_t which = 14; which <= 15; which++) { op(which); u8(1); f32(0); f32(0); f32(40); f32(0); u16(2); u32(RED); f32(0); u32(BLUE); f32(1); }
+        P(16, 6);
+        op(26); f32(28); f32(2); f32(0); u8(stroke); str("\xe2\x96\x88");
+        gboolean fine = draw_it(), blue = FALSE, red = FALSE;
+        for (int y = 0; y < SIDE; y++) for (int x = 0; x < SIDE; x++) {
+            if (x >= 30 && bluish(at(x, y))) blue = TRUE;
+            if ((at(x, y) & 255) > 200 && (at(x, y) >> 24) > 150) red = TRUE;
+        }
+        check(fine && blue && !red, stroke ? "a gradient stays where it is under the line around a text" : "a gradient stays where it is under a text");
+    }
+    begin_drawing();
+    op(23); f32(0); f32(20); f32(0); u32(0x00000080);
+    big_blocks();
+    fill_with(RED);
+    op(26); f32(10); f32(0); f32(10); u8(0); str("\xe2\x96\x88");
+    gboolean fine = draw_it(), cast = FALSE;
+    for (int y = 25; y < SIDE; y++) for (int x = 0; x < SIDE; x++) if (at(x, y) == 0x80) cast = TRUE;
+    check(fine && cast, "a text casts a shadow");
+    begin_drawing();
+    op(23); f32(0); f32(0); f32(0); u32(0x000000ff);
+    fill_with(0xff000080); P(11, 5, 5, 20, 20);
+    op(7); P(47, 28, 28, 10, 10); fill(0);
+    check(draw_it() && about(at(10, 10), 0x80000080) && about(at(32, 32), 0x80000080), "a shadow that neither falls aside nor blurs is none");
+
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 10, 8, 8, 0, 0); fill(0);
+    check(draw_it() && (at(1, 2) & 255) < 90 && at(2, 8) == RED && at(20, 1) == RED, "round corners of a low bar keep their size");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 40, 40, 0, 0, 0); fill(0);
+    check(draw_it() && at(8, 8) == 0 && at(37, 2) == RED && at(2, 37) == RED, "one corner may be larger than half a side");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 20, 60, 60, 0, 0); fill(0);
+    check(draw_it() && at(4, 2) == 0 && at(20, 1) == RED && at(2, 19) == RED, "corners that overlap shrink together");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(48, 40, 40, -40, -40, 20, 0, 0, 0); fill(0);
+    check(draw_it() && at(37, 37) == 0 && at(2, 2) == RED && at(37, 2) == RED && at(2, 37) == RED, "a box of a negative size is mirrored");
+    begin_drawing();
+    fill_with(RED);
+    op(7); P(47, 0, 0, 40, 40); P(48, 30, 10, -20, 20, 0, 0, 0, 0); fill(0);
+    check(draw_it() && at(5, 5) == RED && at(20, 20) == 0, "and goes round the other way");
+
+    begin_drawing();
+    stroke_with(RED, 6);
+    P(16, 0); P(16, -3); P(16, NAN);
+    op(7); P(40, 8, 20); P(41, 32, 20); op(9);
+    check(draw_it() && at(20, 18) == RED, "a width that is none leaves the one before");
+    begin_drawing();
+    fill_with(RED);
+    P(21, 0.5f); P(21, 1.5f); P(21, -1); P(21, NAN);
+    P(11, 0, 0, 10, 10);
+    check(draw_it() && about(at(5, 5), 0x80000080), "an alpha that is none leaves the one before");
+
+    GBytes *dots = g_bytes_new_take(g_malloc(20 * 20 * 4), 20 * 20 * 4);
+    memset((void *)g_bytes_get_data(dots, NULL), 0xff, 20 * 20 * 4);
+    GdkTexture *square = gdk_memory_texture_new(20, 20, GDK_MEMORY_DEFAULT, dots, 20 * 4);
+    char *folder = g_dir_make_tmp("bn-sizes-XXXXXX", NULL);
+    static const struct { const char *name; int side; } named[] = {{"plain.png", 20}, {"two@2x.png", 10}, {"four@4x.png", 5}};
+    gboolean sized = TRUE;
+    for (size_t i = 0; i < G_N_ELEMENTS(named); i++) {
+        char *path = g_build_filename(folder, named[i].name, NULL);
+        gdk_texture_save_to_png(square, path);
+        begin_drawing();
+        P(27, 0, 0, 0, 0, 3, 3, -1, -1); str(path);
+        int end = 3 + named[i].side;
+        sized = draw_it() && at(3, 3) == 0xffffffff && about(at(end - 1, end - 1), 0xffffffff) && at(end, end - 1) == 0 && at(end - 1, end) == 0 && sized;
+        g_remove(path);
+        g_free(path);
+    }
+    check(sized, "a picture without a size has its own, by the density in its name");
+    char *path = g_build_filename(folder, "white.png", NULL);
+    gdk_texture_save_to_png(square, path);
+    begin_drawing();
+    op(23); f32(15); f32(15); f32(0); u32(0x00000080);
+    P(27, 0, 0, 0, 0, 5, 5, 10, 10); str(path);
+    check(draw_it() && at(25, 25) == 0x80 && at(10, 10) == 0xffffffff && at(35, 35) == 0 && at(17, 17) == 0, "a picture casts a shadow");
+    g_remove(path);
+    g_free(path);
+    begin_drawing();
+    P(27, 0, 0, 1, 1, 3, 3, 0, 0); str(DOT);
+    check(draw_it() && at(3, 3) == 0, "and one of no size is not there");
+    g_rmdir(folder);
+    g_free(folder);
+    g_object_unref(square);
+    g_bytes_unref(dots);
+}
+
 static void drawings(uint32_t random) {
     lines();
     fills();
     shapes();
     states();
     writing();
+    as_a_canvas_does();
     int misread = 0;
     for (uint32_t i = 0; i < random; i++) {
         g_rand_set_seed(dice, i);
@@ -1412,6 +1533,7 @@ int main(int argc, char **argv) {
     out = g_byte_array_new();
     dice = g_rand_new_with_seed(1);
     g_log_set_writer_func(on_log, NULL, NULL);
+    bn_add_element(&parts_class);
     if (!strcmp(mode, "desktop")) {
         int r = dark_and_light();
         if (r >= 0) return r;
@@ -1433,6 +1555,7 @@ int main(int argc, char **argv) {
         input();
         pictures();
         rare_all();
+        given_all();
         ends();
         drawings(50 * seeds);
         sides();
@@ -1445,6 +1568,7 @@ int main(int argc, char **argv) {
         slow_to_draw();
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
         cut_short();
         broken_bytes(100 * seeds);
@@ -1455,6 +1579,8 @@ int main(int argc, char **argv) {
         if (has_input()) rough_hands(argc > 3 ? (uint32_t)atoi(argv[3]) : 20000, seeds);
     } else if (!strcmp(mode, "looks")) {
         rare_all();
+    } else if (!strcmp(mode, "given")) {
+        given_all();
     } else if (!strcmp(mode, "cut")) {
         cut_short();
     } else if (!strcmp(mode, "random")) {
@@ -1478,6 +1604,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "extremes")) {
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
     } else if (!strcmp(mode, "broken")) {
         broken_bytes(100 * seeds);

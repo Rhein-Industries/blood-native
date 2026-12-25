@@ -633,12 +633,47 @@ static void ends(void) {
     remove_all();
 }
 
+/* What a canvas does with round corners and with values that are none. */
+static void op_of(uint32_t code, int n, const float *x, int *ops) { put8(code); for (int i = 0; i < n; i++) putf(x[i]); (*ops)++; }
+#define OP(code, ...) op_of(code, sizeof((float[]){__VA_ARGS__}) / 4, (float[]){__VA_ARGS__}, &ops)
+static void color_of(uint32_t code, uint32_t color, int *ops) { put8(code); put8(0); put32(color); (*ops)++; }
+
+static void canvas_rules(void) {
+    begin(); create(1, 0, 0, BN_KIND_CANVAS, 0);
+    op(BN_OP_CONTENT, 1);
+    size_t at = open_part(), count = made();
+    int ops = 0;
+    put32(0);
+    color_of(14, 0xffffffff, &ops); OP(11, 0, 0, 200, 120);
+    color_of(14, 0xff0000ff, &ops);
+    /* A low bar, one large corner, a box of a negative size. */
+    put8(7); ops++; OP(48, 0, 0, 40, 10, 8, 8, 0, 0); put8(8); put8(0); ops++;
+    put8(7); ops++; OP(48, 50, 0, 40, 40, 40, 0, 0, 0); put8(8); put8(0); ops++;
+    put8(7); ops++; OP(48, 140, 40, -40, -40, 20, 0, 0, 0); put8(8); put8(0); ops++;
+    color_of(15, 0xff0000ff, &ops); OP(16, 6); OP(16, 0); OP(16, -3); put8(7); ops++; OP(40, 8, 60); OP(41, 32, 60); put8(9); ops++;
+    OP(21, 0.5f); OP(21, 1.5f); OP(21, -1); OP(11, 50, 60, 10, 10);
+    memcpy(made_bytes() + count, &ops, 4);
+    close_part(at);
+    check("a canvas with such a drawing is read", end(), "not to its end");
+    BnPixmap p = shot(10, 10, 200, 120);
+#define DOT(x, y) (p.bits[(int)((y) * bn_host.scale) * p.w + (int)((x) * bn_host.scale)] & 0xffffff)
+    check("round corners of a low bar keep their size", DOT(1, 2) > 0xff8000 && DOT(2, 8) == 0xff0000, "%06x %06x", DOT(1, 2), DOT(2, 8));
+    check("one corner may be larger than half a side", DOT(58, 8) == 0xffffff && DOT(87, 2) == 0xff0000, "%06x %06x", DOT(58, 8), DOT(87, 2));
+    check("a box of a negative size is mirrored", DOT(137, 37) == 0xffffff && DOT(102, 2) == 0xff0000 && DOT(137, 2) == 0xff0000, "%06x %06x %06x", DOT(137, 37), DOT(102, 2), DOT(137, 2));
+    check("a width that is none leaves the one before", DOT(20, 58) == 0xff0000, "%06x", DOT(20, 58));
+    check("an alpha that is none leaves the one before", (DOT(55, 65) >> 16) == 0xff && (DOT(55, 65) & 0xff) > 0x70 && (DOT(55, 65) & 0xff) < 0x90, "%06x", DOT(55, 65));
+#undef DOT
+    free(p.bits);
+    remove_all();
+}
+
 void page_rules(void) {
     SetForegroundWindow(bn_host.window);
     hand_to(538, 638);
     said(ANY);
     huge_boxes();
     huge_letters();
+    canvas_rules();
     events_of_the_gone();
     disabled();
     focus_and_keys();

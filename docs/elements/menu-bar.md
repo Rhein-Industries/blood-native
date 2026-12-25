@@ -49,8 +49,11 @@ does not install a menu in the macOS menu bar.
 On macOS, which the bar only reaches with `everywhere`, `standard` adds an app menu and a Window menu instead of putting
 Quit into your first menu.
 
-With `standard`, `base` carries out Quit, Close, Minimize and Zoom. The others, such as Copy and Select All, reach your app
-by the name of their role (`copy`, `selectAll`): the platform has no command for them.
+With `standard`, `base` carries out Quit, Close, Minimize and Zoom. The others reach your app by the name of their role: `undo`,
+`redo`, `cut`, `copy`, `paste`, `selectAll`. Answer each with the command of that name, such as `cx.edit(.Copy)`. It goes to the
+field that had the focus before the menu opened, or takes the text that is selected.
+
+In a terminal, Minimize, Zoom and Full Screen are left out, as an app cannot do that to its window there.
 
 ## Messages
 
@@ -66,6 +69,8 @@ by the name of their role (`copy`, `selectAll`): the platform has no command for
 | Left, Right | The menu before or after |
 | Escape | Closes the menu and stays on its title; again returns the focus to where it was |
 | Tab | With the keys on a title: leaves the bar |
+
+In a terminal, Ctrl+N, Ctrl+P, Ctrl+F and Ctrl+B are the arrows in an open menu, and Ctrl+G is Escape.
 
 Inside a menu the keys are those of a [menu](menu.md). While a menu is open, the pointer on another title opens that one.
 

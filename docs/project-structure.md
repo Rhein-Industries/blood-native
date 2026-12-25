@@ -66,7 +66,7 @@ its tests are quick, and it cannot reach the window by accident. Add its folder 
 | `choices`, `dates`, `tables`, `lists` | The values some components take, such as `choices.Item` |
 | `keymap` | Shortcuts that people can change |
 | `markup`, `richtext`, `editing` | Markdown and HTML, rich text and code as models |
-| `i18n` | Translations, plurals, and numbers and dates in the user's language |
+| `i18n`, `texts` | Texts in the user's language, with numbers and dates as people write them there: see [Languages](languages.md) |
 | `rig` | Tests without a window |
 
 The [repository map](dev/repository-map.md) lists all of them.
@@ -87,6 +87,8 @@ provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, conso
 ```
 
 Its `package.blood` lists what a terminal needs. An app that wants to look different there asks `v.env().is_terminal()`.
+
+[Apps in a terminal](terminal.md) has the keys, the mouse, the clipboard and what a user can set.
 
 ## Pictures and other files
 

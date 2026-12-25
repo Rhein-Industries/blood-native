@@ -45,6 +45,16 @@ export function safeUrl(url) {
   }
 }
 
+/** An address that the app asks to have opened, by the browser or by another program. '' for one that would run a script or reach the page's own things. */
+export function openableUrl(url) {
+  try {
+    const u = new URL(url, document.baseURI)
+    return /^(javascript|vbscript|data|file|about):$/.test(u.protocol) ? '' : u.href
+  } catch {
+    return ''
+  }
+}
+
 function plain(t) {
   return t.spans.length === 1 && !t.spans[0].link && !t.spans[0].style.bg
 }

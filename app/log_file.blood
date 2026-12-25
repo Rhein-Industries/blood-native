@@ -1,0 +1,167 @@
+// Ported from nsh crates/nsh-engine/src/logging.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The app's log on disk: `app.log`, and beside it the three before it.
+namespace app
+
+/// A log file that would grow past this becomes `app.1.log`, and a new one starts.
+pub const LOG_MOST: u64 = 5 * 1024 * 1024
+
+/// How many old files are kept: `app.1.log` is the newest of them.
+pub const LOG_KEPT: u64 = 3
+
+/// A file that cannot be written is tried again after so long.
+priv const LOG_AGAIN_NS: i64 = 30_000_000_000
+
+/// The file that the lines go to.
+struct LogFile {
+    folder: str
+    most: u64 = LOG_MOST
+    /// It is open, under this number.
+    open: Option<i32> = .None
+    inode: u64 = 0
+    /// It could not be written, and is not tried before this time.
+    rests_until: i64 = 0
+}
+
+fn LogFile.path(f: LogFile) -> str { log_path(f.folder) }
+
+priv fn log_path(folder: str) -> str { std.path.join(folder, "app.log") }
+
+priv fn old_log_path(folder: str, n: u64) -> str { std.path.join(folder, "app.$n.log") }
+
+/// A line as the file has it: the time in UTC, the level, whose it is, and the message with its fields. Further
+/// lines of a message are set in, so that every line that starts at the edge and with no time comes from elsewhere:
+/// see `last_words`.
+priv fn log_line(ns: i64, level: std.log.Level, target: str, message: str) -> str {
+    let out = log_time(ns)
+    out.push(match level { .Trace => " TRACE ", .Debug => " DEBUG ", .Info => " INFO  ", .Warn => " WARN  ", .Error => " ERROR " })
+    out.push(if target.is_empty() { OWN_LINES } else { target })
+    out.push(": ")
+    out.push(set_in(message))
+    out.push("\n")
+    move out
+}
+
+priv fn set_in(message: str) -> str { if message.contains("\n") { message.trim_end().replace("\n", "\n    ") } else { message.clone() } }
+
+/// `2026-11-12T08:30:05.123Z`.
+priv fn log_time(ns: i64) -> str {
+    let part = ns.rem_floor(1_000_000_000)
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ns - part })
+    let ms = "${part / 1_000_000 + 1000}"
+    "${whole[..19]}.${ms[1..]}Z"
+}
+
+/// The message with its fields, as every place that logs writes them: `loaded count=3 from="a b"`.
+pub fn with_fields(message: str, fields: [std.log.Field]) -> str {
+    let out = message.clone()
+    for f in fields {
+        match f {
+            .Str(k, v) => { let shown = if v.is_empty() || v.contains(" ") || v.contains("\"") || v.contains("\n") { std.json.encode(v.to_owned()) } else { v.to_owned() }; out.push(" $k=$shown") }
+            .Int(k, v) => out.push(" $k=$v")
+            .Uint(k, v) => out.push(" $k=$v")
+            .Float(k, v) => out.push(" $k=$v")
+            .Bool(k, v) => out.push(" $k=$v")
+        }
+    }
+    move out
+}
+
+/// Adds lines to the file, and starts a new one if they do not fit. Returns whether a new file was opened, whose
+/// name what else writes there has to learn. A file that cannot be written is left alone for a while: the app goes on.
+fn LogFile.add(mut f: LogFile, lines: str, now_ns: i64) -> bool needs { std.sys.Fs } {
+    if f.open.is_none() && now_ns < f.rests_until { return false }
+    match (try add_lines(mut f, lines)) {
+        .Ok(fresh) => fresh
+        .Err(_) => {
+            f.shut()
+            f.rests_until = now_ns + LOG_AGAIN_NS
+            false
+        }
+    }
+}
+
+priv fn add_lines(mut f: LogFile, lines: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fresh = false
+    // Another program of the same app may have put the file aside. What this one wrote after that would be missed.
+    if f.open.is_some() {
+        let there: Option<std.sys.Stat> = try std.sys.Fs.stat(f.path())
+        if !(there is .Some(st) && st.inode == f.inode) { f.shut() }
+    }
+    if f.open.is_none() { f.start()?; fresh = true }
+    let size = size_of_open(f)?
+    if size > 0 && size + lines.len() > f.most {
+        f.shut()
+        make_room(f.folder)
+        f.start()?
+        fresh = true
+    }
+    let .Some(raw) = f.open else { return fresh }
+    let fd = std.os.from_raw(raw)
+    let done = try std.sys.Fs.write_all(fd, lines)
+    let _ = std.os.into_raw(move fd)
+    if done is .Err(e) { fail e }
+    fresh
+}
+
+priv fn size_of_open(f: LogFile) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(raw) = f.open else { return 0 }
+    let fd = std.os.from_raw(raw)
+    let size = try std.sys.Fs.size(fd)
+    let _ = std.os.into_raw(move fd)
+    match size { .Ok(n) => n, .Err(e) => fail e }
+}
+
+/// Opens the file at its end. Only the user can read it, and its folder is made if need be.
+fn LogFile.start(mut f: LogFile) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(f.folder)?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(f.path()), .Append, 0o600)?
+    let st = try std.sys.Fs.stat_fd(fd)
+    f.inode = if st is .Ok(s) { s.inode } else { 0 }
+    f.open = .Some(std.os.into_raw(move fd))
+}
+
+fn LogFile.shut(mut f: LogFile) needs { std.sys.Fs } {
+    if std.mem.replace(mut f.open, .None) is .Some(raw) { std.sys.Fs.close_quiet(move std.os.from_raw(raw)) }
+}
+
+/// Gives each file the next number. The last one goes.
+priv fn make_room(folder: str) needs { std.sys.Fs } {
+    for i in 1..LOG_KEPT { let _ = try std.sys.Fs.rename(old_log_path(folder, LOG_KEPT - i), old_log_path(folder, LOG_KEPT - i + 1)) }
+    let _ = try std.sys.Fs.rename(log_path(folder), old_log_path(folder, 1))
+}
+
+/// How much of the end of a log is looked at for the reason of a crash.
+priv const LAST_BYTES: u64 = 64 * 1024
+
+/// What a program that has ended said last without the log: the words of a trap or of the system. In the file they
+/// stand behind its last line and have no time. What a library only warned of is no reason. Empty if there are none.
+priv fn last_words(text: str) -> str {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if is_log_line(line) { out.clear() } else if !line.starts_with("    ") || !out.is_empty() { out.push(line.clone()) }
+    }
+    for i in 0..out.len() { if out[i].starts_with("blood trap:") || out[i].starts_with("blood failure:") { return std.text.join(out.slice(i, out.len()), "\n").trim() } }
+    std.text.join(out.filter { l => !std.text.ascii_lower_str(l).contains("warning") }, "\n").trim()
+}
+
+/// Whether a line starts as `log_line` writes it.
+priv fn is_log_line(line: str) -> bool {
+    line.len() > 24 && line.byte(4) == '-' && line.byte(7) == '-' && line.byte(10) == 'T' && line.byte(13) == ':' && line.byte(19) == '.' && line.byte(23) == 'Z' && line.byte(24) == ' '
+}
+
+/// The end of the text of a file, from the start of a line on.
+priv fn end_of_file(path: str) -> str needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open(path, .ReadNonBlock)
+    match move opened {
+        .None => ""
+        .Some(fd) => {
+            let out = std.bytes.Bytes.new()
+            let size = std.sys.Fs.size(fd) ?? 0
+            let from = if size > LAST_BYTES { size - LAST_BYTES } else { 0 }
+            let _ = try std.sys.Fs.read_at(fd, from, LAST_BYTES, mut out)
+            std.sys.Fs.close_quiet(move fd)
+            let text = std.text.from_utf8_lossy(out.view_of())
+            if from > 0 && (try text.find("\n")) is .Ok(at) { text[at + 1..].clone() } else { text }
+        }
+    }
+}

@@ -1,0 +1,394 @@
+/// Tests of what an app takes part in: suggestions, the panel beside the selection, files, HTML, places and what it is told.
+namespace base
+
+priv struct RichNotes {
+    doc: prose.Editor = prose.Editor.with(prose.EditorOptions { triggers: ["@", "/"] })
+    read_only: bool = false
+    files: Vec<str> = []
+    loading: bool = false
+    empty: str = ""
+    toolbar: bool = false
+    bubble: bool = false
+    asks: bool = false
+    autofocus: bool = false
+    scrolls: bool = false
+    /// What was sent, in words.
+    log: Vec<str> = []
+    pasted: Vec<prose.PastedFile> = []
+    /// Marks this position on the page, and asks where this one is and what is at a point.
+    mark: Option<u64> = .None
+    ask: Option<(u64, u64)> = .None
+    point: Option<layout.Point> = .None
+    answer: std.Vec<layout.Rect> = []
+}
+
+@derive(Eq) priv enum RichNote { Doc(prose.Action), Go(u64, native.RevealOptions), Bold, Answer(Vec<layout.Rect>), Hit(str) }
+
+priv fn rich_people() -> Vec<RichSuggestion> {
+    [RichSuggestion { value: "7", title: "Anna Berg", note: "Oslo" }, RichSuggestion { value: "8", title: "Ben Ito" }, RichSuggestion { value: "9", title: "Bea Ruiz", enabled: false }]
+}
+
+priv fn rich_said(deed: prose.Deed) -> str {
+    match deed {
+        .Type { text } => "type $text", .Key { chord } => "key ${chord.key}", .Run { .. } => "run", .Select { .. } => "select"
+        .Paste { text, html, files, at, as_text } => "paste $text|$html|${files.len()}|${match at { .Some(pos) => "$pos", .None => "" }}|$as_text"
+        .Choose { trigger, value, label, .. } => "choose $trigger$value $label"
+        .Focus { on } => "focus $on", .Compose { on } => "compose $on", .Refuse => "refuse", .Scroll { y, height, room } => "scroll $y $height $room"
+    }
+}
+
+impl rig.App<RichNote> for RichNotes {
+    fn draw(s: Self, mut v: native.View<RichNote>) {
+        let items = match s.doc.suggesting() { .Some(typed) => if typed.trigger == "/" { rich_blocks() } else { rich_people() }, .None => [] }
+        let o = RichEditorOptions {
+            placeholder: "Dear", placeholders: [("heading", "Title"), ("paragraph", "Go on")], label: "Notes", read_only: s.read_only, toolbar: s.toolbar, bubble: s.bubble, files: s.files.clone(), largest_file: 5000.0,
+            suggestions: RichSuggestions { items, loading: s.loading, empty: s.empty.clone() }, autofocus: s.autofocus, reports_scroll: s.scrolls, style: style.new().size(600.0, 300.0)
+        }
+        let marks: Vec<(u64, u64)> = match s.mark { .Some(pos) => [(pos, pos), (1, pos)], .None => [] }
+        rich_editor_with(mut v, "doc", s.doc, marks, { a => .Doc(a.clone()) }, move o) { mut v, i, move boxes =>
+            for r in boxes { let _ = v.add("mine$i", .View, style.new().absolute().left(r.x).top(r.y).size(std.num.max<f64>(r.w, 2.0), r.h), .None, native.NO_POINTER) }
+        }
+        if s.asks { rich_bubble(mut v, "own", v.id_of("doc"), s.doc) { mut v => if quiet_button(mut v, "bold", "Bold", ButtonOptions {}) { v.send(.Bold) } } }
+        if s.ask is .Some((from, to)) {
+            let boxes = rich_boxes(mut v, v.id_of("doc"), from, to)
+            if boxes != s.answer { v.send(.Answer(boxes)) }
+        }
+        if s.point is .Some(at) {
+            v.send(.Hit(match rich_target(mut v, v.id_of("doc"), at) { .Some(.Text { pos, .. }) => "text $pos", .Some(.Node { pos }) => "node $pos", _ => "none" }))
+        }
+    }
+    fn on(mut s: Self, move msg: RichNote, mut cx: native.Cx<RichNote>) {
+        match msg {
+            .Doc(action) => {
+                s.log.push(rich_said(action.deed))
+                if action.deed is .Paste { files, .. } && !files.is_empty() { s.pasted = files.clone(); return }
+                let _ = s.doc.apply(action)
+            }
+            .Go(pos, how) => rich_go_to(mut cx, ["doc"], pos, how)
+            .Bold => { let _ = s.doc.run(.Format { format: .Bold }) }
+            .Answer(boxes) => s.answer = boxes
+            .Hit(text) => { s.log.push(text); s.point = .None }
+        }
+    }
+}
+
+priv fn rich_notes(move s: RichNotes = RichNotes {}) -> rig.Rig<RichNotes, RichNote> needs { native.Gauge } {
+    let r = rig.start<RichNotes, RichNote>(move s, RICH_ROOM)
+    r.move_focus(native.id(RICH_BOX))
+    r
+}
+
+priv fn rich_write(mut r: rig.Rig<RichNotes, RichNote>, text: str) needs { native.Gauge } {
+    for c in std.text.chars(text) {
+        let one = ""
+        one.push_char(c)
+        if c == '\n' { r.key("Enter") } else { r.send(native.id(RICH_BOX), .Typed(one)) }
+    }
+}
+
+priv fn rich_last(r: rig.Rig<RichNotes, RichNote>) -> str { if r.app.state.log.is_empty() { "" } else { r.app.state.log[r.app.state.log.len() - 1].clone() } }
+
+test "a menu of people opens after @, and the one that is taken becomes a mention" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        rich_write(mut r, "Hi ")
+        assert r.labelled(.Option, "Anna Berg") is .None
+        rich_write(mut r, "@")
+        assert r.has_text("Anna Berg") && r.has_text("Oslo") && r.has_text("Ben Ito") && r.has_text("Bea Ruiz")
+        rich_write(mut r, "it")
+        assert !r.has_text("Anna Berg") && r.has_text("Ben Ito")
+        // The menu has the keys, the text has the focus.
+        r.key("Enter")
+        assert rich_last(r) == "choose @8 Ben Ito" && r.app.state.doc.text() == "Hi @Ben Ito "
+        assert r.focus == .Some(native.id(RICH_BOX)) && !r.has_text("Bea Ruiz")
+        rich_write(mut r, "@")
+        r.key("ArrowDown")
+        r.key("Tab")
+        assert r.app.state.doc.text() == "Hi @Ben Ito @Ben Ito "
+        // Without a menu Enter is Enter.
+        r.key("Enter")
+        assert r.app.state.doc.doc().len() == 2
+    }
+}
+
+test "the menu takes a press, and one that is disabled is not taken" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        rich_write(mut r, "@")
+        let list = r.labelled(.Listbox, "Suggestions") ?? 0
+        assert list != 0
+        let at = r.labelled(.Option, "Bea Ruiz") ?? 0
+        r.send(at, .Press {})
+        assert r.app.state.doc.text() == "@"
+        r.send(r.labelled(.Option, "Anna Berg") ?? 0, .Press {})
+        assert r.app.state.doc.text() == "@Anna Berg "
+    }
+}
+
+test "Escape closes the menu until another trigger is typed, and nothing that fits is no menu" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        rich_write(mut r, "@")
+        r.key("Escape")
+        assert !r.has_text("Anna Berg") && r.app.state.doc.text() == "@"
+        rich_write(mut r, "a")
+        assert !r.has_text("Anna Berg")
+        rich_write(mut r, " @zz")
+        assert r.labelled(.Listbox, "Suggestions") is .None
+        r.key("Enter")
+        assert r.app.state.doc.doc().len() == 2
+        let told = rich_notes(RichNotes { empty: "Nobody" })
+        rich_write(mut told, "@zz")
+        assert told.has_text("Nobody")
+        told.key("Enter")
+        assert told.app.state.doc.doc().len() == 2
+    }
+}
+
+test "after a slash there are the kinds of blocks" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        rich_write(mut r, "Plan /h2")
+        r.key("Enter")
+        assert r.app.state.doc.html() == "<h2>Plan </h2><p></p>"
+        r.key("z", native.CTRL)
+        assert r.app.state.doc.text() == "Plan /h2"
+    }
+}
+
+test "while an input method composes the menu leaves it the keys" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        rich_write(mut r, "@")
+        r.send(native.id(RICH_BOX), .Compose { text: "i", from: 1, to: 1 })
+        assert rich_last(r) == "compose true"
+        r.key("Enter")
+        assert r.app.state.doc.text() == "@" && rich_last(r) == "compose true"
+        r.send(native.id(RICH_BOX), .Typed("i"))
+        assert r.app.state.log[r.app.state.log.len() - 2] == "compose false" && rich_last(r) == "type i"
+        r.key("Enter")
+        assert r.app.state.doc.text() == "@Ben Ito "
+    }
+}
+
+test "buttons for styles show beside the selection and give the focus back" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes(RichNotes { bubble: true })
+        rich_write(mut r, "one two")
+        assert r.labelled(.Toolbar, "Formatting") is .None
+        r.key("a", native.CTRL)
+        assert r.labelled(.Toolbar, "Formatting").is_some()
+        r.move_focus(r.labelled(.Button, "Bold") ?? 0)
+        assert r.labelled(.Toolbar, "Formatting").is_some()
+        r.send(r.labelled(.Button, "Bold") ?? 0, .Press {})
+        assert r.app.state.doc.html() == "<p><strong>one two</strong></p>" && r.focus == .Some(native.id(RICH_BOX))
+        // Ctrl and K open the panel for a link at its button.
+        r.key("k", native.CTRL)
+        assert r.labelled(.TextField, "Address").is_some()
+        r.key("Escape")
+        r.move_focus(native.id(RICH_BOX))
+        r.key("ArrowRight")
+        assert r.labelled(.Toolbar, "Formatting") is .None
+        // Not while the pointer selects.
+        let page = native.id(["doc", "text", "scroll", "page"])
+        r.send(page, .Pointer(native.Pointer { phase: .Down, at: layout.Point { x: 20.0, y: 26.0 } }))
+        r.send(page, .Pointer(native.Pointer { phase: .Move, at: layout.Point { x: 60.0, y: 26.0 } }))
+        assert r.labelled(.Toolbar, "Formatting") is .None && !r.app.state.doc.selection().is_empty()
+        r.send(page, .Pointer(native.Pointer { phase: .Up, at: layout.Point { x: 60.0, y: 26.0 } }))
+        assert r.labelled(.Toolbar, "Formatting").is_some()
+    }
+}
+
+test "an app puts its own beside the selection" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes(RichNotes { asks: true })
+        rich_write(mut r, "one")
+        assert !r.has_text("Bold")
+        r.key("a", native.CTRL)
+        assert r.has_text("Bold")
+        let button = r.labelled(.Button, "Bold") ?? 0
+        r.move_focus(button)
+        r.send(button, .Press {})
+        assert r.app.state.doc.html() == "<p><strong>one</strong></p>" && r.focus == .Some(native.id(RICH_BOX))
+    }
+}
+
+test "copying has the look along, and pasting takes it or leaves it" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        rich_write(mut r, "a **b** c")
+        r.key("a", native.CTRL)
+        r.key("c", native.CTRL)
+        assert r.clipboard == "a b c" && r.on_clipboard.html.contains("<strong>b</strong>")
+        r.key("ArrowRight")
+        r.key("v", native.CTRL)
+        assert r.app.state.doc.html() == "<p>a <strong>b</strong> ca <strong>b</strong> c</p>"
+        r.key("V", native.CTRL | native.SHIFT)
+        assert r.app.state.doc.html() == "<p>a <strong>b</strong> ca <strong>b</strong> ca b c</p>"
+        // What comes next has its look again, and another program may have only text.
+        r.key("v", native.CTRL)
+        assert r.app.state.doc.html().ends_with("ca b ca <strong>b</strong> c</p>")
+        r.clipboard = "plain"
+        r.on_clipboard = native.Goods {}
+        r.key("a", native.CTRL)
+        r.key("v", native.CTRL)
+        assert r.app.state.doc.html() == "<p>plain</p>"
+    }
+}
+
+test "files go to the app, of the kinds it takes" {
+    provide { native.Gauge.Estimate } {
+        let shot = native.GoodsFile { name: "shot.png", path: "/tmp/shot.png", kind: "image/png", size: 900.0, temporary: true }
+        let r = rich_notes(RichNotes { files: ["image/*"] })
+        r.paste(native.Goods { files: [shot.clone(), native.GoodsFile { name: "a.zip", kind: "application/zip" }], html: "<img src=\"x\">" })
+        assert rich_last(r) == "paste |<img src=\"x\">|1||false"
+        assert r.app.state.pasted == [prose.PastedFile { name: "shot.png", path: "/tmp/shot.png", kind: "image/png", size: .Some(900.0), temporary: true }]
+        assert r.app.scene.nodes[r.app.scene.find(native.id(RICH_BOX)) ?? 0].typing.paste_most == 5000.0
+        // One that takes none hears nothing of them.
+        let plain = rich_notes()
+        let count = plain.app.state.log.len()
+        plain.paste(native.Goods { files: [shot.clone()] })
+        assert plain.app.state.log.len() == count
+        let at = plain.center(["doc", "text"])
+        plain.drop(at, native.Goods { files: [shot] })
+        assert plain.app.state.log.len() == count
+    }
+}
+
+test "text is dropped where it is let go, and files with their place" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes(RichNotes { files: ["*/*"] })
+        rich_write(mut r, "one two")
+        let page = r.frame(["doc", "text", "scroll", "page"])
+        let at = layout.Point { x: page.x + 17.0, y: page.y + 26.0 }
+        r.drag_over(at, native.Goods { kinds: ["text/plain"] })
+        assert r.shows(["doc", "text", "scroll", "page", "dropping"])
+        r.drop(at, native.Goods { text: "and this", html: "<p>and <i>this</i></p>" })
+        assert r.app.state.doc.html() == "<p>and <em>this</em>one two</p>" && !r.shows(["doc", "text", "scroll", "page", "dropping"])
+        assert r.focus == .Some(native.id(RICH_BOX))
+        r.drop(at, native.Goods { files: [native.GoodsFile { name: "a.txt", path: "/a.txt", kind: "text/plain" }] })
+        assert r.app.state.log.any { l => l == "paste ||1|1|false" }
+        r.drop(at, native.Goods { links: ["https://a.b"] })
+        assert r.app.state.doc.text().contains("https://a.b")
+    }
+}
+
+test "an app hears of the focus and of attempts to write what can only be read" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes(RichNotes { read_only: true })
+        assert rich_last(r) == "focus true"
+        r.send(native.id(RICH_BOX), .Key(native.Key { key: "a", text: "a" }))
+        assert rich_last(r) == "refuse"
+        let count = r.app.state.log.len()
+        r.key("ArrowDown")
+        r.key("c", native.CTRL)
+        assert r.app.state.log.len() == count
+        r.key("Backspace")
+        r.key("v", native.CTRL)
+        assert r.app.state.log.len() == count + 2 && r.app.state.doc.is_empty()
+        r.move_focus(0)
+        assert rich_last(r) == "focus false"
+    }
+}
+
+test "the text has the focus from the start if it is asked for" {
+    provide { native.Gauge.Estimate } {
+        let r = rig.start<RichNotes, RichNote>(RichNotes { autofocus: true }, RICH_ROOM)
+        assert r.focus == .Some(native.id(RICH_BOX))
+        let other = rig.start<RichNotes, RichNote>(RichNotes {}, RICH_ROOM)
+        assert other.focus is .None
+    }
+}
+
+test "empty blocks say what they are for" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        assert r.has_text("Dear") && !r.has_text("Go on")
+        rich_write(mut r, "# ")
+        assert r.has_text("Title") && !r.has_text("Dear")
+        rich_write(mut r, "Plan\n")
+        assert r.has_text("Go on") && !r.has_text("Title")
+        rich_write(mut r, "x")
+        assert !r.has_text("Go on")
+    }
+}
+
+/// A document of many short paragraphs.
+priv fn rich_long() -> prose.Editor {
+    let doc = prose.Editor.new()
+    let lines = ""
+    for i in 0..60 { lines = if i == 0 { "line 0" } else { "$lines\nline $i" } }
+    let _ = doc.apply(prose.Action { deed: .Paste { text: lines } })
+    doc
+}
+
+/// Sends the app a message, and scrolls where that led to, as a platform does.
+priv fn rich_tell(mut r: rig.Rig<RichNotes, RichNote>, move msg: RichNote) needs { native.Gauge } {
+    let from = r.asked.len()
+    r.app.later.push(native.Later<RichNote> { at: r.now, msg: move msg })
+    r.wait(20.0)
+    for i in from..r.asked.len() { if r.asked[i] is .ScrollTo { id, to, .. } { r.send(id, .Scroll(to)) } }
+    r.signal(.Frame)
+}
+
+test "an app scrolls to a position and hears where it is scrolled to" {
+    provide { native.Gauge.Estimate } {
+        let doc = rich_long()
+        let pos: u64 = 0
+        let walk = doc.doc().walk_all()
+        while walk.next() { if walk.node().is_text() && walk.node().text() == "line 30" { pos = walk.pos() } }
+        let r = rich_notes(RichNotes { doc, scrolls: true, ask: .Some((pos, pos + 7)) })
+        let scroll = native.id(["doc", "text", "scroll"])
+        assert r.app.state.log.any { l => l.starts_with("scroll ") }
+        for (place, low, high) in [(native.ScrollAlign.Start, 0.0f64, 1.0f64), (.Center, 286.0, 288.0), (.End, 573.0, 575.0)] {
+            rich_tell(mut r, .Go(pos, native.RevealOptions { down: place, smooth: false }))
+            assert r.app.state.answer.len() == 1
+            let y = r.app.state.answer[0].y - r.frame(RICH_BOX).y
+            assert y >= low - 0.5 && y <= high + 0.5
+        }
+        assert rich_last(r).starts_with("scroll ${r.app.scene.mem.scroll(scroll).y} ")
+        // It can be seen already.
+        let now = r.app.scene.mem.scroll(scroll)
+        rich_tell(mut r, .Go(pos, native.RevealOptions {}))
+        assert r.app.scene.mem.scroll(scroll) == now
+        rich_tell(mut r, .Go(1, native.RevealOptions { smooth: false }))
+        assert r.app.scene.mem.scroll(scroll).y == 16.0
+        // Past the end it is the end.
+        rich_tell(mut r, .Go(900000, native.RevealOptions { smooth: false }))
+        assert r.app.scene.mem.scroll(scroll).y > 1000.0
+    }
+}
+
+test "places of the document are found in the window and on the page" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes(RichNotes { mark: .Some(3), ask: .Some((1, 4)) })
+        rich_write(mut r, "one two")
+        let page = r.frame(["doc", "text", "scroll", "page"])
+        assert r.app.state.answer == [layout.Rect { x: page.x + 16.0, y: page.y + 16.0, w: 22.5, h: 24.0 }]
+        assert r.frame(["doc", "text", "scroll", "page", "mine0"]) == (layout.Rect { x: page.x + 31.0, y: page.y + 18.0, w: 2.0, h: 20.0 })
+        assert r.frame(["doc", "text", "scroll", "page", "mine1"]) == (layout.Rect { x: page.x + 16.0, y: page.y + 16.0, w: 15.0, h: 24.0 })
+        for (x, y, found) in [(page.x + 17.0, page.y + 26.0, "text 1"), (page.x + 90.0, page.y + 26.0, "text 8"), (page.x + 90.0, page.y + 250.0, "text 8"), (page.x + 46.0, page.y - 9.0, "none")] {
+            r.app.state.point = .Some(layout.Point { x, y })
+            r.signal(.Frame)
+            r.wait(20.0)
+            assert rich_last(r) == found
+        }
+    }
+}
+
+test "the Edit menu of an app reaches the text" {
+    provide { native.Gauge.Estimate } {
+        let r = rich_notes()
+        rich_write(mut r, "one")
+        for what in [native.Edit.SelectAll, .Copy] { r.send(native.id(RICH_BOX), .Edit(what)) }
+        assert r.clipboard == "one"
+        r.wait(600.0)
+        r.send(native.id(RICH_BOX), .Edit(.Cut))
+        assert r.app.state.doc.is_empty()
+        r.send(native.id(RICH_BOX), .Edit(.Undo))
+        assert r.app.state.doc.text() == "one"
+        r.send(native.id(RICH_BOX), .Edit(.Redo))
+        r.send(native.id(RICH_BOX), .Edit(.Paste))
+        assert r.app.state.doc.text() == "one"
+    }
+}

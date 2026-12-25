@@ -1,7 +1,7 @@
 // Ported from nsh crates/nsh-platform-web/web/nsh.js (Apache-2.0, Copyright 2026 Longbridge), changed.
 // The elements behind the nodes, and the changes an update brings.
 
-import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, indexOfByte } from './wire.js'
+import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, readTyping, indexOfByte } from './wire.js'
 import { borderUsed, borderWithin, lookCss } from './look.js'
 import { fillText, textSlack, textCss, safeUrl } from './text.js'
 import { makeControl, setControl } from './control.js'
@@ -141,9 +141,9 @@ export class Views {
   elementId(id) { return `${this.host.name}-${id}` }
 
   change(op, r) {
-    // The operations up to 9 change views, the ones from 20 are commands.
+    // The operations up to 19 change views, the ones from 20 are commands.
     if (op === 1) return this.create(r)
-    if (op <= 9 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
+    if (op <= 9 || op === 11 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
       const v = this.find(r.u64())
       switch (op) {
         case 2: if (v) this.remove(v); return
@@ -154,6 +154,7 @@ export class Views {
         case 7: { const w = r.u32(); if (v) this.setWants(v, w); return }
         case 8: { const a = readAccess(r); if (v) { v.access = a; this.setAccess(v) } return }
         case 9: { const e = r.floats(2); if (v) this.setExtent(v, e); return }
+        case 11: { const t = readTyping(r); if (v) v.typed = t; return }
         case 20: if (v) this.focus(v); return
         case 22: if (v) this.reveal(v); return
         case 23: { const x = r.f32(), y = r.f32(), smooth = r.flag(); if (v) this.scrollTo(v, x, y, smooth); return }
@@ -167,7 +168,7 @@ export class Views {
       case 21: this.blur(); return
       case 25: this.host.setTitle(r.text()); return
       case 26: this.host.copy(r.text()); return
-      case 27: { const url = safeUrl(r.text()); if (url) window.open(url, '_blank', 'noopener'); return }
+      case 27: { const url = safeUrl(this.host.site.asset(r.text())); if (url) window.open(url, '_blank', 'noopener'); return }
       case 28: this.host.resize(r.f32(), r.f32()); return
       // A page has no say over the browser's window.
       case 29: case 30: return
@@ -360,7 +361,7 @@ export class Views {
     const box = v.inside ?? this.part(v, 'bn-inside', 'span')
     const copy = box.firstChild ?? box.appendChild(make('span', 'bn-copy'))
     // A selection in text that stays the same outlives an update.
-    fillText(copy, t)
+    fillText(copy, t, (link) => this.host.site.asset(link))
     copy.style.cssText += textSlack(t)
     v.selectable = t.selectable
     this.setHands(v)
@@ -379,11 +380,11 @@ export class Views {
     const el = v.picture
     if (tinted) {
       const size = ['contain', 'cover', '100% 100%', 'auto', 'contain'][i.fit]
-      const mask = `url(${JSON.stringify(i.uri)}) center / ${size} no-repeat`
+      const mask = `url(${JSON.stringify(this.host.resolve(i.uri))}) center / ${size} no-repeat`
       el.style.cssText = `background:${i.tint};-webkit-mask:${mask};mask:${mask};`
     } else {
       el.style.objectFit = FITS[i.fit] ?? 'contain'
-      if (uri !== i.uri || !el.src) el.src = i.uri
+      if (uri !== i.uri || !el.src) el.src = this.host.resolve(i.uri)
     }
     this.sizeImage(v)
     if (uri !== i.uri) this.tellLoaded(v)
@@ -617,6 +618,13 @@ export class Views {
   /** Moves the place of a screen reader to a view, which for that has to have the focus. */
   readFrom(v) {
     const el = v.target
+    const now = this.focused()
+    // A page can move a reader only along with the focus. Whoever is typing keeps that and hears instead what is there.
+    if (now?.matches('input:not([type=checkbox], [type=radio], [type=range]), textarea') && now !== el && !v.el.contains(now)) {
+      const said = (el.getAttribute('aria-label') || el.textContent).trim()
+      if (said) this.host.announce(said, false)
+      return
+    }
     if (el.tabIndex < 0 && !el.hasAttribute('tabindex')) {
       el.tabIndex = -1
       el.addEventListener('blur', () => this.setTarget(v), { once: true })

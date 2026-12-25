@@ -112,7 +112,11 @@ static void some_content(uint32_t kind) {
         break;
     }
     case BN_KIND_IMAGE: u8((int)roll(6)); u32(one_in(3) ? any() : 0); f32(roll(3)); str(one_in(2) ? RED_DOT : one_in(2) ? "data:broken" : "/nowhere.png"); break;
-    case BN_KIND_SCROLL: u8((int)roll(2)); u8((int)roll(2)); u8((int)roll(2)); break;
+    case BN_KIND_SCROLL:
+        u8((int)roll(2)); u8((int)roll(2)); u8((int)roll(2)); u8(!one_in(5)); u8((int)roll(4)); u8((int)roll(2)); f32(one_in(3) ? number() : 0); f32(one_in(3) ? 0.99 : one_in(5) ? number() : 0);
+        for (int i = 0; i < 4; i++) f32(one_in(9) ? number() : 0);
+        f32(one_in(3) ? 0.5 : one_in(9) ? number() : 1); f32(one_in(3) ? 3 : one_in(9) ? number() : 1); u8((int)roll(4)); u8((int)roll(5));
+        break;
     case BN_KIND_INPUT: u8((int)roll(9)); u8((int)roll(5)); u8(calm ? 0 : (int)roll(2)); u8(one_in(5)); u32(one_in(3) ? roll(9) : 0); u32(any()); some_style(); str(words()); str(words()); break;
     case BN_KIND_CANVAS: some_drawing(); break;
     case BN_KIND_CONTROL: u8((int)roll(7)); f64(one_in(9) ? (double)number() : roll(100) / 100.0); f64(one_in(9) ? (double)number() : 0); f64(one_in(9) ? (double)number() : 1); str(words()); break;
@@ -139,8 +143,27 @@ static void some_access(void) {
 
 static uint32_t kinds[NODES]; /* what the last buffer said a node is */
 
+/* What came with fingers, fields and drops. */
+static void change_touch(uint64_t id) {
+    static const char *const keys[] = {"*", "a", "Tab", "Enter", "c", "ArrowDown", ""};
+    switch (roll(13)) {
+    case 0: case 1: order(BN_OP_TOUCH); u64(id); for (int i = 0; i < 4; i++) f32(one_in(3) ? number() : 0); u8((int)roll(256)); u8((int)roll(2)); f32(500); u8((int)roll(5)); break;
+    case 2: case 3: order(BN_OP_TYPING); u64(id); for (int i = 0; i < 8; i++) u8((int)roll(i == 6 ? 26 : 4)); u32(one_in(3) ? any() : 0); u32(one_in(3) ? any() : 0); u8((int)roll(8)); u32(roll(32)); f64(one_in(3) ? 4 : 0); break;
+    case 4: order(BN_OP_MENU); u64(id); for (uint32_t n = roll(3), k = (u16((int)n), 0); k < n; k++) { str("own"); str(words()); } break;
+    case 5: order(BN_OP_CARRY); u64(id); for (uint32_t n = roll(3), k = (u16((int)n), 0); k < n; k++) str("/nowhere"); str(words()); break;
+    case 6: order(BN_OP_FINGER); u32(roll(2)); u64(one_in(3) ? 0 : id); break;
+    case 7: order(BN_OP_TAKE_DROP); u8((int)roll(2)); break;
+    case 8: order(BN_OP_INSERT); u64(id); str(words()); break;
+    case 9: order(BN_OP_END_COMPOSING); u64(id); break;
+    case 10: order(BN_OP_TAKE_KEYS); for (uint32_t n = roll(3), k = (u16((int)n), 0); k < n; k++) { u32(roll(16)); str(keys[roll(COUNT(keys))]); } order(BN_OP_TYPE_INTO); u64(one_in(2) ? 0 : id); break;
+    case 11: order(BN_OP_PASS_KEY); u8((int)roll(2)); break;
+    case 12: order(BN_OP_ZOOM_TO); u64(id); f32(one_in(4) ? number() : 2); f32(number()); f32(number()); u8((int)roll(2)); break;
+    }
+}
+
 static void change(void) {
     uint64_t id = roll(NODES);
+    if (one_in(6)) { change_touch(id); return; }
     switch (roll(20)) {
     case 0: case 1: case 2: case 3:
         kinds[id] = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
@@ -148,10 +171,10 @@ static void change(void) {
         break;
     case 4: take_away(id); break;
     case 5: move(id, roll(NODES)); break;
-    case 6: case 7: case 8: order(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32(roll(9)); break;
+    case 6: case 7: case 8: order(BN_OP_FRAME); u64(id); for (int i = 0; i < 4; i++) f32(number()); for (int i = 0; i < 4; i++) f32(roll(9)); if (one_in(3)) { u8((int)roll(16)); for (int i = 0; i < 4; i++) f32(one_in(5) ? number() : roll(20)); } break;
     case 9: case 10: order(BN_OP_LOOK); u64(id); some_look(); break;
     case 11: case 12: case 13: content(id); some_content(one_in(30) ? roll(8) : kinds[id]); close_content(); break;
-    case 14: case 15: wants(id, any() & (one_in(5) ? 0x7fffff : 0x300fff)); break;
+    case 14: case 15: wants(id, any() & (one_in(5) ? 0x67fffff : 0x6300fff)); break;
     case 16: order(BN_OP_ACCESS); u64(id); some_access(); break;
     case 17: order(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
@@ -218,7 +241,19 @@ static void poke(void) {
     static const unichar arrows[] = {NSLeftArrowFunctionKey, NSRightArrowFunctionKey, NSUpArrowFunctionKey, NSDownArrowFunctionKey, NSHomeFunctionKey, NSEndFunctionKey, 0x1b};
     static const NSEventModifierFlags with[] = {0, NSEventModifierFlagOption, NSEventModifierFlagCommand, NSEventModifierFlagControl};
     double x = roll(420) - 10.0, y = roll(320) - 10.0;
-    switch (roll(10)) {
+    switch (roll(12)) {
+    case 10: {
+        static const NSEventPhase phases[] = {NSEventPhaseNone, NSEventPhaseBegan, NSEventPhaseChanged, NSEventPhaseChanged, NSEventPhaseEnded, NSEventPhaseCancelled};
+        bn_wheel((BnTurn){.at = spot(x, y), .dx = roll(40) - 20.0, .dy = roll(40) - 20.0, .precise = one_in(2), .phase = phases[roll(6)], .momentum = one_in(3) ? phases[roll(6)] : 0, .mods = one_in(4) ? NSEventModifierFlagControl : 0});
+        if (one_in(3)) bn_pinch(spot(x, y), roll(20) / 10.0 - 0.9, roll(90) - 45.0, phases[roll(6)], one_in(2));
+        if (one_in(9)) bn_smart_zoom(spot(x, y));
+        break;
+    }
+    case 11: {
+        static const NSEventType types[] = {NSEventTypeOtherMouseDown, NSEventTypeOtherMouseUp, NSEventTypeRightMouseUp, NSEventTypeOtherMouseDragged};
+        mouse(types[roll(4)], x, y, 1);
+        break;
+    }
     case 6: for (uint32_t n = roll(6); n; n--) half_key(arrows[roll(COUNT(arrows))], with[roll(4)] | NSEventModifierFlagShift, YES); break;
     case 7: compose_any(bn_find(roll(NODES))); break;
     case 8:
@@ -592,7 +627,7 @@ static void deep_trees(void) {
 static void long_lists(void) {
     enum { ROWS = 10000 };
     make(2, 1, 0, BN_KIND_SCROLL, 0, 0, 200, 300);
-    content(2); u8(0); u8(1); u8(1); close_content();
+    scrolls(2, 0, 1, (BnScroll){0});
     order(BN_OP_EXTENT); u64(2); f32(200); f32(ROWS * 20.0);
     for (uint32_t i = 0; i < ROWS; i++) {
         uint64_t row = 10 + i * 2;

@@ -221,8 +221,9 @@ static char *of_hex(const WCHAR *s, size_t len) {
 
 /* `what` is the tag, and for a button a `.` and its id. */
 static void pressed(const WCHAR *what) {
-    size_t n = wcscspn(what, L".");
-    if (!n) return;
+    size_t n = wcscspn(what, L"."), m = what[n] ? wcslen(what + n + 1) : 0;
+    /* One that this package did not make says something else. */
+    if (!n || n % 2 || m % 2 || wcsspn(what, L"0123456789abcdef") != n || (m && wcsspn(what + n + 1, L"0123456789abcdef") != m)) return;
     char *tag = of_hex(what, n), *button = what[n] ? of_hex(what + n + 1, wcslen(what + n + 1)) : copy_text("");
     /* The press on the notification itself brings the app to the front, as people expect it. */
     if (!*button && bn_window()) bn_show_window(TRUE);

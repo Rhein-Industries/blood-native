@@ -1,0 +1,116 @@
+/// Tests of what an app takes part in: triggers, pasting with files and HTML, commands by name, parts of its own.
+namespace prose
+
+priv fn with_triggers() -> Editor { Editor.with(EditorOptions { triggers: ["@", "/"] }) }
+
+priv fn asked(e: Editor) -> str { match e.suggesting() { .Some(s) => "${s.trigger}|${s.query}", .None => "" } }
+
+priv fn chosen(mut e: Editor, trigger: str, value: str, label: str, command: Option<Command> = .None) -> bool {
+    e.apply(Action { deed: .Choose { trigger: trigger.clone(), value: value.clone(), label: label.clone(), command: command.clone() } })
+}
+
+test "what is typed after a trigger is asked for, and a mention takes its place" {
+    let e = with_triggers()
+    press(mut e, "Hi @")
+    assert asked(e) == "@|"
+    press(mut e, "an")
+    assert asked(e) == "@|an" && e.suggesting() is .Some(s) && s.range == (richtext.Range { from: 4, to: 7 })
+    assert chosen(mut e, "@", "7", "Anna")
+    assert asked(e) == "" && e.text() == "Hi @Anna "
+    assert e.html() == "<p>Hi <span data-type=\"mention\" data-id=\"7\" data-label=\"Anna\" data-mention-suggestion-char=\"@\">@Anna</span> </p>"
+    press(mut e, "!")
+    assert e.text() == "Hi @Anna !"
+    // A second choice for the same typing comes too late.
+    assert !chosen(mut e, "@", "8", "Ben") && e.text() == "Hi @Anna !"
+    let again = Editor.from_json(e.to_json(), EditorOptions { triggers: ["@", "/"] })?
+    assert again.html() == e.html()
+}
+
+test "a trigger is one only at the start of a word, and not in code" {
+    let e = with_triggers()
+    press(mut e, "a@b")
+    assert asked(e) == ""
+    press(mut e, " and/or ")
+    assert asked(e) == ""
+    press(mut e, "/")
+    assert asked(e) == "/|"
+    let _ = e.apply(Action { deed: .Key { chord: Chord { key: "Escape" } } })
+    assert asked(e) == "" && e.text() == "a@b and/or /"
+    press(mut e, "x")
+    assert asked(e) == ""
+    let code = with_triggers()
+    assert code.run(.Block { kind: .Code })
+    press(mut code, "@a")
+    assert asked(code) == ""
+    assert asked(Editor.new()) == ""
+}
+
+test "a command that was chosen runs without what was typed, in one step" {
+    let e = with_triggers()
+    press(mut e, "one /hea")
+    assert chosen(mut e, "/", "h1", "Heading", .Some(.Block { kind: .Heading { level: 1 } }))
+    assert e.html() == "<h1>one </h1><p></p>" && asked(e) == ""
+    assert e.run(.Undo) && e.text() == "one /hea"
+    // One that is no command of the core, too.
+    assert chosen(mut e, "/", "link", "Link", .Some(.Link { href: "https://a.b" }))
+    assert e.text() == "one https://a.b"
+}
+
+test "HTML that is pasted keeps what the document has, and nothing else" {
+    let html = "<html><head><style>p{}</style></head><body><h2 onclick='x()'>T</h2><p>a <b>b</b><script>alert(1)</script> <a href=\"javascript:x\">c</a></p></body></html>"
+    let e = Editor.new()
+    assert e.apply(Action { deed: .Paste { text: "plain", html: html.clone() } })
+    assert e.html() == "<h2>T</h2><p>a <strong>b</strong> c</p>"
+    let plain = Editor.new()
+    assert plain.apply(Action { deed: .Paste { text: "a\r\nb", html: html.clone(), as_text: true } })
+    assert plain.html() == "<p>a</p><p>b</p>"
+    let code = Editor.new()
+    assert code.run(.Block { kind: .Code }) && code.apply(Action { deed: .Paste { text: "T\r\na", html: html.clone() } })
+    assert code.html() == "<pre><code>T\na</code></pre><p></p>"
+    // Files are left to the app.
+    assert !e.apply(Action { deed: .Paste { text: "", files: [PastedFile { name: "a.png", kind: "image/png" }] } })
+}
+
+test "what is dropped goes where it was let go" {
+    let e = wrote("one two")
+    assert e.apply(Action { deed: .Paste { text: "and ", at: .Some(5) } })
+    assert e.text() == "one and two" && e.selection().cursor() == Option.Some(9)
+    assert e.apply(Action { deed: .Paste { text: "!", at: .Some(9000) } }) && e.text() == "one and two!"
+}
+
+test "what an app is told changes nothing" {
+    let e = wrote("one")
+    let was = e.revision()
+    for deed in [Deed.Focus { on: true }, .Compose { on: true }, .Refuse, .Scroll { y: 1.0, height: 2.0, room: 3.0 }] { assert !e.apply(Action { deed: deed.clone() }) }
+    assert e.revision() == was
+}
+
+test "commands run by Tiptap's names, one or a chain" {
+    let e = wrote("one")
+    assert e.can_named("toggleHeading", std.json.Value.parse("{\"level\": 2}")?)?
+    assert e.run_named("toggleHeading", std.json.Value.parse("{\"level\": 2}")?)? && e.html() == "<h2>one</h2>"
+    assert e.run_named("chain", std.json.Value.parse("{\"commands\": [{\"name\": \"selectAll\"}, {\"name\": \"toggleBold\"}]}")?)?
+    assert e.html() == "<h2><strong>one</strong></h2>"
+    assert (try e.run_named("makeCoffee")) is .Err(_) && (try e.can_named("toggleHeading", .Bool { value: true })) is .Err(_)
+}
+
+test "an app adds a kind of block, a key and rules, and leaves parts out" {
+    let o = EditorOptions { starter: richtext.StarterOptions { without: ["blockquote"] } }
+    let all = o.extensions()
+    all.push(richtext.Extension {
+        input_rules: [richtext.InputRule { pattern: "^!!\\s$", action: .Wrap { node: "callout" } }]
+        keys: [richtext.KeyBinding { keys: "Mod-Shift-9", command: .ToggleWrap { node: "callout" } }]
+        ..richtext.Extension.of_node(richtext.NodeSpec {
+            name: "callout", group: "block", content: "block+", defining: true
+            from_html: [richtext.HtmlRule.tag("aside")], to_html: .Some(richtext.HtmlOut.around("aside"))
+        })
+    })
+    let e = Editor.of(all)?
+    press(mut e, "!! mind")
+    assert e.html() == "<aside><p>mind</p></aside><p></p>"
+    let _ = e.apply(Action { deed: .Key { chord: Chord { key: "9", main: true, shift: true } } })
+    assert e.html() == "<p>mind</p><p></p>"
+    // Its document has no quotes, so none can get in.
+    assert !e.run(.Block { kind: .Quote }) && e.apply(Action { deed: .Paste { text: "", html: "<blockquote><p>x</p></blockquote>" } })
+    assert e.html() == "<p>mindx</p><p></p>"
+}

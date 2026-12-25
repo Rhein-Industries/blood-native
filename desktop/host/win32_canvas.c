@@ -817,17 +817,47 @@ static BnRect rect(BnIn *in) {
     return r;
 }
 
+/* How many pixels of a picture make a point, by the `@2x` at the end of its name. As `images.density` in
+ * packages/images. */
+static double density_of(BnStr uri) {
+    const char *u = uri.p;
+    size_t end = uri.len, start;
+    if (end >= 5 && !memcmp(u, "data:", 5)) return 1;
+    if ((end >= 7 && !memcmp(u, "http://", 7)) || (end >= 8 && !memcmp(u, "https://", 8))) for (end = 0; end < uri.len && u[end] != '?' && u[end] != '#';) end++;
+    for (start = end; start > 0 && u[start - 1] != '/' && u[start - 1] != '\\';) start--;
+    size_t stem = end, at;
+    for (size_t i = end; i > start; i--) if (u[i - 1] == '.') { stem = i - 1; break; }
+    for (at = stem; at > start && u[at - 1] != '@';) at--;
+    if (at == start || stem < at + 2 || u[stem - 1] != 'x') return 1;
+    double d = 0, part = 1;
+    int points = 0;
+    for (size_t i = at; i < stem - 1; i++) {
+        if (u[i] == '.') { points++; continue; }
+        if (u[i] < '0' || u[i] > '9') return 1;
+        d = d * 10 + (u[i] - '0');
+        if (points) part *= 10;
+    }
+    if (points > 1 || u[at] == '.' || u[stem - 2] == '.') return 1;
+    d /= part;
+    return isfinite((float)d) && (float)d > 0 && isfinite((float)UINT32_MAX / (float)d) ? d : 1;
+}
+
 static void draw_picture(Canvas *c, BnIn *in) {
     BnRect src = rect(in), dst = rect(in);
     int w, h;
-    BnShown *p = bn_shown(bn_str(in));
+    BnStr uri = bn_str(in);
+    /* A width and a height of -1 ask for the picture's own size. */
+    BOOL own = dst.w == -1 && dst.h == -1;
+    double density = own ? density_of(uri) : 1;
+    BnShown *p = bn_shown(uri);
     Mark k;
     memset(&k, 0, sizeof k);
     k.what = PICTURE;
     k.m = c->now.m;
     k.picture = in->bad ? NULL : bn_picture_bitmap(p, 0, &w, &h);
-    if (k.picture && dst.w > 0 && dst.h > 0) {
+    if (k.picture && (own || (dst.w > 0 && dst.h > 0))) {
         if (src.w <= 0 || src.h <= 0) { src.x = src.y = 0; src.w = (float)w; src.h = (float)h; }
+        if (own) { dst.w = (float)(src.w / density); dst.h = (float)(src.h / density); }
         /* A part that sticks out of the picture leaves its share of the place empty. */
         float kx = dst.w / src.w, ky = dst.h / src.h, l = max(src.x, 0), t = max(src.y, 0), r = min(src.x + src.w, (float)w), b = min(src.y + src.h, (float)h), s = bn_gfx.scale;
         BnBox from = {l / s, t / s, r / s, b / s}, to = {dst.x + (l - src.x) * kx, dst.y + (t - src.y) * ky, dst.x + (r - src.x) * kx, dst.y + (b - src.y) * ky};

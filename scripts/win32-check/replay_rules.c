@@ -667,6 +667,61 @@ static void canvas_rules(void) {
     remove_all();
 }
 
+/* A white square of 20 dots as a file, whose name may say how many of them make a point. */
+static void white_square(const char *path) {
+    uint8_t head[54] = {'B', 'M'}, row[60];
+    const uint32_t numbers[][2] = {{2, 54 + 20 * sizeof row}, {10, 54}, {14, 40}, {18, 20}, {22, 20}};
+    for (size_t i = 0; i < ARRAYSIZE(numbers); i++) memcpy(head + numbers[i][0], &numbers[i][1], 4);
+    head[26] = 1;
+    head[28] = 24;
+    memset(row, 0xff, sizeof row);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(head, 1, sizeof head, f);
+    for (int i = 0; i < 20; i++) fwrite(row, 1, sizeof row, f);
+    fclose(f);
+}
+
+/* A picture with a width and a height of -1 has its own size. */
+static void canvas_pictures(void) {
+    static const struct { const char *name; int side; } named[] = {{"plain.bmp", 20}, {"two@2x.bmp", 10}, {"four@4x.bmp", 5}};
+    char folder[MAX_PATH], path[3][MAX_PATH + 16];
+    GetTempPathA(sizeof folder, folder);
+    for (int i = 0; i < 3; i++) {
+        snprintf(path[i], sizeof path[i], "%s%s", folder, named[i].name);
+        white_square(path[i]);
+    }
+    begin(); create(1, 0, 0, BN_KIND_CANVAS, 0);
+    op(BN_OP_CONTENT, 1);
+    size_t at = open_part(), count = made();
+    int ops = 0;
+    put32(0);
+    color_of(14, 0xff0000ff, &ops); OP(11, 0, 0, 200, 120);
+    for (int i = 0; i < 3; i++) { OP(27, 0, 0, 0, 0, 5 + 40.0f * (float)i, 5, -1, -1); puts_(path[i]); }
+    /* One of no size, and a part of one. */
+    OP(27, 0, 0, 0, 0, 5, 40, 0, 0); puts_(path[0]);
+    OP(27, 0, 0, 12, 6, 45, 40, -1, -1); puts_(path[1]);
+    memcpy(made_bytes() + count, &ops, 4);
+    close_part(at);
+    check("a canvas with pictures without a size is read", end(), "not to its end");
+    BnPixmap p = shot(10, 10, 200, 120);
+#define DOT(x, y) (p.bits[(int)((y) * bn_host.scale) * p.w + (int)((x) * bn_host.scale)] & 0xffffff)
+    for (int i = 0; i < 3; i++) {
+        int x = 5 + 40 * i, side = named[i].side;
+        char name[96];
+        snprintf(name, sizeof name, "a picture without a size has its own: %s", named[i].name);
+        check(name, DOT(x, 5) == 0xffffff && DOT(x + side - 1, 4 + side) == 0xffffff && DOT(x + side, 4 + side) == 0xff0000 && DOT(x + side - 1, 5 + side) == 0xff0000,
+              "%06x %06x %06x %06x", DOT(x, 5), DOT(x + side - 1, 4 + side), DOT(x + side, 4 + side), DOT(x + side - 1, 5 + side));
+    }
+    check("one of no size is not there", DOT(5, 40) == 0xff0000, "%06x", DOT(5, 40));
+    check("and a part of one has the size of the part", DOT(45, 40) == 0xffffff && DOT(50, 42) == 0xffffff && DOT(51, 42) == 0xff0000 && DOT(50, 43) == 0xff0000,
+          "%06x %06x %06x %06x", DOT(45, 40), DOT(50, 42), DOT(51, 42), DOT(50, 43));
+#undef DOT
+    free(p.bits);
+    remove_all();
+    for (int i = 0; i < 3; i++) remove(path[i]);
+}
+
 void page_rules(void) {
     SetForegroundWindow(bn_host.window);
     hand_to(538, 638);
@@ -674,6 +729,7 @@ void page_rules(void) {
     huge_boxes();
     huge_letters();
     canvas_rules();
+    canvas_pictures();
     events_of_the_gone();
     disabled();
     focus_and_keys();

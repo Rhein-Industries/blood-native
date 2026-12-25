@@ -426,12 +426,20 @@ def land(order):
     if out('status', '--short', cwd=L):
         git('add', '-A', cwd=L)
         git('commit', '-qm', f'Write the generated files again{TRAILER}', cwd=L)
-    for what, limit, code, text in (('check', 1800, 5, 'type check failed'), ('test', 5400, 6, 'tests failed')):
-        what == 'test' and order.say()
-        rc = run([S + '/bb', 'blood', what], log, limit, 'w', base, order)
+    # The hosts of other systems, which no test builds, as far as this machine has the compilers. $S/hosts.env can name
+    # what they need: GNUSTEP_ROOT=... and ANDROID_JAR=..., one in a line.
+    hosts = 'scripts/check-hosts.sh'
+    if os.path.exists(S + '/hosts.env'):
+        os.environ.update(l.strip().split('=', 1) for l in open(S + '/hosts.env') if '=' in l and not l.startswith('#'))
+    for cmd, limit, code, text in ((['blood', 'check'], 1800, 5, 'type check failed'),
+                                   ([hosts], 900, 5, 'the host of another system does not compile'), (['blood', 'test'], 5400, 6, 'tests failed')):
+        if cmd == [hosts] and not os.path.exists(f'{L}/{hosts}'):
+            continue
+        cmd[-1] == 'test' and order.say()
+        rc = run([S + '/bb', *cmd], log, limit, 'w', base, order)
         if rc in (137, -9):
             note(taken[0]['branch'], 'out of memory, trying once more')
-            rc = run([S + '/bb', 'blood', what], log, limit, 'w', base, order)
+            rc = run([S + '/bb', *cmd], log, limit, 'w', base, order)
         if rc == READY:
             return publish(order)
         if rc == OVERTAKEN:

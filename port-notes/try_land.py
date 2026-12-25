@@ -9,6 +9,7 @@ def sh(c,cwd=None):
 BB='''#!/bin/bash
 S=%s/s
 echo "$(date +%%s.%%N) $1 $2 $3 early=${REHEARSAL:-0} $(git log --format=%%s -12 | grep -c "^Merge port")" >> $S/runs
+case $1 in scripts/*) exec "$@";; esac
 [ "$2" = test ] || exit 0
 for i in $(seq ${SECS:-3}0); do sleep 0.1; done
 grep -rl BROKEN --include=*.blood . && { echo "failed: some.blood BROKEN in $(grep -rl BROKEN --include=*.blood . | tr '\\n' ' ')"; exit 1; }
@@ -135,6 +136,11 @@ def t_versions_bad():
 def t_suspects():
     "two are broken and found in the turn itself: the good one lands first, both hear it when their turn comes"
     order([B()]); b=[land(branch(n,{n+'.blood':'BROKEN'})) for n in ('bad1','bad2')]; g=land(branch('good',{'good.blood':'1'})); time.sleep(1); order([{'who':'A','since':0}]); end(g,0); [end(p,6) for p in b]; assert files()>={'good.blood'} and not files()&{'bad1.blood','bad2.blood'}
+def t_hosts():
+    "the host of another system does not compile: that branch hears it before any test, the other one lands"
+    order([]); w=branch('one',{'win.blood':'1'}); os.mkdir(w+'/scripts'); open(w+'/scripts/check-hosts.sh','w').write('#!/bin/sh\n[ ! -f bad.blood ] || { echo "bad.blood:1: error in $GNUSTEP_ROOT"; exit 1; }\n'); os.chmod(w+'/scripts/check-hosts.sh',0o755); sh('git add -A && git commit -qm hosts',w)
+    open(W+'/s/hosts.env','w').write('# what they need\nGNUSTEP_ROOT=/opt/g\n'); end(land(w),0); n=len(tests()); sh('git fetch -q origin nsh-port:refs/heads/seen',W+'/r'); g=land(branch('good',{'good.blood':'1'})); b=land(branch('bad',{'bad.blood':'1'}))
+    o=end(b,5); end(g,0); assert '/opt/g' in o and 'does not compile' in log() and 'bad.blood' not in files() and 'good.blood' in files() and len(tests())-n<=2,(o,tests())
 def t_taken():
     "the turn is given to B during a run: what it proves waits, B's turn is respected"
     order([{'who':'A','since':0,'first':time.time(),'go':time.time()}]); p=land(branch('one',{'one.blood':'1'}),SECS='3'); until(tests); order([B(),{'who':'A','since':0}])

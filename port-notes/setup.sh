@@ -22,7 +22,7 @@ echo "2. branches that have not landed"
 sed -n 's/^- `\([^`]*\)` \([0-9a-f]\{40\}\).*/\1 \2/p' $N/README.md | while read -r ref h; do case $ref in heads/*|wip/*) git update-ref refs/$ref $h || echo "missing $ref";; esac; done
 echo "3. system packages, nsh, Blood"
 export DEBIAN_FRONTEND=noninteractive
-( apt-get update -qq; apt-get install -y -qq libgtk-4-dev clang-19 lld-19 xvfb imagemagick x11-apps x11-utils x11-xkb-utils xdotool xclip wmctrl openbox gdb at-spi2-core python3-pyatspi gir1.2-atspi-2.0 dbus-x11 librsvg2-bin rsync psmisc desktop-file-utils tzdata-legacy ) > $S/tmp/base/apt.log 2>&1 &
+( apt-get update -qq; apt-get install -y -qq libgtk-4-dev clang-19 lld-19 xvfb imagemagick x11-apps x11-utils x11-xkb-utils xdotool xclip wmctrl openbox gdb at-spi2-core python3-pyatspi gir1.2-atspi-2.0 dbus-x11 librsvg2-bin rsync psmisc desktop-file-utils tzdata-legacy gcc-mingw-w64-x86-64 ) > $S/tmp/base/apt.log 2>&1 &
 ( [ -d $S/nsh/src/.git ] || { mkdir -p $S/nsh/src && cd $S/nsh/src && git init -q && git remote add origin https://github.com/longbridge/nsh && git fetch -q --depth 1 origin b57d470b9f8f3b9928378a0e1bf00dbec2f1b466 && git checkout -q FETCH_HEAD; } ) || fail "nsh"
 ( [ -d $S/blood-src/.git ] || { mkdir -p $S/blood-src && cd $S/blood-src && git init -q && git remote add origin https://github.com/anomalyco/blood && git fetch -q --depth 1 origin 68d963823da4b480ad779a595f2712710f83326c && git checkout -q FETCH_HEAD; } ) || fail "Blood's sources"
 [ -x $S/blood-home/bin/blood ] || sh $S/blood-src/tools/install/install.sh --version 0.0.20 --root $S/blood-home > $S/tmp/base/blood.log 2>&1 || { tail -5 $S/tmp/base/blood.log; fail "Blood"; }

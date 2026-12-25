@@ -51,12 +51,12 @@ reports errors from the library's packages as soon as the app has a second packa
 `blood-native add NAME` and `blood-native remove NAME` change `deps` for you, and with it `grants` in `workspace.blood`, which says what
 fetched packages may reach for. `blood-native add` alone lists the packages of the library. `blood guide packages` explains the rest.
 
-Two things can stop `add` at the moment:
+Two things can stop `add` at the moment, and the second one also the first build for another platform:
 
 | It says | Do this |
 |---|---|
 | `build/platforms/... requires capabilities` | Delete the folder `build/` and run it again. The next build writes it anew. |
-| `is pinned twice with different rev` | The library has changed since your last command. Run `blood-native update`, then `add` again. |
+| `is pinned twice with different rev` or `hash` | The library has changed since your last command. Run `blood-native update` and try again. |
 
 ## `app.toml`
 

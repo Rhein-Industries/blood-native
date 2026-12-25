@@ -94,6 +94,9 @@ blood-native run --target terminal
 blood-native build --target web      # writes build/web
 ```
 
+If one of them says that a package `is pinned twice`, the library has changed on GitHub since you made the app. Run
+`blood-native update` and try again.
+
 ## Split off a component
 
 A component is a function that declares nodes. Put the row of buttons into one:

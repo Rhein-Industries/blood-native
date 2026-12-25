@@ -118,9 +118,11 @@ Robolectric, with real apps behind it: fingers on the scroll area, the sheet, th
 `base`, input methods, keys, files, traps, screen readers. Nothing else in this repository
 starts it: whoever changes the wire format or this folder has to.
 
-The library for arm64 was compiled and linked with NDK r27c, but nothing has ever loaded it. The Gradle files were
-never run, so no package for a device was made with them yet.
+`checks/arm.sh` compiles the library for arm64 and has the runtime of Android 9 itself, out of Google's own image and on
+an emulated processor, load it and run the same apps: files, traps, the log. It has no screen, so no view is made there.
+
+`gradle :example:assembleDebug` and `assembleRelease` made packages with the NDK r27c and Android 16's SDK. Nobody has
+installed one yet.
 
 What such a run cannot show: the look of real fonts and shadows on a graphics chip, how fast it is on a phone,
-real keyboards on the screen, TalkBack's voice, and the way into the log, whose code was only tried on the
-pipes of a desktop computer.
+real keyboards on the screen and TalkBack's voice.

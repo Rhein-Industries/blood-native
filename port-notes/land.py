@@ -254,17 +254,21 @@ class Order:
     def say(o):
         """This machine is at work."""
         def how(l, now):
-            for e in l:
-                if e['who'] == o.me:
-                    e['go'] = now
+            if l and l[0]['who'] == o.me:
+                l[0]['go'] = now
             return l
         if o.mine and not o.broken and o.me in o.writes:
             o.change(how)
 
     def poll(o):
         """One look at the list. Whether it is this machine's turn now."""
-        if o.mine or o.broken:
+        if o.broken:
             return True
+        if o.mine:  # until it is given to somebody else, as order.py does
+            l = o.look() if o.me in o.writes else []
+            if not l or l[0]['who'] == o.me:
+                return True
+            o.mine = o.told = False
         now = time.time()
         if o.me in o.writes:
             def how(l, now):

@@ -1,6 +1,6 @@
 """Tries land.py (first argument) in a small world of its own: a bare repository as GitHub and a stand-in for the compiler."""
 import json,os,shutil,signal,subprocess,sys,time
-SCRIPT=os.path.abspath(sys.argv[1]); W='/tmp/claude-0/s/582132403189/scratchpad/tmp/land-world'
+SCRIPT=os.path.abspath(sys.argv[1]); W=os.environ.get('WORLD','/tmp/claude-0/s/582132403189/scratchpad/tmp/land-world')
 STEWARD=os.environ.get('STEWARD','/tmp/claude-0/s/582132403189/scratchpad/steward.py')
 def sh(c,cwd=None):
     r=subprocess.run(c,shell=True,cwd=cwd,text=True,capture_output=True)
@@ -135,6 +135,10 @@ def t_versions_bad():
 def t_suspects():
     "two are broken and found in the turn itself: the good one lands first, both hear it when their turn comes"
     order([B()]); b=[land(branch(n,{n+'.blood':'BROKEN'})) for n in ('bad1','bad2')]; g=land(branch('good',{'good.blood':'1'})); time.sleep(1); order([{'who':'A','since':0}]); end(g,0); [end(p,6) for p in b]; assert files()>={'good.blood'} and not files()&{'bad1.blood','bad2.blood'}
+def t_taken():
+    "the turn is given to B during a run: what it proves waits, B's turn is respected"
+    order([{'who':'A','since':0,'first':time.time(),'go':time.time()}]); p=land(branch('one',{'one.blood':'1'}),SECS='3'); until(tests); order([B(),{'who':'A','since':0}])
+    until(lambda:'proved on' in log() or p.poll() is not None,15); time.sleep(2); assert p.poll() is None and 'one.blood' not in files() and listed()==['B','A'],(listed(),files()); order([{'who':'A','since':0}]); end(p,0); assert 'one.blood' in files() and tests()==[False],tests()
 def t_killed():
     "stopped in a rehearsal: nothing goes on in the folder, the next one can go"
     REH(); order([B()]); w=branch('one',{'one.blood':'1'}); p=land(w,SECS='30'); until(tests); p.terminate(); p.wait(10); time.sleep(0.5); assert not subprocess.run(['pgrep','-f',W+'/s/bb'],capture_output=True).stdout

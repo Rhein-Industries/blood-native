@@ -364,8 +364,13 @@ static void add_path_op(Canvas *v, uint8_t op, BnIn *in) {
     }
     case 47: CGPathAddRect(p, m, CGRectMake(a[0], a[1], a[2], a[3])); break;
     case 48: {
-        double x = a[0], y = a[1], w = a[2], h = a[3], most = MIN(fabs(w), fabs(h)) / 2, r[4];
-        for (int i = 0; i < 4; i++) r[i] = MAX(MIN(a[4 + i], most), 0);
+        /* As a canvas does: all radii are scaled by one factor, and only if two on one side overlap. A
+         * negative size is a box drawn the other way. */
+        double x = a[0], y = a[1], w = a[2], h = a[3], r[4], scale = 1;
+        for (int i = 0; i < 4; i++) r[i] = MAX(a[4 + i], 0);
+        double sides[] = {r[0] + r[1], r[2] + r[3], r[0] + r[3], r[1] + r[2]}, limits[] = {fabs(w), fabs(w), fabs(h), fabs(h)};
+        for (int i = 0; i < 4; i++) if (sides[i] > 0) scale = MIN(scale, limits[i] / sides[i]);
+        for (int i = 0; i < 4; i++) r[i] *= scale;
         CGPathMoveToPoint(p, m, x + copysign(r[0], w), y);
         CGPathAddArcToPoint(p, m, x + w, y, x + w, y + h, r[1]);
         CGPathAddArcToPoint(p, m, x + w, y + h, x, y + h, r[2]);
@@ -454,7 +459,8 @@ void bn_canvas_paint(CGContextRef c, BnIn *in, NSColor *ink, BOOL up) {
             if (op == 14) s->fill = at; else s->stroke = at;
             break;
         }
-        case 16: s->line = fmin(bn_f32(in), 1e4); break;
+        /* A value that a canvas does not take is ignored: the last one holds. */
+        case 16: { float w = bn_f32(in); if (w > 0) s->line = fmin(w, 1e4); break; }
         case 17: { uint8_t k = bn_u8(in); s->cap = k == 1 ? kCGLineCapRound : k == 2 ? kCGLineCapSquare : kCGLineCapButt; break; }
         case 18: { uint8_t k = bn_u8(in); s->join = k == 1 ? kCGLineJoinRound : k == 2 ? kCGLineJoinBevel : kCGLineJoinMiter; break; }
         case 19: s->miter = fmax(1, fmin(bn_f32(in), 100)); break;
@@ -464,7 +470,7 @@ void bn_canvas_paint(CGContextRef c, BnIn *in, NSColor *ink, BOOL up) {
             s->dash = *in;
             for (int k = 0; k < s->dashes && !in->bad; k++) bn_f32(in);
             break;
-        case 21: s->alpha = fmax(0, fmin(1, bn_f32(in))); break;
+        case 21: { float alpha = bn_f32(in); if (alpha >= 0 && alpha <= 1) s->alpha = alpha; break; }
         case 22: { uint8_t b = bn_u8(in); if (b < sizeof blends / sizeof *blends) s->blend = blends[b]; break; }
         case 23: s->shadow_x = bn_f32(in); s->shadow_y = bn_f32(in); s->shadow_blur = (float)fmax(0, fmin(bn_f32(in), 2000)); s->shadow = bn_u32(in); break;
         case 24: s->font = bn_text_style(in); break;

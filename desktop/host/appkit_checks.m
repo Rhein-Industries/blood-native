@@ -2,7 +2,7 @@
  * and what the host makes of it is read through native_host.h and from the views. It goes beyond
  * `checks`: order and focus, transforms, transitions, VoiceOver, keys, selection, drops, overlays.
  * appkit_app_checks.m has what is about the app as a whole, appkit_input_checks.m more of what the user
- * does, appkit_look_checks.m looks at pictures, appkit_canvas_checks.m looks at drawings, and
+ * does, appkit_touch_checks.m buttons, gestures and scrolling, appkit_typing_checks.m keys, fields and what is dropped, appkit_look_checks.m looks at pictures, appkit_canvas_checks.m looks at drawings, and
  * appkit_rough_checks.m is less kind to the host.
  *
  * scripts/check-gnustep.sh runs them on Linux. On a Mac, in desktop/host:
@@ -80,6 +80,14 @@ void control(uint64_t id, int kind, double value, const char *label) {
     close_content();
 }
 
+void scrolls(uint64_t id, int x, int y, BnScroll s) {
+    content(id);
+    u8(x); u8(y); u8(1); u8(s.by_user != 9); u8(s.bounce); u8(s.smooth_wheel); f32(s.wheel); f32(s.fling);
+    f32(s.bar_inset.top); f32(s.bar_inset.right); f32(s.bar_inset.bottom); f32(s.bar_inset.left);
+    f32(s.zoom_max > 0 ? s.zoom_min : 1); f32(s.zoom_max > 0 ? s.zoom_max : 1); u8(0); u8(0);
+    close_content();
+}
+
 /* ---- checking ---- */
 
 static int passed, failed;
@@ -108,7 +116,7 @@ void run(double ms) {
         BnIn in = {bytes, bytes + n, 0};
         Seen *s = &seen[count < 511 ? count++ : 511];
         s->kind = bn_u8(&in); s->id = bn_u64(&in); bn_f64(&in);
-        s->a = bn_f64(&in); s->b = bn_f64(&in); bn_f64(&in); bn_f64(&in);
+        s->a = bn_f64(&in); s->b = bn_f64(&in); s->c = bn_f64(&in); s->d = bn_f64(&in);
         s->mods = bn_u32(&in); s->code = bn_u32(&in);
         BnStr t = bn_str(&in);
         snprintf(s->text, sizeof s->text, "%.*s", (int)t.len, t.p);
@@ -178,14 +186,9 @@ BOOL probe(uint32_t what, uint64_t id, double a, const char *s) { return bn_prob
 BOOL enter(uint64_t id, const char *s) { return probe(BN_EV_TEXT, id, 0, s); }
 BOOL press_key(const char *name, uint32_t mods) { return probe(BN_EV_KEY, 0, mods, name); }
 
-/* Something dragged in from another app. */
-@interface Dragged : NSObject {
-@public
-    NSPasteboard *board;
-    NSPoint at;
-}
-@end
 @implementation Dragged
+- (instancetype)init { if ((self = [super init])) allows = NSDragOperationCopy; return self; }
+- (NSDragOperation)draggingSourceOperationMask { return allows; }
 - (NSPasteboard *)draggingPasteboard { return board; }
 - (NSPoint)draggingLocation { return at; }
 @end
@@ -249,7 +252,7 @@ static void transforms_and_clips(void) {
     CHECK(number_of(BN_EV_PRESS) == 0);
     begin(); wants(2, 0); apply();
     click(110, 105, 1); run(1);
-    CHECK(said(BN_EV_PRESS, 1, ""));
+    CHECK(got(BN_EV_PRESS, 1));
     begin(); look(2, INERT); apply();
     CHECK(under(110, 105) == 1);
 }
@@ -402,7 +405,7 @@ static void presses(void) {
     apply(); run(20);
     click(20, 20, 1); run(1);
     CHECK(number_of(BN_EV_ACTIVE) == 2); CHECK(event(BN_EV_ACTIVE, 2)->a == 1); CHECK(event(BN_EV_PRESS, 2)->a == 1);
-    CHECK(event(BN_EV_POINTER, 2)->a == 10); CHECK(event(BN_EV_POINTER, 2)->b == 10); CHECK(event(BN_EV_POINTER, 2)->code == 0);
+    CHECK(event(BN_EV_POINTER, 2)->a == 10); CHECK(event(BN_EV_POINTER, 2)->b == 10); CHECK((event(BN_EV_POINTER, 2)->code & 0xffff) == 0);
     /* Let go of beside the button. */
     mouse(NSEventTypeLeftMouseDown, 20, 20, 1); mouse(NSEventTypeLeftMouseDragged, 200, 200, 1); mouse(NSEventTypeLeftMouseUp, 200, 200, 1); run(1);
     CHECK(number_of(BN_EV_ACTIVE) == 2); CHECK(number_of(BN_EV_PRESS) == 0);
@@ -410,41 +413,7 @@ static void presses(void) {
     mouse(NSEventTypeLeftMouseDown, 20, 20, 1); run(1);
     CHECK(event(BN_EV_ACTIVE, 2)->a == 1);
     [bn_stage mouseMoved:mouse_event(NSEventTypeMouseMoved, 25, 20, 0)]; run(1);
-    CHECK(event(BN_EV_ACTIVE, 2)->a == 0); CHECK(number_of(BN_EV_PRESS) == 0); CHECK(event(BN_EV_POINTER, 2)->code == 3);
-}
-
-static void drops(void) {
-    make(2, 1, 0, 0, 10, 10, 100, 100); wants(2, BN_WANTS_DROP);
-    make(3, 2, 0, 0, 0, 0, 50, 50);
-    apply(); run(20);
-    Dragged *d = [Dragged new];
-    id info = d;
-    d->board = [NSPasteboard pasteboardWithName:@"bn-checks"];
-    [d->board declareTypes:@[NSPasteboardTypeString] owner:nil];
-    [d->board setString:@"dropped" forType:NSPasteboardTypeString];
-    d->at = spot(20, 20);
-    CHECK([bn_stage draggingEntered:info] == NSDragOperationCopy); run(1);
-    CHECK(event(BN_EV_DRAG_OVER, 2)->a == 1);
-    CHECK([bn_stage draggingUpdated:info] == NSDragOperationCopy); run(1);
-    CHECK(count == 0);
-    d->at = spot(300, 200);
-    CHECK([bn_stage draggingUpdated:info] == NSDragOperationNone); run(1);
-    CHECK(event(BN_EV_DRAG_OVER, 2)->a == 0);
-    CHECK(![bn_stage performDragOperation:info]);
-    d->at = spot(20, 20);
-    CHECK([bn_stage performDragOperation:info]); run(1);
-    CHECK(said(BN_EV_DROP_TEXT, 2, "dropped"));
-    CHECK(event(BN_EV_DROP_TEXT, 2)->a == 10); CHECK(event(BN_EV_DROP_TEXT, 2)->b == 10);
-#ifdef GNUSTEP
-    [d->board declareTypes:@[NSFilenamesPboardType] owner:nil];
-    [d->board setPropertyList:@[@"/tmp/a b", @"/tmp/c"] forType:NSFilenamesPboardType];
-#else
-    [d->board clearContents];
-    [d->board writeObjects:@[[NSURL fileURLWithPath:@"/tmp/a b"], [NSURL fileURLWithPath:@"/tmp/c"]]];
-#endif
-    CHECK([bn_stage performDragOperation:info]); run(1);
-    CHECK(said(BN_EV_DROP_FILES, 2, "/tmp/a b\x1f/tmp/c"));
-    CHECK(event(BN_EV_DROP_FILES, 2)->a == 10); CHECK(event(BN_EV_DROP_FILES, 2)->b == 10);
+    CHECK(event(BN_EV_ACTIVE, 2)->a == 0); CHECK(number_of(BN_EV_PRESS) == 0); CHECK(event(BN_EV_POINTER, 2)->code == BN_POINTER_CANCEL);
 }
 
 static void fields(void) {
@@ -660,7 +629,7 @@ static void modal(void) {
 
 static void scrolling(void) {
     make(2, 1, 0, BN_KIND_SCROLL, 0, 0, 200, 100); wants(2, BN_WANTS_SCROLL);
-    content(2); u8(0); u8(1); u8(1); close_content();
+    scrolls(2, 0, 1, (BnScroll){0});
     order(BN_OP_EXTENT); u64(2); f32(200); f32(2000);
     make(3, 2, 0, 0, 0, 500, 100, 30);
     make(4, 2, 3, 0, 0, 800, 100, 300);
@@ -689,7 +658,7 @@ static void huge_texts(void) {
     char *s = malloc(MANY * 6 + 1);
     for (int i = 0; i < MANY; i++) snprintf(s + i * 6, 7, "%05d\n", i);
     make(2, 1, 0, BN_KIND_SCROLL, 0, 0, 200, 100);
-    content(2); u8(0); u8(1); u8(1); close_content();
+    scrolls(2, 0, 1, (BnScroll){0});
     make(3, 2, 0, BN_KIND_TEXT, 0, 0, 200, 100);
     text(3, s, NO);
     free(s);
@@ -763,7 +732,7 @@ static void pictures(void) {
 
 static const Check own_checks[] = {
     {"moves keep the focus", moves_keep_the_focus}, {"transforms and clips", transforms_and_clips}, {"transitions", transitions},
-    {"assistive tools", assistive_tools}, {"key names", key_names}, {"measuring", measuring}, {"selection", selection}, {"presses", presses}, {"drops", drops},
+    {"assistive tools", assistive_tools}, {"key names", key_names}, {"measuring", measuring}, {"selection", selection}, {"presses", presses},
     {"fields", fields}, {"controls", controls}, {"overlays", overlays}, {"keys that press", keys_that_press}, {"links", links}, {"carets", carets},
     {"tabs", tabs}, {"modal overlays", modal}, {"scrolling", scrolling}, {"huge texts", huge_texts},
     {"pictures", pictures},
@@ -797,6 +766,8 @@ int main(int argc, char **argv) {
     run_checks(own_checks, only);
     run_checks(app_checks, only);
     run_checks(input_checks, only);
+    run_checks(touch_checks, only);
+    run_checks(typing_checks, only);
     run_checks(look_checks, only);
     run_checks(canvas_checks, only);
     run_checks(rough_checks, only);

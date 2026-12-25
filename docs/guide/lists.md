@@ -70,7 +70,7 @@ The ones that matter most, from `base.ListOptions`:
 | `opens` | `false` | a double press or Enter opens; one press if nothing can be chosen |
 | `checks` | `false` | marks chosen rows with a check |
 | `row_size` | `.None` | every row has this height; else each is measured |
-| `estimated` | `40.0` | the height of a row that was not measured |
+| `estimated` | `50.0` | the height of a row that was not measured |
 | `columns`, `gap`, `column_gap`, `padding`, `lines` | | a grid, and the looks between rows |
 | `headers` | none | places of rows that head a section; they stick while their section shows |
 | `header`, `footer` | `false` | `row` is called with `base.LIST_HEADER` and `base.LIST_FOOTER` |

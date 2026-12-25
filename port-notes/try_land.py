@@ -104,12 +104,15 @@ def t_steward():
     q=land(branch('two',{'two.blood':'1'})); time.sleep(0.5); p.terminate(); assert p.wait(5)==143; until(lambda:'proved on' in log()); assert open(W+'/s/steward.log').read().count('at work')==1
     b=branch('bad',{'bad.blood':'BROKEN'}); end(land(b),6); assert q.poll() is None
     order([{'who':'A','since':0},B()]); end(q,0); assert 'two.blood' in files() and listed()==['B'],listed()
-    os.utime(W+'/s/land.py'); until(lambda: open(W+'/s/steward.log').read().count('at work')==2); order([]); end(land(W+'/s/wt-one'),0); assert 'one.blood' in files() and listed()==[]
-    s.terminate(); assert s.wait(5)==143
+    os.utime(W+'/s/land.py'); until(lambda: open(W+'/s/steward.log').read().count('at work')==2); order([]); end(land(W+'/s/wt-one'),0); assert 'one.blood' in files(),'files'; until(lambda:listed()==[],8)  # the turn is given back just after the answer
+    s.terminate(); c=s.wait(5); assert c==143,f'steward ended with {c}'
 def t_third():
     "third in the list: no rehearsal yet; second: it begins"
-    REH(); C={**B(),'who':'C'}; order([B(),C]); p=land(branch('one',{'one.blood':'1'})); time.sleep(4); assert not tests() and listed()==['B','C','A']
+    REH(); os.makedirs(W+'/s/slots/wait'); open(f'{W}/s/slots/wait/1-{os.getpid()}','w'); C={**B(),'who':'C'}; order([B(),C]); p=land(branch('one',{'one.blood':'1'})); time.sleep(4); assert not tests() and listed()==['B','C','A']
     order([C,{'who':'A','since':0}]); until(lambda:'proved on' in log()); assert tests()==[True]; order([{'who':'A','since':0}]); end(p,0)
+def t_quiet():
+    "third in the list, but nothing else to do: rehearsal at once"
+    REH(); C={**B(),'who':'C'}; order([B(),C]); p=land(branch('one',{'one.blood':'1'})); until(lambda:'proved on' in log()); assert listed()==['B','C','A'] and tests()==[True]; order([{'who':'A','since':0}]); end(p,0)
 def t_killed():
     "stopped in a rehearsal: nothing goes on in the folder, the next one can go"
     REH(); order([B()]); w=branch('one',{'one.blood':'1'}); p=land(w,SECS='30'); until(tests); p.terminate(); p.wait(10); time.sleep(0.5); assert not subprocess.run(['pgrep','-f',W+'/s/bb'],capture_output=True).stdout

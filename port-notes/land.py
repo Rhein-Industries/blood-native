@@ -6,7 +6,7 @@ same trunk. On each machine one landing runs at a time, in one permanent folder 
 still knows what the last landing compiled and proved. It takes all branches that wait here together: merges them onto
 the newest trunk, writes the generated files, type-checks and runs ALL tests once, and pushes. If that fails, each
 branch is tried alone, so nobody pays for somebody else's fault. The machines take turns (see `Order`), so that none
-overtakes another. A machine with a file $S/rehearse uses the last turn before its own: it merges, checks and tests
+overtakes another. A machine with a file $S/rehearse uses the last turn before its own, or a quiet time: it merges, checks and tests
 once what waits, with less priority than a landing, so that whoever breaks a test hears it before the turn begins. When the turn
 comes, what was proved on the trunk as it is then goes out right away, and a run on it goes on with full priority. If
 another machine landed in between, all tests run again on the new trunk, but then most is compiled.
@@ -339,6 +339,16 @@ def merge(req):
     return '\n'.join(sorted(files)) or (m.stdout + m.stderr)[-1500:]
 
 
+def idle():
+    """Whether no build waits for its slot (see bb) and there is memory for a run of all tests."""
+    try:
+        tickets = [n for n in os.listdir(S + '/slots/wait') if alive(int(n.split('-')[-1]))]
+    except (OSError, ValueError):
+        tickets = []
+    free = re.search(r'MemAvailable:\s+(\d+)', open('/proc/meminfo').read())
+    return not tickets and int(free[1]) > 8e6
+
+
 def land(order):
     """One step towards a landing. Returns whether there is more to do at once: another machine was faster, something
     is proved and waits for the turn, or new branches have come."""
@@ -358,9 +368,10 @@ def land(order):
     if p and (p['base'] != base or not all(os.path.exists(r['file']) and alive(r['pid']) for r in p['taken'])):
         p = order.proved = None
     if not order.poll():
-        # A rehearsal while the machine before this one is at work, not earlier: it takes a third of what this machine
-        # can compile. All together, then those that have to be tried alone. Each set of commits once.
-        reqs = waiting() if order.next and os.path.exists(S + '/rehearse') else []
+        # A rehearsal while the machine before this one is at work, or earlier if nothing waits for the compiler here: it
+        # takes a third of what this machine can do. All together, then those that have to be tried alone. Each set of
+        # commits once.
+        reqs = waiting() if os.path.exists(S + '/rehearse') and (order.next or idle()) else []
         groups = [[r for r in reqs if not r.get('alone')][:MOST]] + [[r] for r in reqs if r.get('alone')]
         group = next((g for g in groups if not {r['commit'] for r in g} <= order.tried), None)
         if not group:

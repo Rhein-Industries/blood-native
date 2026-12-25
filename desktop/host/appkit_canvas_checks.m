@@ -60,8 +60,11 @@ static void lines(void) {
     stroke_with(RED, 4);
     op(20); f32(0); u16(2); f32(1e-6); f32(1e-6);
     op(7); P(40, 4, 20); P(41, 36, 20); op(9);
-    P(16, 0); P(12, 5, 5, 5, 5); /* and a line without a width */
-    CHECK(draw_it()); CHECK(at(20, 20) == RED); CHECK(at(7, 5) == 0);
+    CHECK(draw_it()); CHECK(at(20, 20) == RED);
+    begin_drawing(); /* a width that a canvas does not take leaves the last one */
+    stroke_with(RED, 4);
+    P(16, 0); P(16, -1); P(12, 8, 8, 24, 24);
+    CHECK(draw_it()); CHECK(at(20, 7) == RED); CHECK(at(20, 9) == RED); CHECK(at(20, 11) == 0);
 }
 
 static void fills(void) {
@@ -136,6 +139,27 @@ static void shapes(void) {
     CHECK(draw_it()); CHECK(at(29, 11) == RED); CHECK(at(20, 20) == 0); CHECK(at(10, 30) == RED);
 }
 
+static void values_out_of_range(void) {
+    begin_drawing(); /* and so does an opacity below none or above all */
+    P(21, 0.5f); P(21, 1.5f); P(21, -1); fill_with(RED); P(11, 5, 5, 20, 20);
+    CHECK(draw_it()); CHECK(about(at(10, 10), 0x80000080));
+}
+
+static void rounded_boxes(void) {
+    begin_drawing(); /* radii that fit on their sides stay, however much of the height they take */
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 10, 8, 8, 0, 0); fill(0);
+    CHECK(draw_it()); CHECK(at(1, 1) == 0); CHECK(at(38, 1) == 0); CHECK(at(0, 9) == RED); CHECK(at(39, 9) == RED); CHECK(at(20, 1) == RED);
+    begin_drawing(); /* one large corner may take more than half of a side */
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 40, 30, 0, 0, 0); fill(0);
+    CHECK(draw_it()); CHECK(at(6, 6) == 0); CHECK(at(12, 12) == RED); CHECK(at(38, 1) == RED);
+    begin_drawing(); /* two that overlap are scaled alike: to 30 and 10 */
+    fill_with(RED);
+    op(7); P(48, 0, 0, 40, 40, 60, 20, 0, 0); fill(0);
+    CHECK(draw_it()); CHECK(at(6, 6) == 0); CHECK(at(38, 1) == 0); CHECK(at(30, 2) == RED); CHECK(at(2, 37) == RED);
+}
+
 static void states(void) {
     begin_drawing(); /* what was saved comes back */
     fill_with(RED);
@@ -181,4 +205,5 @@ static void writing(void) {
 }
 
 const Check canvas_checks[] = {
-    {"drawn lines", lines}, {"drawn areas", fills}, {"drawn shapes", shapes}, {"the state of a drawing", states}, {"drawn letters", writing}, {NULL, NULL}};
+    {"drawn lines", lines}, {"drawn areas", fills}, {"drawn shapes", shapes}, {"the state of a drawing", states}, {"drawn letters", writing},
+    {"values a canvas does not take", values_out_of_range}, {"rounded boxes", rounded_boxes}, {NULL, NULL}};

@@ -18,6 +18,7 @@ static guint64 births, known; /* views made so far, and before the update at han
 static gboolean shown, frame_asked;
 static int opens;           /* the app said that the window shows with its first content, or below 0 that it does not */
 static guint fonts;         /* how often the system's fonts changed */
+static gboolean fonts_added; /* by the update at hand */
 static int stage_w, stage_h;
 
 /* Deeper trees than this are refused: GTK draws and measures them by recursion. */
@@ -164,15 +165,30 @@ static void push_locale(void) {
     g_free(tag);
 }
 
+gboolean bn_moves(void) {
+    gboolean moves = TRUE;
+    g_object_get(gtk_settings_get_default(), "gtk-enable-animations", &moves, NULL);
+    return moves && !bn_system_less_motion();
+}
+
+/* What goes on by itself stops when the user wants less of it, and begins again. */
+static void follow_motion(void) {
+    static int was = -1;
+    if (was == bn_moves()) return;
+    was = bn_moves();
+    GHashTableIter i;
+    gpointer v;
+    g_hash_table_iter_init(&i, views);
+    while (g_hash_table_iter_next(&i, NULL, &v)) bn_view_replay(v);
+}
+
 void bn_push_env(void) {
     if (!bn_window) return;
-    GtkSettings *s = gtk_widget_get_settings(bn_window);
-    gboolean moves = TRUE;
-    g_object_get(s, "gtk-enable-animations", &moves, NULL);
+    follow_motion();
     uint32_t flags = BN_ENV_CORE_KEYS;
     /* What the desktop has, also where the app has GTK draw the other. */
     if (bn_system_dark()) flags |= BN_ENV_DARK;
-    if (!moves || bn_system_less_motion()) flags |= BN_ENV_LESS_MOTION;
+    if (!bn_moves()) flags |= BN_ENV_LESS_MOTION;
     if (bn_system_contrast()) flags |= BN_ENV_CONTRAST;
     if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
     if (gtk_window_is_active(GTK_WINDOW(bn_window))) flags |= BN_ENV_ACTIVE;
@@ -213,9 +229,12 @@ static void show_window(gboolean on) {
 
 void bn_reopen(void) { bn_push((BnEvent){.kind = BN_EV_REOPEN}); }
 
-static void fonts_changed(void) {
+/* `anew` if there are other files. */
+static void fonts_changed(gboolean anew) {
     if (!views) return;
     fonts++;
+    fonts_added = FALSE;
+    if (anew) bn_load_fonts();
     bn_tell_text_scale();
     bn_pango_reset();
     GHashTableIter i;
@@ -227,10 +246,10 @@ static void fonts_changed(void) {
     bn_push_env();
 }
 
-static void on_fonts(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)p, (void)data; fonts_changed(); }
+static void on_fonts(GObject *o, GParamSpec *p, gpointer data) { (void)o, (void)data; fonts_changed(strcmp(p->name, "gtk-fontconfig-timestamp") == 0); }
 
 static const char *const window_states[] = {"notify::maximized", "notify::fullscreened", "notify::visible"};
-static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba", "notify::gtk-hint-font-metrics", "notify::gtk-font-rendering"};
+static const char *const font_settings[] = {"notify::gtk-font-name", "notify::gtk-xft-dpi", "notify::gtk-xft-antialias", "notify::gtk-xft-hinting", "notify::gtk-xft-hintstyle", "notify::gtk-xft-rgba", "notify::gtk-hint-font-metrics", "notify::gtk-font-rendering", "notify::gtk-fontconfig-timestamp"};
 
 /* ---- window ---- */
 
@@ -253,7 +272,8 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     if (bn_window) return 0;
     char *t = bn_dup((BnStr){(const char *)title, (uint32_t)title_len});
     name_program(t);
-    bn_before_start();
+    /* All of that has to be in place before GTK starts, which it does once. */
+    if (!gtk_is_initialized()) bn_before_start();
     if (!gtk_init_check()) { g_free(t); return 0; }
     bn_now();
     views = g_hash_table_new(g_int64_hash, g_int64_equal);
@@ -301,6 +321,11 @@ void bn_close(void) {
     /* Nothing that happens from here on is an event. */
     bn_window = NULL;
     bn_stage = NULL;
+    /* A file dialog or a link that was just asked for wants to know the name of the window's surface first, and
+     * GTK reaches for that surface when the name comes, also if it is gone. So the answers come before it goes. */
+    gtk_widget_set_visible(w, FALSE);
+    gdk_display_sync(gtk_widget_get_display(w));
+    for (int i = 0; i < 1000 && g_main_context_iteration(NULL, FALSE); i++) {}
     gtk_window_destroy(GTK_WINDOW(w));
     while (g_main_context_iteration(NULL, FALSE)) {}
     g_clear_pointer(&views, g_hash_table_destroy);
@@ -349,7 +374,10 @@ static void create(BnIn *in) {
 
 static void forget(GtkWidget *w) {
     for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) forget(c);
-    if (BN_IS_VIEW(w) && BN_VIEW(w)->id) g_hash_table_remove(views, &BN_VIEW(w)->id);
+    if (!BN_IS_VIEW(w) || !BN_VIEW(w)->id) return;
+    /* GTK keeps one that is being dragged until that is over. */
+    bn_view_goes(BN_VIEW(w));
+    g_hash_table_remove(views, &BN_VIEW(w)->id);
 }
 
 static void remove_view(BnView *v) {
@@ -413,9 +441,7 @@ void bn_scroll_to(BnView *v, double x, double y, gboolean smooth) {
     if (v->glide) gtk_widget_remove_tick_callback(GTK_WIDGET(v), v->glide);
     v->glide = 0;
     GdkFrameClock *clock = gtk_widget_get_frame_clock(GTK_WIDGET(v));
-    gboolean moves = TRUE;
-    g_object_get(gtk_widget_get_settings(GTK_WIDGET(v)), "gtk-enable-animations", &moves, NULL);
-    if (!smooth || !moves || !clock || !gtk_widget_get_mapped(GTK_WIDGET(v))) { place_scroll(v, x, y); return; }
+    if (!smooth || !bn_moves() || !clock || !gtk_widget_get_mapped(GTK_WIDGET(v))) { place_scroll(v, x, y); return; }
     Glide *g = g_new0(Glide, 1);
     double at_x = gtk_adjustment_get_value(across(v)), at_y = gtk_adjustment_get_value(down(v));
     *g = (Glide){at_x, at_y, x, y, at_x, at_y, gdk_frame_clock_get_frame_time(clock)};
@@ -591,7 +617,7 @@ static void apply(BnIn *in, uint8_t op) {
         break;
     }
     case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); bn_push_env(); break; }
-    case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_changed(); g_free(path); break; }
+    case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_added = TRUE; g_free(path); break; }
     default: break; /* from a later version of the core */
     }
 }
@@ -613,6 +639,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         in.bad |= part.bad;
     }
     place_fresh();
+    if (fonts_added) fonts_changed(TRUE);
     bn_update_reach();
     bn_link_views();
     if (whole) bn_read_out(known);

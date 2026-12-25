@@ -8,6 +8,7 @@
 - (instancetype)initWithFrame:(NSRect)f {
     if ((self = [super initWithFrame:f])) {
         self.wantsLayer = YES;
+        zoom = 1;
 #ifndef GNUSTEP
         self.clipsToBounds = YES;
 #endif
@@ -17,6 +18,21 @@
 - (BOOL)isFlipped { return YES; }
 - (BOOL)wantsUpdateLayer { return YES; }
 - (void)updateLayer {}
+/* AppKit does not know that it is enlarged: see set_transform. */
+- (void)enlarge {
+    if (zoom == 1 && !enlarged) return;
+    enlarged = zoom != 1;
+    bn_quietly(^{
+        self.layer.anchorPoint = CGPointMake(0, 0);
+        self.layer.position = self.frame.origin;
+        self.layer.transform = CATransform3DMakeAffineTransform(CGAffineTransformMakeScale(self->zoom, self->zoom));
+    });
+}
+- (void)layout { [super layout]; [self enlarge]; }
+- (void)viewWillDraw { [super viewWillDraw]; [self enlarge]; }
+- (void)viewDidMoveToSuperview { [super viewDidMoveToSuperview]; [self enlarge]; }
+- (void)viewDidMoveToWindow { [super viewDidMoveToWindow]; [self enlarge]; }
+- (void)setFrame:(NSRect)f { [super setFrame:f]; [self enlarge]; }
 @end
 
 /* Draws the content layer of a view, and keeps Core Animation from fading it. */
@@ -61,6 +77,7 @@ static void draw_ink(BNView *v, CGContextRef c, NSRect part, BOOL up);
         paint = [[BNLook alloc] initOn:self.layer];
         selected = NSMakeRange(0, 0);
         across = -1;
+        zoom = 1;
         reported = NSMakePoint(-1, -1);
     }
     return self;
@@ -102,8 +119,14 @@ NSArray<BNView *> *bn_children(BNView *v) {
 }
 
 BOOL bn_is_bent(BNView *v) {
-    for (; v; v = bn_parent(v)) if (v->bent) return YES;
+    for (; v; v = bn_parent(v)) if (v->bent || (v->up && v->up->zoom != 1)) return YES;
     return NO;
+}
+
+double bn_zoom_of(BNView *v) {
+    double z = 1;
+    while ((v = bn_parent(v))) z *= v->zoom;
+    return z;
 }
 
 BOOL bn_enabled(BNView *v) {
@@ -211,13 +234,64 @@ void bn_view_set_look(BNView *v, BnLook look) {
     bn_view_change(v, YES);
 }
 
-void bn_view_set_box(BNView *v, BnRect box, BnSides pad) {
+/* ---- views that are held in sight ---- */
+
+static NSHashTable<BNView *> *sticky;
+
+/* How far a view moves along one way so that it stays in sight: it is `size` long at `from`, its parent has room from
+ * `room_from` to `room_to`, and what shows starts at `start` and is `page` long. native/stick.blood has the same. */
+static double held_along(double from, double size, double room_from, double room_to, double start, double page, const float *near, const float *far) {
+    if (near) return MIN(MAX(start + *near - from, 0), MAX(room_to - size - from, 0));
+    if (far) return MAX(MIN(start + page - *far - size - from, 0), MIN(room_from - from, 0));
+    return 0;
+}
+
+static NSPoint held_by(BNView *v, BnRect f) {
+    BNView *p = bn_parent(v), *s = p;
+    if (!v->stick.sides || !p) return NSMakePoint(0, 0);
+    /* The corner of its parent in the content of what scrolls. */
+    double x = 0, y = 0;
+    for (; s && !s->holder; s = bn_parent(s)) { x += s->box.x; y += s->box.y; }
+    if (!s) return NSMakePoint(0, 0);
+    const BnSides *b = &p->look.border, *e = &s->look.border;
+    double w = p == s ? MAX(s->extent_w, s->box.w - e->right) : p->box.w - b->right, h = p == s ? MAX(s->extent_h, s->box.h - e->bottom) : p->box.h - b->bottom;
+    NSPoint now = bn_scrolled(s);
+    const float *at = v->stick.at;
+    uint8_t on = v->stick.sides;
+    return NSMakePoint(
+        !s->scroll_x ? 0 : held_along(x + f.x, f.w, x + b->left + p->pad.left, x + w - p->pad.right, now.x / s->zoom + e->left, (s->box.w - e->left - e->right) / s->zoom, on & 8 ? &at[3] : NULL, on & 2 ? &at[1] : NULL),
+        !s->scroll_y ? 0 : held_along(y + f.y, f.h, y + b->top + p->pad.top, y + h - p->pad.bottom, now.y / s->zoom + e->top, (s->box.h - e->top - e->bottom) / s->zoom, on & 1 ? &at[0] : NULL, on & 4 ? &at[2] : NULL));
+}
+
+BOOL bn_hold_in_sight(BNView *scroll) {
+    BOOL any = NO;
+    for (BNView *v in sticky) {
+        BNView *s = bn_parent(v);
+        while (s && !s->holder) s = bn_parent(s);
+        if (s == scroll) { bn_view_change(v, NO); any = YES; }
+    }
+    return any;
+}
+
+void bn_view_set_touch(BNView *v, BnTouch touch) {
+    v->touch = touch;
+    v->shares = !touch.for_good;
+}
+
+void bn_view_set_box(BNView *v, BnRect box, BnSides pad, BnStick stick) {
     BnRect at = box_now(v);
     BnLook l = look_now(v);
     BOOL moved = memcmp(&box, &v->box, sizeof box) != 0;
     BOOL ease = moved && v->look.animated && v->look.animate & BN_ANIMATE_FRAME && v->look.ms > 0 && can_ease(v);
     v->box = box;
     v->pad = pad;
+    if (stick.sides != v->stick.sides) {
+        if (!sticky) sticky = [NSHashTable weakObjectsHashTable];
+        if (stick.sides) [sticky addObject:v]; else [sticky removeObject:v];
+    }
+    v->stick = stick;
+    /* What sticks in it has other room now. */
+    if (moved && sticky.count) for (BNView *s in sticky) if (bn_parent(s) == v) bn_view_change(s, NO);
     if (ease) ease_from(v, l, at);
     bn_view_change(v, YES);
 }
@@ -259,13 +333,14 @@ CGAffineTransform bn_to_parent(BNView *v) {
     CGAffineTransform m = transform_of(v, &l);
     NSPoint at = v.frame.origin;
     BNView *p = bn_parent(v);
-    if (p && p->holder) {
-        NSPoint s = bn_scrolled(p);
-        at.x += p->look.border.left - s.x;
-        at.y += p->look.border.top - s.y;
-    }
     m.tx += at.x;
     m.ty += at.y;
+    if (p && p->holder) {
+        NSPoint s = bn_scrolled(p);
+        if (p->zoom != 1) m = CGAffineTransformConcat(m, CGAffineTransformMakeScale(p->zoom, p->zoom));
+        m.tx += p->look.border.left - s.x;
+        m.ty += p->look.border.top - s.y;
+    }
     return m;
 }
 
@@ -318,7 +393,9 @@ static void set_ink(BNView *v, NSRect all, BOOL redraw) {
     v->ink_all = all;
     v->partly = !NSEqualRects(at, all);
     if (!NSEqualSizes(at.size, v->ink.bounds.size) || (v->partly && !NSEqualRects(at, v->ink.frame))) redraw = YES;
-    v->ink.contentsScale = bn_scale();
+    /* Letters in what is enlarged are drawn as large as they show. */
+    double sharp = bn_scale() * MAX(1, MIN(bn_zoom_of(v), 4));
+    if (v->ink.contentsScale != sharp) { v->ink.contentsScale = sharp; redraw = YES; }
     v->ink.frame = at;
     if (NSIsEmptyRect(at)) v->ink.contents = nil; else if (redraw) [v->ink setNeedsDisplay];
 }
@@ -345,6 +422,10 @@ void bn_look_again(BNView *scroll) {
         scroll->looked = p;
     }
     sight = SCROLLED;
+}
+
+void bn_zoomed(BNView *scroll) {
+    for (BNView *v in inked) for (BNView *p = bn_parent(v); p; p = bn_parent(p)) if (p == scroll) { bn_view_change(v, NO); break; }
 }
 
 static void place_ink(BNView *v, const BnLook *l, BOOL redraw) {
@@ -394,6 +475,7 @@ static void place(BNView *v, BOOL redraw) {
     NSRect f = NSMakeRect(b.x, b.y, MAX(b.w, 0), MAX(b.h, 0));
     if (p && p->holder) { f.origin.x -= p->look.border.left; f.origin.y -= p->look.border.top; }
     if (l.transformed && only_moves(&l.transform)) { f.origin.x += l.transform.x; f.origin.y += l.transform.y; }
+    if (v->stick.sides) { NSPoint by = held_by(v, b); f.origin.x += by.x; f.origin.y += by.y; }
     if (v != bn_stage) {
         if (!NSEqualSizes(f.size, v.frame.size)) redraw = YES;
         if (!NSEqualRects(f, v.frame)) { v.frame = f; if (sight == SAME) sight = MOVED; }
@@ -428,6 +510,7 @@ void bn_view_change(BNView *v, BOOL redraw) {
 void bn_view_forget(BNView *v) {
     [changed removeObject:v];
     [inked removeObject:v];
+    [sticky removeObject:v];
     bn_hint_gone(v);
 }
 

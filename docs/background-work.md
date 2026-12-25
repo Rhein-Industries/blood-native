@@ -68,9 +68,10 @@ impl rig.App<Msg> for State {
 test "the search waits until the user stops typing" {
     provide { native.Gauge.Estimate } {
         let r = rig.start<State, Msg>(State {})
-        r.send(native.id(["page", "query"]), .Text("bl"))
+        r.move_focus(native.id(["page", "query"]))
+        r.type("bl")
         r.wait(200.0)
-        r.send(native.id(["page", "query"]), .Text("blood"))
+        r.type("ood")
         r.wait(200.0)
         assert !r.shows(["page", "found"])
         r.wait(200.0)
@@ -93,32 +94,34 @@ pub struct State { pub path: str = "", pub lines: u64 = 0, pub words: Option<u64
 ```blood
 pub enum Job { Count(str) }
 
+@derive(Copy) pub struct Counts { pub lines: u64 = 0, pub words: u64 = 0 }
+
 pub enum Msg {
     Path(str)
     Count
     Stop
     Lines(u64)
-    Counted(Result<u64, work.Failure>)
+    Counted(Result<Counts, work.Failure>)
 }
 
 fn do_job(move job: Job, mut t: work.Task<Msg>) -> Msg needs { std.sys.Fs } {
     match move job {
         .Count(path) => .Counted(try {
-            let words: u64 = 0
-            let lines: u64 = 0
+            let n = Counts {}
             for line in work.read_text(path)?.lines() {
-                for word in line.split(" ") { if !word.is_empty() { words += 1 } }
-                lines += 1
-                if !t.latest(.Lines(lines)) { break }
+                for word in line.split(" ") { if !word.is_empty() { n.words += 1 } }
+                n.lines += 1
+                if !t.latest(.Lines(n.lines)) { break }
             }
-            words
+            n
         })
     }
 }
 ```
 
 What the function returns goes to `on`. On the way, `t.latest(msg)` reports progress: the app gets only the newest
-report, so you can send as many as you like. `t.tell(msg)` sends a part of the result, which arrives for sure and in
+report, so you can send as many as you like. The result replaces a report that still waits, so it has to say the last state
+itself, as the lines do here. `t.tell(msg)` sends a part of the result, which arrives for sure and in
 order. Both return `false` once nobody waits for the work any more. Stop then.
 
 The function runs on another thread and cannot see the state. Put everything it needs into the job.
@@ -142,7 +145,10 @@ pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) {
         .Counted(result) => {
             s.busy = false
             match move result {
-                .Ok(words) => s.words = .Some(words)
+                .Ok(n) => {
+                    s.lines = n.lines
+                    s.words = .Some(n.words)
+                }
                 .Err(e) => s.problem = "$e"
             }
         }
@@ -166,6 +172,24 @@ pub fn draw(s: State, mut v: native.View<Msg>) {
     }
 }
 -->
+<!-- blood: with
+impl rig.App<Msg> for State {
+    fn draw(s: Self, mut v: native.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: Self, move msg: Msg, mut cx: native.Cx<Msg>) { on(mut s, move msg, mut cx) }
+}
+
+test "the end of the work says the last number of lines" {
+    provide { std.sys.Host, std.tasks.PoolTasks, native.Gauge.Estimate } {
+        let path = "${std.sys.temp_dir()}/blood-native-docs-words.txt"
+        assert (try std.sys.Fs.write(path, std.bytes.of_str("one two\n\nthree\n"))) is .Ok(_)
+        let r = rig.start<State, Msg>(State { path: path.clone() })
+        r.press(["page", "count"])
+        for p in work.answers<Job, Msg>(std.mem.take(mut r.asked), do_job) { r.signal(.Post(p.clone())) }
+        let _ = try std.sys.Fs.remove(path)
+        assert r.has_text("3 lines") && r.has_text("3 words")
+    }
+}
+-->
 ```blood
 pub fn main() -> u8 {
     provide { desktop.Host, desktop.Bell, std.sys.Host, std.tasks.PoolTasks } {
@@ -174,7 +198,8 @@ pub fn main() -> u8 {
 }
 ```
 
-Add `Dep { name: "work" }` to `package.blood`.
+Add `Dep { name: "work" }` to `package.blood`. The library has to be part of your workspace for this:
+[The library beside the app](project-structure.md#the-library-beside-the-app).
 
 `work.start` takes more, by name:
 

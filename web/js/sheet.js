@@ -22,12 +22,13 @@ export const SHEET = `
   -webkit-user-select: none;
   user-select: none;
   -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
   touch-action: manipulation;
 }
 /* An app that fills the window: the page under it neither moves, zooms nor pulls. */
 .bn-page { overscroll-behavior: none; }
 .bn-root.bn-full { touch-action: none; }
-.bn-full .bn-scroller { touch-action: pan-x pan-y; overscroll-behavior: contain; }
+.bn-full .bn-scroller, .bn-scroller.bn-zooms { touch-action: pan-x pan-y; }
 .bn-root.bn-light { color-scheme: light; }
 .bn-root.bn-dark { color-scheme: dark; }
 .bn-stage {
@@ -52,7 +53,7 @@ export const SHEET = `
 .bn-copy.bn-nowrap { white-space: pre; overflow-wrap: normal; }
 .bn-copy.bn-line { overflow: hidden; text-overflow: ellipsis; }
 .bn-copy.bn-lines { display: -webkit-box; -webkit-box-orient: vertical; overflow: hidden; }
-.bn-copy.bn-selectable { -webkit-user-select: text; user-select: text; cursor: text; touch-action: auto; }
+.bn-copy.bn-selectable { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; cursor: text; touch-action: auto; }
 .bn-choose .bn-copy { -webkit-user-select: text; user-select: text; }
 .bn-hands .bn-copy:not(.bn-selectable) { -webkit-user-select: none; user-select: none; }
 .bn-span { font: var(--bn-size) var(--bn-font); letter-spacing: normal; }
@@ -60,6 +61,24 @@ export const SHEET = `
 
 .bn-scroller { position: absolute; inset: 0; direction: ltr; outline: none; overflow-anchor: none; }
 .bn-holder { position: relative; direction: var(--bn-dir, ltr); }
+/* Two fingers zoom it, and the browser may not scroll it along. */
+.bn-scroller.bn-held { overflow: hidden !important; }
+.bn-zoom { position: relative; overflow: clip; min-width: 100%; min-height: 100%; }
+.bn-zoom > .bn-holder { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
+/* Pulled past its edge it moves, and shows no more than it did. */
+.bn-pulled { overflow: clip; }
+.bn-places { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; }
+.bn-places > i { position: absolute; left: 0; top: 0; width: 1px; height: 1px; scroll-snap-align: start; }
+.bn-pages > i { scroll-snap-stop: always; }
+/* The way that a view may go that stays in sight. */
+.bn-track { position: absolute; display: flex; flex-direction: column; pointer-events: none; }
+.bn-track > .bn { flex: none; pointer-events: auto; }
+/* A small button takes fingers beside it, too. */
+.bn-slop::before { content: ""; position: absolute; inset: var(--bn-slop, 0px); }
+.bn-finds-in { pointer-events: none; }
+.bn-finds-in > .bn, .bn-finds-in > .bn-track > .bn { pointer-events: auto; }
+.bn-finds-self .bn { pointer-events: none; }
+.bn-finds-all { pointer-events: auto; }
 .bn-hide-bars { scrollbar-width: none; }
 .bn-hide-bars::-webkit-scrollbar { display: none; }
 .bn-bar {
@@ -107,8 +126,11 @@ export const SHEET = `
   scrollbar-width: none;
   -webkit-user-select: text;
   user-select: text;
+  -webkit-touch-callout: default;
   touch-action: auto;
 }
+.bn-colored::selection { background: var(--bn-selected); }
+.bn-caret-copy { position: absolute; left: 0; top: 0; visibility: hidden; pointer-events: none; overflow-wrap: anywhere; }
 .bn-field::placeholder { color: var(--bn-hint, GrayText); opacity: 1; }
 .bn-field::-webkit-search-cancel-button, .bn-field::-webkit-search-decoration { -webkit-appearance: none; }
 

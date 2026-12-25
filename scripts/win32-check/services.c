@@ -641,20 +641,24 @@ static void page_links(void) {
 #define RUN L"Software\\Microsoft\\Windows\\CurrentVersion\\Run"
 #define APPROVED L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run"
     RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN, WIDE_ID);
-    int on[6];
+    int on[6], waits[6];
     const uint8_t set[6] = {0, 2, 0, 1, 0, 1};
     BOOL written[6];
     for (int i = 0; i < 6; i++) {
         /* Another copy of the app neither counts nor is switched off. */
         if (i == 4) set_registry_text(RUN, WIDE_ID, L"\"C:\\other\\app.exe\"");
         o = ask(40, "login"), out_u8(&o, set[i]), send(&o);
-        on[i] = answer(8, "login", 2000, &in, NULL) ? in_u8(&in) : -1;
+        BOOL said_so = answer(8, "login", 2000, &in, NULL);
+        on[i] = said_so ? in_u8(&in) : -1;
+        /* Whether it waits for the person: a host that writes no second flag reads as none, so it has to be there. */
+        waits[i] = said_so && in.at < in.end ? in_u8(&in) : -1;
         WCHAR *v = registry_text(RUN, WIDE_ID);
         written[i] = v && _wcsicmp(v, i < 4 ? alone : L"\"C:\\other\\app.exe\"") == 0;
         free(v);
     }
     check("starting at login is switched on and off", on[0] == 0 && on[1] == 1 && written[1] && on[2] == 1 && on[3] == 0 && !written[3], "%d %d %d %d", on[0], on[1], on[2], on[3]);
     check("and that of another copy is left alone", on[4] == 0 && on[5] == 0 && written[4] && written[5], "%d %d", on[4], on[5]);
+    check("nothing waits for the person who switched nothing off", !waits[0] && !waits[1] && !waits[2] && !waits[3] && !waits[4] && !waits[5], "%d %d %d %d %d %d", waits[0], waits[1], waits[2], waits[3], waits[4], waits[5]);
     const BYTE off[12] = {3};
     RegSetKeyValueW(HKEY_CURRENT_USER, APPROVED, WIDE_ID, REG_BINARY, off, sizeof off);
     o = ask(40, "login"), out_u8(&o, 2);
@@ -662,8 +666,9 @@ static void page_links(void) {
     char refused[300];
     strcpy(refused, s);
     o = ask(40, "login"), out_u8(&o, 0), send(&o);
-    int state = answer(8, "login", 2000, &in, NULL) ? in_u8(&in) : -1;
-    check("what the user switched off in the settings stays so", strstr(refused, "failed 2") && state == 0, "%s, %d", refused, state);
+    BOOL said_so = answer(8, "login", 2000, &in, NULL);
+    int state = said_so ? in_u8(&in) : -1, waiting = said_so && in.at < in.end ? in_u8(&in) : -1;
+    check("what the user switched off in the settings stays so", strstr(refused, "failed 2") && state == 0 && waiting == 1, "%s, %d, waits %d", refused, state, waiting);
     RegDeleteKeyValueW(HKEY_CURRENT_USER, APPROVED, WIDE_ID);
     set_registry_text(RUN, WIDE_ID, alone);
     o = ask(41, "links"), out_words(&o, 1, "bloodcheck"), out_u32(&o, 0), asked(&o, "links");
@@ -853,6 +858,31 @@ static void page_dialogs(void) {
         DeleteFileW(there);
         free(there);
     } else skip("there is no drive Q: of a network");
+
+    /* What Windows tells while it moves a file there. Wine has no IFileOperation, so it is told here. */
+    TrashSink sink;
+    trash_sink(&sink);
+    IShellItem *item = NULL;
+    SHCreateItemFromParsingName(a, NULL, &IID_IShellItem, (void **)&item);
+    HRESULT lets = sink.face.lpVtbl->PreDeleteItem(&sink.face, 0x80, item);
+    check("what goes to the bin is let go", lets == S_OK && !sink.refused, "%lx", lets);
+    sink.face.lpVtbl->PostDeleteItem(&sink.face, 0x80, item, E_FAIL, item);
+    sink.face.lpVtbl->PostDeleteItem(&sink.face, 0x80, item, S_OK, NULL);
+    check("what did not go there, or nobody knows where, has no place", !sink.went, "%ls", sink.went);
+    sink.face.lpVtbl->PostDeleteItem(&sink.face, 0x80, item, S_OK, item);
+    check("and what did is where Windows says", sink.went && _wcsicmp(sink.went, a) == 0, "%ls", sink.went ? sink.went : L"nowhere");
+    free(sink.went);
+    lets = sink.face.lpVtbl->PreDeleteItem(&sink.face, 0, item);
+    check("what would be gone for good is not", lets == E_ABORT && sink.refused, "%lx", lets);
+    DROP(item);
+    /* The older call, which is all Wine has, does not say where: the answer is that it is done, and no path. */
+    WCHAR *asked_where = in_folder(L"where.txt");
+    make_file(asked_where, "x");
+    char *aw = narrow(asked_where);
+    o = ask(BN_ASK_TRASH, "t"), out_text(&o, aw), out_u8(&o, 1);
+    s = asked(&o, "t");
+    check("where nobody says where a file went, none is made up", is_done(s) || strncmp(s, "files <", 7) == 0, "%s", s);
+    free(asked_where), free(aw);
 
     o = ask(BN_ASK_TRASH, "t"), out_text(&o, na);
     s = asked(&o, "t");

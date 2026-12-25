@@ -13,8 +13,10 @@
 #   widgets  the real widgets of this platform, work in the background, and real keys on a real window
 #   access   what a screen reader is told and can do: the task list and every page of the gallery (Linux)
 #   system   the package `system` against stand-ins for a desktop (Linux)
+#   network  the package `net` against servers on this machine, with TLS, proxies and WebSockets
 #   host     the GTK host in C under sanitizers (Linux)
 #   mobile   an app without a window, driven from C as a phone does
+#   android  the Android host on this machine, against Android's code from Robolectric
 #   wasm     background work as WebAssembly, in Node
 #   web      an app in Chromium, driven by Playwright
 #   gnustep  the AppKit host on Linux; GNUSTEP_ROOT says where a GNUstep is, see scripts/check-gnustep.sh
@@ -24,7 +26,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-all=(docs types lint tests app widgets access system host mobile wasm web gnustep win32)
+all=(docs types lint tests app widgets access system network host mobile android wasm web gnustep win32)
 asked=$#
 for part; do
     [[ " ${all[*]} " == *" $part "* ]] || { sed -n '2,/^$/s/^#$/# /; 2,/^set/s/^# //p' "$0"; exit 2; }
@@ -52,7 +54,7 @@ lint() {
     mapfile -t files < <(git ls-files '*.blood' ':!:*package.blood' ':!:docs/samples' ':!:scripts')
     blood lint "${files[@]}"
 }
-tests() { scripts/test.py --timeout 120; }
+tests() { scripts/test_test.py && scripts/test.py --timeout 120; }
 
 app_needs() { tools git && { ! linux >/dev/null || { tools xdotool && { [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || tools xvfb-run; }; }; }; }
 app() { scripts/check-app.sh; }
@@ -83,8 +85,19 @@ access() {
     env -u WAYLAND_DISPLAY dbus-run-session -- xvfb-run -a -s "-screen 0 1100x800x24" "$(python)" checks/access.py "$tasks" "$checks" "$gallery"
 }
 
-system_needs() { linux && tools xdotool dbus-run-session xvfb-run; }
+system_needs() {
+    linux && tools xdotool dbus-run-session xvfb-run || return 1
+    local p; for p in python3 python3.12 /usr/bin/python3; do "$p" -c "from gi.repository import GdkPixbuf" 2>/dev/null && return; done
+    echo "it needs python3-gi and gir1.2-gdkpixbuf-2.0"; return 1
+}
 system() { system/checks/run.sh; }
+
+network_needs() {
+    tools python3 openssl "${CC:-cc}" || return 1
+    echo 'int main(void) { return 0; }' >"$out/try.c"
+    "${CC:-cc}" -fsanitize=address,undefined "$out/try.c" -o "$out/try" 2>/dev/null || { echo "it needs the sanitizers of ${CC:-cc}"; return 1; }
+}
+network() { net/checks/run.sh; }
 
 host_needs() {
     linux && tools "${CC:-clang}" pkg-config dbus-run-session openbox xvfb-run || return 1
@@ -95,6 +108,12 @@ host() { checks/host.sh; }
 
 mobile_needs() { tools "${CC:-cc}"; }
 mobile() { mobile/checks/run.sh; }
+
+android_needs() {
+    tools "${CC:-cc}" mvn javac || return 1
+    [ "$(javac -version 2>&1 | sed -nE 's/^javac ([0-9]+).*/\1/p')" -ge 17 ] || { echo "it needs a JDK of version 17 or newer"; return 1; }
+}
+android() { mobile/android/checks/run.sh; }
 
 wasm_needs() { tools node; }
 wasm() { scripts/check-wasm.sh; }

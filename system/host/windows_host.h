@@ -10,6 +10,7 @@
 #include "system_host.h"
 #include <windows.h>
 #include <ole2.h>
+#include <shobjidl.h>
 
 /* The package `desktop` has these, in desktop/host/win32.c and win32_control.c. */
 HWND bn_window(void);
@@ -97,6 +98,15 @@ void delete_registry_key(const WCHAR *key); /* with all that is in it */
 BOOL as_explorer(WCHAR *path);
 /* Whether two paths are the same to Windows. */
 BOOL same_path(const WCHAR *a, const WCHAR *b);
+
+/* What IFileOperation tells while it deletes: whether an item would go past the Recycle Bin, which is refused, and
+ * where one went that did not. `went` is the caller's to free. */
+typedef struct {
+    IFileOperationProgressSink face;
+    BOOL refused;
+    WCHAR *went;
+} TrashSink;
+void trash_sink(TrashSink *s);
 
 /* --- pictures: windows_pictures.c --- */
 

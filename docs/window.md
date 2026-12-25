@@ -70,7 +70,8 @@ least one:
 cx.window(native.WindowOptions { framed: false, min: layout.Size { w: 400.0, h: 300.0 } })
 ```
 
-`env.frame.bare` says whether that happened. So far it does on Linux alone. `cx.window` replaces all of the options, so name
+`env.frame.bare` says whether that happened, and `base.title_bar` then draws the buttons that minimize, maximize and close the
+window. So far this works on Linux alone. `cx.window` replaces all of the options, so name
 those again that are to stay. GTK has no way to give a window a largest size, a place on the screen or a place in front of all
 others.
 

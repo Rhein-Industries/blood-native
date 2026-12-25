@@ -100,8 +100,8 @@ int main() {
     SAME(BnD2dFactoryVtbl, ID2D1Factory1, CreateDevice);
 
     SAME(BnFaceVtbl, IDWriteFontFace, GetGlyphRunOutline);
-    SAME(BnFontVtbl, IDWriteFont, GetMetrics);
-    SAME(BnFontVtbl, IDWriteFont, HasCharacter);
+    SAME(BnOneFontVtbl, IDWriteFont, GetMetrics);
+    SAME(BnOneFontVtbl, IDWriteFont, HasCharacter);
     SAME(BnFamilyVtbl, IDWriteFontFamily, GetFirstMatchingFont);
     SAME(BnFontsVtbl, IDWriteFontCollection, GetFontFamily);
     SAME(BnFontsVtbl, IDWriteFontCollection, FindFamilyName);

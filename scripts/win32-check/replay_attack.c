@@ -248,7 +248,15 @@ static void poke(void) {
     }
     case 8: SendMessageW(w, one_in(3) ? WM_KEYUP : WM_KEYDOWN, keys[roll(ARRAYSIZE(keys))], one_in(4) ? 0x40000001 : 1); break;
     case 9: SendMessageW(w, WM_CHAR, one_in(4) ? roll(0x10000) : 'a' + roll(26), 1); break;
-    case 10: for (uint32_t n = 1 + roll(4); n; n--) bn_finger(roll(3), (int)roll(4), (float)roll(300), (float)roll(300), NULL); break;
+    case 10:
+        for (uint32_t n = one_in(2) ? roll(4) : 0; n; n--) {
+            static const UINT msgs[] = {WM_POINTERDOWN, WM_POINTERUPDATE, WM_POINTERUP, WM_POINTERCAPTURECHANGED};
+            const BnContact c = {.id = roll(4), .msg = msgs[roll(4)], .flags = one_in(8) ? POINTER_FLAG_CANCELED : one_in(2) ? POINTER_FLAG_INCONTACT : 0, .change = one_in(2) ? (int)roll(6) : 0,
+                .pen = one_in(3), .barrel = one_in(4), .x = (float)roll(300), .y = (float)roll(300), .how = {BN_POINTS_PEN, 0.5f, 0, 0}};
+            bn_contact(&c);
+        }
+        for (uint32_t n = 1 + roll(4); n; n--) bn_finger(roll(3), (int)roll(4), (float)roll(300), (float)roll(300), NULL);
+        break;
     case 11: if (one_in(6)) SendMessageW(w, WM_CAPTURECHANGED, 0, 0); else SendMessageW(w, one_in(2) ? WM_KILLFOCUS : WM_SETFOCUS, 0, 0); break;
     case 12:
         if (one_in(8)) SendMessageW(w, WM_SETTINGCHANGE, 0, 0);

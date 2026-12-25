@@ -155,8 +155,8 @@ what the core does with these events. It does not show that a platform sends the
 ## What differs per platform
 
 Gestures come from the pointer events of the host. The hosts do not all send the same. This table is read from the
-host code; no gesture in it was tried on a real touch screen or touchpad. On Linux, fingers and touchpad gestures were
-made up in the checks.
+host code; no gesture in it was tried on a real touch screen or touchpad. On Linux and in Chromium, fingers and the
+gestures of a touchpad were made up in the checks.
 
 | Host | Fingers | Drag inside a scrolling list | Ctrl and wheel to `on_pinch` |
 |---|---|---|---|
@@ -165,13 +165,14 @@ made up in the checks.
 | Windows | mouse and fingers | shared | yes |
 | Android | fingers | shared | only with `on_wheel` too |
 | iOS | fingers | the node keeps the finger | only with `on_wheel` too |
-| Web | the first finger or the mouse, as a mouse | the node keeps it, and the browser does not scroll from there | only with `on_wheel` too |
+| Web | fingers, pens and all buttons of the mouse | shared | yes, and the pinch of a touchpad |
 
 - "Shared" means that the list around or inside still scrolls until the core knows that the finger makes your gesture.
 - "Keeps the pointer" means that a node with `on_pan`, `on_pinch`, `on_long_press` or `pointer_at` takes a finger that
-  goes down on it from scrolling. On the web and on iOS, think before you put a long press on every row of a long list.
-- The web host passes on one pointer, so two fingers do not pinch there.
-- The GTK and macOS hosts pass the pinch of a touchpad to `on_pinch`. The macOS host was never run on a Mac.
+  goes down on it from scrolling. On iOS, think before you put a long press on every row of a long list.
+- In a browser a drag begins or the list scrolls: once the browser scrolls with a finger, no drag comes of that finger any
+  more.
+- The GTK, macOS and web hosts pass the pinch of a touchpad to `on_pinch`. The macOS host was never run on a Mac.
 - A GTK app never sees `env.touch`: see [Device and environment](device-and-environment.md#what-each-host-reports).
 
 ## Traps

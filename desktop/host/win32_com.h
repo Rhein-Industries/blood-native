@@ -207,7 +207,7 @@ struct BnD2dFactory { const BnD2dFactoryVtbl *v; };
 /* ---- DirectWrite ---- */
 
 typedef struct BnFace BnFace;
-typedef struct BnFont BnFont;
+typedef struct BnOneFont BnOneFont;
 typedef struct BnFamily BnFamily;
 typedef struct BnFonts BnFonts;
 typedef struct BnFormat BnFormat;
@@ -260,18 +260,18 @@ struct BnFace { const BnFaceVtbl *v; };
 
 /* IDWriteFont */
 typedef struct {
-    BN_UNKNOWN(BnFont);
+    BN_UNKNOWN(BnOneFont);
     void *others[8];
-    void(BN_CALL *GetMetrics)(BnFont *, BnFontMetrics *);
-    HRESULT(BN_CALL *HasCharacter)(BnFont *, UINT32 letter, BOOL *has);
-} BnFontVtbl;
-struct BnFont { const BnFontVtbl *v; };
+    void(BN_CALL *GetMetrics)(BnOneFont *, BnFontMetrics *);
+    HRESULT(BN_CALL *HasCharacter)(BnOneFont *, UINT32 letter, BOOL *has);
+} BnOneFontVtbl;
+struct BnOneFont { const BnOneFontVtbl *v; };
 
 /* IDWriteFontFamily */
 typedef struct {
     BN_UNKNOWN(BnFamily);
     void *GetFontCollection, *GetFontCount, *GetFont, *GetFamilyNames;
-    HRESULT(BN_CALL *GetFirstMatchingFont)(BnFamily *, UINT32 weight, UINT32 stretch, UINT32 style, BnFont **);
+    HRESULT(BN_CALL *GetFirstMatchingFont)(BnFamily *, UINT32 weight, UINT32 stretch, UINT32 style, BnOneFont **);
 } BnFamilyVtbl;
 struct BnFamily { const BnFamilyVtbl *v; };
 

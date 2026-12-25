@@ -804,12 +804,14 @@ typedef struct {
     uint8_t leaves;  /* BN_WAY_*: with `for_good`, a finger that goes there scrolls what is around the node after all */
     float long_ms;   /* holding it so long is a long press, 0 if it is none */
     uint8_t finds;   /* BN_FINDS_* */
+    uint8_t first;   /* a finger that goes one of its `ways` is not for what scrolls inside of it, even if that could */
 } BnTouch;
 static inline BnTouch bn_touch(BnIn *in) {
     BnTouch t;
     t.slop.top = bn_f32(in); t.slop.right = bn_f32(in); t.slop.bottom = bn_f32(in); t.slop.left = bn_f32(in);
     uint8_t w = bn_u8(in);
     t.ways = w & 15; t.leaves = w >> 4; t.for_good = bn_u8(in); t.long_ms = bn_f32(in); t.finds = bn_u8(in);
+    t.first = bn_more(in) ? bn_u8(in) : 0;
     return t;
 }
 
@@ -1511,7 +1513,7 @@ static inline int bn_tracks_at(BnTracks *s, double now, BnScrolledBy by, void *d
  * - BN_ENV_MAXIMIZED and the like, where there are windows.
  * - Of what BN_OP_ACCESS says, whatever the system has a word for. An empty `value` takes back the one
  *   before. When assistive technology asks a node with `ranged` for more or less, send ArrowUp or
- *   ArrowDown to it as a key that goes down.
+ *   ArrowDown to it as a key that goes down and comes up.
  * - Where there are windows: BN_WINDOW_DRAG is a title bar, with all that the system does there on a double
  *   click or the secondary button, but what can be pressed in it is pressed. BN_RESIZE_* sizes the
  *   window, under the system's cursor for that edge. BN_OP_RESTORE undoes minimized, maximized and full

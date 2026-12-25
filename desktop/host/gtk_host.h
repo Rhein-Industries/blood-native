@@ -142,6 +142,8 @@ void bn_push_env(void);
 gboolean bn_is_shown(void); /* whether it had its first content */
 /* The user started the app again. The package `system` calls it. */
 void bn_reopen(void);
+/* The user wants to quit by other means than the window. The package `system` calls it. */
+void bn_ask_to_quit(void);
 
 /* gtk_facts.c */
 /* Between the two of them the app hears of what surrounds the window. */

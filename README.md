@@ -63,8 +63,8 @@ blood run webreader.main   # loads an address
 blood run terminal_tasks.main        # the task list in this terminal
 ```
 
-[Installation](docs/installation.md) has the details, and [Your first app](docs/first-app.md) takes you from an empty folder
-to a tested app.
+The tool `blood-native` makes an app of your own: [Installation](docs/installation.md) shows how to get it, and
+[Your first app](docs/first-app.md) takes you from an empty folder to a package that people can install.
 
 ## What is in it
 
@@ -109,8 +109,8 @@ Missing on all of them: more than one window, sound and video, and changes to th
 
 ## Documentation
 
-[Start here](docs/README.md): installation, your first app, state and messages, components, background work,
-architecture.
+[Start here](docs/README.md): installation, your first app, state and messages, and guides for layout, lists, files, packaging and
+more. Each component has [a page of its own](docs/elements/README.md).
 
 ## Contributing
 

@@ -84,6 +84,13 @@ static uint32_t premultiplied(uint32_t color) {
  * end with. */
 static float within(float x, float most) { return x > -most && x < most ? x : x >= most ? most : x <= -most ? -most : 0; }
 static float number(BnIn *in) { return within(bn_f32(in), 1e9f); }
+/* A number as it was written. `bn_f32` reads what is no number as 0, which here is one. */
+static float stated(BnIn *in) {
+    float raw = 0;
+    if (in->end - in->p >= 4) memcpy(&raw, in->p, 4);
+    float read = number(in);
+    return raw != raw ? raw : read;
+}
 
 /* A point of the path, with the matrix applied, in points. */
 static BnPoint point(BnMatrix m, float x, float y) {
@@ -196,17 +203,22 @@ static void rectangle(Canvas *c, BnRect r) {
 }
 
 static void round_rectangle(Canvas *c, BnRect r, const float q[4]) {
-    float most = min(fabsf(r.w), fabsf(r.h)) / 2, k = 0.5522847498f;
-    if (r.w < 0) { r.x += r.w; r.w = -r.w; }
-    if (r.h < 0) { r.y += r.h; r.h = -r.h; }
+    /* As the canvas does it: all radii shrink by one share until no two of them overlap on a side. A negative
+     * width or height mirrors the box, with its corners. */
+    float wide = fabsf(r.w), high = fabsf(r.h), sx = r.w < 0 ? -1.0f : 1.0f, sy = r.h < 0 ? -1.0f : 1.0f, share = 1, k = 0.5522847498f;
+    float n[4];
+    for (int i = 0; i < 4; i++) n[i] = max(q[i], 0);
+    const float sides[4] = {n[0] + n[1], n[2] + n[3], n[0] + n[3], n[1] + n[2]}, room[4] = {wide, wide, high, high};
+    for (int i = 0; i < 4; i++) if (sides[i] > 0) share = min(share, room[i] / sides[i]);
     /* Each corner with the directions of the sides that come to it and leave it, from the top right. */
     const struct { float x, y, ax, ay, bx, by; int i; } corners[4] = {
-        {r.x + r.w, r.y, -1, 0, 0, 1, 1}, {r.x + r.w, r.y + r.h, 0, -1, -1, 0, 2}, {r.x, r.y + r.h, 1, 0, 0, -1, 3}, {r.x, r.y, 0, 1, 1, 0, 0}};
+        {wide, 0, -1, 0, 0, 1, 1}, {wide, high, 0, -1, -1, 0, 2}, {0, high, 1, 0, 0, -1, 3}, {0, 0, 0, 1, 1, 0, 0}};
     for (int i = 0; i < 4; i++) {
-        float n = min(max(q[corners[i].i], 0), most), x = corners[i].x, y = corners[i].y, f = n * (1 - k);
-        float x0 = x + corners[i].ax * n, y0 = y + corners[i].ay * n, x1 = x + corners[i].bx * n, y1 = y + corners[i].by * n;
+        float m = n[corners[i].i] * share, x = corners[i].x, y = corners[i].y, f = m * (1 - k);
+        float x0 = r.x + sx * (x + corners[i].ax * m), y0 = r.y + sy * (y + corners[i].ay * m), x1 = r.x + sx * (x + corners[i].bx * m), y1 = r.y + sy * (y + corners[i].by * m);
         if (i) line_to(c, x0, y0); else move_to(c, x0, y0);
-        if (n > 0) curve_to(c, point(c->now.m, x + corners[i].ax * f, y + corners[i].ay * f), point(c->now.m, x + corners[i].bx * f, y + corners[i].by * f), point(c->now.m, x1, y1));
+        if (m > 0) curve_to(c, point(c->now.m, r.x + sx * (x + corners[i].ax * f), r.y + sy * (y + corners[i].ay * f)),
+                            point(c->now.m, r.x + sx * (x + corners[i].bx * f), r.y + sy * (y + corners[i].by * f)), point(c->now.m, x1, y1));
     }
     close_path(c);
 }
@@ -808,7 +820,7 @@ static BnRect rect(BnIn *in) {
 static void draw_picture(Canvas *c, BnIn *in) {
     BnRect src = rect(in), dst = rect(in);
     int w, h;
-    BnPicture *p = bn_picture(bn_str(in));
+    BnShown *p = bn_shown(bn_str(in));
     Mark k;
     memset(&k, 0, sizeof k);
     k.what = PICTURE;
@@ -981,7 +993,7 @@ static void replay(Canvas *c, BnIn *in) {
         case 13: clear_rectangle(c, rect(in)); break;
         case 14: s->fill = paint(c, in); break;
         case 15: s->stroke = paint(c, in); break;
-        case 16: s->width = number(in); break;
+        case 16: { float x = number(in); if (x > 0) s->width = x; break; }
         case 17: s->cap = bn_u8(in); break;
         case 18: s->join = bn_u8(in); break;
         case 19: s->miter = number(in); break;
@@ -996,7 +1008,7 @@ static void replay(Canvas *c, BnIn *in) {
             s->n_dash = sum > 0 ? twice : 0;
             break;
         }
-        case 21: { float x = number(in); s->alpha = min(max(x, 0), 1); break; }
+        case 21: { float x = stated(in); if (x >= 0 && x <= 1) s->alpha = x; break; }
         case 22: { uint8_t b = bn_u8(in); if (b <= 25) s->blend = b; break; }
         case 23: {
             float x = number(in), y = number(in), wide = number(in);

@@ -154,7 +154,8 @@ typedef struct {
     UINT dpi;              /* of the screen it is on */
     float scale;           /* pixels per point */
     int width, height;     /* pixels */
-    BOOL dark, contrast, still, rtl, active;
+    BOOL dark, contrast, still, active;
+    BOOL rtl, system_rtl; /* from which side texts start: in the app's language, and in the system's */
     BOOL system_dark;      /* what the user set, where the app may want `dark` otherwise */
     uint8_t appearance;    /* what the app wants: 0 the system's, 1 light, 2 dark */
     BOOL dirty;            /* the picture is out of date */
@@ -302,6 +303,8 @@ BnBitmap *bn_picture_bitmap(BnPicture *p, uint32_t tint, int *w, int *h);
 
 BOOL bn_text_start(void);
 void bn_text_stop(void);
+/* The language that the app is in, for the forms of letters: from the next `bn_text_settings` on. Empty for the user's. */
+void bn_text_language(BnStr tag);
 BOOL bn_text_settings(BOOL installed); /* whether the system's font is another now; `installed`: look for new ones */
 BnPara *bn_para(BnIn *in);
 void bn_para_free(BnPara *p);

@@ -483,6 +483,9 @@ static void set_ways(BnView *v, BnField f) {
     /* 0 would be the system's color. This cannot be seen either. */
     if (v->typing.hide_caret) f.letters.caret = 1;
     bn_view_rule(v, bn_rule(f.style, &f.letters, f.hint_color));
+    char *spoken = bn_dup(f.letters.lang);
+    pango_context_set_language(gtk_widget_get_pango_context(v->edit), *spoken ? bn_language_of(spoken) : bn_language());
+    g_free(spoken);
     v->max_len = f.max_len;
     set_hint(v, f, hint);
     /* GTK itself passes over what stays the same in the rest. */

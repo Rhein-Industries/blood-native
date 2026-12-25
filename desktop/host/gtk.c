@@ -18,7 +18,7 @@ static guint64 births, known; /* views made so far, and before the update at han
 static gboolean shown, frame_asked;
 static int opens;           /* the app said that the window shows with its first content, or below 0 that it does not */
 static guint fonts;         /* how often the system's fonts changed */
-static gboolean fonts_added; /* by the update at hand */
+static gboolean fonts_added, language_set; /* by the update at hand */
 static int stage_w, stage_h;
 
 /* Deeper trees than this are refused: GTK draws and measures them by recursion. */
@@ -192,7 +192,7 @@ void bn_push_env(void) {
     if (bn_system_dark()) flags |= BN_ENV_DARK;
     if (!bn_moves()) flags |= BN_ENV_LESS_MOTION;
     if (bn_system_contrast()) flags |= BN_ENV_CONTRAST;
-    if (gtk_widget_get_default_direction() == GTK_TEXT_DIR_RTL) flags |= BN_ENV_RTL;
+    if (bn_system_rtl()) flags |= BN_ENV_RTL;
     if (gtk_window_is_active(GTK_WINDOW(bn_window))) flags |= BN_ENV_ACTIVE;
     flags |= bn_window_state();
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(bn_window));
@@ -235,7 +235,7 @@ void bn_reopen(void) { bn_push((BnEvent){.kind = BN_EV_REOPEN}); }
 static void fonts_changed(gboolean anew) {
     if (!views) return;
     fonts++;
-    fonts_added = FALSE;
+    fonts_added = language_set = FALSE;
     if (anew) bn_load_fonts();
     bn_tell_text_scale();
     bn_pango_reset();
@@ -305,6 +305,7 @@ uint32_t bn_open(const uint8_t *title, size_t title_len, double width, double he
     bn_facts_open();
     bn_session_signals();
     push_locale();
+    bn_watch_texts();
     bn_push_env();
     return 1;
 }
@@ -315,6 +316,7 @@ void bn_close(void) {
     g_signal_handlers_disconnect_by_func(s, on_surroundings, NULL);
     g_signal_handlers_disconnect_by_func(s, on_fonts, NULL);
     g_signal_handlers_disconnect_by_func(bn_window, on_surroundings, NULL);
+    bn_forget_texts();
     g_signal_handlers_disconnect_by_func(bn_window, on_active, NULL);
     GdkSurface *surface = gtk_native_get_surface(GTK_NATIVE(bn_window));
     if (surface) g_signal_handlers_disconnect_by_func(surface, on_surroundings, NULL);
@@ -628,6 +630,7 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_KEEP_PICTURE: { BnStr name = bn_str(in); BnPicture p = bn_picture(in); if (!in->bad) bn_keep_picture(name, p); break; }
     case BN_OP_DROP_PICTURE: { BnStr name = bn_str(in); if (!in->bad) bn_drop_picture(name); break; }
     case BN_OP_SNAPSHOT: { float scale = bn_f32(in); if (v && !in->bad) bn_snapshot(v, scale); break; }
+    case BN_OP_LANGUAGE: { uint8_t rtl = bn_u8(in); char *tag = bn_dup(bn_str(in)); if (!in->bad && bn_set_language(tag, rtl)) language_set = TRUE; g_free(tag); break; }
     default: break; /* from a later version of the core */
     }
 }
@@ -649,7 +652,7 @@ uint32_t bn_apply(const uint8_t *bytes, size_t len) {
         in.bad |= part.bad;
     }
     place_fresh();
-    if (fonts_added) fonts_changed(TRUE);
+    if (fonts_added || language_set) fonts_changed(fonts_added);
     bn_update_reach();
     bn_link_views();
     bn_watch_elements();

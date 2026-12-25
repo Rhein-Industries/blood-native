@@ -10,6 +10,7 @@
 | `mobile/` | Runs an app where the system owns the loop. The host for iOS is in `mobile/ios/`. |
 | `web/` | Runs an app in a browser, as a page of HTML elements |
 | `system/` | What an app asks of the desktop around its window: dialogs, notifications, a tray icon |
+| `testing/` | Uses an app without a window as a person would, for tests |
 | `work/` | Jobs on other threads, files, programs, values that load |
 | `net/` | Requests, WebSockets and TCP. The hosts in C are in `net/host/`, checks with servers in `net/checks/`. |
 | `packages/` | Models and other packages without platform code, listed below |

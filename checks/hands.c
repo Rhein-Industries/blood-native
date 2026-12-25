@@ -282,6 +282,8 @@ static void linked(gboolean selectable) {
     clear();
 }
 
+static int dots_of(uint32_t color) { int n = 0; for (int i = 0; i < shot_w * shot_h; i++) n += (shot[i] & 0xffffff) == color; return n; }
+
 /* A row that is pressed, with words in it that can be selected. */
 static void words_in_row(void) {
     begin();
@@ -290,8 +292,11 @@ static void words_in_row(void) {
     end();
     drain(50);
     GtkLabel *l = GTK_LABEL(bn_find(2)->inner);
-    rest(); point_at(2, 20, 8); click(1);
+    rest(); point_at(2, 20, 8); shoot(); int black = dots_of(0); click(1);
     expect("1 active, 1 idle, 1 press 1", "a click on words that can be selected presses the row around them");
+    shoot(); int then = dots_of(0);
+    if (then != black) fprintf(stderr, "      %d dots, %d before\n", then, black);
+    check(black > 0 && then == black && gtk_widget_has_focus(GTK_WIDGET(l)), "and shows no caret there, as nobody can write");
     rest(); point_at(2, 20, 8); button(1, TRUE); point_at(2, 23, 9); button(1, FALSE);
     expect("1 active, 1 idle, 1 press 1", "also from a hand that trembles");
     check(!gtk_label_get_selection_bounds(l, NULL, NULL), "which selects nothing");
@@ -362,7 +367,6 @@ static void sends(void) {
     clear();
 }
 
-static int dots_of(uint32_t color) { int n = 0; for (int i = 0; i < shot_w * shot_h; i++) n += (shot[i] & 0xffffff) == color; return n; }
 
 static void settings(void) {
     one_field(FALSE, "words", (Ways){BN_KEYS_DIGITS, BN_CAPS_WORDS, 2, 0, 0, 0x00ff00ff, 0xff0000ff, 0, 0});

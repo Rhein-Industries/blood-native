@@ -243,6 +243,8 @@ static void set_text(BnView *v, BnIn *in) {
         /* The view around it has the words already. */
         if (!v->inner) {
             bn_view_set_inner(v, g_object_new(GTK_TYPE_LABEL, "accessible-role", GTK_ACCESSIBLE_ROLE_NONE, NULL));
+            bn_need_sheet();
+            gtk_widget_add_css_class(v->inner, "bn-read");
             bn_view_items(v);
         }
         GtkLabel *l = GTK_LABEL(v->inner);

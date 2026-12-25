@@ -109,12 +109,23 @@ void bn_link_views(void) {
     if (joined) g_array_set_size(joined, 0);
 }
 
+/* Each part is a sentence of its own, so that a reader pauses between them. A part that ends its sentence keeps its
+ * mark: after a full-width one no space follows. As `help_text` in nsh crates/nsh-core/src/props.rs. */
+static void add_sentence(GString *all, const char *part) {
+    if (all->len) {
+        gunichar last = g_utf8_get_char(g_utf8_prev_char(all->str + all->len));
+        if (last == '.' || last == '!' || last == '?' || last == 0x2026) g_string_append_c(all, ' ');
+        else if (last != 0x3002 && last != 0xff01 && last != 0xff1f) g_string_append(all, ". ");
+    }
+    g_string_append(all, part);
+}
+
 /* What GTK has no word for is read as a part of the description. */
 static char *described(BnView *v, gboolean ranged) {
     static const char *const current[] = {NULL, "current", "current page", "current step", "current location", "current date", "current time"};
     const char *parts[] = {ranged || v->told ? NULL : v->value, v->more, v->help, v->said.current < G_N_ELEMENTS(current) ? current[v->said.current] : NULL};
     GString *all = g_string_new(NULL);
-    for (size_t i = 0; i < G_N_ELEMENTS(parts); i++) if (parts[i] && *parts[i]) g_string_append_printf(all, "%s%s", all->len ? ", " : "", parts[i]);
+    for (size_t i = 0; i < G_N_ELEMENTS(parts); i++) if (parts[i] && *parts[i]) add_sentence(all, parts[i]);
     return g_string_free(all, FALSE);
 }
 
@@ -136,6 +147,8 @@ void bn_view_speak(BnView *v) {
     /* A field that has nothing else is known by its hint, as on the web. */
     if (!(label && *label) && GTK_IS_TEXT(v->edit)) label = gtk_text_get_placeholder_text(GTK_TEXT(v->edit));
     if (!(label && *label) && v->hint) label = pango_layout_get_text(v->hint);
+    /* One that is left out has nothing to say, while what is inside it is read. */
+    if (v->said.skipped) label = NULL;
     GString *whole = says_whole(v) ? g_string_new(NULL) : NULL;
     if (whole) { collect(w, whole); label = whole->str; }
     /* GTK's buttons and boxes read out what is written on them. */
@@ -143,7 +156,7 @@ void bn_view_speak(BnView *v) {
     if (whole) g_string_free(whole, TRUE);
     /* Only ranges have a value of their own; elsewhere it is part of the description. */
     gboolean ranged = is_range(v->said.role);
-    char *all = described(v, ranged);
+    char *all = v->said.skipped ? g_strdup("") : described(v, ranged);
     put(a, GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, all);
     g_free(all);
     put(ranged && v->edit ? GTK_ACCESSIBLE(v) : a, GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, ranged ? v->value : NULL);
@@ -409,7 +422,9 @@ static void set_acts(BnView *v, BnAccess *x) {
 
 void bn_view_set_access(BnView *v, BnAccess x) {
     /* GTK gives a name only to what has a role, which can be set until somebody looks at the view. */
-    if (v->awaits && v->role == BN_ROLE_NONE && x.label.len && (v->kind == BN_KIND_VIEW || v->kind == BN_KIND_IMAGE || v->kind == BN_KIND_CANVAS)) {
+    if (v->awaits && x.skipped && v->kind == BN_KIND_VIEW) {
+        g_object_set(v, "accessible-role", GTK_ACCESSIBLE_ROLE_GENERIC, NULL);
+    } else if (v->awaits && v->role == BN_ROLE_NONE && x.label.len && (v->kind == BN_KIND_VIEW || v->kind == BN_KIND_IMAGE || v->kind == BN_KIND_CANVAS)) {
         g_object_set(v, "accessible-role", v->kind == BN_KIND_VIEW ? GTK_ACCESSIBLE_ROLE_GROUP : GTK_ACCESSIBLE_ROLE_IMG, NULL);
     }
     char *was = g_strdup(v->label);
@@ -465,10 +480,10 @@ static void collect(GtkWidget *w, GString *out) {
     if (!gtk_widget_get_visible(w)) return;
     BnView *v = BN_IS_VIEW(w) ? BN_VIEW(w) : NULL;
     if (v && v->said.hidden) return;
-    const char *own = !v ? NULL : v->label && *v->label ? v->label : v->layout ? pango_layout_get_text(v->layout) : NULL;
+    const char *own = !v || v->said.skipped ? NULL : v->label && *v->label ? v->label : v->layout ? pango_layout_get_text(v->layout) : NULL;
     if (own && *own) g_string_append_printf(out, "%s%s", out->len ? " " : "", own);
     /* A name stands for all that is inside. */
-    if (v && v->label && *v->label) return;
+    if (v && !v->said.skipped && v->label && *v->label) return;
     for (GtkWidget *c = gtk_widget_get_first_child(w); c; c = gtk_widget_get_next_sibling(c)) collect(c, out);
 }
 

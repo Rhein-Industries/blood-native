@@ -1,4 +1,5 @@
-// Ported from nsh crates/nsh-platform-ios/src/{native,switch,slider}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Part of the iOS host, ported from nsh crates/nsh-platform-ios (Apache-2.0, Copyright 2026 Longbridge), changed.
+// nsh draws these controls itself, so none of its files is the source of this one.
 /* UIKit's own controls. It has no check box, so a button with one of the system's symbols is one. */
 #import "uikit_host.h"
 #include <math.h>

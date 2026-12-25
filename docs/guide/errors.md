@@ -42,7 +42,7 @@ pub fn do_job(move job: Job, mut _t: work.Task<Msg>) -> Msg needs { std.sys.Fs }
 ```
 
 `work.Load` keeps the value, the error and whether a load runs. The old value stays while another one loads, and after a
-failure. `Load.again` returns `false` while a load runs, so two presses do not load twice. See
+failure. `Load.again` replaces a load that runs, so start the work under the same name, which replaces its work. See
 [Loading a value](../background-work.md#loading-a-value).
 
 ## What the errors say

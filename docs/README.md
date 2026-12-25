@@ -69,7 +69,7 @@ One for each subject, with samples that compile:
 
 - **Looks:** [styling](guide/styling.md), [layout](guide/layout.md), [text and fonts](guide/text-and-fonts.md), [themes and Tailwind](guide/themes-and-tailwind.md), [pictures](guide/pictures.md), [canvas](guide/canvas.md), [animation](guide/animation.md)
 - **Use:** [forms and keyboard](guide/forms-and-keyboard.md), [gestures](guide/gestures.md), [scrolling](guide/scrolling.md), [lists and tables](guide/lists.md), [navigation](guide/navigation.md), [accessibility](guide/accessibility.md), [languages](guide/languages.md)
-- **The world outside:** [device and environment](guide/device-and-environment.md), [files](guide/files.md), [storage](guide/storage.md), [programs](guide/programs.md), [network](guide/network.md), [errors and cancelling](guide/errors.md)
+- **The world outside:** [device and environment](guide/device-and-environment.md), [files](guide/files.md), [storage](guide/storage.md), [log and crashes](guide/log.md), [programs](guide/programs.md), [network](guide/network.md), [errors and cancelling](guide/errors.md)
 - **Making it:** [the tool `blood-native`](guide/command-line.md), [testing and debugging](guide/testing.md), [packaging](guide/packaging.md), [updates](guide/updates.md)
 
 What no page says is in the comments of the code; most public names have one.

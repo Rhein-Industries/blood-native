@@ -64,8 +64,8 @@ screen reader when it appears. Options of `base.input` also include `placeholder
 `purpose` says what a field is for: `.Text`, `.Password`, `.Email`, `.Number`, `.Phone`, `.Url`, `.Search`. It chooses
 the keys, the capitals, correction and what the system fills in. A password is never corrected or learned.
 
-Today `purpose` is what the hosts act on: Android, iOS and the web choose the keys and what to fill in by it, and
-every host hides a password.
+`purpose` is what all hosts act on: Android, iOS and the web choose the keys and what to fill in by it, and every
+host hides a password.
 
 The platform field, `v.field` with `native.Field`, has more: `keyboard` (`native.Keyboard`: `kind`, `capitals`,
 `correct`, `spelling`, `label` for the return key, `look`), `autofill` (`native.Autofill`: names, addresses, cards,
@@ -82,8 +82,9 @@ pub fn code(text: str, mut v: native.View<CodeMsg>) {
 }
 ```
 
-**Of the hosts only the macOS one reads `keyboard`, `autofill` and `on_return` so far**, and it was never run on a Mac.
-The others skip them. `max_len` and `purpose` work.
+The GTK, Windows and macOS hosts also read `keyboard` and `on_return`. A desktop has no keys on the screen of its
+own, so most of `keyboard` is a hint to the system's input methods there. **The Android, iOS and web hosts skip
+`keyboard` and `on_return`**, and none of the hosts reads `autofill` yet. `max_len` and `purpose` work.
 
 The keyboard on the screen covers part of the window. `v.env().insets.keyboard` says how much:
 `base.safe_area` with `edges: base.SafeEdges { keyboard: true }` moves its content up.
@@ -125,7 +126,8 @@ from `on`, `cx.blur()` takes it away. In a dialog (`base.dialog`) Tab stays insi
 
 - The fields are the platform's: input methods, selection, spelling and the context menu behave as there.
 - The keyboard on the screen and autofill matter on phones. The Android and iOS hosts were never run on a device.
-- Of the hosts only the macOS one tells `v.on_caret`, `v.on_composing` and `v.on_typing`; `rig` sends them too.
+- The GTK, Windows and macOS hosts tell `v.on_caret`, `v.on_composing` and `v.on_typing`, and so does `rig`. The hosts
+  for phones and the web do not.
 - A browser keeps some keys for itself, and a terminal cannot tell some apart, such as Cmd.
 
 ## Traps

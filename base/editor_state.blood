@@ -151,8 +151,11 @@ priv fn EditorItem.as_completion(i: EditorItem, indent: str, tab: str) -> codeed
     /// The user pastes this, and `EditorSetup.pastes` says that the app wants to know. With `.Hold` it is the
     /// app that puts it in.
     Pasted(native.Goods)
-    /// The pointer rests on a word. The app answers with `EditorState.explain`.
+    /// The pointer rests on a word or a sign. The app answers with `EditorState.explain`, or shows something of
+    /// its own until `HoverEnd`.
     Hover(editing.Span)
+    /// The pointer is not on what the last `Hover` was about any more, or the text changed or scrolled below it.
+    HoverEnd
     /// The pointer is over this name, with the key for links held. The app answers with `EditorState.link`
     /// when it leads somewhere.
     Link(editing.Span)
@@ -301,6 +304,8 @@ pub struct EditorState {
     priv leaves: Option<f64> = .None
     /// A paste that the app was told of already: when, and its text.
     priv pasted: Option<(f64, str)> = .None
+    /// The app was told of a `Hover`, and not of its end.
+    priv hovered: bool = false
     /// The word under the pointer while the key for links is held, and what of it the app says is one.
     priv named: Option<editing.Span> = .None
     priv link: Option<editing.Span> = .None
@@ -333,6 +338,8 @@ pub struct EditorState {
     priv follows: bool = false
     /// So does this line, or it goes to the top.
     priv reveals: Option<(u64, bool)> = .None
+    /// Where the text was before that, and where it is after it, while the size of the editor is a guess.
+    priv waited: Option<(layout.Point, layout.Point)> = .None
     /// The offset, the size of the content and of what shows, as the app was told of them last.
     priv told: Option<(layout.Point, layout.Size, layout.Size)> = .None
     /// What the app proposes at the caret.
@@ -568,7 +575,8 @@ pub fn EditorState.replace(mut s: EditorState, edits: [editing.Replacement]) {
     editor_follow_caret(mut s)
 }
 
-/// Selects these ranges, the last one as the primary one, and brings it into view.
+/// Selects these ranges, the last one as the primary one, and brings it into view: at the edge when it is far
+/// away. After `reveal` of its line it is in the middle, as with `go_to`.
 pub fn EditorState.select(mut s: EditorState, ranges: [editing.Span]) {
     let list = [editing.Selection.of(r) for r in ranges]
     let _ = s.editor.set_selections(list)
@@ -576,13 +584,23 @@ pub fn EditorState.select(mut s: EditorState, ranges: [editing.Span]) {
     editor_follow_caret(mut s)
 }
 
-/// Puts the caret at a line and a column, in characters from `0`.
+/// Puts the caret at a line and a column, in characters from `0`. The line is in the middle then, unless it shows
+/// already.
 pub fn EditorState.go_to(mut s: EditorState, line: u64, column: u64 = 0) {
     let text = s.editor.text()
     let at = std.num.min(line, text.line_count() - 1)
     let own = text.line_text(at)
     let offset = text.line_start(at) + editing.char_to_byte(own, std.num.min(column, std.text.char_count(own)))
-    s.select([editing.Span.at(offset)])
+    editor_go(mut s, editing.Span.at(offset))
+}
+
+/// Selects `range`, with its line in the middle unless it shows already.
+priv fn editor_go(mut s: EditorState, range: editing.Span) {
+    let line = s.editor.text().line_of(range.start)
+    s.reveal(line)
+    s.select([range])
+    // Without a picture both wait for the first one.
+    if s.id == 0 { s.reveals = .Some((line, false)) }
 }
 
 /// The problems to mark, instead of those before. `span_of` makes a range of a language server's.
@@ -649,8 +667,9 @@ pub fn EditorState.suggest(mut s: EditorState) {
 }
 
 /// Shows `text` at the caret as how it could go on, in answer to `EditorEvent.Propose` with its `id`: Tab puts it
-/// in, and Escape, an edit or a move takes it away. An answer that comes after those is not taken.
-pub fn EditorState.propose(mut s: EditorState, text: str, id: u64) {
+/// in, and Escape, an edit, a move or an empty `text` takes it away. An answer that comes after those is not taken.
+pub fn EditorState.propose(mut s: EditorState, text: str, id: u64 = 0) {
+    if text.is_empty() { let _ = s.ghost.hide(); return }
     let ready = s.focused && !s.completion.is_open()
     let _ = s.ghost.present(s.editor, id, text, ready)
 }
@@ -684,9 +703,10 @@ priv fn editor_end_completion(mut s: EditorState) {
 }
 
 /// Makes the name of an `EditorEvent.Link` a link, or `range` around it, while the pointer still is there
-/// with the key held.
+/// with the key held. An empty `range` is no link.
 pub fn EditorState.link(mut s: EditorState, word: editing.Span, range: Option<editing.Span> = .None) {
-    if s.named == .Some(word) { s.link = .Some(range ?? word) }
+    let all = range ?? word
+    if s.named == .Some(word) { s.link = if all.is_empty() { .None } else { .Some(all) } }
 }
 
 priv fn editor_unlink(mut s: EditorState) {
@@ -891,11 +911,8 @@ priv fn editor_settle(mut s: EditorState) {
             editor_place_blocks(mut s)
             editor_use_looks(mut s)
         }
-        s.card = .None
-        s.about = .None
-        s.leaves = .None
+        s.quiet()
         editor_unlink(mut s)
-        let _ = s.hover.end()
         editor_tell(mut s, .Changed)
         // What a pattern binds is a copy.
         if std.mem.take(mut s.walk) is .Some(w) { if w.follow(s.editor) { s.walk = .Some(w.clone()) } }
@@ -1115,6 +1132,7 @@ pub fn EditorState.reveal(mut s: EditorState, line: u64, at_top: bool = false) {
     let at = std.num.min(line, s.line_count() - 1)
     if s.map.is_hidden(at) { editor_open_folds(mut s, [at]) }
     s.follows = false
+    s.reveals = .None
     s.glide = 0.0
     if s.id == 0 { s.reveals = .Some((at, at_top)); return }
     let row = s.map.line_row(at)

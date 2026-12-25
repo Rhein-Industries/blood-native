@@ -56,12 +56,13 @@ with `com.example.` packs, with a warning. A version looks like `1.2.0` or `1.2.
 
 `[window]` (`title`, `width`, `height`, smallest and largest size), `theme`, `tailwind`, `quit_mode`, `updater`,
 `[status_bar]`, `[launch_screen]`, `[web]` and `[android]` are keys too: the list is in `packages/bundler/read.blood`.
-The program that `blood-native` writes uses the name, `[window]`'s title, width and height, `appearance`, `theme`,
-`tailwind` and `assets`. Your code reads the rest with `app.About.settings()`, and the hosts do not act on all of it.
+The program that `blood-native` writes uses the id, the name, `[window]`'s title, width and height, `appearance`, `theme`,
+`tailwind`, `assets`, `quit_mode`, `single_instance`, `schemes`, `file_types`, the links, `data_dir` and `log_dir`. Your code reads the rest with
+`app.About.settings()`, and the hosts do not act on all of it. The id also names the window, so that the desktop shows the app's icon with it.
 
 `blood-native check` says what in the file cannot be used. An unknown key is left out with a warning. You can also fill in a `bundler.App` in code.
 
-`id` in `app.toml` and `id` of `system.App` should be the same.
+A program of your own that calls `system.run` gives the same `id` to `system.App`.
 
 ## Code that ships with the app
 

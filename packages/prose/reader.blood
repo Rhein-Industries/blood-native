@@ -29,14 +29,50 @@ namespace prose
     pub has_moved: bool = false
 }
 
+/// Something selected that the pointer is on: a click there sets the cursor, and dragging takes it to another place.
+@derive(Copy, Eq) pub struct Carry {
+    /// Where the pointer went down on the page.
+    pub from: layout.Point
+    /// The cursor that a click sets. None on an image, which stays selected.
+    pub click: Option<richtext.Selection> = .None
+    pub is_moving: bool = false
+    /// Where in the document it would go now. None where it cannot, or would be where it is.
+    pub to: Option<u64> = .None
+    /// It is copied, not moved.
+    pub copies: bool = false
+    /// Where the pointer is on the page, and how far above or below what can be seen.
+    pub now: layout.Point = layout.Point {}
+    pub beyond: f64 = 0.0
+}
+
+/// What is selected, for what is shown beside it.
+@derive(Copy, Eq, Show) pub enum Picked {
+    /// Nothing: a cursor in a text or between blocks.
+    Cursor
+    Text
+    /// A node as a whole, such as an image.
+    Node
+    /// Cells of a table.
+    Cells
+}
+
+/// The text that the cursor stands in, before and after it.
+@derive(Eq) pub struct CursorText { pub before: str, pub after: str }
+
 pub struct Reader {
     pub page: Page
     pub composing: Option<Composing> = .None
+    /// The text around the cursor when it began to compose.
+    pub composes_in: Option<CursorText> = .None
+    /// What was being composed when the app changed the text below it. The input method may still send it.
+    pub dropped: str = ""
+    pub dropped_at: f64 = 0.0
     pub drag: Option<Drag> = .None
     /// Where a finger went down, until it lifts or moves on to scroll.
     pub tap: Option<layout.Point> = .None
     pub resizing: Option<Resizing> = .None
     pub moving: Option<Moving> = .None
+    pub carry: Option<Carry> = .None
     /// The place that Up and Down keep going to, from the left.
     pub goal: Option<f64> = .None
     /// The revision that was shown last.
@@ -45,6 +81,10 @@ pub struct Reader {
     pub shows: Option<u64> = .None
     /// The cursor is to be brought into view although it did not move.
     pub reveals: bool = false
+    /// How large the box of the page was when it was drawn last, how high the window, and whether the cursor could be seen.
+    pub room: Option<layout.Size> = .None
+    pub window: f64 = 0.0
+    pub sees_cursor: bool = false
     /// When the cursor last moved: it blinks from then on.
     pub moved_at: f64 = 0.0
     /// When the page scrolls on under a pointer held beyond its edge.
@@ -55,13 +95,51 @@ pub struct Reader {
     pub pastes_text: bool = false
     /// Where in the document what is dragged over the page would go.
     pub drop_at: Option<u64> = .None
-    /// The part of the selected text that can be seen, on the page, for what is shown beside it.
+    /// The part of what is selected that can be seen, on the page, or where the cursor stands, for what is shown beside it.
     pub chosen: Option<layout.Rect> = .None
+    pub picked: Picked = .Cursor
     /// What the app was told last of the scroll place, the height of the page and what can be seen of it.
     pub told: Option<(f64, f64, f64)> = .None
 }
 
 pub fn Reader.new(theme: Theme) -> Reader { Reader { page: Page.new(theme) } }
+
+/// The text that the cursor stands in, to notice when somebody else changes it. None where there is no text.
+pub fn Editor.around_cursor(e: Editor) -> Option<CursorText> {
+    let at = e.doc().resolve(e.selection().head()) ?? return .None
+    if !at.parent().is_textblock() { return .None }
+    let start = at.start(at.depth)
+    let s = e.schema()
+    .Some(CursorText { before: e.doc().text_between(s, start, at.pos, "\n", .Some("\u{fffc}")), after: e.doc().text_between(s, at.pos, at.end(at.depth), "\n", .Some("\u{fffc}")) })
+}
+
+/// Whether the cursor still stands in the text that it was in: what was before it still ends what is before it now, and
+/// what was after it still starts what is after it. Another change of the block, or in another one, leaves that so.
+pub fn CursorText.is_in(a: CursorText, e: Editor) -> bool {
+    let now = e.around_cursor() ?? return false
+    now.before.ends_with(a.before) && now.after.starts_with(a.after)
+}
+
+/// Notes that the app has changed the text that was being composed in, or that nobody may write any more: what is
+/// composed goes nowhere. False while it goes on. `now` is in milliseconds.
+pub fn Reader.ends_composing(mut r: Reader, e: Editor, edits: bool, now: f64) -> bool {
+    let .Some(text) = r.composing else { return false }
+    let is_same = match r.composes_in { .Some(around) => around.is_in(e), .None => e.around_cursor().is_none() }
+    if edits && is_same { return false }
+    r.dropped = text.text.clone()
+    r.dropped_at = now
+    r.composing = .None
+    true
+}
+
+/// How long an input method may take to send what it was told to end, in milliseconds.
+priv const LATE_FOR: f64 = 400.0
+
+/// Whether a text that comes now is what was being composed when the app took that away.
+pub fn Reader.is_dropped(mut r: Reader, text: str, now: f64) -> bool {
+    let was = std.mem.take(mut r.dropped)
+    !was.is_empty() && was == text && now - r.dropped_at < LATE_FOR
+}
 
 /// The document as it looks while an input method is working: with the text it has so far in the place
 /// of the selection. None when nothing is composed.
@@ -80,6 +158,16 @@ pub fn Editor.composed(e: Editor, c: Composing) -> Option<Editor> {
     let out = e.clone()
     if !out.put(tr) { return .None }
     .Some(out)
+}
+
+/// Where what is selected would go when it is let go at `pos`. None where it does not fit, or where it is already unless
+/// that makes a copy.
+pub fn Editor.drop_point(e: Editor, pos: u64, copies: bool = false) -> Option<u64> {
+    let now = e.selection()
+    if now.is_empty() || (!copies && pos >= now.from() && pos <= now.to()) { return .None }
+    let to = richtext.drop_point(e.doc(), e.schema(), pos, now.content(e.doc())) ?? return .None
+    if !copies && to >= now.from() && to <= now.to() { return .None }
+    .Some(to)
 }
 
 /// The selection of a pointer that was pressed on `drag` and is now at `pos`.
@@ -104,7 +192,7 @@ pub fn Editor.moved_down(e: Editor, page: Page, to: richtext.Direction, by: f64,
         let from = (if is_node { page.bounds(selection.from(), std.num.max<u64>(selection.to(), selection.from())) } else { page.caret(head, side, measure) }) ?? layout.Rect {}
         let y = from.y + (if down { by } else { -by })
         // Beyond the ends it is the start or the end of the document.
-        if y < 0.0 || y > page.height { return if extend { stretched(doc, selection, (if down { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) }).head()) } else if down { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) } }
+        if y < page.lead || y > page.height - page.trail { return if extend { stretched(doc, selection, (if down { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) }).head()) } else if down { richtext.Selection.at_end(doc) } else { richtext.Selection.at_start(doc) } }
         target = page.hit(x, y, measure)
     } else {
         let from: Option<Spot> = if is_node { page.node_spot(if down { std.num.max<u64>(selection.to(), 1) - 1 } else { selection.from() }) } else { .None }

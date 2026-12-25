@@ -127,7 +127,7 @@ def names_in(text, known):
 
 
 # What an app grants: `base` brings the terminal, whose packages have C code and read the environment.
-GRANTS = {"base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true", "net": ", allow_ffi: true"}
+GRANTS = {"app": ", caps: [.Clock, .Env, .Fs, .Process], allow_ffi: true", "base": ", caps: [.Env], allow_ffi: true", "desktop": ", allow_ffi: true", "net": ", allow_ffi: true"}
 
 
 def sample_package(page, known):
@@ -246,7 +246,7 @@ def write_packages(known, check):
 # What the pages call the things whose methods an app uses.
 THINGS = {"v": ("native", "View"), "cx": ("native", "Cx"), "r": ("rig", "Rig"), "t": ("work", "Task")}
 # `app.toml` is a file and no name of the package `app`.
-ENDINGS = {"toml", "json", "js", "sh", "html", "wasm"}
+ENDINGS = {"toml", "json", "log", "js", "sh", "html", "wasm"}
 # On a page beside JavaScript, `app` is the app that its script started.
 OWN_APP = {"web/README.md"}
 
@@ -258,7 +258,7 @@ def public_names(known):
         names = out[name] = set()
         for f in (ROOT / folder).glob("*.blood"):
             if f.name.endswith("_tests.blood"): continue
-            names |= set(re.findall(r"^(?:@.*\) )?pub (?:fn|struct|enum|const|service|layer|bundle|trait|type) ([\w.]+)", f.read_text(), re.M))
+            names |= set(re.findall(r"^(?:@.*\) )?pub (?:shareable )?(?:extern )?(?:fn|struct|enum|const|service|layer|bundle|trait|type) ([\w.]+)", f.read_text(), re.M))
     return out
 
 
@@ -330,8 +330,8 @@ def check_versions(pages, files):
 # ---- a page and a gallery entry for each component ----
 
 # Files of base/ whose functions are described on the page of another one, and those that are no component.
-PART_OF = {"color_parts": "color-picker", "diff_thread": "diff-view", "rich_bubble": "rich-editor", "rich_places": "rich-editor",
-           "rich_toolbar": "rich-editor", "scrollbar": "scroll-area", "selectable": "selectable-text"}
+PART_OF = {"color_parts": "color-picker", "diff_thread": "diff-view", "rich_bubble": "rich-editor", "rich_places": "rich-editor", "rich_toolbar": "rich-editor",
+           "scrollbar": "scroll-area", "selectable": "selectable-text"}
 NO_COMPONENT = {"look"}  # `icon` is a drawing, and the index says how to use it
 
 

@@ -42,6 +42,11 @@ void bn_wake(void);
 void bn_start_hidden(void);
 uint32_t bn_starts_hidden(void);
 
+/* The id of the app, such as `com.acme.orders`, before bn_open. A desktop may find the app's name and icon by it: on
+ * Linux the window belongs to the desktop entry with this name. For a host: bn_app_id is NULL without one. */
+void bn_name_app(const uint8_t *id, size_t len);
+const char *bn_app_id(void);
+
 /* bn_next for the loop of an app. While it waits, the host may give the app a turn with bn_turn, which
  * calls `turn` with `app`. That returns whether the app wants to end. */
 size_t bn_wait(double ms, uint32_t (*turn)(void *app), void *app);

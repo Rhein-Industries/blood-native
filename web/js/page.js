@@ -6,7 +6,7 @@ import { Ev } from './wire.js'
 import { boxOf, selected } from './select.js'
 import { Disk } from './disk.js'
 import { Sockets } from './request.js'
-import { asks, tells, plain, readFiles } from './services.js'
+import { LARGEST, asks, tells, plain, readFiles } from './services.js'
 
 const toUtf8 = new TextEncoder()
 const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -134,11 +134,17 @@ export class Page {
       answer: (status, body, head, stage = 0, done = 0, total = 0) => {
         if (!this.running.has(ticket)) return
         if (!stage) this.running.delete(ticket)
+        if ((body?.byteLength ?? body?.length) > LARGEST) [status, body, head] = [0, 'the answer is too large for an app: more than 512 MB', []]
         if (name) this.send(name, body, status, { head, stage, done, total })
       },
     }
     this.running.add(ticket)
-    const failed = (error) => { if (name) ticket.answer(0, error.message); else console.warn(`native: ${error.message}`) }
+    const failed = (error) => {
+      // A function of the page may throw anything.
+      const why = error?.message || String(error)
+      if (name) ticket.answer(0, why)
+      else console.warn(`native: ${why}`)
+    }
     // At once, as browsers allow some of it only while a press is being worked on.
     try {
       const done = asks[what](this, ticket, args, bytes)

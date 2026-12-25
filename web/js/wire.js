@@ -172,9 +172,10 @@ export function readAccess(r) {
 
 /** Of what `Typing` in native/node.blood says only what a field tells of a paste: whether, whether it holds it back, and how large a file may be. */
 export function readTyping(r) {
-  r.part(17)
+  // The keyboard, then how return works, the colors and three flags.
+  const k = r.part(17)
   const tells = r.u32()
-  return { pastes: (tells & 8) !== 0, held: (tells & 16) !== 0, most: r.f64() || Infinity }
+  return { sends: k[7] === 1 || k[7] === 2, selects: (k[16] & 2) !== 0, pastes: (tells & 8) !== 0, held: (tells & 16) !== 0, most: r.f64() || Infinity }
 }
 
 const HEAD = 61

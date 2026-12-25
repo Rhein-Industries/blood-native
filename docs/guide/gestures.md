@@ -65,7 +65,7 @@ filled counts, if it has that name.
 | `v.on_pan(key, options)` | a drag |
 | `v.on_pinch(key)` | two fingers, a touchpad, or the wheel with Ctrl |
 | `v.on_wheel(key)` | each turn of the wheel; nothing around the node scrolls with it there |
-| `v.press_area(key, sides)` | lets a small node take presses beyond its edges; of the hosts, only Android's does this |
+| `v.press_area(key, sides)` | lets a small node take presses beyond its edges; the GTK, Windows, macOS and Android hosts do this |
 | `v.pointer_at(id)` | the fingers themselves, for a component that makes its own gesture |
 
 The secondary button and a long press for a menu are a different thing: they come as the menu gesture, which
@@ -155,13 +155,14 @@ what the core does with these events. It does not show that a platform sends the
 ## What differs per platform
 
 Gestures come from the pointer events of the host. The hosts do not all send the same. This table is read from the
-host code; no gesture in it was tried on a real touch screen or touchpad.
+host code; no gesture in it was tried on a real touch screen or touchpad. On Linux, fingers and touchpad gestures were
+made up in the checks.
 
 | Host | Fingers | Drag inside a scrolling list | Ctrl and wheel to `on_pinch` |
 |---|---|---|---|
-| Linux, GTK | sent as a mouse | the node keeps the pointer it takes | only with `v.on_wheel` on the node too |
+| Linux, GTK | mouse and fingers | shared | yes |
 | macOS | mouse and trackpad as a mouse | the node keeps the pointer | yes |
-| Windows | mouse and fingers | shared | only with `on_wheel` too |
+| Windows | mouse and fingers | shared | yes |
 | Android | fingers | shared | only with `on_wheel` too |
 | iOS | fingers | the node keeps the finger | only with `on_wheel` too |
 | Web | the first finger or the mouse, as a mouse | the node keeps it, and the browser does not scroll from there | only with `on_wheel` too |
@@ -170,8 +171,7 @@ host code; no gesture in it was tried on a real touch screen or touchpad.
 - "Keeps the pointer" means that a node with `on_pan`, `on_pinch`, `on_long_press` or `pointer_at` takes a finger that
   goes down on it from scrolling. On the web and on iOS, think before you put a long press on every row of a long list.
 - The web host passes on one pointer, so two fingers do not pinch there.
-- The macOS host passes the pinch and the turn of a trackpad to `on_pinch`; it was never run on a Mac. The others report
-  no pinch of a touchpad as such.
+- The GTK and macOS hosts pass the pinch of a touchpad to `on_pinch`. The macOS host was never run on a Mac.
 - A GTK app never sees `env.touch`: see [Device and environment](device-and-environment.md#what-each-host-reports).
 
 ## Traps

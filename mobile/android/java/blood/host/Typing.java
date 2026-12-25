@@ -4,6 +4,7 @@ package blood.host;
 
 import android.graphics.Matrix;
 import android.graphics.RectF;
+import android.icu.text.BreakIterator;
 import android.text.InputType;
 import android.text.Spanned;
 import android.text.style.BackgroundColorSpan;
@@ -14,6 +15,7 @@ import android.view.inputmethod.CursorAnchorInfo;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 
 /**
  * Lets the keyboard on the screen type into a node that draws its text itself, such as an editor or a
@@ -21,12 +23,14 @@ import java.nio.charset.StandardCharsets;
  * says what it types and composes, and takes back single letters with the key for that.
  */
 final class Typing extends BaseInputConnection {
-    /** No keyboard takes back more than this at once. */
-    private static final int MOST = 10000;
+    /** Each letter taken back is a key that the app hears of. One that asks for all there is must not hold up the app for long. */
+    private static final int MOST = 1000;
 
     private final NodeView node;
     /** What is being composed, and not part of the text yet. */
     private String composing = "";
+    /** What was typed last, as far as nothing else has happened since: keyboards take back what they know of. */
+    private String latest = "";
     /** The keyboard wants to hear where the cursor is whenever it moves. */
     private boolean follows;
 
@@ -44,6 +48,10 @@ final class Typing extends BaseInputConnection {
     /** Whether the node is typed into by another keyboard now, or by none. */
     private boolean over() {
         return node.typing != this || node.dead || node.off() || (node.wants & Wire.WANTS_TEXT) == 0;
+    }
+
+    boolean isComposing() {
+        return !composing.isEmpty();
     }
 
     private void compose(String text, int from, int to) {
@@ -81,8 +89,16 @@ final class Typing extends BaseInputConnection {
         return true;
     }
 
+    /** The cursor may be anywhere now. */
+    void forget() {
+        latest = "";
+    }
+
     /** Line breaks are the key for them, as a hardware keyboard has it. */
     private void type(String text) {
+        text = text.replace("\r\n", "\n").replace('\r', '\n');
+        latest += text;
+        if (latest.length() > MOST) latest = latest.substring(latest.length() - MOST);
         for (int from = 0; from < text.length(); ) {
             int to = text.indexOf('\n', from);
             if (to == from) {
@@ -114,27 +130,56 @@ final class Typing extends BaseInputConnection {
     @Override public boolean setSelection(int from, int to) { return true; }
 
     @Override public boolean deleteSurroundingText(int before, int after) {
+        return delete(before, after, false);
+    }
+
+    @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
+        return delete(before, after, true);
+    }
+
+    /**
+     * Keyboards count in the units of Java's texts, and the key takes back a whole letter: an emoji is one press and
+     * two units or more. Of a letter that nobody has typed here nothing is known, and each counts as one.
+     */
+    private boolean delete(int before, int after, boolean points) {
         if (over()) return false;
-        for (int i = 0; i < Math.min(before, MOST); i++) node.app.pressKey(node, "Backspace", 0);
+        before = Math.min(before, MOST);
+        while (before > 0) {
+            before -= points ? latest.codePointCount(last(), latest.length()) : latest.length() - last();
+            if (latest.isEmpty()) before--;
+            back();
+        }
         for (int i = 0; i < Math.min(after, MOST); i++) node.app.pressKey(node, "Delete", 0);
         node.app.flush();
         return true;
     }
 
-    @Override public boolean deleteSurroundingTextInCodePoints(int before, int after) {
-        return deleteSurroundingText(before, after);
+    /** Where the last letter of {@link #latest} starts. */
+    private int last() {
+        BreakIterator letters = BreakIterator.getCharacterInstance(Locale.ROOT);
+        letters.setText(latest);
+        letters.last();
+        return Math.max(0, letters.previous());
+    }
+
+    private void back() {
+        latest = latest.substring(0, last());
+        node.app.pressKey(node, "Backspace", 0);
     }
 
     @Override public boolean sendKeyEvent(KeyEvent e) {
         if (over()) return false;
         finishComposingText();
+        String rest = e.getKeyCode() == KeyEvent.KEYCODE_DEL && e.getAction() == KeyEvent.ACTION_DOWN ? latest.substring(0, last()) : latest;
         node.app.dispatchKeyEvent(e);
+        if (e.getKeyCode() == KeyEvent.KEYCODE_DEL) latest = rest;
         return true;
     }
 
     @Override public boolean performEditorAction(int action) {
         if (over()) return false;
         finishComposingText();
+        forget();
         node.app.pressKey(node, "Enter", 0);
         node.app.flush();
         return true;
@@ -143,6 +188,7 @@ final class Typing extends BaseInputConnection {
     /** From the bar for editing that some keyboards have. */
     @Override public boolean performContextMenuAction(int id) {
         if (over()) return false;
+        forget();
         if (id == android.R.id.paste || id == android.R.id.pasteAsPlainText) node.app.paste(node);
         else if (id == android.R.id.copy) node.app.pressKey(node, "c", Wire.CTRL);
         else if (id == android.R.id.cut) node.app.pressKey(node, "x", Wire.CTRL);

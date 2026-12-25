@@ -1,6 +1,7 @@
 package blood.host;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -23,6 +24,8 @@ import android.widget.TextView;
  */
 public class AppActivity extends Activity {
     private static final String STATE = "blood.host.state", MARKS = "blood.host.marks";
+
+    private static final int MOST = 500_000;
 
     private AppView view;
     /** What the app last gave to be started with, and nothing if it could not even start with that. */
@@ -66,6 +69,15 @@ public class AppActivity extends Activity {
         Kept kept = (Kept) getLastNonConfigurationInstance();
         last = saved != null ? saved.getByteArray(STATE) : null;
         if (kept != null) show(kept.program, kept.marks); else begin(saved != null ? saved.getBundle(MARKS) : null);
+        // An activity that Android makes again gets the intent of the first.
+        if (saved == null && view != null) view.receive(getIntent());
+    }
+
+    /** What comes while the app runs: a link, a file, a notification that was pressed. See {@link AppView#receive}. */
+    @Override protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (view != null) view.receive(intent);
     }
 
     private void begin(Bundle marks) {
@@ -152,6 +164,11 @@ public class AppActivity extends Activity {
             }
             out.putBundle(MARKS, view.saveMarks());
         }
+        // Android ends an app that hands over more than about a megabyte.
+        if (last != null && last.length > MOST) {
+            Log.e("blood", "the app wants to keep " + last.length + " bytes, and Android keeps no more than " + MOST + " for it: nothing is kept");
+            last = null;
+        }
         out.putByteArray(STATE, last);
     }
 
@@ -165,6 +182,7 @@ public class AppActivity extends Activity {
         boolean over = view.hasStopped();
         view.close();
         if (over || isChangingConfigurations()) return;
+        Phone.forget(this, view.program());
         try {
             view.program().stop();
         } catch (Trap e) {

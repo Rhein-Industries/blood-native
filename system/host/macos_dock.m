@@ -113,9 +113,10 @@ void sys_dock_stop(void) {
 
 /* ---- starting at login ---- */
 
-static void tell_autostart(NSString *tag, BOOL on) {
+static void tell_autostart(NSString *tag, BOOL on, BOOL waits) {
     NSMutableData *o = sys_event(BN_TELL_AUTOSTART, tag);
     sys_put_u8(o, on);
+    sys_put_u8(o, waits);
     sys_tell(o);
 }
 
@@ -132,7 +133,7 @@ API_AVAILABLE(macos(13.0)) static void set_autostart(NSString *tag, uint8_t set)
     if (set == 2 && now == SMAppServiceStatusRequiresApproval) {
         sys_failed(tag, BN_NO_DENIED, @"the person has to allow it first, in the system's settings under Login Items");
     } else if (ok || now == (set == 2 ? SMAppServiceStatusEnabled : SMAppServiceStatusNotRegistered) || (set == 1 && now == SMAppServiceStatusNotFound && ours && e.code == 6)) {
-        tell_autostart(tag, now == SMAppServiceStatusEnabled);
+        tell_autostart(tag, now == SMAppServiceStatusEnabled, now == SMAppServiceStatusRequiresApproval);
     } else {
         BOOL refused = ours && (e.code == 1 || e.code == 3 || e.code == 4 || e.code == 11);
         sys_failed(tag, refused ? BN_NO_DENIED : BN_NO_BROKEN, [NSString stringWithFormat:@"%@ (%@ %ld)", e.localizedDescription, e.domain, (long)e.code]);

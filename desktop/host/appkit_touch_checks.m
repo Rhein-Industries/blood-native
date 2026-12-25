@@ -55,6 +55,10 @@ static void buttons(void) {
     /* One whose release went elsewhere is taken back. */
     mouse(NSEventTypeRightMouseDown, 20, 20, 1); mouse(NSEventTypeRightMouseDown, 20, 20, 1); mouse(NSEventTypeRightMouseUp, 20, 20, 1); run(1);
     CHECK(number_of(BN_EV_POINTER) == 4); CHECK(phase_of(nth(BN_EV_POINTER, 1)) == BN_POINTER_CANCEL); CHECK(button_in(nth(BN_EV_POINTER, 1)) == 2);
+    /* Who only follows the second button hears nothing of the first. */
+    begin(); make(5, 1, 4, 0, 300, 10, 50, 50); wants(5, BN_WANTS_PRESS); apply(); run(1);
+    mouse(NSEventTypeLeftMouseDown, 310, 20, 1); mouse(NSEventTypeRightMouseDown, 220, 20, 1); mouse(NSEventTypeLeftMouseDragged, 225, 20, 1); mouse(NSEventTypeLeftMouseUp, 225, 20, 1); mouse(NSEventTypeRightMouseUp, 225, 20, 1); run(1);
+    CHECK(number_of(BN_EV_POINTER) == 2); for (int i = 0; i < 2; i++) CHECK(button_in(nth(BN_EV_POINTER, i)) == 2);
 #ifndef GNUSTEP
     [NSApp sendEvent:other(NSEventTypeOtherMouseDown, 300, 250, 3)]; [NSApp sendEvent:other(NSEventTypeOtherMouseUp, 300, 250, 3)]; run(1);
     CHECK(number_of(BN_EV_POINTER) == 2); CHECK(nth(BN_EV_POINTER, 0)->id == 1); CHECK(button_in(nth(BN_EV_POINTER, 0)) == 3);
@@ -218,10 +222,44 @@ static void wheels(void) {
     begin(); order(BN_OP_SCROLL_TO); u64(3); f32(0); f32(70); u8(0); apply();
     CHECK(bn_scrolled(bn_find(3)).y == 70);
     /* What wants the wheel itself. */
-    begin(); wants(3, BN_WANTS_WHEEL); apply(); run(1);
+    begin(); wants(3, BN_WANTS_WHEEL); apply(); run(220);
     bn_wheel((BnTurn){.at = spot(50, 50), .dx = 2, .dy = -3, .mods = NSEventModifierFlagShift}); run(1);
     CHECK(event(BN_EV_WHEEL, 3)->a == -2); CHECK(event(BN_EV_WHEEL, 3)->b == 3); CHECK(event(BN_EV_WHEEL, 3)->c == 0); CHECK(event(BN_EV_WHEEL, 3)->mods == BN_SHIFT);
     CHECK(strstr(event(BN_EV_WHEEL, 3)->text, "\x1f" "50\x1f" "50") != NULL);
+}
+
+/* Steps that follow each other are one movement, wherever the pointer is by then. */
+static void one_movement(void) {
+    area(2, (BnScroll){.wheel = 40}, 0);
+    make(3, 2, 0, BN_KIND_SCROLL, 0, 0, 200, 80); scrolls(3, 0, 1, (BnScroll){.wheel = 40}); order(BN_OP_EXTENT); u64(3); f32(200); f32(150);
+    apply(); run(10);
+    BNView *out = bn_find(2), *in = bn_find(3);
+    for (int i = 0; i < 4; i++) notch(-1);
+    CHECK(bn_scrolled(in).y == 70); CHECK(bn_scrolled(out).y == 0); /* its end holds the rest back */
+    run(230); notch(-1); run(1);
+    CHECK(bn_scrolled(out).y == 40);
+    /* The inner one is under the pointer again and has a way to go, but this goes on. */
+    begin(); order(BN_OP_SCROLL_TO); u64(3); f32(0); f32(0); u8(0); apply();
+    notch(-1);
+    CHECK(bn_scrolled(out).y == 80); CHECK(bn_scrolled(in).y == 0);
+    begin(); take_away(3); apply(); run(230);
+    /* It goes in the middle of one. */
+    begin(); make(4, 2, 0, BN_KIND_SCROLL, 0, 0, 200, 300); scrolls(4, 0, 1, (BnScroll){.wheel = 40}); order(BN_OP_EXTENT); u64(4); f32(200); f32(900); apply();
+    notch(-1);
+    CHECK(bn_scrolled(bn_find(4)).y == 40);
+    begin(); take_away(4); apply();
+    notch(-1);
+    CHECK(bn_scrolled(out).y == 120);
+    /* What only goes sideways goes with the wheel, too, where nothing around it goes up and down. */
+    begin(); take_away(2); make(5, 1, 0, BN_KIND_SCROLL, 0, 0, 200, 100); scrolls(5, 1, 0, (BnScroll){.wheel = 40}); order(BN_OP_EXTENT); u64(5); f32(900); f32(100); apply(); run(1);
+    notch(-1); notch(-1);
+    CHECK(bn_scrolled(bn_find(5)).x == 80);
+    bn_wheel((BnTurn){.at = spot(50, 50), .dx = -1}); run(1);
+    CHECK(bn_scrolled(bn_find(5)).x == 120);
+    begin(); take_away(5); area(6, (BnScroll){.wheel = 40}, 0);
+    make(7, 6, 0, BN_KIND_SCROLL, 0, 0, 200, 80); scrolls(7, 1, 0, (BnScroll){.wheel = 40}); order(BN_OP_EXTENT); u64(7); f32(900); f32(80); apply(); run(230);
+    notch(-1);
+    CHECK(bn_scrolled(bn_find(6)).y == 40); CHECK(bn_scrolled(bn_find(7)).x == 0);
 }
 
 static void flings(void) {
@@ -365,5 +403,5 @@ static void zooming(void) {
 
 const Check touch_checks[] = {
     {"buttons", buttons}, {"shared pointer", shared_pointer}, {"press areas", press_areas}, {"leaving a field", leaving_a_field},
-    {"scroll states", scroll_states}, {"wheels", wheels}, {"flings", flings}, {"sticking", sticking}, {"pinching", pinching}, {"zooming", zooming},
+    {"scroll states", scroll_states}, {"wheels", wheels}, {"one movement", one_movement}, {"flings", flings}, {"sticking", sticking}, {"pinching", pinching}, {"zooming", zooming},
     {NULL, NULL}};

@@ -72,7 +72,8 @@ enum {
     BN_ASK_SAVE = 2,
     BN_ASK_OPEN_PATH = 3, /* text path */
     BN_ASK_REVEAL = 4,    /* text path */
-    BN_ASK_TRASH = 5,     /* text path */
+    /* text path; flag "say where it went": then FILES with that one path, where the system says it, else DONE */
+    BN_ASK_TRASH = 5,
     BN_ASK_OPEN_URL = 6,  /* text URL, one that is safe to open: Blood refuses `file:` and the like */
     /* text title, text, texts buttons, u32 cancel button, u32 preferred one; flag "field", and if it is 1 text
      * content, text shown while it is empty, flag "hidden", flag "needed"; u32 the button that loses something; flag "as a list of
@@ -167,7 +168,8 @@ enum {
     BN_TELL_TEXT = 5,   /* flag, and if it is 1 what COPY has */
     BN_TELL_IMAGE = 6,  /* flag, and if it is 1 what COPY_IMAGE has */
     BN_TELL_HAS = 7,    /* flag */
-    BN_TELL_AUTOSTART = 8, /* flag. Made in Blood where the setting is a file */
+    /* flag on; flag "waits for the person to allow it", which may be left out. Made in Blood where the setting is a file */
+    BN_TELL_AUTOSTART = 8,
     BN_TELL_RECENT = 9, /* a count and so many files, each text path, MIME type, f64 milliseconds since 1970 */
     BN_TELL_SHORTCUT_READY = 10, /* text: the keys as people read them */
     BN_TELL_NOTICE_PRESSED = 11, /* text: the button's id, empty for the notification itself */

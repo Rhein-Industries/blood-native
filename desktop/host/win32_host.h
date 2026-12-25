@@ -417,6 +417,7 @@ void bn_press_at(BnView *v, float x, float y, int clicks, int finger); /* 0: the
 int bn_count_clicks(float x, float y, int button);
 void bn_leave_field(const BnView *hit);
 void bn_select_none(void);
+void bn_selection_ends(const BnView *hit); /* the user pressed there, which ends it unless that is a control */
 BOOL bn_open_menu(BnView *hit, float x, float y); /* the innermost one around what was hit */
 BnView *bn_bar_at(BnView *v, float x, float y, BOOL *across);
 BnView *bn_hears_pointer(BnView *hit); /* the innermost view around it that is told of this press */

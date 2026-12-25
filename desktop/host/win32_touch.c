@@ -279,7 +279,7 @@ static void taps(Finger *f) {
     BOOL here = press && bn_view_holds(press, bn_local(press, f->x, f->y));
     if (press ? !here : hypotf(f->x - f->from_x, f->y - f->from_y) >= SLOP) return;
     bn_type_end();
-    if (!(hit->para && press == hit)) bn_select_none();
+    if (!(hit->para && press == hit)) bn_selection_ends(hit);
     bn_leave_field(hit);
     BOOL focused = FALSE;
     for (BnView *v = hit; v && v != bn_host.stage && !focused; v = v->parent) {

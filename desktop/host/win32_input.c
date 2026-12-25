@@ -371,6 +371,19 @@ void bn_select_none(void) {
     selected = NULL;
 }
 
+/* Whether a press on `hit` leaves the text that is selected as it is: it is on a control, which may be about that text,
+ * as a button that copies it. What uses the pointer or the keys itself, and an empty place, end it. */
+static BOOL keeps_selection(const BnView *hit) {
+    for (const BnView *v = hit; v && v != bn_host.stage; v = v->parent) {
+        if (v->edit || (v->para && bn_para_selectable(v->para)) || (v->wants & BN_WANTS_POINTER && !v->shares)) return FALSE;
+        if (v->control || v->wants & BN_WANTS_PRESS) return TRUE;
+        if (v->wants & BN_FOCUSABLE) return FALSE;
+    }
+    return FALSE;
+}
+
+void bn_selection_ends(const BnView *hit) { if (!keeps_selection(hit)) bn_select_none(); }
+
 BOOL bn_copy(const WCHAR *text, int len) {
     if (len < 0) len = (int)wcslen(text);
     /* Other programs keep the clipboard only for a moment. */
@@ -832,12 +845,11 @@ void bn_mouse_down(int button, float x, float y) {
     BOOL across = FALSE, focused = FALSE;
     BnView *bar = bn_bar_at(hit, x, y, &across);
     if (bar) {
-        bn_select_none();
         start_bar(bar, across, x, y);
         if (held.bar) { held.from = bar; SetCapture(w); bn_redraw(bar); }
         return;
     }
-    if (!(hit->para && hit == selected)) bn_select_none();
+    if (!(hit->para && hit == selected)) bn_selection_ends(hit);
     bn_leave_field(hit);
     held.clicks = clicks;
     BnView *drag = bn_hears_pointer(hit);

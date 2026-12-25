@@ -870,6 +870,36 @@ static void more_in_fields(void) {
     remove_all();
 }
 
+/* A button may be about the text that is selected, such as one that copies it. */
+static void selection_kept(void) {
+    remove_all();
+    begin();
+    create(1, 0, 0, BN_KIND_SCROLL, 0); frame(1, 0, 0, 300, 300); scroller(1, 0, 1, 300, 900);
+    create(2, 1, 0, BN_KIND_TEXT, 0); frame(2, 10, 10, 200, 30);
+    op(BN_OP_CONTENT, 2);
+    size_t at = open_part();
+    put8(0); put32(0); put8(1); put8(1); put32(1); puts_("Quoted"); puts_(""); style(0x202020ff, 14);
+    close_part(at);
+    create(3, 1, 2, BN_KIND_VIEW, 0); frame(3, 10, 60, 100, 30); wants(3, BN_WANTS_PRESS | BN_FOCUSABLE);
+    create(4, 1, 3, BN_KIND_VIEW, 0); frame(4, 10, 100, 100, 30); wants(4, BN_FOCUSABLE | BN_WANTS_KEYS);
+    end();
+    static const struct { float x, y; BOOL finger, kept; const char *what; } presses[] = {
+        {50, 75, FALSE, TRUE, "a press on a button leaves a text selected"}, {50, 75, TRUE, TRUE, "so does a tap on one"}, {294, 20, FALSE, TRUE, "and taking hold of the scroll bar"},
+        {50, 115, FALSE, FALSE, "one on what takes the keys ends it"}, {50, 200, FALSE, FALSE, "as one beside everything does"}, {50, 200, TRUE, FALSE, "and a tap there"}};
+    for (size_t i = 0; i < ARRAYSIZE(presses); i++) {
+        Sleep(600);
+        hand_to(30, 20);
+        for (int k = 0; k < 2; k++) { send(MOUSEEVENTF_LEFTDOWN, 0, 0, 0); send(MOUSEEVENTF_LEFTUP, 0, 0, 0); }
+        heard();
+        if (presses[i].finger) { bn_finger(1, 0, presses[i].x, presses[i].y, NULL); bn_finger(1, 2, presses[i].x, presses[i].y, NULL); } else click_at(presses[i].x, presses[i].y);
+        heard();
+        UINT32 from = 0, to = 0;
+        BOOL is = bn_para_selection(bn_find(2)->para, &from, &to) && to - from == 6;
+        check(presses[i].what, is == presses[i].kept, "%u to %u", from, to);
+    }
+    remove_all();
+}
+
 /* ---- what comes from other programs ---- */
 
 static HGLOBAL memory(const void *p, size_t n) {
@@ -1172,6 +1202,7 @@ void page_hands(void) {
     contacts();
     four_fingers();
     more_in_fields();
+    selection_kept();
     pasted();
     broken_goods();
     dropped();

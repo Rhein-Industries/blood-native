@@ -1,6 +1,7 @@
 // Ported from nsh crates/nsh-platform-ios/src/{input,text_input}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* UIKit's own text fields and text views, without borders of their own: the node draws those. What
- * the app changes here never comes back as an event, for which `silent` is there. */
+ * the app changes here never comes back as an event, for which `silent` is there. uikit_typing.m has the keyboard, the
+ * menus and pasting. */
 #import "uikit_host.h"
 #include <math.h>
 
@@ -42,18 +43,58 @@ static NSString *allowed(NSString *old, NSRange range, NSString *s, uint32_t mos
     - (void)pressesEnded:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { if (!bn_presses(p, NO, self)) [super pressesEnded:p withEvent:e]; } \
     - (void)pressesCancelled:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { bn_let_keys_go(); [super pressesCancelled:p withEvent:e]; }
 
+static BOOL measures; /* somebody asks where the caret is, also if it does not show */
+
+/* What both kinds of fields do in ways of their own. A key that deletes does nothing in an empty one, which nobody else would
+ * tell the app. */
+#define TYPES_FOR_THE_APP \
+    - (CGRect)caretRectForPosition:(UITextPosition *)p { BNView *v = bn_owner(self); return v && v->typing.hide_caret && !measures ? CGRectZero : [super caretRectForPosition:p]; } \
+    - (void)deleteBackward { BNView *v = bn_owner(self); if (v && !v->silent && !self.hasText) bn_say_typing(v, @"Backspace"); [super deleteBackward]; } \
+    - (BOOL)canPerformAction:(SEL)a withSender:(id)sender { BNView *v = bn_owner(self); return (a == @selector(paste:) && v && bn_can_paste(v)) || [super canPerformAction:a withSender:sender]; } \
+    - (void)paste:(id)sender { \
+        BNView *v = bn_owner(self); \
+        if (v && bn_paste(v)) return; \
+        if (v) v->inserting = YES; \
+        [super paste:sender]; \
+        if (v) v->inserting = NO; \
+    }
+
 @interface BNField : UITextField
 @end
 @implementation BNField
 BN_TELLS_FOCUS
 HEARS_KEYS
+TYPES_FOR_THE_APP
 @end
 
-@interface BNArea : UITextView
+@interface BNArea : UITextView {
+@public
+    BOOL breaks; /* the line, whatever return does otherwise */
+}
 @end
 @implementation BNArea
 BN_TELLS_FOCUS
 HEARS_KEYS
+TYPES_FOR_THE_APP
+/* Where return sends, Shift or Option with it on a keyboard that is attached still breaks the line. */
+- (NSArray<UIKeyCommand *> *)keyCommands {
+    static NSArray<UIKeyCommand *> *all;
+    BNView *v = bn_owner(self);
+    if (!v || !bn_sends_by_return(v)) return [super keyCommands];
+    if (!all) {
+        UIKeyCommand *shift = [UIKeyCommand keyCommandWithInput:@"\r" modifierFlags:UIKeyModifierShift action:@selector(breakLine:)];
+        UIKeyCommand *option = [UIKeyCommand keyCommandWithInput:@"\r" modifierFlags:UIKeyModifierAlternate action:@selector(breakLine:)];
+        shift.wantsPriorityOverSystemBehavior = option.wantsPriorityOverSystemBehavior = YES;
+        all = @[shift, option];
+    }
+    return all;
+}
+- (void)breakLine:(id)sender {
+    (void)sender;
+    breaks = YES;
+    [self insertText:@"\n"];
+    breaks = NO;
+}
 @end
 
 void bn_set_inner(BNView *v, UIView *inner) {
@@ -89,6 +130,13 @@ static void choose(UIView<UITextInput> *t, NSRange r) {
 }
 
 static BOOL composing(BNView *v) { return editor_of(v).markedTextRange != nil; }
+BOOL bn_composes(BNView *v) { return v->edit && composing(v); }
+
+/* What an input method has so far. */
+static NSString *composed(BNView *v) {
+    UITextRange *m = editor_of(v).markedTextRange;
+    return m ? [editor_of(v) textInRange:m] ?: @"" : @"";
+}
 
 /* What an input method shows while it is at work does not belong to the text yet. */
 static NSString *text_of(BNView *v) {
@@ -128,10 +176,29 @@ static void say_selection(BNView *v) {
 }
 
 static void selection_changed(BNView *v) {
-    if (v->silent || bn_applying || !v->edit || composing(v)) return;
+    if (v->silent || (bn_applying && !bn_as_user) || !v->edit || composing(v)) return;
     if (v->edit.isFirstResponder) v->caret = caret_of(v);
     /* In the middle of a change: `edited` tells of both. */
-    if ([text_of(v) isEqual:v->known]) say_selection(v);
+    if (![text_of(v) isEqual:v->known]) return;
+    say_selection(v);
+    bn_caret_moved(v);
+}
+
+NSString *bn_selected_text(BNView *v) {
+    UITextRange *r = v->edit ? editor_of(v).selectedTextRange : nil;
+    return r ? [editor_of(v) textInRange:r] ?: @"" : @"";
+}
+
+void bn_caret_moved(BNView *v) {
+    UITextRange *r = v->typing.tells & BN_TELLS_CARET && v->edit.isFirstResponder ? editor_of(v).selectedTextRange : nil;
+    if (!r) return;
+    measures = YES;
+    CGRect at = [v convertRect:[editor_of(v) caretRectForPosition:r.end] fromView:v->edit];
+    measures = NO;
+    BOOL known = !CGRectIsNull(at) && isfinite(at.origin.x) && isfinite(at.origin.y) && isfinite(at.size.width) && isfinite(at.size.height);
+    if (!known || CGRectEqualToRect(at, v->told_caret)) return;
+    v->told_caret = at;
+    bn_say(v, (BnEvent){.kind = BN_EV_CARET, .a = at.origin.x, .b = at.origin.y, .c = at.size.width, .d = at.size.height});
 }
 
 /* What an input method ends with is not cut while it is at work. */
@@ -150,11 +217,13 @@ static void keep_length(BNView *v) {
 static void edited(BNView *v) {
     if (!v->edit || v->silent) return;
     if (v->hint) { bn_view_change(v, YES); bn_view_flush(); }
-    if (composing(v)) return;
+    if (composing(v)) { bn_say_composing(v, composed(v)); bn_caret_moved(v); return; }
+    if (v->dress_late) bn_dress(v);
     keep_length(v);
     v->caret = caret_of(v);
     NSString *s = text_of(v);
     if ([s isEqual:v->known]) {
+        bn_say_composing(v, @"");
         /* What was composed is given up, and the app's text can go in now. */
         if (v->held) dispatch_async(dispatch_get_main_queue(), ^{ bn_run(); });
         return;
@@ -164,6 +233,8 @@ static void edited(BNView *v) {
     v->held = nil;
     bn_say(v, (BnEvent){.kind = BN_EV_TEXT, .text = s.UTF8String});
     say_selection(v);
+    bn_say_composing(v, @"");
+    bn_caret_moved(v);
 }
 
 /* Returns whether UIKit may make the change itself. */
@@ -172,6 +243,11 @@ static BOOL may_change(BNView *v, NSRange range, NSString *s) {
     if (v->read_only) return NO;
     /* An input method is still at work: what it ends with is looked at then. */
     if (composing(v)) return YES;
+    BOOL enter = [s isEqual:@"\n"];
+    if (!v->inserting) {
+        if (s.length || range.length) bn_say_typing(v, enter ? @"Enter" : s.length ? s : @"Backspace");
+        if (enter && area_of(v) && !area_of(v)->breaks && bn_sends_by_return(v)) { bn_say(v, (BnEvent){.kind = BN_EV_SUBMIT}); return NO; }
+    }
     NSString *old = raw_text(v);
     if (NSMaxRange(range) > old.length) return YES;
     NSString *part = allowed(old, range, s, v->max_len, v->one_line);
@@ -191,10 +267,16 @@ static BOOL may_change(BNView *v, NSRange range, NSString *s) {
 - (void)textFieldDidChangeSelection:(UITextField *)t { (void)t; selection_changed(self); }
 - (void)textChanged:(id)sender { (void)sender; edited(self); }
 /* Whether the keyboard goes away then is for the app to say. */
-- (BOOL)textFieldShouldReturn:(UITextField *)t { (void)t; bn_say(self, (BnEvent){.kind = BN_EV_SUBMIT}); return NO; }
+- (BOOL)textFieldShouldReturn:(UITextField *)t { (void)t; bn_say_typing(self, @"Enter"); bn_say(self, (BnEvent){.kind = BN_EV_SUBMIT}); return NO; }
+- (void)textFieldDidBeginEditing:(UITextField *)t { (void)t; bn_select_if_asked(self); }
+- (UIMenu *)textField:(UITextField *)t editMenuForCharactersInRange:(NSRange)r suggestedActions:(NSArray<UIMenuElement *> *)s { (void)t, (void)r; return bn_menu_with_own(self, s, bn_selected_text(self)); }
 - (BOOL)textView:(UITextView *)t shouldChangeTextInRange:(NSRange)r replacementText:(NSString *)s { (void)t; return may_change(self, r, s); }
 - (void)textViewDidChange:(UITextView *)t { (void)t; edited(self); }
 - (void)textViewDidChangeSelection:(UITextView *)t { (void)t; selection_changed(self); }
+- (void)textViewDidBeginEditing:(UITextView *)t { (void)t; bn_select_if_asked(self); }
+- (UIMenu *)textView:(UITextView *)t editMenuForTextInRange:(NSRange)r suggestedActions:(NSArray<UIMenuElement *> *)s { (void)t, (void)r; return bn_menu_with_own(self, s, bn_selected_text(self)); }
+/* Of a text of several lines that has more than it shows. */
+- (void)scrollViewDidScroll:(UIScrollView *)s { (void)s; if (edit && !silent) bn_caret_moved(self); }
 @end
 
 /* ---- what the app wants ---- */
@@ -258,54 +340,6 @@ static NSMutableDictionary *attributes(const BnField *f) {
     return a;
 }
 
-/* The keyboard for what is typed. A keyboard that is up already has to be asked for anew. */
-static void set_keyboard(BNView *v, uint8_t purpose) {
-    enum { TEXT, PASSWORD, EMAIL, NUMBER, PHONE, URL, SEARCH };
-    /* The one for decimals has no minus sign. */
-    static const UIKeyboardType boards[] = {UIKeyboardTypeDefault, UIKeyboardTypeDefault, UIKeyboardTypeEmailAddress, UIKeyboardTypeNumbersAndPunctuation, UIKeyboardTypePhonePad, UIKeyboardTypeURL, UIKeyboardTypeDefault};
-    UITextContentType what = purpose == PASSWORD ? UITextContentTypePassword : purpose == EMAIL ? UITextContentTypeEmailAddress : purpose == PHONE ? UITextContentTypeTelephoneNumber : purpose == URL ? UITextContentTypeURL : nil;
-    UIKeyboardType board = purpose < sizeof boards / sizeof *boards ? boards[purpose] : UIKeyboardTypeDefault;
-    BOOL prose = purpose == TEXT || purpose == SEARCH;
-    UIReturnKeyType enter = purpose == SEARCH ? UIReturnKeySearch : UIReturnKeyDefault;
-    BNField *f = field_of(v);
-    BNArea *a = area_of(v);
-    BOOL secret = purpose == PASSWORD && f != nil;
-    BOOL same = f ? f.keyboardType == board && f.secureTextEntry == secret && f.returnKeyType == enter && (f.inputView != nil) == v->read_only : a.keyboardType == board;
-    if (same) return;
-    if (f) {
-        f.keyboardType = board;
-        f.returnKeyType = enter;
-        f.textContentType = what;
-        f.autocapitalizationType = purpose == TEXT ? UITextAutocapitalizationTypeSentences : UITextAutocapitalizationTypeNone;
-        f.autocorrectionType = prose ? UITextAutocorrectionTypeDefault : UITextAutocorrectionTypeNo;
-        f.spellCheckingType = prose ? UITextSpellCheckingTypeDefault : UITextSpellCheckingTypeNo;
-        f.smartQuotesType = prose ? UITextSmartQuotesTypeDefault : UITextSmartQuotesTypeNo;
-        f.smartDashesType = prose ? UITextSmartDashesTypeDefault : UITextSmartDashesTypeNo;
-        /* What cannot be changed can still be selected and copied, for which no keyboard comes up. */
-        f.inputView = v->read_only ? [UIView new] : nil;
-        if (f.secureTextEntry != secret) {
-            /* UIKit throws away what is in a field that turns secret, at the next letter. */
-            NSRange at = caret_of(v);
-            NSString *s = raw_text(v);
-            f.secureTextEntry = secret;
-            if (secret && s.length && f.isFirstResponder) {
-                f.text = @"";
-                [f insertText:s];
-                choose(f, within(at, s));
-            }
-        }
-    } else {
-        a.keyboardType = board;
-        a.textContentType = what;
-        a.autocapitalizationType = purpose == TEXT ? UITextAutocapitalizationTypeSentences : UITextAutocapitalizationTypeNone;
-        a.autocorrectionType = prose ? UITextAutocorrectionTypeDefault : UITextAutocorrectionTypeNo;
-        a.spellCheckingType = prose ? UITextSpellCheckingTypeDefault : UITextSpellCheckingTypeNo;
-        a.smartQuotesType = prose ? UITextSmartQuotesTypeDefault : UITextSmartQuotesTypeNo;
-        a.smartDashesType = prose ? UITextSmartDashesTypeDefault : UITextSmartDashesTypeNo;
-    }
-    if (v->edit.isFirstResponder) [v->edit reloadInputViews];
-}
-
 static void set_line(BNView *v, const BnField *f) {
     BNField *t = field_of(v);
     if (!t) {
@@ -317,7 +351,7 @@ static void set_line(BNView *v, const BnField *f) {
         v->edit = t;
         v->extras = nil;
     }
-    set_keyboard(v, f->purpose);
+    bn_dress(v);
     NSMutableDictionary *a = attributes(f);
     NSMutableParagraphStyle *p = [NSMutableParagraphStyle new];
     p.alignment = alignment(f->align);
@@ -346,7 +380,7 @@ static void set_area(BNView *v, const BnField *f) {
         v->edit = t;
         v->extras = nil;
     }
-    set_keyboard(v, f->purpose);
+    bn_dress(v);
     NSMutableDictionary *a = attributes(f);
     double natural = bn_line_height(a[NSFontAttributeName]), line = f->style.line_height > 0 ? f->style.line_height : natural;
     NSMutableParagraphStyle *p = [NSMutableParagraphStyle new];
@@ -379,6 +413,9 @@ void bn_set_field(BNView *v, BnIn *in) {
     v->max_len = f.max_len;
     v->read_only = f.read_only != 0;
     v->one_line = !f.multiline;
+    v->purpose = f.purpose;
+    v->caret_color = f.letters.caret;
+    v->selection_color = f.letters.selection;
     v->silent = YES;
     if (f.multiline) set_area(v, &f); else { v->hint = nil; set_line(v, &f); }
     if (edits && other) {
@@ -410,11 +447,32 @@ void bn_select(BNView *v, NSUInteger from, NSUInteger to) {
     if (v->edit.isFirstResponder) choose(editor_of(v), v->caret); else v->chosen = YES;
 }
 
+/* Passes by the delegate, so the limits are looked at here. */
+void bn_type(BNView *v, NSString *s) {
+    if (!v->edit || v->read_only) return;
+    if (composing(v)) bn_end_composing(v);
+    NSString *old = raw_text(v);
+    NSRange at = within(caret_of(v), old);
+    s = allowed(old, at, s, v->max_len, v->one_line) ?: s;
+    if (!s.length) return;
+    BOOL was = v->inserting;
+    v->inserting = YES;
+    if (v->edit.isFirstResponder) [editor_of(v) insertText:s];
+    else {
+        v->silent = YES;
+        write(v, [old stringByReplacingCharactersInRange:at withString:s]);
+        v->silent = NO;
+        v->caret = NSMakeRange(at.location + s.length, 0);
+    }
+    v->inserting = was;
+    edited(v);
+}
+
 /* After Tab everything is selected. When the app gives the focus, the user goes on typing where the
  * caret was, or at the end. */
 void bn_edit_begins(BNView *v, BOOL tabbed) {
     NSString *s = raw_text(v);
-    NSRange r = v->chosen ? within(v->caret, s) : tabbed && v->one_line ? NSMakeRange(0, s.length) : NSMakeRange(s.length, 0);
+    NSRange r = v->chosen ? within(v->caret, s) : (tabbed && v->one_line) || v->typing.select_on_focus ? NSMakeRange(0, s.length) : NSMakeRange(s.length, 0);
     v->chosen = NO;
     choose(editor_of(v), r);
 }
@@ -424,7 +482,9 @@ CGRect bn_caret_on_stage(BNView *v) {
     UIView *in = v;
     if (v->edit) {
         UITextRange *at = editor_of(v).selectedTextRange;
+        measures = YES;
         if (at) r = [editor_of(v) caretRectForPosition:at.end];
+        measures = NO;
         in = v->edit;
     } else if (!CGRectIsEmpty(v->type_at)) {
         r = v->type_at;
@@ -438,7 +498,9 @@ CGRect bn_caret_on_stage(BNView *v) {
 void bn_place_inner(BNView *v) {
     if (!v->edit) { bn_place_control(v); return; }
     CGRect in = bn_inside(v);
-    if (!CGRectEqualToRect(in, v->inner.frame)) v->inner.frame = in;
+    if (CGRectEqualToRect(in, v->inner.frame)) return;
+    v->inner.frame = in;
+    bn_caret_moved(v);
 }
 
 void bn_enable_inner(BNView *v, BOOL on) {

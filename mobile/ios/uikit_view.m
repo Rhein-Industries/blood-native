@@ -19,6 +19,7 @@
 @end
 
 static void draw_ink(BNView *v, CGContextRef c, CGRect part);
+static NSMutableSet<BNView *> *inked; /* all views with an ink layer */
 
 @implementation BNPen
 - (void)drawLayer:(CALayer *)layer inContext:(CGContextRef)c {
@@ -47,6 +48,10 @@ static void draw_ink(BNView *v, CGContextRef c, CGRect part);
         bn_look_plain(&from);
         paint = [[BNLook alloc] initOn:self.layer];
         reported = CGPointMake(-1, -1);
+        /* As long as the app says nothing else of it, one that wants fingers has them alone. */
+        touch.for_good = 1;
+        sharp = 1;
+        told_caret = CGRectNull;
     }
     return self;
 }
@@ -190,13 +195,67 @@ void bn_view_set_look(BNView *v, BnLook look) {
     bn_view_change(v, YES);
 }
 
-void bn_view_set_box(BNView *v, BnRect box, BnSides pad) {
+/* ---- views that are held in sight ---- */
+
+static NSHashTable<BNView *> *sticky;
+
+/* How far a view moves along one way so that it stays in sight: it is `size` long at `from`, its parent has room from
+ * `room_from` to `room_to`, and what shows starts at `start` and is `page` long. native/stick.blood has the same. */
+static double held_along(double from, double size, double room_from, double room_to, double start, double page, const float *near, const float *far) {
+    if (near) return MIN(MAX(start + *near - from, 0), MAX(room_to - size - from, 0));
+    if (far) return MAX(MIN(start + page - *far - size - from, 0), MIN(room_from - from, 0));
+    return 0;
+}
+
+static CGPoint held_by(BNView *v, BnRect f) {
+    BNView *p = bn_parent(v), *s = p;
+    if (!v->stick.sides || !p) return CGPointZero;
+    /* The corner of its parent in the content of what scrolls. */
+    double x = 0, y = 0;
+    for (; s && !s->holder; s = bn_parent(s)) { x += s->box.x; y += s->box.y; }
+    if (!s) return CGPointZero;
+    const BnSides *b = &p->look.border, *e = &s->look.border;
+    double w = p == s ? MAX(s->extent_w, s->box.w - e->right) : p->box.w - b->right, h = p == s ? MAX(s->extent_h, s->box.h - e->bottom) : p->box.h - b->bottom;
+    CGPoint now = bn_scrolled(s);
+    const float *at = v->stick.at;
+    uint8_t on = v->stick.sides;
+    double zoom = bn_zoomed(s);
+    return CGPointMake(
+        !s->scroll_x ? 0 : held_along(x + f.x, f.w, x + b->left + p->pad.left, x + w - p->pad.right, now.x / zoom + e->left, (s->box.w - e->left - e->right) / zoom, on & 8 ? &at[3] : NULL, on & 2 ? &at[1] : NULL),
+        !s->scroll_y ? 0 : held_along(y + f.y, f.h, y + b->top + p->pad.top, y + h - p->pad.bottom, now.y / zoom + e->top, (s->box.h - e->top - e->bottom) / zoom, on & 1 ? &at[0] : NULL, on & 4 ? &at[2] : NULL));
+}
+
+void bn_hold_in_sight(BNView *scroll) {
+    for (BNView *v in sticky) {
+        BNView *s = bn_parent(v);
+        while (s && !s->holder) s = bn_parent(s);
+        if (s == scroll) bn_view_change(v, NO);
+    }
+}
+
+/* What is drawn in a view that shows its content larger is drawn anew once it rests. UIKit's own fields and controls look
+ * after themselves. */
+void bn_sharpen(BNView *scroll) {
+    double sharp = MAX(bn_zoomed(scroll), 1);
+    if (fabs(sharp - scroll->sharp) < 0.01) return;
+    scroll->sharp = sharp;
+    for (BNView *v in inked) for (BNView *s = bn_parent(v); s; s = bn_parent(s)) if (s == scroll) { bn_view_change(v, YES); break; }
+}
+
+void bn_view_set_box(BNView *v, BnRect box, BnSides pad, BnStick stick) {
     BnRect at = box_now(v);
     BnLook l = look_now(v);
     BOOL moved = memcmp(&box, &v->box, sizeof box) != 0;
     BOOL ease = moved && v->look.animated && v->look.animate & BN_ANIMATE_FRAME && v->look.ms > 0 && can_ease(v);
     v->box = box;
     v->pad = pad;
+    if (stick.sides != v->stick.sides) {
+        if (!sticky) sticky = [NSHashTable weakObjectsHashTable];
+        if (stick.sides) [sticky addObject:v]; else [sticky removeObject:v];
+    }
+    v->stick = stick;
+    /* What sticks in it has other room now. */
+    if (moved) for (BNView *s in sticky) if (bn_parent(s) == v) bn_view_change(s, NO);
     if (ease) ease_from(v, l, at);
     bn_view_change(v, YES);
 }
@@ -266,7 +325,6 @@ static BOOL has_ink(BNView *v) { return v->text || v->image || v->hint || (v->ki
 /* A layer needs memory for all of its pixels. So only what can be seen is drawn, and a margin around
  * it for scrolling: whole layers up to a size, and parts of larger ones. */
 enum { MARGIN = 1024, LARGE = 4096 };
-static NSMutableSet<BNView *> *inked; /* all views with an ink layer */
 enum { SAME, MOVED, SCROLLED };
 static int sight; /* what happened to the places of views since the last look */
 
@@ -289,7 +347,11 @@ static void set_ink(BNView *v, CGRect all, BOOL redraw) {
     v->ink_all = all;
     v->partly = !CGRectEqualToRect(at, all);
     if (!CGSizeEqualToSize(at.size, v->ink.bounds.size) || (v->partly && !CGRectEqualToRect(at, v->ink.frame))) redraw = YES;
-    v->ink.contentsScale = bn_scale();
+    double scale = bn_scale(), sharp = 1;
+    for (BNView *s = bn_parent(v); s; s = bn_parent(s)) if (s->holder) sharp *= s->sharp;
+    /* No side gets more pixels than a large view has anyway. */
+    if (sharp > 1) scale = MAX(scale, MIN(scale * sharp, LARGE / MAX(MAX(at.size.width, at.size.height), 1)));
+    v->ink.contentsScale = scale;
     v->ink.frame = at;
     if (CGRectIsEmpty(at)) v->ink.contents = nil; else if (redraw) [v->ink setNeedsDisplay];
 }
@@ -380,6 +442,7 @@ static void place(BNView *v, BOOL redraw) {
     BNView *p = bn_parent(v);
     CGRect f = CGRectMake(sane(b.x), sane(b.y), MAX(sane(b.w), 0), MAX(sane(b.h), 0));
     if (p && p->holder) { f.origin.x -= p->look.border.left; f.origin.y -= p->look.border.top; }
+    if (v->stick.sides) { CGPoint by = held_by(v, b); f.origin.x += by.x; f.origin.y += by.y; }
     if (v != bn_stage) {
         CGPoint was = v.center;
         if (set_place(v, f, l.transformed ? own_transform(&l.transform, f.size.width, f.size.height) : CGAffineTransformIdentity)) redraw = YES;

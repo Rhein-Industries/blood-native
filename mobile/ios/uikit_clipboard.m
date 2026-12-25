@@ -50,7 +50,7 @@ static NSString *rich_as_page(NSData *d, NSString *kind) {
     return decoded(made, nil);
 }
 
-static NSString *html_now(void) {
+NSString *sys_page_on_board(void) {
     NSString *s = decoded([board() dataForPasteboardType:UTTypeHTML.identifier], nil);
     if (!s.length) s = page_in([board() dataForPasteboardType:UTTypeWebArchive.identifier]);
     if (!s.length) s = rich_as_page([board() dataForPasteboardType:UTTypeFlatRTFD.identifier], NSRTFDTextDocumentType);
@@ -61,7 +61,7 @@ static NSString *html_now(void) {
 static void paste_text(NSString *tag) {
     NSString *text = board().string;
     if (!text && board().hasStrings) { refused(tag); return; }
-    NSString *html = html_now();
+    NSString *html = sys_page_on_board();
     NSMutableData *o = sys_event(BN_TELL_TEXT, tag);
     sys_put_u8(o, text || html);
     if (text || html) {

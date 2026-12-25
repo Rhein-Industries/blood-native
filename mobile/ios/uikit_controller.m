@@ -125,7 +125,7 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
     }
     void (^follow)(void) = ^{
         bn_following = YES;
-        bn_set_keyboard(height);
+        bn_set_keyboard(height, MAX(seconds.doubleValue, 0) * 1000, curve.integerValue);
         bn_run();
         bn_keyboard_covers(height);
         bn_following = NO;

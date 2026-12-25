@@ -63,14 +63,34 @@
     BOOL read_only, one_line;
     UIView *typer;      /* hears the keyboard for a node that draws its own text */
     CGRect type_at;     /* where the app draws its caret */
+    BnTyping typing;    /* what typing here is like: see uikit_typing.m */
+    BOOL typed;         /* the app has said so */
+    uint8_t purpose;    /* of a field, for one whose app has not */
+    uint32_t caret_color, selection_color; /* of its text, 0 for none */
+    BOOL inserting;     /* the change on its way is none that a key makes */
+    BOOL dress_late;    /* the keyboard is another one once an input method is done */
+    NSString *told_composing;
+    CGRect told_caret;
+    NSArray<NSArray<NSString *> *> *menu; /* own items for selected text: the name of each and what the user reads */
 
     BNHolder *wrap;     /* clips what is inside it */
     BNHolder *holder;   /* what a scrolling view scrolls */
     float extent_w, extent_h;
     BOOL scroll_x, scroll_y, bars, by_user;
+    BnScroll scroll;    /* as the app wants it */
+    uint8_t moved_by;   /* BN_SCROLL_*, as the app was told */
+    CGPoint past, speed; /* how far it is pulled past an edge, and how fast it goes, in points a second */
+    double sharp;       /* what is drawn in it is as sharp as it needs at so many times its size */
     UIEdgeInsets bar_inset;
     double glide_since;
     CGPoint glide_from, glide_to, reported, looked;
+    double zoom_from, zoom_to; /* of a glide, 0 if it does not zoom */
+    BnStick stick;      /* holds it in sight */
+
+    BnTouch touch;      /* what fingers do on it */
+    BOOL shares;        /* it hears of fingers and leaves them to others as well */
+    NSArray<NSString *> *carried; /* files and a text that go along when it is dragged out, or nil */
+    NSString *carried_text;
 
     BNLook *paint;
     CALayer *ink;       /* text, image and drawing */
@@ -93,11 +113,13 @@ typedef struct {
     double a, b, c, d;
     uint32_t mods, code;
     const char *text;
+    BOOL apart; /* a later one like it does not take its place */
 } BnEvent;
 
 /* uikit.m: the queue, the clock, the surroundings, and the changes the app makes */
 extern BNView *bn_stage;    /* holds the page and the overlays; nil without a scene */
 extern BOOL bn_applying;    /* the app's changes are being made */
+extern BOOL bn_as_user;     /* it has something done as if the user did it, which it hears of */
 void bn_begin(UIView *in, NSData *saved); /* builds the stage and makes the app if there is none yet */
 void bn_close_stage(void);          /* the stage goes; the app stays */
 NSData *bn_saved(void);     /* what the app wants to have when it comes back */
@@ -109,7 +131,9 @@ double bn_now(void);
 BNView *bn_find(uint64_t id);
 void bn_push_env(void);
 void bn_set_active(BOOL on); /* the app is in front */
-void bn_set_keyboard(double height); /* how much of the stage it covers */
+/* How much of the stage it covers, how many milliseconds it takes to get there, and the curve of UIKit's that it does it on. */
+void bn_set_keyboard(double height, double ms, NSInteger curve);
+double bn_keyboard(void);
 void bn_surroundings_changed(void);
 void bn_fonts_changed(void);
 void bn_push_language(void);
@@ -148,7 +172,9 @@ void bn_open_settings(void);
 
 /* uikit_view.m */
 void bn_view_set_look(BNView *v, BnLook look);
-void bn_view_set_box(BNView *v, BnRect box, BnSides pad);
+void bn_view_set_box(BNView *v, BnRect box, BnSides pad, BnStick stick);
+void bn_hold_in_sight(BNView *scroll); /* moves what sticks in it to where it is now */
+void bn_sharpen(BNView *scroll);      /* draws what is in it as sharp as its zoom asks */
 void bn_view_set_content(BNView *v, NSData *bytes);
 void bn_view_change(BNView *v, BOOL redraw); /* its look or content is out of date */
 void bn_view_flush(void);             /* brings all of these up to date */
@@ -176,6 +202,31 @@ BOOL bn_shows_hint(BNView *v);
 void bn_edits_settle(void);           /* texts that waited for an input method */
 CGRect bn_caret_on_stage(BNView *v);  /* or the whole field, where that is not known */
 void bn_enable_inner(BNView *v, BOOL on);
+void bn_type(BNView *v, NSString *s); /* over what is selected, as if the user had */
+NSString *bn_selected_text(BNView *v);
+void bn_caret_moved(BNView *v);       /* tells the app where it is, if that is news to it */
+BOOL bn_composes(BNView *v);          /* an input method is at work in it */
+
+/* uikit_typing.m */
+void bn_set_typing(BNView *v, BnIn *in);
+void bn_dress(BNView *v);             /* the keyboard, what the system fills in, and the colors */
+void bn_say_typing(BNView *v, NSString *what);
+void bn_say_composing(BNView *v, NSString *s);
+void bn_select_if_asked(BNView *v);   /* it just got the focus */
+BOOL bn_sends_by_return(BNView *v);
+void bn_set_menu(BNView *v, BnIn *in);
+UIMenu *bn_menu_with_own(BNView *v, NSArray<UIMenuElement *> *s, NSString *selected);
+void bn_edit(uint8_t what, BNView *v);
+void bn_end_composing(BNView *v);
+/* Tells the app what is on the clipboard, if it asked for that. NO if the text of it is still to be pasted. */
+BOOL bn_paste(BNView *v);
+BOOL bn_can_paste(BNView *v);
+
+/* uikit_goods.m: what is dropped, pasted and dragged out */
+NSString *bn_goods_on(UIPasteboard *board, double most); /* as BN_EV_PASTED has it, or nil if there is nothing */
+void bn_set_carry(BNView *v, BnIn *in);
+void bn_take_drop(BOOL yes);
+void bn_goods_forget(BNView *v);
 
 /* uikit_control.m */
 void bn_set_control(BNView *v, BnIn *in);
@@ -190,6 +241,10 @@ void bn_place_control(BNView *v);
 @public
     __weak BNView *owner;
     NSTimeInterval caught; /* when a touch stopped it */
+    BOOL stopped;          /* the finger on it is somebody else's for now, so it stays at `stop_at` */
+    CGPoint stop_at;
+    double heard;          /* when it moved last, and where it was, for its speed */
+    CGPoint was;
 }
 @end
 void bn_make_scroll(BNView *v);
@@ -198,20 +253,37 @@ void bn_place_scroll(BNView *v);
 void bn_scroll_to(BNView *v, double x, double y, BOOL smooth);
 BOOL bn_glide_step(BNView *v, double now);
 CGPoint bn_scrolled(BNView *v);
+double bn_zoomed(BNView *v);          /* how many times its size it shows its content */
+void bn_zoom_to(BNView *v, double zoom, double x, double y, BOOL smooth);
+BOOL bn_scrolls(BNView *v, uint8_t way); /* a finger that goes that way moves it */
+/* `from` is where the finger is that belongs to `by` now. What scrolls in that stands still, but keeps the finger, for the app
+ * may give it back: then this says YES. What scrolls around it lets go. */
+BOOL bn_stop_scrolls(BNView *from, BNView *by, BOOL across);
+void bn_free_scrolls(BNView *from);
 void bn_reveal(BNView *v);
 void bn_keyboard_covers(double height); /* scrolls and shifts until the caret shows */
 void bn_keyboard_follows(void);       /* the same after the focus, the caret or the page has moved */
+void bn_keyboard_dragged(double height); /* a finger takes it along */
+void bn_soften_edges(void);           /* where something lies over what scrolls */
 
 /* uikit_touch.m */
 /* Holds the page and the overlays, and hands on what fingers and pointers do. */
 @interface BNStage : BNView
 @end
+@interface BNStage (Goods) <UIDropInteractionDelegate, UIDragInteractionDelegate>
+@end
 BNView *bn_hit(CGPoint on_stage);     /* nil outside of every node */
+BNView *bn_usable(BNView *v);         /* the nearest one outwards that is not disabled */
+NSString *bn_place(CGPoint on_stage);
+uint32_t bn_mods(UIKeyModifierFlags f);
+void bn_set_touch(BNView *v, BnTouch touch);
+void bn_finger_to(uint32_t finger, uint64_t node); /* as BN_OP_FINGER says */
+BNView *bn_picked(void);              /* the text in which words are selected, or nil */
 void bn_attach_touch(BNStage *stage);
 void bn_forget(BNView *v);            /* it is gone */
 void bn_unwanted(BNView *v);          /* what it wants to hear of has changed */
 void bn_scroll_takes(BNView *scroll); /* fingers inside it scroll now, and do nothing else */
-BOOL bn_drags(BNView *scroll);        /* a finger inside it belongs to a node that follows it */
+BOOL bn_drags(BNView *scroll);        /* a finger inside it belongs to a node in it, or selects words */
 void bn_hover_again(void);            /* views moved under a resting pointer */
 void bn_settle(void);                 /* does what bn_hover_again asked for */
 void bn_let_go(void);                 /* of everything that is held down */
@@ -237,6 +309,9 @@ BOOL bn_takes(UIResponder *r, BOOL (^take)(void));
 BOOL bn_leaves(UIResponder *r, BOOL (^leave)(void));
 extern BOOL bn_by_keys;               /* the user is at a keyboard, so the focus should show */
 BNView *bn_focused(void);
+BNView *bn_owner(UIResponder *r);
+void bn_take_keys(BnIn *in);          /* the app has these before a field does */
+void bn_pass_key(BOOL on);            /* what it says about one that waits */
 void bn_apply_focus(BNView *v);       /* the app gives it */
 BOOL bn_focus(BNView *v);
 BOOL bn_has_focus(BNView *v);         /* itself or something inside it */

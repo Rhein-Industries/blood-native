@@ -12,12 +12,12 @@ static __weak BNView *last, *space_on; /* the node that the space bar holds down
 
 /* ---- who has the focus ---- */
 
-static BNView *owner(UIResponder *r) {
+BNView *bn_owner(UIResponder *r) {
     for (UIView *v = [r isKindOfClass:[UIView class]] ? (UIView *)r : nil; v; v = v.superview) if ([v isKindOfClass:[BNView class]]) return v == bn_stage ? nil : (BNView *)v;
     return nil;
 }
 
-BNView *bn_focused(void) { return owner(holder); }
+BNView *bn_focused(void) { return bn_owner(holder); }
 
 BOOL bn_takes(UIResponder *r, BOOL (^take)(void)) {
     nested++;
@@ -165,10 +165,6 @@ static BOOL prints(NSString *s) {
     return c >= 0x20 && !(c >= 0x7f && c < 0xa0) && !(c >= 0xe000 && c <= 0xf8ff) && [s rangeOfComposedCharacterSequenceAtIndex:0].length == s.length;
 }
 
-static uint32_t mods_of(UIKeyModifierFlags f) {
-    return (f & UIKeyModifierShift ? BN_SHIFT : 0) | (f & UIKeyModifierControl ? BN_CTRL : 0) | (f & UIKeyModifierAlternate ? BN_ALT : 0) | (f & UIKeyModifierCommand ? BN_SUPER : 0);
-}
-
 /* A key as the app hears of it. */
 @interface BNKey : NSObject {
 @public
@@ -183,7 +179,7 @@ static BNKey *key_of(UIKey *k) {
     BNKey *out = [BNKey new];
     NSInteger u = k.keyCode;
     NSString *plain = k.charactersIgnoringModifiers, *all = k.characters, *name = named(u);
-    uint32_t mods = mods_of(k.modifierFlags);
+    uint32_t mods = bn_mods(k.modifierFlags);
     if (!name) {
         /* Command and Control change the characters, and what Option types is not what the key says. */
         if (!(mods & (BN_CTRL | BN_ALT | BN_SUPER))) name = prints(all) ? all : prints(plain) ? plain : nil;
@@ -208,9 +204,17 @@ static uint32_t own_mod(BNKey *k) { return [k->name isEqual:@"Shift"] ? BN_SHIFT
 
 /* ---- what a key does ---- */
 
-static void push_key(BNView *v, BNKey *k, BOOL down, BOOL repeat) {
+/* What BN_EV_KEY says in `c`. */
+enum { TAKEN_AWAY = 2, WAITS = 4 };
+
+/* The keys that the app knows to be down, by their places. */
+static NSMutableDictionary<NSString *, BNKey *> *down_keys;
+
+static void push_key(BNView *v, BNKey *k, BOOL down, BOOL repeat, int more) {
     NSString *text = [NSString stringWithFormat:@"%@\x1f%@\x1f%@\x1f%@", k->name, k->typed ?: @"", k->code ?: @"", k->base ?: @""];
-    bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .a = down, .b = repeat, .mods = k->mods, .text = text.UTF8String});
+    if (!down_keys) down_keys = [NSMutableDictionary dictionary];
+    if (k->code.length) { if (down) down_keys[k->code] = k; else [down_keys removeObjectForKey:k->code]; }
+    bn_push((BnEvent){.kind = BN_EV_KEY, .id = v ? v->nid : 1, .a = down, .b = repeat, .c = more, .mods = k->mods, .text = text.UTF8String});
 }
 
 static BOOL is_plain_tab(BNKey *k) { return [k->name isEqual:@"Tab"] && !(k->mods & ~(uint32_t)BN_SHIFT); }
@@ -228,7 +232,8 @@ static void send_key(BNKey *k, BOOL down, BOOL repeat) {
         return;
     }
     if (down && !k->mods && over && [k->name isEqual:@"Escape"]) {
-        bn_say(over, (BnEvent){.kind = BN_EV_DISMISS});
+        /* Held down it closes one, and not what is below as well. */
+        if (!repeat) bn_say(over, (BnEvent){.kind = BN_EV_DISMISS});
         return;
     }
     if (v && v->kind == BN_KIND_CONTROL && !k->mods) {
@@ -248,10 +253,14 @@ static void send_key(BNKey *k, BOOL down, BOOL repeat) {
         if (space) { space_on = v; bn_set_pressed(v, YES); } else bn_press(v);
         return;
     }
-    if (down && ([k->name isEqual:@"ContextMenu"] || ([k->name isEqual:@"F10"] && k->mods == BN_SHIFT)) && bn_open_context(v)) return;
+    /* A field has a menu of its own. */
+    if (down && !(v && v->edit) && ([k->name isEqual:@"ContextMenu"] || ([k->name isEqual:@"F10"] && k->mods == BN_SHIFT)) && bn_open_context(v)) return;
     /* Tab is among these: the core moves the focus. */
-    push_key(v, k, down, repeat);
+    push_key(v, k, down, repeat, 0);
 }
+
+/* The numbers of keys that a field did not get. */
+static NSMutableSet<NSNumber *> *held_back;
 
 /* A key that is held down comes again and again, as with other systems. */
 static NSTimer *again;
@@ -274,6 +283,49 @@ static void repeat_after(BNKey *k, double seconds) {
 void bn_let_keys_go(void) {
     stop_repeating();
     let_space_go();
+    [held_back removeAllObjects];
+    /* Nobody else says that they come up. */
+    BNView *v = bn_focused();
+    for (BNKey *k in down_keys.allValues) push_key(v, k, NO, NO, TAKEN_AWAY);
+}
+
+/* ---- keys that the app has before a field does ---- */
+
+static NSArray<NSArray *> *taken; /* the modifiers and the name of each */
+static int late;                  /* so many answers belong to keys that did not wait for them */
+static enum { NONE, PASSED, USED } answer;
+
+void bn_take_keys(BnIn *in) {
+    NSMutableArray *all = [NSMutableArray array];
+    for (uint16_t n = bn_u16(in); n > 0 && !in->bad; n--) {
+        uint32_t mods = bn_u32(in);
+        BnStr name = bn_str(in);
+        if (!in->bad) [all addObject:@[@(mods), bn_string(name)]];
+    }
+    if (!in->bad) taken = all;
+}
+
+void bn_pass_key(BOOL on) { if (late > 0) late--; else answer = on ? PASSED : USED; }
+
+/* The names are those of BN_EV_KEY; Shift says nothing about a sign that is typed with it, such as "?". */
+static BOOL is_taken(BNKey *k) {
+    BOOL letter = k->name.length == 1 && ![k->name.lowercaseString isEqual:k->name.uppercaseString], sign = k->name.length == 1 && !letter && ![k->name isEqual:@" "];
+    for (NSArray *one in taken) {
+        uint32_t with = [one[0] unsignedIntValue];
+        if ([one[1] isEqual:@"*"]) return YES;
+        if ([one[1] caseInsensitiveCompare:k->name] == NSOrderedSame && (with == k->mods || (sign && (with | BN_SHIFT) == (k->mods | BN_SHIFT)))) return YES;
+    }
+    return NO;
+}
+
+/* Whether the app has a use for it. It answers in the update that the key brings. In the middle of another one it cannot,
+ * and the key goes on. */
+static BOOL uses(BNView *v, BNKey *k) {
+    answer = NONE;
+    push_key(v, k, YES, NO, WAITS);
+    bn_run();
+    if (answer == NONE) late++;
+    return answer == USED;
 }
 
 /* What the field that has the focus does with the key itself: everything but what means nothing in it. */
@@ -301,7 +353,7 @@ static BOOL is_typing(BNKey *k) {
 }
 
 BOOL bn_presses(NSSet<UIPress *> *presses, BOOL down, UIView *in) {
-    BNView *v = owner(in), *typing = in ? nil : bn_focused();
+    BNView *v = bn_owner(in), *typing = in ? nil : bn_focused();
     /* What a text passes on comes by here again on its way up. */
     if (typing && (typing->edit || typing->typer)) return NO;
     BOOL ours = YES;
@@ -311,7 +363,24 @@ BOOL bn_presses(NSSet<UIPress *> *presses, BOOL down, UIView *in) {
         BNKey *k = key_of(p.key);
         if (!modifier) { bn_by_keys = YES; by_tab = k && is_plain_tab(k); }
         /* A key that means something to an input method while it is at work is its own. */
-        BOOL text = v && k && !modifier && (((UIView<UITextInput> *)in).markedTextRange || (v->edit ? is_for_text(k, v) : is_typing(k)));
+        BOOL composes = v && ((UIView<UITextInput> *)in).markedTextRange;
+        BOOL text = v && k && !modifier && (composes || (v->edit ? is_for_text(k, v) : is_typing(k)));
+        NSNumber *number = @(p.key.keyCode);
+        if (!down && [held_back containsObject:number]) {
+            [held_back removeObject:number];
+            if (p.key.keyCode == again_key) stop_repeating();
+            if (k) push_key(v, k, NO, NO, 0);
+            continue;
+        }
+        /* Nothing that is typed into a field with a secret goes elsewhere. */
+        if (down && text && !composes && !(v->typing.secret || v->purpose == 1) && is_taken(k) && uses(v, k)) {
+            if (!held_back) held_back = [NSMutableSet set];
+            [held_back addObject:number];
+            stop_repeating();
+            again_key = p.key.keyCode;
+            repeat_after(k, 0.5);
+            continue;
+        }
         if (!k || text) { ours = NO; continue; }
         if (modifier) {
             uint32_t own = own_mod(k);
@@ -360,7 +429,7 @@ static void type_key(NSString *name, NSString *code, uint32_t mods) {
 
 void bn_tab(UIKeyCommand *k) {
     bn_by_keys = by_tab = YES;
-    type_key(@"Tab", @"Tab", mods_of(k.modifierFlags));
+    type_key(@"Tab", @"Tab", bn_mods(k.modifierFlags));
 }
 
 /* ---- typing into a node ---- */
@@ -389,13 +458,16 @@ void bn_tab(UIKeyCommand *k) {
 /* Stands where the app draws its caret. Of the text it knows only what is being composed: the rest
  * belongs to the app, which hears what was typed. */
 @interface BNTyper : UIView <UITextInput>
+@property (nonatomic, readwrite, strong) UIView *inputView;
 @end
 @implementation BNTyper {
     NSString *_marked;
     NSRange _chosen; /* in it */
     UITextInputStringTokenizer *_tokens;
+    CGPoint _floated; /* where the caret was moved to with the keyboard's space bar, as far as the app has followed */
 }
-@synthesize inputDelegate, markedTextStyle, autocorrectionType, spellCheckingType, autocapitalizationType, smartQuotesType, smartDashesType, smartInsertDeleteType;
+@synthesize inputDelegate, markedTextStyle, autocorrectionType, spellCheckingType, autocapitalizationType, smartQuotesType, smartDashesType, smartInsertDeleteType, keyboardType, keyboardAppearance,
+    returnKeyType, textContentType, inlinePredictionType, inputView;
 - (instancetype)initWithFrame:(CGRect)f {
     if ((self = [super initWithFrame:f])) {
         self.userInteractionEnabled = NO;
@@ -419,7 +491,7 @@ BN_TELLS_FOCUS
 - (void)tell {
     NSUInteger from = [[_marked substringToIndex:_chosen.location] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
     NSUInteger size = [[_marked substringWithRange:_chosen] lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
-    bn_say(owner(self), (BnEvent){.kind = BN_EV_COMPOSE, .a = (double)from, .b = (double)(from + size), .text = (_marked ?: @"").UTF8String});
+    bn_say(bn_owner(self), (BnEvent){.kind = BN_EV_COMPOSE, .a = (double)from, .b = (double)(from + size), .text = (_marked ?: @"").UTF8String});
 }
 - (void)forget {
     if (!_marked) return;
@@ -434,7 +506,7 @@ BN_TELLS_FOCUS
     bn_choice_ends();
     if ([s isEqual:@"\n"]) type_key(@"Enter", @"Enter", 0);
     else if ([s isEqual:@"\t"]) type_key(@"Tab", @"Tab", 0);
-    else if (s.length) bn_say(owner(self), (BnEvent){.kind = BN_EV_KEY_TEXT, .text = s.UTF8String});
+    else if (s.length) bn_say(bn_owner(self), (BnEvent){.kind = BN_EV_KEY_TEXT, .text = s.UTF8String});
 }
 - (void)deleteBackward {
     if (_marked) [self forget]; else type_key(@"Backspace", @"Backspace", 0);
@@ -450,7 +522,7 @@ BN_TELLS_FOCUS
 - (void)unmarkText {
     NSString *s = _marked;
     [self forget];
-    if (s) bn_say(owner(self), (BnEvent){.kind = BN_EV_KEY_TEXT, .text = s.UTF8String});
+    if (s) bn_say(bn_owner(self), (BnEvent){.kind = BN_EV_KEY_TEXT, .text = s.UTF8String});
 }
 - (void)replaceRange:(UITextRange *)r withText:(NSString *)s { (void)r; [self insertText:s]; }
 
@@ -496,10 +568,24 @@ static NSUInteger where(UITextPosition *p) { return p ? ((BNPlace *)p)->at : 0; 
 - (UITextPosition *)closestPositionToPoint:(CGPoint)p withinRange:(UITextRange *)r { (void)p; return r.end; }
 - (UITextRange *)characterRangeAtPoint:(CGPoint)p { (void)p; return nil; }
 
+/* The space bar, held down, moves the caret as a touchpad would. Only the app knows its text, so it gets an arrow key for each
+ * line and about each letter that the finger goes. */
+- (void)beginFloatingCursorAtPoint:(CGPoint)p { [self forget]; _floated = p; }
+- (void)updateFloatingCursorAtPoint:(CGPoint)p {
+    double line = MAX(self.bounds.size.height, 12), letter = MAX(MIN(line, 40) * 0.4, 5);
+    if (CGRectIsEmpty(bn_owner(self)->type_at)) { line = 20; letter = 8; }
+    int down = (int)((p.y - _floated.y) / line), right = (int)((p.x - _floated.x) / letter);
+    _floated.x += right * letter;
+    _floated.y += down * line;
+    for (int i = 0; i < MIN(abs(down), 50); i++) type_key(down > 0 ? @"ArrowDown" : @"ArrowUp", down > 0 ? @"ArrowDown" : @"ArrowUp", 0);
+    for (int i = 0; i < MIN(abs(right), 200); i++) type_key(right > 0 ? @"ArrowRight" : @"ArrowLeft", right > 0 ? @"ArrowRight" : @"ArrowLeft", 0);
+}
+- (void)endFloatingCursor {}
+
 /* The edit menu. Only the app knows what is selected in its text, so it gets the keys that do the same,
  * and there is something to cut or copy for sure only after everything was selected. */
 - (BOOL)canPerformAction:(SEL)a withSender:(id)sender {
-    if (a == @selector(paste:)) return UIPasteboard.generalPasteboard.hasStrings;
+    if (a == @selector(paste:)) return UIPasteboard.generalPasteboard.hasStrings || bn_can_paste(bn_owner(self));
     if (a == @selector(selectAll:)) return !all_chosen;
     if (a == @selector(cut:) || a == @selector(copy:)) return all_chosen;
     return [super canPerformAction:a withSender:sender];
@@ -511,7 +597,7 @@ static NSUInteger where(UITextPosition *p) { return p ? ((BNPlace *)p)->at : 0; 
     [self forget];
     return YES;
 }
-- (void)paste:(id)sender { (void)sender; if ([self takes:@"v"]) { bn_choice_ends(); bn_paste_into(owner(self)); } }
+- (void)paste:(id)sender { (void)sender; if ([self takes:@"v"]) { bn_choice_ends(); bn_paste_into(bn_owner(self)); } }
 - (void)cut:(id)sender { (void)sender; if ([self takes:@"x"]) type_key(@"x", @"KeyX", BN_SUPER); }
 - (void)copy:(id)sender { (void)sender; if ([self takes:@"c"]) type_key(@"c", @"KeyC", BN_SUPER); }
 - (void)selectAll:(id)sender {
@@ -519,12 +605,13 @@ static NSUInteger where(UITextPosition *p) { return p ? ((BNPlace *)p)->at : 0; 
     if (![self takes:@"a"]) return;
     type_key(@"a", @"KeyA", BN_SUPER);
     all_chosen = YES;
-    CGRect r = bn_caret_on_stage(owner(self));
+    CGRect r = bn_caret_on_stage(bn_owner(self));
     bn_show_menu(CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r)));
 }
 @end
 
 void bn_paste_into(BNView *v) {
+    if (v && !v->edit && bn_paste(v)) return;
     if (v) bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = (UIPasteboard.generalPasteboard.string ?: @"").UTF8String});
 }
 
@@ -538,6 +625,7 @@ void bn_retype(BNView *v) {
     if (want) {
         v->typer = [[BNTyper alloc] initWithFrame:CGRectIsEmpty(v->type_at) ? v.bounds : v->type_at];
         [v insertSubview:v->typer atIndex:0];
+        bn_dress(v);
     } else {
         v->typer = nil;
     }

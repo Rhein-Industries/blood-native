@@ -32,6 +32,7 @@ void sys_alert(NSString *tag, In *in);
 void sys_share(NSString *tag, In *in);
 /* uikit_clipboard.m */
 void sys_clipboard(uint8_t kind, NSString *tag, In *in);
+NSString *sys_page_on_board(void); /* what is on the clipboard as HTML, or nil */
 /* uikit_app.m */
 void sys_push(uint8_t kind, NSString *tag, In *in);
 #endif

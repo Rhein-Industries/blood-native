@@ -8,11 +8,12 @@
 #include <time.h>
 
 BNView *bn_stage;
-BOOL bn_applying;
+BOOL bn_applying, bn_as_user;
 static NSMutableDictionary<NSNumber *, BNView *> *views;
 static uint64_t births;
 static double fonts = 1;    /* another number once the system's fonts changed */
-static double keyboard;     /* how much of the stage it covers */
+static double keyboard, keyboard_ms; /* how much of the stage it covers, and how long it takes to get there */
+static NSInteger keyboard_curve;
 static BOOL in_front, resting;
 
 static uint64_t app;        /* 0 until it has started */
@@ -60,9 +61,16 @@ static BOOL env_due;   /* the app has to hear of its place again, whether that i
 
 /* Only the last of these matters while the app has not looked yet. */
 static BOOL replaces(const BnEvent *a, const BnEvent *b) {
-    if (a->kind != b->kind || a->id != b->id) return NO;
-    if (a->kind == BN_EV_POINTER) return a->code == b->code && (a->code & 0xff) != 0 && (a->code & 0xff) != 2 && (a->code & 0xff) != 3;
-    return a->kind == BN_EV_SCROLL || a->kind == BN_EV_ENV || a->kind == BN_EV_FRAME || a->kind == BN_EV_TEXT || a->kind == BN_EV_NUMBER || a->kind == BN_EV_SELECT;
+    if (a->kind != b->kind || a->id != b->id || a->apart) return NO;
+    uint32_t phase = a->code & 0xff;
+    switch (a->kind) {
+    /* Each finger has steps of its own. */
+    case BN_EV_POINTER: return a->code == b->code && a->d == b->d && (phase == BN_POINTER_MOVE || phase == BN_POINTER_HOVER);
+    case BN_EV_PINCH: return a->code == b->code && phase == BN_PINCH_MOVE;
+    case BN_EV_SCROLLING: return a->code == b->code;
+    case BN_EV_SCROLL: case BN_EV_ENV: case BN_EV_FRAME: case BN_EV_TEXT: case BN_EV_NUMBER: case BN_EV_SELECT: case BN_EV_OFFER: case BN_EV_CARET: case BN_EV_COMPOSING: case BN_EV_ZOOMED: return YES;
+    default: return NO;
+    }
 }
 
 /* What only the user can bring about. UIKit reports some changes of the app the same way. */
@@ -86,7 +94,7 @@ void bn_wake(void) {
 }
 
 void bn_push(BnEvent ev) {
-    if (!bn_stage || over || (bn_applying && is_users(ev.kind))) return;
+    if (!bn_stage || over || (bn_applying && !bn_as_user && is_users(ev.kind))) return;
     if (!events) events = [NSMutableArray array];
     BNView *v = ev.id > BN_NEW_VIEWS ? bn_find(ev.id) : nil;
     uint64_t born = v ? v->born : 0;
@@ -203,6 +211,7 @@ static void tidy(void) {
     bn_settle();
     bn_focus_settle();
     bn_view_flush();
+    bn_soften_edges();
     bn_keyboard_follows();
 }
 
@@ -339,7 +348,11 @@ void bn_push_env(void) {
     if (bn_is_rtl()) flags |= BN_ENV_RTL;
     if (in_front) flags |= BN_ENV_ACTIVE;
     UIEdgeInsets e = bn_safe_area();
-    NSString *edges = [NSString stringWithFormat:@"%g\x1f%g\x1f%g\x1f%g\x1f%g", e.top, e.right, e.bottom, e.left, keyboard];
+    /* What moves with the keyboard inside of UIKit's animation needs none of these. They are for what the app eases by
+     * itself. The curve of the keyboard has a number but no name in UIKit, so its own is only near. */
+    static const float curves[][4] = {{0.42f, 0, 0.58f, 1}, {0.42f, 0, 1, 1}, {0, 0, 0.58f, 1}, {0, 0, 1, 1}, {0.38f, 0.7f, 0.125f, 1}};
+    const float *c = curves[keyboard_curve >= 0 && keyboard_curve < 4 ? keyboard_curve : 4];
+    NSString *edges = [NSString stringWithFormat:@"%g\x1f%g\x1f%g\x1f%g\x1f%g\x1f%d\x1f%d\x1f%d\x1f%g\x1f%g\x1f%g\x1f%g\x1f%g", e.top, e.right, e.bottom, e.left, keyboard, 0, 0, 0, keyboard_ms, c[0], c[1], c[2], c[3]];
     BnEvent now = {.kind = BN_EV_ENV, .id = first, .a = s.width, .b = s.height, .c = bn_scale(), .d = fonts, .mods = flags, .code = BN_OS_IOS, .text = edges.UTF8String};
     if (!first && !env_due && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods && [edges isEqual:last_edges]) return;
     env_due = NO;
@@ -362,10 +375,14 @@ void bn_set_active(BOOL on) {
     bn_push_env();
 }
 
-void bn_set_keyboard(double height) {
+void bn_set_keyboard(double height, double ms, NSInteger curve) {
     keyboard = height;
+    keyboard_ms = ms;
+    keyboard_curve = curve;
     bn_push_env();
 }
+
+double bn_keyboard(void) { return keyboard; }
 
 /* Texts start on the side that the system's language does, and fields as well. */
 static void read_again(BOOL fields) {
@@ -406,7 +423,7 @@ void bn_begin(UIView *in, NSData *saved) {
     }
     views = [NSMutableDictionary dictionary];
     [events removeAllObjects];
-    keyboard = 0;
+    keyboard = keyboard_ms = 0;
     first = BN_NEW_VIEWS;
     BNStage *stage = [[BNStage alloc] initWithFrame:in.bounds];
     stage.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
@@ -551,10 +568,19 @@ static void set_box(BNView *v, BnIn *in) {
     BnSides s;
     r.x = bn_f32(in); r.y = bn_f32(in); r.w = bn_f32(in); r.h = bn_f32(in);
     s.top = bn_f32(in); s.right = bn_f32(in); s.bottom = bn_f32(in); s.left = bn_f32(in);
-    if (v && !in->bad) bn_view_set_box(v, r, s);
+    BnStick stick = bn_stick(in);
+    if (v && !in->bad) bn_view_set_box(v, r, s, stick);
 }
 
 void bn_copy(NSString *s) { UIPasteboard.generalPasteboard.string = s; }
+
+/* What the app has done in a field as the user would do it comes back to it as if the user had. */
+static void as_user(void (^act)(void)) {
+    BOOL was = bn_as_user;
+    bn_as_user = YES;
+    act();
+    bn_as_user = was;
+}
 
 static BOOL apply(BnIn *all) {
     if (!bn_stage || bn_u32(all) != BN_WIRE_VERSION) return NO;
@@ -585,6 +611,10 @@ static BOOL apply(BnIn *all) {
             if (v && v->holder && !in->bad) { v->extent_w = w; v->extent_h = h; bn_view_change(v, NO); }
             break;
         }
+        case BN_OP_TOUCH: { BnTouch t = bn_touch(in); if (v && !in->bad) bn_set_touch(v, t); break; }
+        case BN_OP_TYPING: if (v) bn_set_typing(v, in); break;
+        case BN_OP_MENU: if (v) bn_set_menu(v, in); break;
+        case BN_OP_CARRY: if (v) bn_set_carry(v, in); break;
         case BN_OP_FOCUS: bn_apply_focus(v); break;
         case BN_OP_BLUR: bn_blur(); break;
         case BN_OP_REVEAL: bn_reveal(v); break;
@@ -609,6 +639,22 @@ static BOOL apply(BnIn *all) {
         case BN_OP_APP_SETTINGS: bn_open_settings(); break;
         case BN_OP_FULLSCREEN: { BOOL on = bn_u8(in) != 0; if (!in->bad) bn_set_fullscreen(on); break; }
         case BN_OP_PASTE: bn_paste_into(bn_find(bn_u64(in))); break;
+        case BN_OP_FINGER: { uint32_t finger = bn_u32(in); uint64_t node = bn_u64(in); if (!in->bad) bn_finger_to(finger, node); break; }
+        case BN_OP_TAKE_DROP: { BOOL yes = bn_u8(in) != 0; if (!in->bad) bn_take_drop(yes); break; }
+        case BN_OP_INSERT: { BNView *to = bn_find(bn_u64(in)); BnStr t = bn_str(in); if (to && !in->bad) as_user(^{ bn_type(to, bn_string(t)); }); break; }
+        case BN_OP_END_COMPOSING: { BNView *to = bn_find(bn_u64(in)); if (to) as_user(^{ bn_end_composing(to); }); break; }
+        case BN_OP_EDIT: { uint8_t what = bn_u8(in); BNView *to = bn_find(bn_u64(in)); if (!in->bad) as_user(^{ bn_edit(what, to); }); break; }
+        case BN_OP_TAKE_KEYS: bn_take_keys(in); break;
+        /* The keys of a keyboard that is attached come one by one without a field, and no input method is at work then. */
+        case BN_OP_TYPE_INTO: break;
+        case BN_OP_ZOOM_TO: {
+            BNView *to = bn_find(bn_u64(in));
+            float zoom = bn_f32(in), x = bn_f32(in), y = bn_f32(in);
+            BOOL smooth = bn_u8(in) != 0;
+            if (!in->bad) bn_zoom_to(to, zoom, x, y, smooth);
+            break;
+        }
+        case BN_OP_PASS_KEY: { BOOL on = bn_u8(in) != 0; if (!in->bad) bn_pass_key(on); break; }
         case BN_OP_TYPE_AT: {
             BNView *at = bn_find(bn_u64(in));
             float x = bn_f32(in), y = bn_f32(in), w = bn_f32(in), h = bn_f32(in);

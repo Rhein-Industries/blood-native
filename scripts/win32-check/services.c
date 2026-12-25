@@ -848,6 +848,37 @@ static void page_dialogs(void) {
         check(name, chosen == lossy[i].wanted, "button %u, not %u", chosen, lossy[i].wanted);
     }
 
+    /* The app takes a box back: it is answered with no button, and then the request with done. One is taken back while it
+     * shows, one before it does. */
+    for (int early = 0; early < 2; early++) {
+        o = ask(BN_ASK_ALERT, "w");
+        out_text(&o, "One moment"), out_text(&o, ""), out_words(&o, 2, "Stop", "Wait"), out_u32(&o, 0), out_u32(&o, 1), out_u8(&o, 0), out_u32(&o, BN_SYS_NONE);
+        send(&o);
+        d = NULL;
+        if (!early) {
+            d = window_like(NULL, L"Services", 6000);
+            go_on(600);
+        }
+        Out back = event(BN_ASK_CLOSE_ALERT, "w");
+        send(&back);
+        BOOL answered_both = answer(BN_TELL_CHOSEN, "w", 4000, &answered, NULL);
+        chosen = answered_both ? in_u32(&answered) : 77;
+        answered_both = answered_both && answer(BN_TELL_DONE, "w", 2000, NULL, NULL);
+        int order = 0;
+        for (Post *p = posts; p; p = p->next) if (strcmp(p->tag, "w") == 0) order = order * 100 + p->kind;
+        go_on(300);
+        check(early ? "also before it shows" : "a box that the app takes back goes", answered_both && chosen == BN_SYS_NONE && order == BN_TELL_CHOSEN * 100 + BN_TELL_DONE && !window_like(NULL, L"Services", 100), "button %u, answers %d", chosen, order);
+        /* If it stayed, it goes now. */
+        if (!answered_both) {
+            d = window_like(NULL, L"Services", 2000);
+            if (d) PostMessageW(d, WM_CLOSE, 0, 0);
+            go_on(800);
+        }
+    }
+    o = ask(BN_ASK_CLOSE_ALERT, "w");
+    s = asked(&o, "w");
+    check("one that is gone cannot be taken back", strstr(s, "failed 4") != NULL, "%s", s);
+
     /* A drive of a network has no Recycle Bin. The scripts that run this under Wine make one of the folder's. */
     if (GetDriveTypeW(L"Q:\\") == DRIVE_REMOTE) {
         WCHAR *there = in_folder(L"net.txt");

@@ -160,6 +160,8 @@ void autostart_ask(const char *tag, In *in);
 void forget_app(void); /* all of it in the registry */
 void files_job(uint8_t kind, const char *tag, In *in, HWND owner);
 void alert_job(uint8_t kind, const char *tag, In *in, HWND owner);
+void alert_start(uint8_t kind, const char *tag, const In *in); /* lists it, and shows it on a thread of its own */
+void alert_close(const char *tag);
 void recent_job(uint8_t kind, const char *tag, In *in, HWND owner);
 void clipboard_ask(uint8_t kind, const char *tag, In *in);
 void notices_start(void);

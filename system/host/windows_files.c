@@ -318,10 +318,83 @@ void files_job(uint8_t kind, const char *tag, In *in, HWND owner) {
 
 /* --- Message boxes --- */
 
+/* Those that are open, the latest first, so that the app can take one back. */
+typedef struct Box {
+    struct Box *next;
+    const char *tag;
+    HWND window; /* once it is made */
+    BOOL taken, claimed; /* claimed by the thread that shows it */
+} Box;
+static Box *boxes;
+static SRWLOCK boxes_lock = SRWLOCK_INIT;
+
+/* With TDF_ALLOW_DIALOG_CANCELLATION a box takes this as Escape, whatever its buttons are. */
+static void take_down(HWND box) { PostMessageW(box, WM_CLOSE, 0, 0); }
+
+static HRESULT CALLBACK box_heard(HWND w, UINT msg, WPARAM wp, LPARAM lp, LONG_PTR data) {
+    Box *box = (Box *)data;
+    (void)wp, (void)lp;
+    if (msg != TDN_CREATED) return S_OK;
+    AcquireSRWLockExclusive(&boxes_lock);
+    box->window = w;
+    /* Taken back before it showed. */
+    if (box->taken) take_down(w);
+    ReleaseSRWLockExclusive(&boxes_lock);
+    return S_OK;
+}
+
+void alert_close(const char *tag) {
+    AcquireSRWLockExclusive(&boxes_lock);
+    Box *box = boxes;
+    while (box && (box->taken || strcmp(box->tag, tag) != 0)) box = box->next;
+    if (box) {
+        box->taken = TRUE;
+        if (box->window) take_down(box->window);
+    }
+    ReleaseSRWLockExclusive(&boxes_lock);
+    /* The box answers both, once it is gone. */
+    if (!box) failed(tag, BN_NO_MISSING, "no message box of this name is open");
+}
+
+/* Puts a box on the list before its thread starts, so that a request to take it back that comes at once finds it. */
+void alert_start(uint8_t kind, const char *tag, const In *in) {
+    Box *box = alloc(sizeof *box);
+    box->tag = copy_text(tag);
+    AcquireSRWLockExclusive(&boxes_lock);
+    box->next = boxes;
+    boxes = box;
+    ReleaseSRWLockExclusive(&boxes_lock);
+    on_thread(alert_job, kind, tag, in);
+}
+
+/* The box of this job: the one that was listed first among those of the tag that no job has yet. */
+static Box *own_box(const char *tag) {
+    Box *found = NULL;
+    AcquireSRWLockExclusive(&boxes_lock);
+    for (Box *b = boxes; b; b = b->next)
+        if (!b->claimed && strcmp(b->tag, tag) == 0) found = b;
+    if (found) found->claimed = TRUE;
+    ReleaseSRWLockExclusive(&boxes_lock);
+    return found;
+}
+
+/* Takes it off the list; whether the app took it back. */
+static BOOL end_box(Box *box) {
+    AcquireSRWLockExclusive(&boxes_lock);
+    for (Box **at = &boxes; *at; at = &(*at)->next)
+        if (*at == box) { *at = box->next; break; }
+    BOOL taken = box->taken;
+    ReleaseSRWLockExclusive(&boxes_lock);
+    free((char *)box->tag);
+    free(box);
+    return taken;
+}
+
 void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     typedef HRESULT(WINAPI * Show)(const TASKDIALOGCONFIG *, int *, int *, BOOL *);
     enum { FIRST = 1000 };
     (void)kind;
+    Box *box = own_box(tag);
     WCHAR *title = in_wide(in), *text = in_wide(in), **labels = in_wides(in);
     uint32_t cancel = in_u32(in), preferred = in_u32(in);
     BOOL field = in_u8(in);
@@ -329,6 +402,7 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     if (field) {
         /* Without its field the answer would be none. */
         failed(tag, BN_NO_UNAVAILABLE, "a message box of Windows has no field for text");
+        if (end_box(box)) done(tag);
         free(title), free(text);
         free_wides(labels);
         return;
@@ -366,6 +440,8 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
         for (UINT i = count; (preferred >= count || preferred == destructive) && i-- > 0;) preferred = i;
     }
     c.nDefaultButton = preferred < count ? FIRST + (int)preferred : 0;
+    c.pfCallback = box_heard;
+    c.lpCallbackData = (LONG_PTR)box;
     /* Only the newer of the two libraries of this name has it. */
     ULONG_PTR cookie = bn_styles_on();
     HMODULE m = LoadLibraryW(L"comctl32.dll");
@@ -375,12 +451,15 @@ void alert_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     int pressed = 0;
     HRESULT hr = show ? show(&c, &pressed, NULL, NULL) : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
     bn_styles_off(cookie);
+    BOOL taken = end_box(box);
     if (SUCCEEDED(hr)) {
         Out o = event(BN_TELL_CHOSEN, tag);
-        out_u32(&o, pressed >= FIRST ? (uint32_t)(pressed - FIRST) : cancel < count ? cancel : BN_SYS_NONE);
+        /* One that the app took back is answered with no button, not with the one that cancels. */
+        out_u32(&o, taken ? BN_SYS_NONE : pressed >= FIRST ? (uint32_t)(pressed - FIRST) : cancel < count ? cancel : BN_SYS_NONE);
         out_text(&o, "");
         tell(&o);
     } else failed_with(tag, hr);
+    if (taken) done(tag);
     free(buttons);
     free(title), free(text);
     free_wides(labels);

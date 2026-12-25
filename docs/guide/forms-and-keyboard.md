@@ -126,8 +126,10 @@ from `on`, `cx.blur()` takes it away. In a dialog (`base.dialog`) Tab stays insi
 
 - The fields are the platform's: input methods, selection, spelling and the context menu behave as there.
 - The keyboard on the screen and autofill matter on phones. The Android and iOS hosts were never run on a device.
-- The GTK, Windows and macOS hosts tell `v.on_caret`, `v.on_composing` and `v.on_typing`, and so does `rig`. The hosts
-  for phones and the web do not.
+- The GTK, Windows, macOS and web hosts tell `v.on_caret`, `v.on_composing` and `v.on_typing`, and so does `rig`. The hosts
+  for phones do not.
+- `autofocus` in `native.Field` gives a field the focus as it comes. An iPhone brings its keyboard for that only if a tap
+  opened what the field is in.
 - A browser keeps some keys for itself, and a terminal cannot tell some apart, such as Cmd.
 
 ## Traps

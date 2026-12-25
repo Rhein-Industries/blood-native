@@ -9,17 +9,25 @@ export const Control = { BUTTON: 0, CHECKBOX: 1, SWITCH: 2, SLIDER: 3, PROGRESS:
 export const Wants = {
   PRESS: 1, HOVER: 2, ACTIVE: 4, FOCUS: 8, KEYS: 16, POINTER: 32, WHEEL: 64, CONTEXT: 128,
   DROP: 256, SCROLL: 512, FOCUSABLE: 1024, TAB_STOP: 2048, DISABLED: 4096, WINDOW_DRAG: 8192, SELECT: 0x80000,
-  LOAD: 0x100000, TEXT: 0x200000,
+  LOAD: 0x100000, TEXT: 0x200000, PINCH: 0x2000000, SCROLL_STATE: 0x4000000,
   // How an overlay behaves. Without any, a press outside closes it and does nothing else.
   MODAL: 0x4000, TAKES_FOCUS: 0x8000, PASSIVE: 0x10000, PRESS_THROUGH: 0x20000, NO_POINTER: 0x40000,
 }
 
 export const Mod = { SHIFT: 1, CTRL: 2, ALT: 4, SUPER: 8 }
 
+/** The modifiers that are held down with the event `e`. */
+export function modsOf(e) {
+  // AltGr types letters. It is no shortcut, though Windows reports it as Ctrl and Alt.
+  const types = e.getModifierState?.('AltGraph')
+  return (e.shiftKey ? Mod.SHIFT : 0) | (e.ctrlKey && !types ? Mod.CTRL : 0) | (e.altKey && !types ? Mod.ALT : 0) | (e.metaKey ? Mod.SUPER : 0)
+}
+
 export const Ev = {
   IDLE: 0, PRESS: 1, CONTEXT: 2, HOVER: 3, ACTIVE: 4, FOCUS: 5, KEY: 6, POINTER: 7, WHEEL: 8,
   TEXT: 9, SELECT: 10, SUBMIT: 11, NUMBER: 12, TOGGLE: 13, SCROLL: 14, DRAG_OVER: 15, DROP_FILES: 16,
-  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27, FACTS: 28, BACK: 29, PASTED: 36,
+  DROP_TEXT: 17, DISMISS: 18, ENV: 19, FRAME: 20, CLOSE: 21, TYPED: 22, LINK: 23, LOCALE: 24, COMPOSE: 25, PASTE: 26, LOADED: 27, FACTS: 28, BACK: 29,
+  OFFER: 32, DROP: 33, PINCH: 34, SCROLLING: 35, PASTED: 36, CARET: 37, COMPOSING: 38, TYPING: 39, ZOOMED: 41, CARRIED: 42,
   // Only between this page and web/host.blood. A message for the app: `text` is its name, `head` texts that belong to
   // its `body`, `code` a status, and `a`, `b` and `c` how far it is. Tab came into the app from the page around it, from
   // behind it if `a` is set. The user may be about to leave the page, and the page is gone.
@@ -30,6 +38,13 @@ export const Ev = {
 export const Env = { DARK: 1, LESS_MOTION: 2, CONTRAST: 4, RTL: 8, ACTIVE: 16, TOUCH: 32, APPLE: 64, CORE_KEYS: 128, FULLSCREEN: 512, OS_WEB: 5 }
 
 export const Phase = { DOWN: 0, MOVE: 1, UP: 2, CANCEL: 3, HOVER: 4 }
+/** What points, in the code of a POINTER event. */
+export const Points = { MOUSE: 0, TOUCH: 1, PEN: 2, ERASER: 3 }
+/** The phases of a PINCH and of a SCROLLING event. */
+export const Pinch = { START: 0, MOVE: 1, END: 2, CANCEL: 3 }
+export const Scroll = { REST: 0, DRAG: 1, GLIDE: 2 }
+/** The ways of a finger. What it scrolls goes the other way. */
+export const Way = { LEFT: 1, RIGHT: 2, UP: 4, DOWN: 8 }
 
 // A byte order mark is a character of the text here.
 const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -167,15 +182,51 @@ export function readAccess(r) {
   // What a screen reader could offer to do. No browser has a way to offer it yet.
   if (f & 0x40000) for (let n = r.u16(); n > 0; n--) { r.text(); r.text() }
   a.testId = f & 0x80000 ? r.text() : ''
+  // A text that the view draws itself. What each of its lines covers is for readers that go by places, which no browser asks for.
+  a.text = null
+  if (f & 0x100000) {
+    a.text = { text: r.text(), skipped: Number(r.u64()), from: Number(r.u64()), to: Number(r.u64()), caret: r.floats(4) }
+    r.part(r.u32() * 32)
+  }
   return a
 }
 
-/** Of what `Typing` in native/node.blood says only what a field tells of a paste: whether, whether it holds it back, and how large a file may be. */
+/** What the keyboard and the system do for what is typed into: see `Typing` in native/node.blood. The core has filled in what the app left open. */
 export function readTyping(r) {
-  // The keyboard, then how return works, the colors and three flags.
-  const k = r.part(17)
+  const t = { keyboard: r.u8(), capitals: r.u8(), correct: r.u8(), spelling: r.u8(), label: r.u8(), look: r.u8(), autofill: r.u8(), onReturn: r.u8(), caret: r.color(), selection: r.color() }
+  const flags = r.u8()
   const tells = r.u32()
-  return { sends: k[7] === 1 || k[7] === 2, selects: (k[16] & 2) !== 0, pastes: (tells & 8) !== 0, held: (tells & 16) !== 0, most: r.f64() || Infinity }
+  return {
+    ...t, sends: t.onReturn === 1 || t.onReturn === 2, hidesCaret: (flags & 1) !== 0, selects: (flags & 2) !== 0, secret: (flags & 4) !== 0,
+    tellsCaret: (tells & 1) !== 0, tellsComposing: (tells & 2) !== 0, tellsTyping: (tells & 4) !== 0, pastes: (tells & 8) !== 0, held: (tells & 16) !== 0, most: r.f64() || Infinity,
+  }
+}
+
+/** What a view does with fingers: `slop` is how far beyond its edges it takes them, `ways` where it may be dragged, `own` that all fingers on it are its alone but those that go one of the `leaves`, and `first` that it goes before what scrolls in it. `long` is how long a long press takes, or 0. `finds` is 0 as usual, 1 what is in it, 2 itself, 3 all of it. */
+export function readTouch(r) {
+  const slop = r.floats(4)
+  const ways = r.u8()
+  return { slop, ways: ways & 15, leaves: ways >> 4, own: r.flag(), long: r.f32(), finds: r.u8(), first: r.at < r.end && r.flag() }
+}
+
+/** How a view scrolls: see `ScrollAxes` in native/node.blood. */
+export function readScroll(r) {
+  const s = {
+    x: r.flag(), y: r.flag(), bars: r.flag(), byUser: r.flag(), bounce: r.u8(), smooth: r.flag(), wheel: r.f32(), fling: r.f32(), inset: r.floats(4),
+    least: r.f32(), most: r.f32(), dragKeyboard: r.u8(), tapKeyboard: r.u8(), snap: 0, snapBy: 0, snapFrom: 0,
+  }
+  // Where a finger leaves it: 0 anywhere, 1 at multiples of its size, 2 at multiples of a length, so much farther.
+  if (r.left >= 9) { s.snap = r.u8(); s.snapBy = r.f32(); s.snapFrom = r.f32() }
+  s.zooms = s.least !== 1 || s.most !== 1
+  return s
+}
+
+/** The sides that a view keeps from the edges of what scrolls around it, top, right, bottom and left, with null for those it does not care about. Null if it is not held in sight. */
+export function readStick(r) {
+  if (r.at >= r.end) return null
+  const sides = r.u8()
+  const at = r.floats(4)
+  return sides ? at.map((x, i) => (sides & (1 << i) ? x : null)) : null
 }
 
 const HEAD = 61

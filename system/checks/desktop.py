@@ -824,6 +824,24 @@ open(f"{HOME}/rel", "w").write("stays")
 for what in ("trash", "open-path", "reveal"):
     got = app.answer("t", what, "t", "rel")
     check(f"`{what}` takes no relative path", "Refusal.Invalid" in got and "not an absolute path" in got and os.path.exists(f"{HOME}/rel"), got)
+
+
+def trashed_to(path):
+    got = app.answer("w2", "trash-where", "w2", path)
+    found = re.search(r"paths: \[(.*)\]", got)
+    return (found.group(1) if found else None), got
+
+
+# Twice the same name, so that the second lies under another one.
+for n in (1, 2):
+    open(f"{HOME}/undo me %41.txt", "w").write(f"take {n}")
+    went, got = trashed_to(f"{HOME}/undo me %41.txt")
+    check(f"moving to the trash says where the file went, take {n}", went and went.startswith(f"{data}/Trash/files/") and open(went).read() == f"take {n}", got)
+os.symlink(f"{HOME}/plain.txt", f"{HOME}/a link")
+went, got = trashed_to(f"{HOME}/a link")
+check("of a link it is the link that went", went and os.path.islink(went) and os.path.exists(f"{HOME}/plain.txt"), got)
+went, got = trashed_to(f"{HOME}/never there")
+check("and what is not there went nowhere", went is None and "Refusal.Missing" in got, got)
 check("no files are nothing to copy", "no files" in app.answer("c", "copy-files", "c"), app.lines[-1:])
 check("but not from a path that is not whole", "not an absolute path" in app.answer("c", "copy-files", "c", "x"), app.lines[-1:])
 got = app.answers("long", 3, "long", "long", "40000")

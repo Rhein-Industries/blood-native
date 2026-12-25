@@ -180,8 +180,8 @@ fn take_texts(json: str, mut cx: native.Cx<Msg>) {
 }
 ```
 
-A package with components can bring its own texts, made by the same command in its folder. They go by the language of the app
-that uses it.
+A package with components can bring its own texts. `blood run packages/texts` with its folder writes them, as `blood-native` does
+it for apps only. They go by the language of the app that uses it.
 
 ## Dates in other time zones
 

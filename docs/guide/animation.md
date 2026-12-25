@@ -59,7 +59,7 @@ state; a message at a later time comes from `cx.after` ([Background work](../bac
 
 ## Things that go on by themselves
 
-`base.spinner` turns and `base.skeleton` pulses until they are no longer declared. `style.animation` repeats one of
+`base.spinner` turns and `base.skeleton` pulses until they are no longer declared. The `animation` of a style repeats one of
 `.Spin`, `.Ping`, `.Pulse` and `.Bounce`; so far the GTK host alone shows it.
 
 ## Less motion

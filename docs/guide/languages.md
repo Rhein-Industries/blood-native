@@ -57,7 +57,7 @@ pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) {
 ## Files
 
 `add_file(path, text)` reads YAML, JSON or TOML, by the extension, in two layouts: one file for each language, named by
-it (`en.yml`, `app.zh-CN.json`), or one file for all with `_version: 2` at the top and each text by language. The call
+it (`en.yml`, `words.zh-CN.json`), or one file for all with `_version: 2` at the top and each text by language. The call
 takes the text, not a path to read; your app reads the file. `to_json` and `from_json` put all of it into one text, for
 a build step that puts it into the program.
 

@@ -56,7 +56,7 @@ test "a theme has a color for each appearance" {
 }
 ```
 
-`t.font_sans` and `t.font_mono` are the families that the theme names, if it names any. Nothing applies them for you:
+The fields `font_sans` and `font_mono` of a theme are the families that the theme names, if it names any. Nothing applies them for you:
 put them into `style.new().family(...)` on your page.
 
 ## Light and dark

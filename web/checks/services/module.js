@@ -7,6 +7,7 @@ export default (base) => {
     functions: {
       double: async (text) => ({ twice: 2 * Number(text) }),
       fail: () => { throw new Error('no such luck') },
+      grumble: () => { throw 'just so' },
       shout: (text, app) => `${text.toUpperCase()} ${app === window.app}`,
     },
     onStart: (app) => { window.app = app },

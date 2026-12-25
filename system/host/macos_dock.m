@@ -101,6 +101,16 @@ void sys_awake(uint8_t kind, NSString *tag, In *in) {
 #endif
 }
 
+/* The program may go on without the app. */
+void sys_dock_stop(void) {
+#ifndef GNUSTEP
+    for (id one in awake.allValues) [NSProcessInfo.processInfo endActivity:one];
+    [awake removeAllObjects];
+    NSApp.dockTile.badgeLabel = nil;
+    set_progress(0, 0);
+#endif
+}
+
 /* ---- starting at login ---- */
 
 static void tell_autostart(NSString *tag, BOOL on) {

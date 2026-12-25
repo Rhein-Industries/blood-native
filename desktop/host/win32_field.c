@@ -928,6 +928,15 @@ void bn_edit_typing(BnView *v) {
     redraw(e);
 }
 
+static BOOL keeps_text; /* while only the looks of a field are read again */
+
+/* Reads once more what the app said of the field, but for the text: the app may know a newer one from the user. */
+void bn_edit_again(BnView *v, BnIn *in) {
+    keeps_text = TRUE;
+    bn_edit_set(v, in);
+    keeps_text = FALSE;
+}
+
 void bn_edit_set(BnView *v, BnIn *in) {
     BnField f = bn_field(in);
     if (in->bad) return;
@@ -965,7 +974,7 @@ void bn_edit_set(BnView *v, BnIn *in) {
     if (v->frame.w > 0 && v->frame.h > 0) fit(e, bn_view_inside(v));
     WCHAR *text = bn_wide(f.text.p, f.text.len);
     bn_set_breaks(text, L'\n');
-    if (is_ahead(e)) {
+    if (keeps_text || is_ahead(e)) {
         free(text);
     } else if (wcscmp(text, e->text) == 0) {
         free(text);
@@ -1266,7 +1275,7 @@ void bn_edit_mouse(BnView *v, int phase, float x, float y, int clicks) {
     settle(e);
 }
 
-BOOL bn_edit_wheel(BnView *v, double dy) {
+BOOL bn_edit_wheel(BnView *v, double dy, UINT lines) {
     BnEdit *e = v->edit;
     if (!e->services || !e->field.multiline || dy == 0) return FALSE;
     LONG lo = 0, hi = 0, at = 0, page = 0;
@@ -1275,7 +1284,7 @@ BOOL bn_edit_wheel(BnView *v, double dy) {
     if (page <= 0) page = e->client.bottom - e->client.top;
     int last = max(hi - page, 0);
     if (dy < 0 ? at <= lo : at >= last) { e->turned = 0; return FALSE; }
-    e->turned += dy * pitch(&e->font, e->scale);
+    e->turned += dy * (lines == WHEEL_PAGESCROLL ? page * 0.9 : (double)min(lines, 100) * pitch(&e->font, e->scale));
     int by = (int)e->turned;
     e->turned -= by;
     POINT to = {0, 0};

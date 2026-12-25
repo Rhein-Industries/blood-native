@@ -506,6 +506,121 @@ static void settings(void) {
     remove_all();
 }
 
+/* What the user typed is newer than what the app last said, which changed settings must not bring back. */
+static void kept(void) {
+    static const struct { UINT msg; const char *what; } news[] = {{WM_SETTINGCHANGE, "changed settings"}, {WM_FONTCHANGE, "new fonts"}, {WM_THEMECHANGED, "another theme"}};
+    one_field(FALSE, "one", (Typing){0});
+    type(VK_END);
+    type('X');
+    type('Y');
+    type(VK_LEFT);
+    heard();
+    for (size_t i = 0; i < ARRAYSIZE(news); i++) {
+        SendMessageW(bn_host.window, news[i].msg, 0, 0);
+        const char *s = heard();
+        int from, to;
+        size_t at;
+        bn_edit_selection(bn_find(1), &from, &to);
+        char *t = bn_edit_text(bn_find(1), &at);
+        check(news[i].what, strcmp(t, "onexy") == 0 && from == 4 && to == 4 && !strstr(s, "text"), "'%s', %d to %d, told %s", t, from, to, s);
+        free(t);
+    }
+    begin(); command(BN_OP_APPEARANCE); put8(2); end();
+    heard();
+    char *t = bn_edit_text(bn_find(1), NULL);
+    same("and a dark look leave what is typed into a field, and its caret", t, "onexy");
+    free(t);
+    begin(); command(BN_OP_APPEARANCE); put8(0); end();
+    type('Z');
+    check("where one types on", strstr(heard(), "text =onexzy #1") != NULL, "%s", text);
+    remove_all();
+}
+
+static void turns(void) {
+    UINT letters = 3, lines = 3;
+    SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &letters, 0);
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    remove_all();
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 300, 300); wants(1, BN_WANTS_WHEEL); end();
+    hand_to(100, 100);
+    heard();
+    BOOL set = SystemParametersInfoW(SPI_SETWHEELSCROLLCHARS, 5, NULL, 0);
+    send(MOUSEEVENTF_HWHEEL, 0, 0, 60);
+    const char *s = heard();
+    check("a part of a step to the side goes by the letters that the user set", set && strstr(s, "wheel =40,0~"), "%s", s);
+    send(MOUSEEVENTF_HWHEEL, 0, 0, WHEEL_DELTA);
+    s = heard();
+    check("a whole step among parts is told as they are", strncmp(s, "wheel =80,0~", 12) == 0, "%s", s);
+    SystemParametersInfoW(SPI_SETWHEELSCROLLCHARS, letters, NULL, 0);
+
+    char many[400] = "";
+    for (int i = 0; i < 60; i++) strcat(many, "word\n");
+    one_field(TRUE, many, (Typing){0});
+    BnView *v = bn_find(1);
+    BnBox first = {0};
+    hand_to(60, 40);
+    type(VK_NEXT); type(VK_NEXT);
+    heard();
+    bn_edit_spot(v, 0, &first);
+    float was = first.top;
+    SystemParametersInfoW(SPI_SETWHEELSCROLLLINES, WHEEL_PAGESCROLL, NULL, 0);
+    send(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)-WHEEL_DELTA);
+    heard();
+    bn_edit_spot(v, 0, &first);
+    float down = first.top;
+    send(MOUSEEVENTF_WHEEL, 0, 0, WHEEL_DELTA);
+    heard();
+    bn_edit_spot(v, 0, &first);
+    SystemParametersInfoW(SPI_SETWHEELSCROLLLINES, lines, NULL, 0);
+    check("a wheel that turns whole pages does so in a field", was < -50 && down < was - 40 && down > was - 90 && fabsf(first.top - was) < 3, "from %g to %g and %g", was, down, first.top);
+    remove_all();
+}
+
+static BOOL in_menu;
+static void CALLBACK leave_menu(HWND w, UINT msg, UINT_PTR id, DWORD now) {
+    (void)w; (void)msg; (void)id; (void)now;
+    GUITHREADINFO g = {.cbSize = sizeof g};
+    if (GetGUIThreadInfo(GetCurrentThreadId(), &g) && g.flags & (GUI_INMENUMODE | GUI_SYSTEMMENUMODE)) { in_menu = TRUE; EndMenu(); }
+}
+
+static void window_keys(void) {
+    one_field(FALSE, "one", (Typing){0});
+    UINT_PTR timer = SetTimer(NULL, 0, 100, leave_menu);
+    in_menu = FALSE;
+    with(VK_MENU, VK_SPACE);
+    const char *s = heard();
+    check("Alt+Space opens the menu of the window, from a field too", in_menu && !strstr(s, "text"), "%s", s);
+    KillTimer(NULL, timer);
+    remove_all();
+}
+
+/* The core goes on with what is held where a view was that goes away. */
+static void taken_away(void) {
+    remove_all();
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); frame(1, 0, 0, 300, 300);
+    create(2, 1, 0, BN_KIND_VIEW, 0); frame(2, 10, 10, 100, 100); wants(2, BN_WANTS_POINTER);
+    end();
+    hand_to(50, 50);
+    heard();
+    send(MOUSEEVENTF_LEFTDOWN, 0, 0, 0);
+    same("a view that wants the mouse has it", heard(), "down mouse0.0=40,40 #2");
+    begin(); op(BN_OP_REMOVE, 2); end();
+    hand_to(60, 50);
+    send(MOUSEEVENTF_LEFTUP, 0, 0, 0);
+    const char *s = heard();
+    check("a drag whose view goes away is told to the end", strstr(s, "move mouse0.0=60,50 #1") && strstr(s, "up mouse0.0=60,50 #1"), "%s", s);
+    begin();
+    create(3, 0, 1, BN_KIND_VIEW, 1); frame(3, 10, 150, 100, 100); wants(3, BN_WANTS_POINTER);
+    end();
+    bn_finger(7, BN_POINTER_DOWN, 50, 200, NULL);
+    heard();
+    begin(); op(BN_OP_REMOVE, 3); end();
+    bn_finger(7, BN_POINTER_UP, 50, 200, NULL);
+    same("so is a finger on something in front of the page", heard(), "up touch1.0=50,200 #1");
+    remove_all();
+}
+
 static void first_keys(void) {
     one_field(FALSE, "ab", (Typing){0});
     begin();
@@ -828,6 +943,10 @@ void page_hands(void) {
     sticking();
     entering();
     settings();
+    kept();
+    turns();
+    window_keys();
+    taken_away();
     first_keys();
     own_items();
     typing_goal();

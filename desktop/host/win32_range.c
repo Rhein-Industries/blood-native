@@ -273,7 +273,7 @@ static HRESULT STDMETHODCALLTYPE range_element(ITextRangeProvider *i, IRawElemen
 static HRESULT STDMETHODCALLTYPE range_text(ITextRangeProvider *i, int most, BSTR *out) {
     *out = NULL;
     FIELD_TEXT;
-    int from = r->from, to = most >= 0 ? min(r->to, from + most) : r->to;
+    int from = r->from, to = most >= 0 && most < r->to - from ? from + most : r->to;
     /* Half a character is not text. */
     if (from < to && !starts(TextUnit_Character, v, t, len, from)) from++;
     if (from < to && !starts(TextUnit_Character, v, t, len, to)) to--;

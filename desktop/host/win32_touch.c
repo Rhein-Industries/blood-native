@@ -156,7 +156,7 @@ static BOOL is_taken(const BnView *pan) {
 }
 
 /* A field of several lines scrolls by itself. */
-static BOOL scrolls_field(Finger *f, double dy) { return f->hit && f->hit->edit && bn_edit_wheel(f->hit, dy / 16); }
+static BOOL scrolls_field(Finger *f, double dy) { return f->hit && f->hit->edit && bn_edit_wheel(f->hit, dy / 16, 1); }
 
 static void begins_to_scroll(Finger *f, BnView *pan, double now) {
     no_press(f);
@@ -393,7 +393,7 @@ void bn_touch_forget(BnView *v) {
     for (int i = 0; i < FINGERS; i++) {
         Finger *f = &fingers[i];
         if (!f->down) continue;
-        if (f->raw == v) f->raw = NULL;
+        if (f->raw == v) f->raw = bn_goes_on(v);
         if (f->press == v) { f->press = NULL; f->active = FALSE; }
         if (f->caught == v) f->caught = NULL;
         if (f->hit == v) { f->hit = v->parent == bn_host.stage ? NULL : v->parent; if (f->state == SLIDES) f->state = DONE; }

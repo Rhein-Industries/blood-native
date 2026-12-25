@@ -203,6 +203,7 @@ enum { BN_MSG_NETWORK = WM_APP + 0x62, BN_MSG_MENU /* of the view with this numb
 void bn_facts_start(HWND w);
 void bn_facts_stop(void);
 void bn_facts_settings(BOOL always); /* reads what the user set again; `always`: tells the language even so */
+DWORD bn_build(void); /* the number of this Windows: 19045, or 0 */
 BOOL bn_facts_message(UINT msg, WPARAM w, LPARAM l); /* whether the message was one of these */
 void bn_life_changed(void);          /* the window came or went */
 void bn_session_ends(BOOL on);
@@ -457,6 +458,7 @@ void bn_window_focus(BOOL on);
 void bn_focus_moved(void); /* tells the app of it, once it may */
 void bn_by_pointer(void);  /* the user went on with the mouse */
 void bn_forget(BnView *v);
+BnView *bn_goes_on(const BnView *v); /* where the core goes on with a finger or a button, if the view goes away under it */
 BOOL bn_copy(const WCHAR *text, int len);
 
 /* ---- win32_touch.c ---- */
@@ -498,6 +500,7 @@ void bn_goods_stop(void);         /* deletes the files that were made for the ap
 void bn_set_breaks(WCHAR *t, WCHAR end); /* one character for every kind of line end */
 
 void bn_edit_set(BnView *v, BnIn *in);
+void bn_edit_again(BnView *v, BnIn *in); /* its looks anew, with the text that it has */
 void bn_edit_measure(BnIn *in, double width, double *w, double *h, double *baseline);
 void bn_edit_free(BnEdit *e);
 void bn_edit_draw(BnView *v, BnBox inside);
@@ -511,7 +514,7 @@ void bn_edit_insert(BnView *v, const WCHAR *text); /* at the cursor */
 void bn_edit_compose(BnView *v, BOOL on);          /* for tests: an input method begins or ends */
 BOOL bn_edit_ime(BnView *v, UINT msg, WPARAM w, LPARAM l, LRESULT *out);
 void bn_edit_mouse(BnView *v, int phase, float x, float y, int clicks);
-BOOL bn_edit_wheel(BnView *v, double dy);
+BOOL bn_edit_wheel(BnView *v, double dy, UINT lines);
 void bn_edit_select(BnView *v, size_t from, size_t to); /* bytes of UTF-8 */
 char *bn_edit_text(BnView *v, size_t *cursor);          /* cursor: in characters */
 /* For screen readers. A place is a number of UTF-16 units. A password reads as dots. */

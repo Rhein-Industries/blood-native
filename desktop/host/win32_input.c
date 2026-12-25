@@ -333,6 +333,11 @@ void bn_set_wants(BnView *v, uint32_t wants) {
     bn_redraw(v);
 }
 
+BnView *bn_goes_on(const BnView *v) {
+    BnView *up = v->parent == bn_host.stage ? bn_find(1) : v->parent;
+    return up == v ? NULL : up;
+}
+
 void bn_forget(BnView *v) {
     if (bn_host.focus == v) {
         bn_host.focus = NULL;
@@ -345,11 +350,11 @@ void bn_forget(BnView *v) {
     if (over == v) over = v->parent == bn_host.stage ? NULL : v->parent;
     if (selected == v) selected = NULL;
     if (bar_view == v) { bar_view = NULL; bar_across = -1; }
-    for (int i = 0; i < BUTTONS; i++) if (besides[i] == v) besides[i] = NULL;
     if (held.press == v) held.press = NULL;
     if (held.carry == v) held.carry = NULL;
-    if (held.drag == v) held.drag = NULL;
     if (held.linked == v) held.linked = NULL;
+    for (int i = 0; i < BUTTONS; i++) if (besides[i] == v) besides[i] = bn_goes_on(v);
+    if (held.drag == v) held.drag = bn_goes_on(v);
     if (held.from == v) {
         held.from = held.press ? held.press : held.drag ? held.drag : held.carry;
         if (!held.from) drop_held(); /* all else that is held belongs to this one view */
@@ -994,13 +999,16 @@ static double step_in(const BnView *v, UINT lines, BOOL across) {
     return lines == WHEEL_PAGESCROLL ? (across ? f.w : f.h) * 0.9 : lines * 16.0;
 }
 
-static void push_wheel(BnView *v, float x, float y, double dx, double dy, BOOL precise, uint32_t mods, UINT lines) {
+/* The settings of the wheel: how many lines a step goes, and how many letters to the side. */
+typedef struct { UINT lines, letters; } Steps;
+
+static void push_wheel(BnView *v, float x, float y, double dx, double dy, BOOL precise, uint32_t mods, Steps by) {
     /* What a touchpad sends are parts of a step, which are told as points. */
-    double k = precise ? (lines == WHEEL_PAGESCROLL ? 3 : lines) * 16.0 : 1;
+    double k = precise ? (by.lines == WHEEL_PAGESCROLL ? 3 : by.lines) * 16.0 : 1, kx = precise ? (by.letters == WHEEL_PAGESCROLL ? 3 : by.letters) * 16.0 : 1;
     BnPoint p = bn_local(v, x, y);
     char text[80];
     snprintf(text, sizeof text, "%.6g\x1f%.6g\x1f%.6g\x1f%.6g", (double)p.x, (double)p.y, (double)x, (double)y);
-    BnEvent e = {.kind = BN_EV_WHEEL, .id = v->id, .a = dx * k, .b = dy * k, .c = precise, .mods = mods, .text = text, .time = bn_message_time()};
+    BnEvent e = {.kind = BN_EV_WHEEL, .id = v->id, .a = dx * kx, .b = dy * k, .c = precise, .mods = mods, .text = text, .time = bn_message_time()};
     bn_push(e);
 }
 
@@ -1010,13 +1018,15 @@ void bn_wheel(float x, float y, double dx, double dy, BOOL precise, BOOL ctrl) {
     BnView *hit = bn_pick(x, y, FALSE), *to = NULL;
     /* Two fingers that pinch a touchpad come as a wheel with a key that nobody holds. */
     uint32_t mods = bn_mods() | (ctrl ? BN_CTRL : 0);
-    UINT lines = 3;
-    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0);
+    Steps by = {3, 3};
+    SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &by.lines, 0);
+    SystemParametersInfoW(SPI_GETWHEELSCROLLCHARS, 0, &by.letters, 0);
+    UINT across = dx != 0 ? by.letters : by.lines; /* Shift turns the wheel itself to the side */
     double sx = dx, sy = dy;
     bn_hand(BN_HAND_POINTER);
     if (mods & BN_CTRL && dy != 0) {
         for (BnView *v = hit; v && v != bn_host.stage; v = v->parent) {
-            if (v->wants & BN_WANTS_PINCH) { push_wheel(v, x, y, dx, dy, precise, mods, lines); return; }
+            if (v->wants & BN_WANTS_PINCH) { push_wheel(v, x, y, dx, dy, precise, mods, by); return; }
             if (!bn_zooms(v)) continue;
             BnPoint p = bn_local(v, x, y);
             bn_zoom(v, v->zoom * pow(1.1, -dy), bn_content_at(v, p), p);
@@ -1030,17 +1040,17 @@ void bn_wheel(float x, float y, double dx, double dy, BOOL precise, BOOL ctrl) {
     BnView *held_by = latch && (DWORD)turned - (DWORD)latched < 300 ? bn_find(latch) : NULL;
     for (BnView *v = hit; v && v != bn_host.stage; v = v->parent) {
         if (v->wants & BN_WANTS_WHEEL) {
-            push_wheel(v, x, y, dx, dy, precise, mods, lines);
+            push_wheel(v, x, y, dx, dy, precise, mods, by);
             return;
         }
-        if (v->edit && bn_edit_wheel(v, sy * lines)) { latch = 0; return; }
+        if (v->edit && bn_edit_wheel(v, sy, by.lines)) { latch = 0; return; }
         if (v->kind == BN_KIND_SCROLL && ((v == held_by && v->how.by_user) || bn_scroll_way(v, sx, sy))) { to = v; break; }
     }
     if (!to) return;
     latch = to->id;
     latched = turned;
     /* As everywhere on Windows a step glides. */
-    bn_scroll_wheel(to, bn_scroll_goal(to, TRUE) + sx * step_in(to, lines, TRUE), bn_scroll_goal(to, FALSE) + sy * step_in(to, lines, FALSE), precise ? 0 : 120);
+    bn_scroll_wheel(to, bn_scroll_goal(to, TRUE) + sx * step_in(to, across, TRUE), bn_scroll_goal(to, FALSE) + sy * step_in(to, by.lines, FALSE), precise ? 0 : 120);
 }
 
 /* ---- keys ---- */
@@ -1382,6 +1392,8 @@ void bn_input_stop(void) {
 /* What a key does here, and in the app if it does nothing. Whether Windows has nothing more to do with it. */
 static BOOL use_key(UINT msg, UINT vk, LPARAM info, const char *name, uint32_t mods, BOOL down, BOOL repeat) {
     BnView *v = bn_host.focus;
+    /* Opens the menu of the window, as everywhere, once Windows has made a character of it. */
+    if (vk == VK_SPACE && mods == BN_ALT && (msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP) && !is_taken(vk, info, name, mods)) return FALSE;
     if (down && name && strcmp(name, "F11") == 0 && !mods && !is_taken(vk, info, name, mods)) {
         if (!repeat) bn_fullscreen(!bn_is_fullscreen());
         typed[vk & 255] = TRUE;

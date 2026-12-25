@@ -78,7 +78,7 @@ static const char *read_aloud(void) {
     lines_len = 0;
     InterlockedExchange(&reader_done, 0);
     HANDLE t = CreateThread(NULL, 0, read_window, NULL, 0, NULL);
-    for (double end = bn_now() + 60000; !InterlockedCompareExchange(&reader_done, 0, 0) && bn_now() < end;) said(0);
+    for (double end = bn_now() + 90000; !InterlockedCompareExchange(&reader_done, 0, 0) && bn_now() < end;) said(0);
     if (t) CloseHandle(t);
     return lines;
 }
@@ -355,6 +355,8 @@ static void use_elements(void) {
     part->lpVtbl->Move(part, TextUnit_Word, 1, &moved);
     part->lpVtbl->GetText(part, -1, &t);
     check("the next one", moved == 1 && t && wcsncmp(t, L"line", 4) == 0 && wcslen(t) <= 5, "'%ls' after %d", t ? t : L"none", moved);
+    part->lpVtbl->GetText(part, INT_MAX, &t);
+    check("with room for more than there is", t && wcsncmp(t, L"line", 4) == 0 && wcslen(t) <= 5, "'%ls'", t ? t : L"none");
     part->lpVtbl->Move(part, TextUnit_Line, 1, &moved);
     part->lpVtbl->GetText(part, -1, &t);
     check("the next line", moved == 1 && t && wcsncmp(t, L"Another line", 12) == 0 && wcslen(t) < 60, "'%ls' after %d", t ? t : L"none", moved);

@@ -5,6 +5,10 @@
 #include <dlfcn.h>
 #include <math.h>
 
+typedef struct { char *name, *label; } BnAct; /* one of the app's own actions, in `acts` of a view */
+
+static gboolean is_more(uint8_t role) { return role == BN_ROLE_SPIN_BUTTON || role == BN_ROLE_COMBOBOX; }
+
 GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
     static const GtkAccessibleRole roles[] = {
         [BN_ROLE_BUTTON] = GTK_ACCESSIBLE_ROLE_BUTTON, [BN_ROLE_LINK] = GTK_ACCESSIBLE_ROLE_LINK,
@@ -37,8 +41,8 @@ GtkAccessibleRole bn_role_of(uint8_t role, uint32_t kind) {
         /* GTK has no word for these two, but reads the name of a group. */
         [BN_ROLE_CODE] = GTK_ACCESSIBLE_ROLE_GROUP, [BN_ROLE_FIGURE] = GTK_ACCESSIBLE_ROLE_GROUP,
     };
-    /* GTK's own widget inside a field or a control has the role. */
-    if (kind == BN_KIND_INPUT || kind == BN_KIND_CONTROL) return GTK_ACCESSIBLE_ROLE_GENERIC;
+    /* GTK's own widget inside a field or a control has the role. A field that is more than one says so around it. */
+    if (kind == BN_KIND_CONTROL || (kind == BN_KIND_INPUT && !is_more(role))) return GTK_ACCESSIBLE_ROLE_GENERIC;
     if (role == BN_ROLE_NONE && kind == BN_KIND_TEXT) return GTK_ACCESSIBLE_ROLE_LABEL;
     GtkAccessibleRole r = role < G_N_ELEMENTS(roles) ? roles[role] : GTK_ACCESSIBLE_ROLE_ALERT;
     /* Entries that are not in the table are 0, which GTK uses for alerts. */
@@ -116,6 +120,13 @@ static char *described(BnView *v, gboolean ranged) {
 
 static void collect(GtkWidget *w, GString *out);
 
+static void say_numbers(BnView *v) {
+    GtkAccessible *a = GTK_ACCESSIBLE(v);
+    number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, v->said.ranged, v->said.min);
+    number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, v->said.ranged, v->said.max);
+    number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, v->said.ranged, v->said.now);
+}
+
 void bn_view_speak(BnView *v) {
     gboolean own = v->kind == BN_KIND_CONTROL;
     GtkWidget *w = v->edit ? v->edit : own && v->inner ? v->inner : GTK_WIDGET(v);
@@ -135,7 +146,8 @@ void bn_view_speak(BnView *v) {
     char *all = described(v, ranged);
     put(a, GTK_ACCESSIBLE_PROPERTY_DESCRIPTION, all);
     g_free(all);
-    put(a, GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, ranged ? v->value : NULL);
+    put(ranged && v->edit ? GTK_ACCESSIBLE(v) : a, GTK_ACCESSIBLE_PROPERTY_VALUE_TEXT, ranged ? v->value : NULL);
+    if (ranged && v->edit) say_numbers(v);
     if (v->said.level) gtk_accessible_update_property(a, GTK_ACCESSIBLE_PROPERTY_LEVEL, (int)MIN(v->said.level, 100), -1);
     else gtk_accessible_reset_property(a, GTK_ACCESSIBLE_PROPERTY_LEVEL);
     if (GTK_IS_CHECK_BUTTON(w)) {
@@ -147,9 +159,7 @@ void bn_view_speak(BnView *v) {
         if (!button) tri_state(a, GTK_ACCESSIBLE_STATE_CHECKED, v->said.checked);
         tri_state(a, GTK_ACCESSIBLE_STATE_SELECTED, v->said.selected);
         tri_state(a, GTK_ACCESSIBLE_STATE_EXPANDED, v->said.expanded);
-        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MIN, v->said.ranged, v->said.min);
-        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_MAX, v->said.ranged, v->said.max);
-        number(a, GTK_ACCESSIBLE_PROPERTY_VALUE_NOW, v->said.ranged, v->said.now);
+        say_numbers(v);
         /* GTK reads one that was reset as if it was there, so it stays. */
         if (v->said.orientation) gtk_accessible_update_property(a, GTK_ACCESSIBLE_PROPERTY_ORIENTATION, v->said.orientation == 2 ? GTK_ORIENTATION_VERTICAL : GTK_ORIENTATION_HORIZONTAL, -1);
     }
@@ -237,11 +247,11 @@ static GBytes *told_around(GtkAccessibleText *t, unsigned int at, GtkAccessibleT
     guint all = (guint)g_utf8_strlen(text, -1);
     guint from = MIN(at, all), to = MIN(from + 1, all);
     if (what == GTK_ACCESSIBLE_TEXT_GRANULARITY_LINE && v->told_lines && v->told_lines->len) {
-        /* As the app draws them. */
+        /* As the app draws them. What lies between two belongs to the first. */
         uint64_t byte = (uint64_t)(g_utf8_offset_to_pointer(text, from) - text);
-        for (guint i = 0; i < v->told_lines->len; i++) {
+        for (guint i = v->told_lines->len; i--;) {
             BnLine l = g_array_index(v->told_lines, BnLine, i);
-            if (byte < l.from || (byte >= l.to && i + 1 < v->told_lines->len)) continue;
+            if (byte < l.from && i) continue;
             from = letters_in(text, l.from);
             to = letters_in(text, l.to);
             break;
@@ -290,7 +300,27 @@ static void told_defaults(GtkAccessibleText *t, char ***names, char ***values) {
     if (values) *values = g_new0(char *, 1);
 }
 
+#if GTK_CHECK_VERSION(4, 22, 0)
+/* The user of a screen reader moves the caret or selects, which the app hears as from a field. */
+static gboolean ask_selection(GtkAccessibleText *t, guint from, guint to) {
+    BnView *v = drawn(t);
+    const char *text = v->told ? v->told : "";
+    guint all = (guint)g_utf8_strlen(text, -1);
+    if (from > all || to > all || v->said.disabled || v->wants & BN_DISABLED || !bn_is_reached(v)) return FALSE;
+    bn_push((BnEvent){.kind = BN_EV_SELECT, .id = v->id, .a = (double)(g_utf8_offset_to_pointer(text, from) - text), .b = (double)(g_utf8_offset_to_pointer(text, to) - text)});
+    return TRUE;
+}
+static gboolean set_told_caret(GtkAccessibleText *t, unsigned int at) { return ask_selection(t, at, at); }
+static gboolean set_told_selection(GtkAccessibleText *t, gsize i, GtkAccessibleTextRange *r) {
+    return i == 0 && r->start <= G_MAXINT && r->length <= G_MAXINT && ask_selection(t, (guint)r->start, (guint)(r->start + r->length));
+}
+#endif
+
 static void tells_text(GtkAccessibleTextInterface *i) {
+#if GTK_CHECK_VERSION(4, 22, 0)
+    i->set_caret_position = set_told_caret;
+    i->set_selection = set_told_selection;
+#endif
     i->get_contents = told_part;
     i->get_contents_at = told_around;
     i->get_caret_position = told_caret;
@@ -299,11 +329,18 @@ static void tells_text(GtkAccessibleTextInterface *i) {
     i->get_default_attributes = told_defaults;
 }
 
-/* A screen reader that sets a number asks for more or less, which goes to the app as the keys do. */
+static gboolean has_act(BnView *v, const char *name) {
+    for (guint i = 0; v->acts && i < v->acts->len; i++) if (strcmp(g_array_index(v->acts, BnAct, i).name, name) == 0) return TRUE;
+    return FALSE;
+}
+
+/* A screen reader that sets a number asks for more or less, which goes to the app as the keys do, or as the action that
+ * it has for that. */
 static gboolean set_number(GtkAccessibleRange *r, double to) {
     BnView *v = BN_VIEW(r);
     if (!v->said.ranged || to == v->said.now || v->said.disabled || v->wants & BN_DISABLED || !bn_is_reached(v)) return FALSE;
-    const char *key = to > v->said.now ? "ArrowUp" : "ArrowDown";
+    const char *key = to > v->said.now ? "ArrowUp" : "ArrowDown", *act = to > v->said.now ? "increment" : "decrement";
+    if (has_act(v, act)) { bn_push((BnEvent){.kind = BN_EV_ACTION, .id = v->id, .text = act}); return TRUE; }
     for (int down = 1; down >= 0; down--) bn_push((BnEvent){.kind = BN_EV_KEY, .id = v->id, .a = down, .text = key});
     return TRUE;
 }
@@ -322,13 +359,12 @@ static void bn_ranged_class_init(BnRangedClass *k) { (void)k; }
 static void bn_ranged_init(BnRanged *r) { (void)r; }
 
 GType bn_type_for(uint8_t role, uint32_t kind) {
-    if (kind == BN_KIND_INPUT || kind == BN_KIND_CONTROL) return BN_TYPE_VIEW;
+    if (kind == BN_KIND_CONTROL || (kind == BN_KIND_INPUT && !is_more(role))) return BN_TYPE_VIEW;
     return role == BN_ROLE_TEXT_FIELD ? bn_drawn_text_get_type() : is_range(role) ? bn_ranged_get_type() : BN_TYPE_VIEW;
 }
 
 /* ---- all of it ---- */
 
-typedef struct { char *name, *label; } BnAct;
 static void drop_act(gpointer p) { BnAct *a = p; g_free(a->name); g_free(a->label); }
 
 static void on_act(GSimpleAction *a, GVariant *p, gpointer data) {

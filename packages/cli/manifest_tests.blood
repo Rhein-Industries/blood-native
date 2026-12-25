@@ -1,0 +1,133 @@
+namespace blood_native
+
+const SAMPLE: str = r#"
+/// An app.
+/// Its second line.
+Package {
+    name: "orders" // the package
+    version: "1.2.0"
+    entry: "orders.main"
+    toolchain: "0.0.20"
+    ffi: Ffi { symbols: ["bn_*"], linux: Link { c_flags: ["-I/usr/include"] } }
+    deps: [
+        Dep { name: "native", source: .Git { url: "https://example.com/r", rev: "abc", path: "native" } }
+        Dep { name: "desktop", source: .Git { url: "https://example.com/r", rev: "abc", path: "desktop" }, allow_ffi: true },
+        Dep { name: "toml", source: .Blood, caps: [.Fs] }
+        Dep { name: "shared" }
+        Dep { name: "near", source: .Path { path: "../near" } }
+    ]
+    test_deps: [Dep { name: "rig" }]
+}
+"#
+
+test "a package's name, entry and dependencies are read" {
+    let m = read_manifest(SAMPLE)?
+    assert m.name == "orders"
+    assert m.version == "1.2.0"
+    assert m.entry == "orders.main"
+    assert m.toolchain == "0.0.20"
+    assert m.calls_c
+    assert m.deps.len() == 6
+    assert m.deps[0].source == Source.Git(GitSource { url: "https://example.com/r", rev: "abc", path: "native" })
+    assert !m.deps[0].allow_ffi
+    assert m.deps[1].allow_ffi
+    assert m.deps[2].source == Source.Blood
+    assert m.deps[3].source == Source.Member
+    assert m.deps[4].source == Source.Path("../near")
+    assert m.deps[5].for_tests
+    assert m.has_external()
+    assert !m.has_local_git()
+    assert m.dependency("shared").is_some()
+    assert m.dependency("other") is .None
+}
+
+test "a byte order mark and a manifest on one line are fine" {
+    let m = read_manifest("\u{feff}Package { name: \"a$$b\", deps: [Dep { name: \"x\", source: .Git { url: \"file:///r\", branch: \"main\" } }] }")?
+    assert m.name == "a$$b"
+    assert m.has_local_git()
+}
+
+test "what is broken names the line" {
+    let bad: Vec<(str, str)> = [
+        ("Package {\n  name: \"a\n}", "package.blood, line 3: a text is not closed"),
+        ("Package {\n  name \"a\"\n}", "package.blood, line 2: a field and its value are expected"),
+        ("Package {\n  name: \"a\"", "package.blood, line 2: a bracket is not closed"),
+        ("Package { name: }", "package.blood, line 1: a value is missing"),
+        ("Package { name: \"a\" } x", "package.blood, line 1: there is more after the end"),
+        ("Workspace { members: [] }", "package.blood does not describe a `Package`"),
+        ("Package { version: \"1\" }", "package.blood gives the package no name"),
+        ("", "package.blood, line 1: a value is missing"),
+    ]
+    for (text, why) in bad {
+        match (try read_manifest(text)) { .Ok(_) => assert false, .Err(p) => assert p.message == why }
+    }
+    let deep = "[".repeat(200)
+    assert (try read_node(deep, "x")) is .Err(_)
+}
+
+test "values are read in every way that Blood takes them" {
+    let head = "Package {\n  name: r\"one\"\n  version: \"\\x31.\\u{32}.0\"\n  entry: r#\"a\"b\"#\n  toolchain: \"\"\"\n    0.0.20\n    \"\"\"\n"
+    let m = read_manifest("$head  deps: [Dep { name: \"near\", source: .Path(\"../near\"), caps: [std.sys.Fs, .Net] }, Dep { name: \"b\", source: Source.Blood }]\n}")?
+    assert m.name == "one" && m.version == "1.2.0" && m.entry == "a\"b"
+    assert m.toolchain.trim() == "0.0.20"
+    assert m.deps[0].source == .Path("../near") && m.deps[0].caps == ["Fs", "Net"]
+    assert m.deps[1].source == .Blood
+    for text in ["Package { name: r\"a", "Package { name: r#\"a\"", "Package { name: \"\"\"\na", "Package { name: \"\\u{", "Package { name: \"a\\", "Package { name: r", "Package { name: \"a\" /", "P", "\"", "\\"] {
+        assert (try read_manifest(text)) is .Err(_)
+    }
+}
+
+test "a grant or a dependency of the file is changed, and nothing else" {
+    let grant = "Grant { via: [\"termview\", \"vt\"], caps: [.Env] }"
+    let plain = "/// An app.\nPackage {\n    name: \"a\" // kept\n    deps: [Dep { name: \"b\", caps: [.Fs] }]\n}\n"
+    let one = with_entry(plain, grant)?
+    assert one == "/// An app.\nPackage {\n    name: \"a\" // kept\n    deps: [Dep { name: \"b\", caps: [.Fs] }]\n    grants: [\n        $grant\n    ]\n}\n"
+    // The same package again takes the place of the first.
+    let wider = "Grant { via: [\"termview\", \"vt\"], caps: [.Env, .Fs] }"
+    assert with_entry(one, wider)? == one.replace(grant, wider)
+    let other = "Grant { via: [\"termview\", \"pty\"], allow_ffi: true }"
+    assert with_entry(one, other)? == one.replace("[\n        $grant", "[\n        $other\n        $grant")
+    assert with_entry("Package { name: \"a\", grants: [] }", grant)? == "Package { name: \"a\", grants: [\n        $grant\n    ] }"
+    let dep = "Dep { name: \"b\", source: .Blood, caps: [.Fs, .Net] }"
+    assert with_entry(plain, dep)? == plain.replace("Dep { name: \"b\", caps: [.Fs] }", dep)
+    assert (try with_entry(plain, "Dep { name: \"c\" }")) is .Err(_)
+    // What was added goes again, and leaves no trace.
+    let both = with_entry(one, other)?
+    assert without_grants(both, "termview", "")? == plain && without_grants(both, "vt", "")? == both
+    assert without_grants(both, "", "pty")? == one && without_grants(both, "", "vt")? == with_entry(plain, other)?
+    let line = "Package { name: \"a\", grants: [$grant, $other], version: \"1\" }"
+    assert read_manifest(without_grants(line, "", "pty")?)?.version == "1"
+    assert without_grants(line, "termview", "")? == "Package { name: \"a\", version: \"1\" }"
+    assert without_grants("Package {\n  grants: [$grant],\n  name: \"a\"\n}", "termview", "")? == "Package {\n  name: \"a\"\n}"
+    assert without_grants("Package {\n  name: \"a\"\n  grants: [$grant], version: \"1\" }", "termview", "")? == "Package {\n  name: \"a\", version: \"1\" }"
+    assert without_grants("Package { name: \"a\" }", "a", "b")? == "Package { name: \"a\" }"
+    // A comment that mentions the field is not it.
+    let noted = "Package {\n    // grants: [\n    name: \"a\"\n}\n"
+    assert read_manifest(with_entry(noted, grant)?)?.name == "a"
+}
+
+test "ten thousand dependencies are read in one go" {
+    provide { std.sys.Host } {
+        let text = "Package { name: \"a\", deps: ["
+        for i in 0u64..10_000 { text.push("\n    Dep { name: \"p$i\", source: .Git { url: \"https://example.com/$i\", rev: \"abc\" } }") }
+        text.push("\n] }")
+        let start = std.sys.Clock.now()
+        assert read_manifest(text)?.deps.len() == 10_000
+        assert (std.sys.Clock.now() - start) / 1_000_000 < 4_000
+    }
+}
+
+test "members cover one level or all" {
+    let w = read_workspace("Workspace {\n members: [\"base\", \"packages/*\", \"apps/**\"]\n toolchain: \"0.0.20\"\n}")?
+    assert w.toolchain == "0.0.20"
+    for path in ["base", "packages/style", "apps/a", "apps/a/b"] { assert w.covers(path) }
+    for path in ["", "bases", "base/x", "packages", "packages/a/b", "apps", "other"] { assert !w.covers(path) }
+    assert (read_workspace("Workspace { members: [\".\"] }")?).covers("")
+}
+
+test "texts survive being written into a source file" {
+    for text in ["plain", "a \"quoted\" one", "back\\slash", "$5 and $${x}", "two\nlines\tand a tab", "你好"] {
+        let node = read_node(quote_blood(text), "x")?
+        assert node == Node.Text(text.clone())
+    }
+}

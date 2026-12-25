@@ -121,6 +121,9 @@ def look(process):
     check("and by the lines that the app drew", around(5, Atspi.TextGranularity.LINE) == ("word\nand more", 4, 17), around(5, Atspi.TextGranularity.LINE))
     check("the caret is where it says", text.get_caret_offset(field) == 4 and text.get_n_selections(field) == 0, text.get_caret_offset(field))
 
+    color = said("Color", "text")
+    check("a field with a list says that it is open", has(color, "EXPANDED") and has(color, "EDITABLE"), (has(color, "EXPANDED"), has(color, "EDITABLE")))
+    check("and has its text", text.get_text(color, 0, 4) == "Blue", text.get_text(color, 0, 4))
     group = said("Rust", "grouping")
     said("x + 1", "grouping")
     check("code and figures are read by their names", group is not None)

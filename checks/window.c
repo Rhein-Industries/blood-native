@@ -484,6 +484,75 @@ static void selections(void) {
     drain(0);
 }
 
+/* What a node is told of when it is typed into. */
+static void tells(uint64_t id, uint32_t what, double most) {
+    tell(BN_OP_TYPING); u64(id);
+    for (int i = 0; i < 8; i++) u8(0);
+    u32(0); u32(0); u8(0); u32(what); f64(most);
+}
+
+static void put(const char *kind, const char *bytes) {
+    GBytes *b = g_bytes_new(bytes, strlen(bytes));
+    GdkContentProvider *p = gdk_content_provider_new_for_bytes(kind, b);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), p);
+    g_object_unref(p);
+    g_bytes_unref(b);
+}
+
+static void paste_in(uint64_t id) { begin(); tell(BN_OP_PASTE); u64(id); end(); }
+
+/* A text that looks like something, files and pictures, for a drawn text that wants all of it. */
+static void looks_and_files(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_TEXT | BN_FOCUSABLE); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 3);
+    create(2, 0, 1, BN_KIND_VIEW, 0); wants(2, BN_WANTS_TEXT | BN_FOCUSABLE);
+    tell(BN_OP_COPY); str("Hi"); str("<b>Hi</b>");
+    tell(BN_OP_PASTE); u64(1);
+    end();
+    expect("1 got h<meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\"><b>Hi</b> tHi", "a text is copied with its look, and pasted with it");
+    paste_in(2);
+    expect("2 pasted Hi", "or without, where only text is asked for");
+    begin(); tell(BN_OP_COPY); str("plain"); end();
+    paste_in(1);
+    expect("1 got tplain", "the next copy has none of it");
+    begin(); tells(2, BN_TELLS_PASTE, 0); end();
+    paste_in(2);
+    expect("2 got tplain, 2 pasted plain", "and one that is told and does not hold it back gets the text as well");
+    put("image/png", "four");
+    paste_in(1);
+    expect("1 got fimage.png||image/png|4||b", "a picture that is too large is only named");
+    begin(); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 0); end();
+    paste_in(1);
+    char *got = g_strdup(heard(NULL)), **said = g_strsplit(got, "|", -1), *all = NULL;
+    gboolean ok = g_strv_length(said) == 6 && !strcmp(said[0], "1 got fimage.png") && !strcmp(said[2], "image/png") && !strcmp(said[3], "4") && !strcmp(said[5], "t");
+    check(ok && g_file_get_contents(said[1], &all, NULL, NULL) && !strcmp(all, "four"), "another comes as a file that is the app's to delete");
+    if (ok) g_unlink(said[1]);
+    char *path = ok ? g_strdup(said[1]) : NULL;
+    g_free(all); g_strfreev(said); g_free(got);
+    if (path) {
+        char *uri = g_strconcat("file://", path, "\r\nhttps://example.com/\r\n", NULL), *want = g_strdup_printf("1 got f%s|%s|||| lhttps://example.com/", strrchr(path, '/') + 1, path);
+        put("text/uri-list", uri);
+        paste_in(1);
+        expect(want, "files come with their paths, and links as such, also where nothing is any more");
+        g_free(want); g_free(uri);
+    }
+    g_free(path);
+    /* Two bytes a letter, with a mark before them, as some programs write it. */
+    GBytes *wide = g_bytes_new_static("\xff\xfe<\0i\0>\0\xfc\0", 10);
+    GdkContentProvider *p = gdk_content_provider_new_for_bytes("text/html", wide);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), p);
+    paste_in(1);
+    expect("1 got h<i>\xc3\xbc", "HTML in two bytes a letter is read");
+    g_object_unref(p);
+    g_bytes_unref(wide);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), NULL);
+    paste_in(1);
+    expect("1 got ", "there is an answer also where there is nothing");
+    put("text/html", "<i>late</i>");
+    begin(); tell(BN_OP_PASTE); u64(1); remove_it(1); remove_it(2); end();
+    expect("", "and none for a node that is gone");
+}
+
 /* The letters on the keys, as `setxkbmap` names them. */
 static void layout(const char *name) {
     GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, "setxkbmap", name, NULL);
@@ -553,8 +622,34 @@ static void own_font(void) {
     if (w2 < 110) fprintf(stderr, "      %d points wide, then %d; measured %g, then %g\n", w, w2, was, now);
     check(w < 40 && w2 > 110 && w2 < 125 && now == 120 && h >= 13 && h <= 15, "a text has a font from a file of the app, also one that was there before");
     check(after > MAX(before, 0), "and the app is told to measure again");
-    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); end();
-    check(told_fonts() < 0, "a file without a font changes nothing");
+    /* What the user typed meanwhile is not lost, nor is the cursor's place. */
+    begin(); create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 0, 100, 400, 30); field(3, FALSE, "app"); create(4, 1, 3, BN_KIND_INPUT, 0); place(4, 0, 140, 400, 60); field(4, TRUE, "app"); end();
+    probe(BN_EV_TEXT, 3, 0, "typed "); probe(BN_EV_TEXT, 4, 0, "typed ");
+    drain(50);
+    g_object_set(gtk_settings_get_default(), "gtk-font-name", "Sans 11", NULL);
+    char said[2000];
+    said[MIN(bn_probe_dump((uint8_t *)said, sizeof said - 1), sizeof said - 1)] = 0;
+    if (!strstr(said, "typed app|6") || !strstr(strstr(said, "typed app|6") + 1, "typed app|6")) fprintf(stderr, "%s", said);
+    check(strstr(said, "typed app|6") && strstr(strstr(said, "typed app|6") + 1, "typed app|6"), "what was typed stays when a font changes");
+    begin(); remove_it(3); remove_it(4); end();
+    drain(100);
+    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); tell(BN_OP_FONT); str(g_get_tmp_dir()); tell(BN_OP_FONT); str("/etc/passwd"); tell(BN_OP_FONT); str(path); end();
+    check(told_fonts() < 0, "a file without a font changes nothing, nor does one that is there already");
+    /* The user installs a font, upon which GTK reads those of the system again. */
+    char *dir = g_build_filename(g_get_user_data_dir(), "fonts", NULL), *new = g_build_filename(dir, "bn-another.ttf", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    g_file_get_contents(path, (char **)&data, &n, NULL);
+    /* Fontconfig looks at the time of the folder, in seconds. */
+    g_usleep(1100000);
+    g_file_set_contents(new, (const char *)data, (gssize)n, NULL);
+    g_free(data);
+    g_object_set(gtk_settings_get_default(), "gtk-fontconfig-timestamp", 4711u, NULL);
+    double again = told_fonts();
+    letters_now(&w2, &h, &now);
+    check(again > after && w2 > 110 && now == 120, "and it stays when a font is installed on the system");
+    g_remove(new);
+    g_free(new);
+    g_free(dir);
     begin(); remove_it(1); end();
     drain(50);
     g_remove(path);
@@ -822,6 +917,21 @@ static void carries(void) {
     expect("3 press 1", "a press is still a press");
     begin(); tell(BN_OP_CARRY); u64(2); u16(0); str(""); end();
     take(2, 1, 60, "", "until it carries nothing any more");
+    /* One so large that no screen has room for its picture. */
+    begin(); place(2, 10, 200, 40000, 40000); tell(BN_OP_CARRY); u64(2); u16(0); str("large"); end();
+    drain(50);
+    take(2, 1, 60, "1 over, 1 dropped large, 2 carried", "a view of any size can be dragged");
+    /* It goes away on the way. */
+    begin(); place(2, 10, 200, 100, 40); end();
+    drain(50);
+    rest();
+    point_at(2, 20, 20); drain(50);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { point_at(2, 20 + (float)i * 5, 20); spin(30); }
+    begin(); remove_it(2); end();
+    for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 20); spin(40); }
+    button(1, FALSE);
+    expect("1 over, 1 dropped large", "what was dragged arrives, also when its view is gone by then");
 }
 
 /* ---- before GTK starts ---- */
@@ -907,7 +1017,7 @@ int main(int argc, char **argv) {
         if (!has_input()) return 2;
         if (!strcmp(mode, "asked")) { bars(); inside_a_bar(); edges(); }
         else if (!strcmp(mode, "drop")) { drops(argv[0]); carries(); }
-        else { beside_a_field(); inside_a_card(); selections(); other_letters(); own_font(); fonts(); looks(); }
+        else { beside_a_field(); inside_a_card(); selections(); looks_and_files(); other_letters(); own_font(); fonts(); looks(); }
         bn_close();
     }
     if (r) return r;

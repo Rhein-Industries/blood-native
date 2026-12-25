@@ -37,7 +37,7 @@ if [ -x "$out/host-checks" ]; then
 fi
 services=("${frameworks[@]}" -framework Carbon -framework ImageIO -framework MediaPlayer -framework ServiceManagement -framework UniformTypeIdentifiers -framework UserNotifications)
 together=()
-for f in desktop/host/appkit*.m system/host/macos*.m; do case "$f" in desktop/host/*_checks.m | desktop/host/appkit_gnustep.m) ;; *) together+=("$f") ;; esac; done
+for f in desktop/host/appkit*.m system/host/macos*.m system/host/apple*.m; do case "$f" in desktop/host/*_checks.m | desktop/host/appkit_gnustep.m) ;; *) together+=("$f") ;; esac; done
 step system-compile clang -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -Wno-error=deprecated-declarations "${services[@]}" "${together[@]}" -x c desktop/host/post.c -o "$out/system-checks"
 if [ -x "$out/system-checks" ]; then
     step system-checks "$out/system-checks"
@@ -84,11 +84,30 @@ Now by hand. Start  $out/gallery  and  $out/tasks  and look at:
     Cancel stops the logout.
 11. The gallery's page "system": every button. Dialogs hang on the window. A tray icon shows, its menu opens,
     and a click on one that takes clicks opens a window below it. The Dock shows badge and progress.
-12. What needs a package, which packages/bundler makes: notifications with buttons and a picture,
+12. What needs a package, which packages/bundler makes: notifications with buttons and a picture, also
+    that the app hears of one without buttons that is closed,
     starting at login, links and files that open the app, Handoff, and an app without a Dock icon.
 13. Settings while the gallery is open: accent color, 24-hour time, first day of the week, time zone,
     VoiceOver, Wi-Fi off, sleep and wake. Pages that show such things follow at once.
 14. Tables in VoiceOver: Ctrl+Option+arrows go from cell to cell and say row, column and header, and
     Ctrl+Option+Command+Space or the rotor "Actions" offers the actions of a row.
+15. Trackpad and mouse on the page "scroll_area": two fingers scroll and glide on, the area can be pulled past its
+    ends and comes back, and a pull at the top of one that refreshes does. A mouse with a wheel scrolls by steps.
+    Headers of the page "list" stick while the list glides, without trembling.
+    A list in a page that has come to its end does not pass the wheel on until that has rested for a moment.
+16. In an app with ScrollAxes.zoom_max above 1: pinching zooms around the fingers, two taps with two fingers go to twice
+    the size and back, and letters are sharp once the fingers are up. View.on_pinch hears of pinching and turning.
+17. The middle button closes a tab. Those at the side go back and forward on the page "nav_stack". A pen in an app that
+    shows Pointer.pressure and tilt: the tilt goes the right way, and the other end of the pen erases.
+18. Fields: Return sends and Shift+Return breaks the line in a field with on_return: .Send. Dictation and
+    Option+E at the start of typing on a page with View.type_into begin in the field. A login field offers a saved password.
+    With a Japanese or Chinese input method: View.on_composing hears of each step and of the end, a click elsewhere keeps
+    what was composed, and Field.max_len cuts only what is taken over. View.on_caret in Hebrew or Arabic says where the caret is.
+    The first press on a field with select_on_focus selects all of it.
+    Copy a picture and a file, and paste them into a field with View.on_paste.
+19. The menu of a text that can be selected, and that of a field: Look Up, Share, Speech, Services and own items, in the
+    system's language.
+20. Drops on a node with View.on_drop: files from the Finder, a picture and a link out of Safari, an attachment out of
+    Mail. Dragging something out that carries a file, onto the Finder.
 LIST
 exit $((failed > 0))

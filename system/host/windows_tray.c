@@ -30,6 +30,7 @@ typedef struct Icon {
     BOOL clicks, opening; /* takes clicks, tells of opening */
     HICON icon;
     BOOL own; /* the icon was made here */
+    int side; /* what it was made for */
     BOOL there;
     Entries *menu;
     BOOL asked; /* the app may change the menu before it opens */
@@ -39,6 +40,9 @@ typedef struct Icon {
 static Icon *icons;
 static UINT last_number;
 static BOOL is_open;
+enum { MOST_RETRIES = 60 };
+static int retries; /* since the taskbar last took an icon */
+static UINT open_number; /* the icon whose menu that is */
 
 /* --- Menus --- */
 
@@ -141,6 +145,8 @@ static UINT bar_dpi(void) {
     return bar ? GetDpiForWindow(bar) : GetDpiForSystem();
 }
 
+static int icon_side(void) { return max(GetSystemMetricsForDpi(SM_CXSMICON, bar_dpi()), 16); }
+
 static NOTIFYICONDATAW data_of(const Icon *i) {
     NOTIFYICONDATAW d;
     memset(&d, 0, sizeof d);
@@ -152,7 +158,7 @@ static NOTIFYICONDATAW data_of(const Icon *i) {
 
 static void load_picture(Icon *i) {
     HICON was = i->own ? i->icon : NULL;
-    int side = max(GetSystemMetricsForDpi(SM_CXSMICON, bar_dpi()), 16);
+    int side = i->side = icon_side();
     Picture p;
     size_t n = wcslen(i->picture);
     i->icon = NULL;
@@ -185,13 +191,17 @@ static void show(Icon *i) {
     if (i->there && Shell_NotifyIconW(NIM_MODIFY, &d)) return;
     i->there = Shell_NotifyIconW(NIM_ADD, &d);
     if (i->there) {
+        retries = 0;
         d.uVersion = NOTIFYICON_VERSION_4;
         Shell_NotifyIconW(NIM_SETVERSION, &d);
     } else i->there = Shell_NotifyIconW(NIM_MODIFY, &d); /* it was busy, and the icon is there from before */
+    /* While the user logs in the taskbar often has no time, and says nothing once it has. */
+    if (!i->there && retries < MOST_RETRIES) SetTimer(helper, TIMER_TRAY, 1000, NULL);
 }
 
 static void remove_icon(Icon *i) {
     NOTIFYICONDATAW d = data_of(i);
+    if (is_open && open_number == i->number) EndMenu();
     if (i->there) Shell_NotifyIconW(NIM_DELETE, &d);
     for (Icon **at = &icons; *at; at = &(*at)->next) if (*at == i) { *at = i->next; break; }
     if (i->own && i->icon) DestroyIcon(i->icon);
@@ -285,6 +295,7 @@ void tray_menu(UINT number) {
     char *tag = copy_text(i->tag);
     HMENU menu = build(m, 0, GetSystemMetricsForDpi(SM_CXSMICON, bar_dpi()), 0);
     is_open = TRUE;
+    open_number = number;
     /* Otherwise it stays when the user clicks elsewhere. */
     SetForegroundWindow(helper);
     int chosen = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | (GetSystemMetrics(SM_MENUDROPALIGNMENT) ? TPM_RIGHTALIGN : 0u), i->at.x, i->at.y, helper, NULL);
@@ -304,7 +315,13 @@ void tray_menu(UINT number) {
     free(tag);
 }
 
+void tray_retry(void) {
+    retries++;
+    for (Icon *i = icons; i; i = i->next) if (!i->there) show(i);
+}
+
 void tray_again(void) {
+    retries = 0;
     for (Icon *i = icons; i; i = i->next) {
         i->there = FALSE;
         show(i);
@@ -314,7 +331,7 @@ void tray_again(void) {
 void tray_colors(void) {
     for (Icon *i = icons; i; i = i->next) {
         size_t n = wcslen(i->picture);
-        if (n < 4 || _wcsicmp(i->picture + n - 4, L".svg") != 0) continue;
+        if (i->side == icon_side() && (n < 4 || _wcsicmp(i->picture + n - 4, L".svg") != 0)) continue;
         load_picture(i);
         show(i);
     }

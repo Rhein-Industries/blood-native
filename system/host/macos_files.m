@@ -1,9 +1,7 @@
-// Ported from nsh crates/nsh-platform-macos/src/{file_requests,picker,panels}.rs and crates/nsh-platform-apple/src/picked_image.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-platform-macos/src/{file_requests,picker,panels}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* Dialogs for files, folders and pictures, what the Finder and the Trash do, and the files used lately. */
 #import "macos.h"
-#include <math.h>
 #ifndef GNUSTEP
-#import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #endif
 
@@ -21,9 +19,22 @@ static void offer(NSSavePanel *p, NSArray<NSString *> *extensions) {
     p.allowedFileTypes = extensions;
 }
 
+static NSMutableArray<NSSavePanel *> *open_panels;
+
+/* The app is gone, and nobody is left to choose for. */
+void sys_files_stop(void) {
+    NSArray<NSSavePanel *> *all = [open_panels copy];
+    [open_panels removeAllObjects];
+    for (NSSavePanel *p in all) [p cancel:nil];
+}
+
 /* Calls `then` with what was chosen, which is nothing if the person cancelled. */
 static void show(NSSavePanel *p, void (^then)(NSArray<NSURL *> *chosen)) {
+    if (!open_panels) open_panels = [NSMutableArray array];
+    [open_panels addObject:p];
     void (^closed)(NSInteger) = ^(NSInteger response) {
+        if (![open_panels containsObject:p]) return;
+        [open_panels removeObject:p];
         NSArray<NSURL *> *all = @[];
         if (response == NSModalResponseOK) all = [p isKindOfClass:[NSOpenPanel class]] ? ((NSOpenPanel *)p).URLs : p.URL ? @[p.URL] : @[];
         then(all);
@@ -105,98 +116,44 @@ void sys_files(uint8_t kind, NSString *tag, In *in) {
 #endif
         sys_done(tag);
         break;
-    default:
+    default: {
+        BOOL where = sys_u8(in) != 0;
 #ifndef GNUSTEP
-        if ([NSFileManager.defaultManager trashItemAtURL:u resultingItemURL:NULL error:&e]) sys_done(tag); else sys_failed_with(tag, e);
+        NSURL *went = nil;
+        if (![NSFileManager.defaultManager trashItemAtURL:u resultingItemURL:&went error:&e]) sys_failed_with(tag, e);
+        else if (where && went.path) tell_files(tag, @[went]);
+        else sys_done(tag);
 #else
-        (void)e;
+        (void)e, (void)where;
         sys_none(tag, @"trash");
 #endif
         break;
     }
+    }
 }
 
 /* ---- pictures ---- */
-
-#ifndef GNUSTEP
-/* Those that every program and browser reads. */
-static NSString *mime_of(NSString *type) {
-    NSDictionary *all = @{@"public.jpeg": @"image/jpeg", @"public.png": @"image/png", @"com.compuserve.gif": @"image/gif", @"org.webmproject.webp": @"image/webp", @"public.heic": @"image/heic",
-                          @"public.heif": @"image/heif", @"public.heics": @"image/heif", @"public.avif": @"image/avif", @"public.tiff": @"image/tiff", @"com.microsoft.bmp": @"image/bmp"};
-    return all[type] ?: @"application/octet-stream";
-}
-
-typedef struct { uint32_t limit, largest; double quality; BOOL keeps; } Pick;
-
-/* The picture in a file made ready: its path, name, type, width and height. nil if it cannot be read. */
-static NSArray *prepare(NSURL *from, Pick pick) {
-    CGImageSourceRef source = CGImageSourceCreateWithURL((__bridge CFURLRef)from, NULL);
-    if (!source) return nil;
-    NSArray *out = nil;
-    /* A file may hold several, such as a photo with small ones of it. */
-    size_t at = CGImageSourceGetPrimaryImageIndex(source);
-    NSDictionary *about = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(source, at, NULL));
-    NSString *type = (__bridge NSString *)CGImageSourceGetType(source), *mime = mime_of(type), *name = from.lastPathComponent;
-    uint32_t w = [about[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntValue], h = [about[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntValue];
-    int turned = [about[(__bridge NSString *)kCGImagePropertyOrientation] intValue];
-    /* From 5 on it lies on its side. */
-    if (turned >= 5) { uint32_t x = w; w = h; h = x; }
-    BOOL jpeg = [mime isEqual:@"image/jpeg"], common = jpeg || [@[@"image/png", @"image/gif", @"image/webp"] containsObject:mime];
-    BOOL too_large = pick.largest && MAX(w, h) > pick.largest;
-    if (w && h && !too_large && turned <= 1 && (common || pick.keeps) && !(jpeg && !isnan(pick.quality))) {
-        out = @[from.path, name, mime, @(w), @(h)];
-    } else if (w && h) {
-        NSArray *writes = CFBridgingRelease(CGImageDestinationCopyTypeIdentifiers());
-        NSString *into = [mime isEqual:@"image/png"] ? type : pick.keeps && [writes containsObject:type] ? type : @"public.jpeg";
-        NSString *ending = [into isEqual:type] ? name.pathExtension : @"jpg";
-        NSString *folder = [NSTemporaryDirectory() stringByAppendingPathComponent:NSUUID.UUID.UUIDString];
-        name = [name.stringByDeletingPathExtension stringByAppendingPathExtension:ending] ?: name;
-        NSURL *to = [NSURL fileURLWithPath:[folder stringByAppendingPathComponent:name]];
-        [NSFileManager.defaultManager createDirectoryAtPath:folder withIntermediateDirectories:YES attributes:nil error:NULL];
-        /* This also turns it upright. */
-        NSDictionary *how = @{(__bridge NSString *)kCGImageSourceCreateThumbnailFromImageAlways: @YES, (__bridge NSString *)kCGImageSourceCreateThumbnailWithTransform: @YES,
-                              (__bridge NSString *)kCGImageSourceThumbnailMaxPixelSize: @(too_large ? pick.largest : MAX(w, h))};
-        CGImageRef image = CGImageSourceCreateThumbnailAtIndex(source, at, (__bridge CFDictionaryRef)how);
-        CGImageDestinationRef file = image ? CGImageDestinationCreateWithURL((__bridge CFURLRef)to, (__bridge CFStringRef)into, 1, NULL) : NULL;
-        if (file) {
-            CGImageDestinationAddImage(file, image, (__bridge CFDictionaryRef)@{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality: @(isnan(pick.quality) ? 0.9 : MIN(MAX(pick.quality, 0), 1))});
-            if (CGImageDestinationFinalize(file)) out = @[to.path, name, mime_of(into), @(CGImageGetWidth(image)), @(CGImageGetHeight(image))];
-            CFRelease(file);
-        }
-        if (image) CGImageRelease(image);
-    }
-    CFRelease(source);
-    return out;
-}
-#endif
 
 void sys_pictures(NSString *tag, In *in) {
 #ifdef GNUSTEP
     (void)in;
     sys_none(tag, @"way to turn pictures");
 #else
-    Pick pick = {sys_u32(in), sys_u32(in), sys_maybe(in), sys_u8(in) != 0};
+    SysPick pick = sys_pick(in);
     NSOpenPanel *p = NSOpenPanel.openPanel;
     p.allowsMultipleSelection = pick.limit > 1;
     if (@available(macOS 11.0, *)) p.allowedContentTypes = @[UTTypeImage];
     else p.allowedFileTypes = NSImage.imageTypes;
     show(p, ^(NSArray<NSURL *> *all) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            NSMutableData *o = sys_event(BN_TELL_PICTURES, tag);
             NSMutableArray<NSArray *> *ready = [NSMutableArray array];
             for (NSURL *u in all) {
                 @autoreleasepool {
-                    NSArray *one = ready.count < pick.limit ? prepare(u, pick) : nil;
+                    NSArray *one = ready.count < pick.limit ? sys_prepare(u, pick) : nil;
                     if (one) [ready addObject:one];
                 }
             }
-            if (all.count && !ready.count) { sys_failed(tag, BN_NO_INVALID, @"none of these files is a picture that can be read"); return; }
-            sys_put_u32(o, (uint32_t)ready.count);
-            for (NSArray *r in ready) {
-                for (NSUInteger i = 0; i < 3; i++) sys_put_text(o, r[i]);
-                for (NSUInteger i = 3; i < 5; i++) sys_put_u32(o, [r[i] unsignedIntValue]);
-            }
-            sys_tell(o);
+            sys_tell_pictures(tag, ready, all.count);
         });
     });
 #endif

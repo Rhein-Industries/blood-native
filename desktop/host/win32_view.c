@@ -126,12 +126,13 @@ void bn_view_set_look(BnView *v, BnLook look) {
     bn_redraw(v);
 }
 
-void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad) {
+void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick) {
     BnRect at = bn_view_frame(v);
     BnLook look = current_look(v);
     BOOL ease = memcmp(&frame, &v->frame, sizeof frame) != 0 && v->look.animated && v->look.animate & BN_ANIMATE_FRAME && can_ease(v);
     v->frame = frame;
     v->pad = pad;
+    v->stick = stick;
     if (ease) ease_from(v, look, at);
     bn_redraw(v);
 }
@@ -190,11 +191,39 @@ BnBox bn_view_inside(const BnView *v) {
 /* Scrolled content sits on whole pixels, or its text would be blurred. */
 static float on_pixel(double at) { return (float)(round(at * bn_host.scale) / bn_host.scale); }
 
+/* How far a view is moved along one direction: it is `size` long at `from`, its parent has room for it from
+ * `room_from` to `room_to`, and what shows starts at `start` and is `page` long. native/stick.blood has the same. */
+static float held_along(float from, float size, float room_from, float room_to, float start, float page, const float *near_by, const float *far_off) {
+    if (near_by) return min(max(start + *near_by - from, 0), max(room_to - size - from, 0));
+    if (far_off) return max(min(start + page - *far_off - size - from, 0), min(room_from - from, 0));
+    return 0;
+}
+
+/* How far a view with the frame `f` is moved to stay in sight while what is around it scrolls. */
+static BnPoint held_by(const BnView *v, BnRect f) {
+    BnPoint by = {0, 0};
+    const BnView *p = v->parent, *s = p;
+    float x = 0, y = 0;
+    if (!v->stick.sides) return by;
+    for (; s && s->kind != BN_KIND_SCROLL; s = s->parent) { x += s->frame.x; y += s->frame.y; }
+    if (!s) return by;
+    const BnSides *b = &p->look.border, *e = &s->look.border;
+    float w = p->frame.w, h = p->frame.h;
+    /* What scrolls has room for all that it holds. */
+    if (p == s) { w = max(s->extent_w + b->right, w); h = max(s->extent_h + b->bottom, h); }
+    const float *at = v->stick.at;
+    uint8_t on = v->stick.sides;
+    if (s->scroll_x) by.x = held_along(x + f.x, f.w, x + b->left + p->pad.left, x + w - b->right - p->pad.right, on_pixel(s->at_x) + e->left, s->frame.w - e->left - e->right, on & 8 ? &at[3] : NULL, on & 2 ? &at[1] : NULL);
+    if (s->scroll_y) by.y = held_along(y + f.y, f.h, y + b->top + p->pad.top, y + h - b->bottom - p->pad.bottom, on_pixel(s->at_y) + e->top, s->frame.h - e->top - e->bottom, on & 1 ? &at[0] : NULL, on & 4 ? &at[2] : NULL);
+    return by;
+}
+
 /* From the view to the one that holds it. */
 static BnMatrix to_parent(const BnView *v) {
     BnRect f = bn_view_frame(v);
     BnLook l = current_look(v);
-    BnMatrix m = {1, 0, 0, 1, f.x, f.y};
+    BnPoint held = held_by(v, f);
+    BnMatrix m = {1, 0, 0, 1, f.x + held.x, f.y + held.y};
     if (v->parent && v->parent->kind == BN_KIND_SCROLL) {
         m.e -= on_pixel(v->parent->at_x);
         m.f -= on_pixel(v->parent->at_y);

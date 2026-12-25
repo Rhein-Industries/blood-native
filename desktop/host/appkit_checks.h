@@ -39,11 +39,12 @@ void text(uint64_t id, const char *s, BOOL selectable);
 enum { PLAIN = 0, SECRET = 1, LINES = 2, READ_ONLY = 4 };
 void field(uint64_t id, const char *s, int how, uint32_t most);
 void control(uint64_t id, int kind, double value, const char *label);
+void scrolls(uint64_t id, int x, int y, BnScroll more); /* a node that scrolls so. `by_user` and the zoom of nothing said are as usual */
 
 void check(BOOL ok, const char *what, const char *file, int line);
-#define CHECK(x) check((x), #x, __FILE_NAME__, __LINE__)
+#define CHECK(x) check((x) != 0, #x, __FILE_NAME__, __LINE__)
 
-typedef struct { int kind; uint64_t id; double a, b; uint32_t mods, code; char text[256]; } Seen;
+typedef struct { int kind; uint64_t id; double a, b, c, d; uint32_t mods, code; char text[256]; } Seen;
 extern Seen seen[512];
 extern int count;
 void run(double ms); /* lets the host work for so long and keeps what it sent */
@@ -66,6 +67,15 @@ void half_key(unichar c, NSEventModifierFlags mods, BOOL down);
 BOOL probe(uint32_t what, uint64_t id, double a, const char *s);
 BOOL enter(uint64_t id, const char *s); /* types `s` at the end of a field */
 BOOL press_key(const char *name, uint32_t mods);
+
+/* Something dragged in from another app. */
+@interface Dragged : NSObject {
+@public
+    NSPasteboard *board;
+    NSPoint at;
+    NSDragOperation allows;
+}
+@end
 
 #ifdef GNUSTEP
 /* What a view tells VoiceOver, which only AppKit declares for every view. */
@@ -106,7 +116,7 @@ uint32_t pixel(double x, double y);
 BOOL near(uint32_t a, uint32_t b, int most); /* in no part of the color further apart */
 
 typedef struct { const char *name; void (*run)(void); } Check;
-extern const Check app_checks[], canvas_checks[], input_checks[], look_checks[], rough_checks[]; /* up to one without a name */
+extern const Check app_checks[], canvas_checks[], input_checks[], look_checks[], rough_checks[], touch_checks[], typing_checks[]; /* up to one without a name */
 
 /* A red point as a picture inside its address. */
 #define RED_DOT "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg=="

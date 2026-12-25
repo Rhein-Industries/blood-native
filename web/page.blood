@@ -3,8 +3,8 @@
 /// messages on. Everything here can be called where a step is made and from `on`, see `step`.
 namespace web
 
-/// The functions of the page: `App.imports` in `js/native.js`.
-pub extern service Page {
+/// The functions of the page: `App.imports` in `js/native.js`. There are no threads there that could share it.
+pub shareable extern service Page {
     /// Carries out the bytes of `native.encode`.
     fn apply(update: [u8]) = "bn_apply"
     /// Writes width, height and baseline of a content to `out`.
@@ -20,10 +20,22 @@ pub extern service Page {
     /// Whether the browser kept it.
     fn save(key: [u8], value: [u8]) -> bool = "bn_save"
     fn erase(key: [u8]) = "bn_erase"
-    /// `headers` has names and values by turns, each behind its length in four bytes.
-    fn request(name: [u8], method: [u8], url: [u8], headers: [u8], body: [u8]) = "bn_request"
-    fn cancel(name: [u8]) = "bn_cancel"
+    /// Starts something that the browser does in its own time. `what` is a function of `js/services.js`, `args`
+    /// has texts, each behind its length in four bytes. The answer comes as a message with this `name`.
+    fn ask(what: [u8], name: [u8], args: [u8], bytes: [u8]) = "bn_ask"
+    /// The same for what the browser answers at once, with a text as `saved` gives it.
+    fn tell(what: [u8], args: [u8], bytes: [u8], mut out: [u8]) -> i64 = "bn_tell"
+    /// The time in milliseconds: with `0` since some moment, for measuring, and with `1` since the start of 1970. With
+    /// `2` how many minutes the user's clock is ahead of UTC at `at`.
+    fn time(what: u32, at: f64) -> f64 = "bn_time"
     fn post(name: [u8], body: [u8]) = "bn_post"
+    /// What the package `site` declares: see `site.show`.
+    fn site(declared: [u8]) = "bn_site"
+    /// How many dialogs there are to go back from and whether the page has a way back itself, and whether the app
+    /// is asked before it ends.
+    fn ways(overlays: u32, page: bool, asks: bool) = "bn_ways"
+    /// Answers the browser that is about to leave the page.
+    fn may_end(may: bool) = "bn_may_end"
     /// Focuses the link of the text `node` that comes after the one with the number `from`, counted from 1, or
     /// before it with `back`. Returns whether there is one.
     fn focus_link(node: u64, from: u32, back: bool) -> bool = "bn_focus_link"
@@ -101,52 +113,34 @@ pub fn selection() -> Option<Selection> needs { Page } {
     .Some(Selection { text: p[0].clone(), bounds: layout.Rect { x: n[0], y: n[1], w: n[2], h: n[3] } })
 }
 
-// ---- requests and messages ----
-
-/// What comes to an app from outside: see `step_with`.
-@derive(Eq) pub struct Message {
-    /// The name that the request has, or that the page gave to `app.send`.
-    pub name: str
-    /// The status of the answer to a request. `0` if there was none, and then `body` says why, and
-    /// for all other messages.
-    pub status: u32 = 0
-    pub body: Vec<u8> = []
-}
-
-pub fn Message.text(m: Message) -> str { std.text.from_utf8_lossy(m.body) }
-
-/// What goes to the server with a request.
-pub struct RequestOptions {
-    pub method: str = "GET"
-    /// Names and values.
-    pub headers: Vec<(str, str)> = []
-    pub body: str = ""
-    /// Sent instead of `body` if there are any.
-    pub bytes: Vec<u8> = []
-}
-
-/// Asks the server at `url`, or the page's own for a relative one. The answer, or why there is none,
-/// comes as a message with this `name`. The browser decides which other servers a page may ask.
-pub fn request(name: str, url: str, options: RequestOptions = RequestOptions {}) needs { Page } {
-    let all: Vec<u8> = []
-    for h in options.headers {
-        let (key, value) = h
-        put(mut all, key)
-        put(mut all, value)
-    }
-    if options.bytes.len() > 0 { Page.request(name, options.method, url, all, options.bytes) } else { Page.request(name, options.method, url, all, options.body) }
-}
-
-/// Gives up the requests with this name. No message comes for them.
-pub fn cancel(name: str) needs { Page } { Page.cancel(name) }
+// ---- what the page and the app say to each other ----
 
 /// Tells the page something: it comes to the `onMessage` that was given to `run`.
 pub fn post(name: str, body: [u8]) needs { Page } { Page.post(name, body) }
 
+/// Asks the browser for something that takes its time: see `Page.ask`.
+priv fn ask(what: str, name: str, args: Vec<str> = []) needs { Page } { ask_with(what, name, args, "") }
+
+priv fn ask_with(what: str, name: str, args: Vec<str>, bytes: [u8]) needs { Page } { Page.ask(what, name, packed(args), bytes) }
+
+/// Asks the browser for something that it says at once, or `.None` if there is nothing to say.
+priv fn told(what: str, args: Vec<str> = []) -> Option<str> needs { Page } { told_with(what, args, "") }
+
+priv fn told_with(what: str, args: Vec<str>, bytes: [u8]) -> Option<str> needs { Page } {
+    let all = packed(args)
+    match answer({ mut out => Page.tell(what, all, bytes, mut out) }) { .Some(b) => .Some(std.text.from_utf8_lossy(b)), .None => .None }
+}
+
+priv fn packed(args: Vec<str>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for a in args { put(mut out, a) }
+    move out
+}
+
 priv fn put(mut out: Vec<u8>, part: [u8]) {
     let n = part.len().to_u32()
     for i in 0..4u32 { out.push(((n >> (i * 8)) & 0xff).to_u8()) }
-    for b in part { out.push(b) }
+    out.push_bytes(part)
 }
 
 priv fn parts(b: [u8]) -> Vec<str> {
@@ -159,15 +153,6 @@ priv fn parts(b: [u8]) -> Vec<str> {
         at = end
     }
     move out
-}
-
-/// The message in an event: its status stands where others have a code, and how long its name is
-/// where they have the modifiers.
-priv fn read_message(b: [u8]) -> Message {
-    if b.len() < 61 { return Message { name: "" } }
-    let split = 61 + std.bytes.load_u32_le(b, 49).to_u64()
-    if split > b.len() { return Message { name: "" } }
-    Message { name: std.text.from_utf8_lossy(b[61..split]), status: std.bytes.load_u32_le(b, 53), body: b[split..b.len()].to_vec() }
 }
 
 /// The name of a file dropped on the app. The browser does not tell its path, so the path the app

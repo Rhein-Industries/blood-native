@@ -99,6 +99,9 @@ void media_stop(void) {
     }
     DROP(u);
     controls->v->put_PlaybackStatus(controls, 0);
+    controls->v->put_IsPlayEnabled(controls, FALSE);
+    controls->v->put_IsPauseEnabled(controls, FALSE);
+    controls->v->put_IsStopEnabled(controls, FALSE);
     controls->v->put_IsEnabled(controls, FALSE);
     DROP(controls);
 }
@@ -143,7 +146,7 @@ void media_ask(const char *tag, In *in) {
             controls->v->put_IsPlayEnabled(controls, (can & CAN_PLAY) != 0);
             controls->v->put_IsPauseEnabled(controls, (can & CAN_PAUSE) != 0);
             controls->v->put_IsStopEnabled(controls, (can & CAN_STOP) != 0);
-            controls->v->put_PlaybackStatus(controls, now < 3 ? status[now] : 0);
+            controls->v->put_PlaybackStatus(controls, now < 3 && (now || title) ? status[now] : 0);
             hr = describe(title, artist ? artist : L"", album ? album : L"");
         }
     }

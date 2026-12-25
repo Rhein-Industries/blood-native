@@ -1,8 +1,6 @@
 /* Ported from nsh crates/nsh-platform-linux/src/{app,window,system}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
  * Bytes, buses and keys, starting once, and who answers what. */
 #include "linux.h"
-/* For `bn_push`: the role `quit` asks the app what its own window asks. */
-#include "../../desktop/host/gtk_host.h"
 #include <gio/gdesktopappinfo.h>
 
 char *app_id, *app_name;
@@ -261,8 +259,10 @@ char *plain_label(const char *text) {
 
 /* --- Starting --- */
 
-/* In desktop/host/gtk.c: the app hears that the user opened it again. */
+/* In desktop/host/gtk.c: the app hears that the user opened it again, or wants to quit. They are declared here, as an app that
+ * fetches this package has no `desktop/` beside it. */
 void bn_reopen(void);
+void bn_ask_to_quit(void);
 
 /* Posts what another start of the app, or the desktop, wants from this one. */
 static void launched(char **args, const char *folder) {
@@ -393,7 +393,7 @@ gboolean carry_out_role(const char *role) {
             return TRUE;
         }
     /* The app is asked before it quits or its window closes, as when its owner does either. */
-    if (!strcmp(role, "quit")) bn_push((BnEvent){.kind = BN_EV_CLOSE, .code = BN_CLOSE_QUIT});
+    if (!strcmp(role, "quit")) bn_ask_to_quit();
     else if (!strcmp(role, "close")) gtk_window_close(window);
     else if (!strcmp(role, "minimize") || !strcmp(role, "hide")) gtk_window_minimize(window);
     else if (!strcmp(role, "zoom")) {

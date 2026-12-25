@@ -230,6 +230,7 @@ static void show_window(gboolean on) {
 }
 
 void bn_reopen(void) { bn_push((BnEvent){.kind = BN_EV_REOPEN}); }
+void bn_ask_to_quit(void) { bn_push((BnEvent){.kind = BN_EV_CLOSE, .code = BN_CLOSE_QUIT}); }
 
 /* `anew` if there are other files. */
 static void fonts_changed(gboolean anew) {

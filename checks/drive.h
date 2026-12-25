@@ -178,14 +178,15 @@ static const char *heard(const char *last) {
         if (!g.kind) { if (seen || !last) break; continue; }
         char *w = NULL, *cut = strchr(g.text, 0x1f);
         uint32_t phase = g.code & 0xff;
-        if (g.kind == BN_EV_DROP_FILES || g.kind == BN_EV_PASTED) g_strdelimit(g.text, "\x1f", '|');
+        /* The parts of what is dropped or pasted, and of a file what is known. */
+        if (g.kind == BN_EV_DROP_FILES || g.kind == BN_EV_DROP || g.kind == BN_EV_PASTED || g.kind == BN_EV_MENU_ITEM) { g_strdelimit(g.text, "\x1f", '|'); g_strdelimit(g.text, "\x1e", ';'); }
         else if (cut) *cut = 0;
         if (g.kind == BN_EV_PRESS) w = g_strdup_printf("press %g", g.a);
-        else if (g.kind == BN_EV_POINTER && phase == 0) w = g_strdup_printf("down %u %g", g.code >> 8, g.c);
+        else if (g.kind == BN_EV_POINTER && phase == 0) w = g_strdup_printf("%s %u %g", g.d ? "finger" : "down", g.code >> 8 & 0xff, g.c);
         else if (g.kind == BN_EV_POINTER && phase < 4) w = g_strdup(phase == 1 ? "move" : phase == 2 ? "up" : "cancel");
         else if (g.kind == BN_EV_ACTIVE) w = g_strdup(g.a ? "active" : "idle");
         else if (g.kind == BN_EV_FOCUS) w = g_strdup(!g.a ? "blur" : g.b ? "ring" : "focus");
-        else if (g.kind == BN_EV_KEY && g.a) w = g_strdup_printf("key %s%s", g.mods & BN_CTRL ? "ctrl-" : g.mods & BN_SHIFT ? "shift-" : "", g.text);
+        else if (g.kind == BN_EV_KEY && g.a) w = g_strdup_printf("%s %s%s", g.c == 4 ? "asks" : "key", g.mods & BN_CTRL ? "ctrl-" : g.mods & BN_SHIFT ? "shift-" : "", g.text);
         else if (g.kind == BN_EV_TEXT) w = g_strdup_printf("text %s", g.text);
         else if (g.kind == BN_EV_KEY_TEXT) w = g_strdup_printf("typed %s", g.text);
         else if (g.kind == BN_EV_WHEEL) w = g_strdup_printf("wheel %g", g.b);
@@ -195,8 +196,18 @@ static const char *heard(const char *last) {
         else if (g.kind == BN_EV_DROP_FILES) w = g_strdup_printf("files %s", g.text);
         else if (g.kind == BN_EV_DROP_TEXT) w = g_strdup_printf("dropped %s", g.text);
         else if (g.kind == BN_EV_CARRIED) w = g_strdup(g.a ? "carried" : "kept");
+        else if (g.kind == BN_EV_DROP) w = g_strdup_printf("drops %s", g.text);
+        else if (g.kind == BN_EV_PASTED) w = g_strdup_printf("all %s", g.text);
+        else if (g.kind == BN_EV_MENU_ITEM) w = g_strdup_printf("item %s", g.text);
+        else if (g.kind == BN_EV_COMPOSING) w = g_strdup_printf("composes %s", g.text);
+        else if (g.kind == BN_EV_COMPOSE) w = g_strdup_printf("draws %s", g.text);
+        else if (g.kind == BN_EV_TYPING) w = g_strdup_printf("types %s", g.text);
+        else if (g.kind == BN_EV_SUBMIT) w = g_strdup("submit");
+        else if (g.kind == BN_EV_PINCH) w = g_strdup_printf("pinch %u %.2f %.0f", g.code, g.a, g.b);
+        else if (g.kind == BN_EV_SCROLLING) w = g_strdup_printf("scrolls %u", g.code);
+        else if (g.kind == BN_EV_ZOOMED) w = g_strdup_printf("zoomed %.2f", g.a);
+        else if (g.kind == BN_EV_DISMISS) w = g_strdup("dismiss");
         else if (g.kind == BN_EV_PASTE) w = g_strdup_printf("pasted %s", g.text);
-        else if (g.kind == BN_EV_PASTED) w = g_strdup_printf("got %s", g_strdelimit(g.text, "\x1e", ' '));
         if (!w) continue;
         char *one = g_strdup_printf("%" G_GUINT64_FORMAT " %s", g.id, w);
         if (g_strcmp0(one, before) != 0) g_string_append_printf(all, "%s%s", all->len ? ", " : "", one);

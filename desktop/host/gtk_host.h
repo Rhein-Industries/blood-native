@@ -14,6 +14,22 @@ G_DECLARE_FINAL_TYPE(BnView, bn_view, BN, VIEW, GtkWidget)
 typedef struct { guint from, to; char *url; } BnLink;
 typedef struct BnRule BnRule;
 
+/* On the way to where the app wants a view scrolled, or from one step of the wheel to the next. */
+typedef struct { double from_x, from_y, x, y, since, ms; float from_zoom, zoom; } BnGlide;
+/* How a view that scrolls is moved: what goes on by itself, across [0] and down [1], and what the app was told. */
+typedef struct {
+    gboolean gliding, flinging, back[2]; /* `back`: from past an edge */
+    BnGlide glide;
+    double vx, vy, back_from[2], back_v[2], back_since[2]; /* points per millisecond */
+    double last, rests_at;               /* when it was moved last, and when a wheel counts as over, or 0 */
+    double speed_x, speed_y;             /* points per second */
+    uint8_t told;
+    double told_x, told_y;
+} BnMotion;
+/* What points at the window, how hard from 0 to 1, or below 0 if it does not say, and how far a pen leans to the
+ * right and towards the user in degrees. */
+typedef struct { uint8_t points; float pressure, right, down; } BnHow;
+
 /* The widget behind every node. It draws its own look, places its children at the frames the core
  * worked out, and holds a real GTK widget in `inner` for editing, scrolling and controls. */
 struct _BnView {
@@ -22,8 +38,6 @@ struct _BnView {
     guint64 born;       /* tells it from an earlier view with the same id */
     uint32_t kind, layer, wants, depth;
     uint8_t role;
-    uint32_t tells;     /* BN_TELLS_* */
-    double paste_most;  /* bytes of a pasted picture, 0 for any number */
     GtkWidget *awaits;  /* what it goes into, while it is not in there yet */
     BnRect frame;
     BnSides pad;
@@ -63,21 +77,32 @@ struct _BnView {
     GtkWidget *inner;
     GtkWidget *edit;    /* the text widget inside `inner` */
     BnRule *rule;       /* the style sheet's rule for `edit`, or for `inner` if there is none */
+    BnTyping typing;
+    GMenuModel *items;  /* the app's own in the menu of what is selected */
     uint32_t max_len;
+    guint edits;        /* how often its text changed */
     gboolean composing; /* an input method is at work in `edit` */
+    char *preedit;      /* on this, which is no part of the text yet */
+    guint caret_due;
     char *held;         /* the text the app wants in `edit` once it is done */
     guint settling;
     guint pulse;        /* moves a progress bar without an end */
 
     BnView *holder;     /* takes the children of a scrolling view */
     float extent_w, extent_h;
-    gboolean scroll_x, scroll_y, bars;
+    BnScroll how;
+    float zoom;         /* how many times its size the content is shown */
+    double past_x, past_y; /* how far it is pulled past its edges */
+    BnMotion move;
     gboolean is_holder;
     gboolean leaves_out; /* it or a view inside did not draw something that was too far away */
     guint glide;        /* the scrolling under way */
 
-    gboolean hovered, active, dragging, over; /* `over`: something is dragged over it */
-    GtkEventController *click, *drag, *motion, *wheel, *drop, *carrier;
+    BnTouch touch;
+    gboolean shares;    /* it hears of fingers and leaves them to others all the same */
+    guint reach;        /* how many views, from this one on inwards, can be pointed at whatever is around them */
+    gboolean hovered, active;
+    GtkEventController *click, *links_click, *bar, *motion, *wheel, *carrier;
     GdkContentProvider *carried; /* what goes along when it is dragged */
     GSimpleAction *press; /* for screen readers */
 
@@ -112,7 +137,6 @@ BnView *bn_owner(GtkWidget *w);
 /* Whether it was made in this very update, so that nobody has seen it yet. */
 gboolean bn_is_new(BnView *v);
 void bn_root_resized(int w, int h);
-void bn_scroll_to(BnView *v, double x, double y, gboolean smooth);
 /* Tells the app how the window is and looks. */
 void bn_push_env(void);
 gboolean bn_is_shown(void); /* whether it had its first content */
@@ -170,6 +194,21 @@ void bn_view_wants(BnView *v, uint32_t wants);
 void bn_view_goes(BnView *v);
 void bn_input_open(void);
 void bn_input_close(void);
+void bn_view_touch(BnView *v, BnTouch t);
+uint32_t bn_mods_from(GdkModifierType s);
+void bn_set_active(BnView *v, gboolean on);
+/* A press on `hit`, which is in `on`, closes the overlays in front of it. TRUE if it does nothing else then. The main
+ * button takes the focus out of a field beside it. */
+gboolean bn_press_beside(GtkWidget *hit, BnView *on, gboolean leaves);
+void bn_leave_field(GtkWidget *hit, BnView *on);
+/* Whether a view inside of it has the press under way for itself. */
+gboolean bn_is_shielded(BnView *v);
+/* Keys that the app gets first, the answer to the one that waits, and the field that gets what is typed without a focus. */
+void bn_take_keys(BnIn *in);
+void bn_pass_key(gboolean on);
+void bn_type_into(uint64_t id);
+/* Ends what is composed in a node that text is typed into. */
+void bn_end_composing(BnView *v);
 /* Lets the view be dragged with this, or no more if it is NULL. Takes `what`. */
 void bn_view_carry(BnView *v, GdkContentProvider *what);
 /* Works out who has the focus and tells the app if that changed. */
@@ -198,6 +237,95 @@ int bn_count_clicks(BnView *v, uint32_t button, double x, double y);
 /* The next press is the first of its kind again. */
 void bn_forget_clicks(void);
 
+/* gtk_touch.c */
+/* Looks at an event before anybody else. TRUE if nobody else is to hear of it. */
+gboolean bn_pointer_event(GdkEvent *e);
+/* What it does with them, with places in the stage. The mouse has the buttons 0 main, 1 middle, 2 secondary, 3 back
+ * and 4 forward. `key` tells fingers apart, `phase` is 0 down, 1 move, 2 up or 3 cancelled, and `time` is in
+ * milliseconds. TRUE if the press is used up. */
+gboolean bn_mouse_down(uint32_t button, double x, double y);
+void bn_mouse_move(double x, double y);
+void bn_mouse_up(uint32_t button, double x, double y);
+gboolean bn_finger(gpointer key, int phase, double x, double y, double time);
+/* A step of a pinch on a touchpad: how large since it began, and how many degrees it turned since the last one. */
+gboolean bn_pad_pinch(uint32_t phase, double x, double y, double scale, double turn);
+gboolean bn_wheel_zooms(double x, double y, double dx, double dy, gboolean precise);
+void bn_push_wheel(BnView *v, double x, double y, double dx, double dy, gboolean precise);
+/* The core says whose a finger is, or with 0 that it may scroll. */
+void bn_finger_given(uint32_t id, uint64_t to);
+gboolean bn_mouse_is_down(void);
+graphene_point_t bn_pointer_place(void);
+/* The view that has the press of the main button for itself, or NULL. */
+BnView *bn_mouse_raw(void);
+/* Another window or the desktop has them now. */
+void bn_pointers_lost(void);
+void bn_touch_close(void);
+
+/* gtk_scroll.c */
+void bn_scroll_make(BnView *v);
+void bn_scroll_set(BnView *v, BnIn *in);
+void bn_scroll_goes(BnView *v);
+/* How far it is scrolled now, in points as they are shown. */
+double bn_scroll_at(BnView *v, gboolean across);
+gboolean bn_scrolls(const BnView *v, gboolean across);
+/* Whether the user can scroll it this way, and whether it can be pulled past that edge. */
+gboolean bn_scroll_way(BnView *v, double dx, double dy);
+gboolean bn_scroll_gives(BnView *v, double dx, double dy);
+/* A finger or a touchpad moves it, with its speed in points per millisecond, and lets go. */
+void bn_scroll_pull(BnView *v, double dx, double dy, double vx, double vy);
+void bn_scroll_let_go(BnView *v, double vx, double vy);
+/* A finger stops what goes on by itself. TRUE if it ran. */
+gboolean bn_scroll_catch(BnView *v);
+/* By so many steps of a wheel. */
+void bn_scroll_wheel(BnView *v, double dx, double dy);
+void bn_scroll_to(BnView *v, double x, double y, double ms);
+/* Moves it to where it is at that time, if it moves by itself. */
+void bn_scroll_step(BnView *v, double now);
+gboolean bn_zooms(const BnView *v);
+/* The point of the content that shows at a point of the view, and a zoom that keeps it there. */
+graphene_point_t bn_content_at(BnView *v, double x, double y);
+void bn_zoom(BnView *v, double zoom, graphene_point_t of, double x, double y);
+void bn_zoom_to(BnView *v, float zoom, double x, double y, gboolean smooth);
+void bn_reveal(BnView *v);
+
+/* gtk_field.c */
+void bn_field_set(BnView *v, BnIn *in);
+void bn_field_restyle(BnView *v);
+void bn_field_release(BnView *v);
+gboolean bn_field_writes(BnView *v);
+gboolean bn_field_at_start(BnView *v);
+gboolean bn_field_way(BnView *v, double dy); /* whether it can scroll that way itself */
+void bn_field_scroll_to(BnView *v, double y);
+gboolean bn_field_sends(BnView *v, uint32_t mods);
+void bn_field_submit(BnView *v);
+void bn_field_typed(BnView *v, const char *key);
+void bn_field_caret(BnView *v); /* it may have moved */
+void bn_field_select(BnView *v, uint64_t from, uint64_t to);
+void bn_field_select_all(BnView *v);
+void bn_field_insert(BnView *v, const char *text);
+void bn_field_end_composing(BnView *v);
+void bn_field_edit(BnView *v, uint8_t what);
+/* The app's items in the menu of a field or a text that can be selected, and the same for a new widget of GTK's. */
+void bn_view_set_items(BnView *v, BnIn *in);
+void bn_view_items(BnView *v);
+
+/* gtk_goods.c */
+/* `html` is the same text as HTML, or NULL. */
+void bn_copy(GdkClipboard *to, const char *text, const char *html);
+/* Called once with all that there was, as in BN_EV_DROP. `data` is freed behind it. */
+typedef void (*BnGoodsDone)(const char *goods, gpointer data);
+/* Reads what a GdkClipboard or a GdkDrop holds. Files with more bytes than `most` are only named, unless it is 0. */
+void bn_read_goods(GObject *from, double most, BnGoodsDone done, gpointer data);
+/* The files and links of a GdkDrop alone. */
+void bn_read_files(GObject *from, BnGoodsDone done, gpointer data);
+/* The text among them, or NULL. The caller frees it. */
+char *bn_text_in(const char *goods);
+void bn_goods_open(void);
+void bn_goods_close(void);
+void bn_take_drop(gboolean yes);
+GtkEventController *bn_make_carrier(BnView *v);
+
+/* gtk_input.c, again */
 /* The window manager holds the pointer now: the release of its button is not heard here. */
 void bn_pointer_taken(void);
 /* Takes the press of `g` for itself: no other view hears of it any more. */
@@ -304,6 +432,7 @@ void bn_update_bars(BnView *v);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 const char *bn_link_at(BnView *v, double x, double y);
 void bn_view_accent(BnView *v);
+void bn_view_rule(BnView *v, BnRule *rule);
 /* The core takes a size up to this much over whole pixels for whole pixels. Lines must still break as
  * they were measured. */
 #define BN_HAIR 0.02
@@ -396,12 +525,6 @@ char *bn_real_families(const char *list, int *weight, gboolean *italic);
 /* Tells the app when the picture is there. */
 void bn_snapshot(BnView *v, float scale);
 void bn_keep_end(void);
-
-/* gtk_clipboard.c */
-/* `html` is the same text as HTML, or NULL. */
-void bn_copy(GdkClipboard *to, const char *text, const char *html);
-/* Sends all that is on the clipboard as BN_EV_PASTED, and then its text as BN_EV_PASTE if the view does not hold that back. */
-void bn_paste_all(BnView *v, GdkClipboard *from);
 
 /* gtk_canvas.c */
 void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink);

@@ -1,4 +1,4 @@
-/* Ported from nsh crates/nsh-platform-windows/src/decor.rs, transition.rs and scroll.rs (Apache-2.0,
+/* Ported from nsh crates/nsh-platform-windows/src/decor.rs and transition.rs (Apache-2.0,
  * Copyright 2026 Longbridge), changed.
  *
  * A view of the Win32 host: its look, how it eases to a new one, where it is and what is under a
@@ -14,6 +14,9 @@ BnView *bn_view_make(uint64_t id, uint32_t kind, uint8_t role) {
     v->id = id;
     v->kind = kind;
     v->role = role;
+    v->zoom = 1;
+    v->how.by_user = TRUE;
+    v->how.zoom_min = v->how.zoom_max = 1;
     bn_look_plain(&v->look);
     bn_look_plain(&v->from);
     return v;
@@ -36,6 +39,11 @@ void bn_view_free(BnView *v) {
     free(v->value);
     free(v->description);
     free(v->test_id);
+    if (v->drawn_text) { free(v->drawn_text->text); free(v->drawn_text->lines); free(v->drawn_text); }
+    while (v->n_items) { v->n_items--; free(v->items[v->n_items].name); free(v->items[v->n_items].label); }
+    free(v->items);
+    bn_carry_free(v->carry);
+    if (v->finds == BN_FINDS_ALL) bn_reopeners--;
     uncover(v, window);
     free(v);
 }
@@ -96,8 +104,6 @@ static void ease_from(BnView *v, BnLook look, BnRect frame) {
     bn_want_tick();
 }
 
-static void put_scroll(BnView *v, double x, double y);
-
 BOOL bn_view_step(BnView *v, double now) {
     BOOL more = FALSE;
     if (v->easing) {
@@ -107,12 +113,7 @@ BOOL bn_view_step(BnView *v, double now) {
         more |= v->easing;
         bn_redraw(v);
     }
-    if (v->gliding) {
-        double t = min(max((now - v->glide.since) / v->glide.ms, 0), 1), left = 1 - t, k = 1 - left * left * left;
-        put_scroll(v, v->glide.from_x + (v->glide.x - v->glide.from_x) * k, v->glide.from_y + (v->glide.y - v->glide.from_y) * k);
-        if (t >= 1) v->gliding = FALSE;
-        more |= v->gliding;
-    }
+    if (bn_scroll_moves(v)) more |= bn_scroll_step(v, now);
     return more;
 }
 
@@ -168,9 +169,7 @@ void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len) {
     } else if (v->kind == BN_KIND_CONTROL) {
         bn_control_set(v, &in);
     } else if (v->kind == BN_KIND_SCROLL) {
-        v->scroll_x = bn_u8(&in);
-        v->scroll_y = bn_u8(&in);
-        v->bars = bn_u8(&in);
+        bn_scroll_set(v, &in);
     } else if (v->kind == BN_KIND_CANVAS) {
         BN_FREE(v->drawing);
     }
@@ -189,44 +188,19 @@ BnBox bn_view_inside(const BnView *v) {
 }
 
 /* Scrolled content sits on whole pixels, or its text would be blurred. */
-static float on_pixel(double at) { return (float)(round(at * bn_host.scale) / bn_host.scale); }
-
-/* How far a view is moved along one direction: it is `size` long at `from`, its parent has room for it from
- * `room_from` to `room_to`, and what shows starts at `start` and is `page` long. native/stick.blood has the same. */
-static float held_along(float from, float size, float room_from, float room_to, float start, float page, const float *near_by, const float *far_off) {
-    if (near_by) return min(max(start + *near_by - from, 0), max(room_to - size - from, 0));
-    if (far_off) return max(min(start + page - *far_off - size - from, 0), min(room_from - from, 0));
-    return 0;
-}
-
-/* How far a view with the frame `f` is moved to stay in sight while what is around it scrolls. */
-static BnPoint held_by(const BnView *v, BnRect f) {
-    BnPoint by = {0, 0};
-    const BnView *p = v->parent, *s = p;
-    float x = 0, y = 0;
-    if (!v->stick.sides) return by;
-    for (; s && s->kind != BN_KIND_SCROLL; s = s->parent) { x += s->frame.x; y += s->frame.y; }
-    if (!s) return by;
-    const BnSides *b = &p->look.border, *e = &s->look.border;
-    float w = p->frame.w, h = p->frame.h;
-    /* What scrolls has room for all that it holds. */
-    if (p == s) { w = max(s->extent_w + b->right, w); h = max(s->extent_h + b->bottom, h); }
-    const float *at = v->stick.at;
-    uint8_t on = v->stick.sides;
-    if (s->scroll_x) by.x = held_along(x + f.x, f.w, x + b->left + p->pad.left, x + w - b->right - p->pad.right, on_pixel(s->at_x) + e->left, s->frame.w - e->left - e->right, on & 8 ? &at[3] : NULL, on & 2 ? &at[1] : NULL);
-    if (s->scroll_y) by.y = held_along(y + f.y, f.h, y + b->top + p->pad.top, y + h - b->bottom - p->pad.bottom, on_pixel(s->at_y) + e->top, s->frame.h - e->top - e->bottom, on & 1 ? &at[0] : NULL, on & 4 ? &at[2] : NULL);
-    return by;
-}
+float bn_on_pixel(double at) { return (float)(round(at * bn_host.scale) / bn_host.scale); }
 
 /* From the view to the one that holds it. */
 static BnMatrix to_parent(const BnView *v) {
     BnRect f = bn_view_frame(v);
     BnLook l = current_look(v);
-    BnPoint held = held_by(v, f);
-    BnMatrix m = {1, 0, 0, 1, f.x + held.x, f.y + held.y};
-    if (v->parent && v->parent->kind == BN_KIND_SCROLL) {
-        m.e -= on_pixel(v->parent->at_x);
-        m.f -= on_pixel(v->parent->at_y);
+    BnMatrix m = {1, 0, 0, 1, f.x, f.y};
+    const BnView *p = v->parent;
+    if (v->stick.sides) { BnPoint by = bn_held_by(v, f); m.e += by.x; m.f += by.y; }
+    if (p && p->kind == BN_KIND_SCROLL) {
+        m.a = m.d = p->zoom;
+        m.e = m.e * p->zoom - bn_on_pixel(p->at_x + p->past_x);
+        m.f = m.f * p->zoom - bn_on_pixel(p->at_y + p->past_y);
     }
     if (!l.transformed) return m;
     const BnTransform *t = &l.transform;
@@ -269,121 +243,42 @@ static BOOL in_round(const BnRound *r, float x, float y) {
     return TRUE;
 }
 
-/* What is under a point given in the space of the view's parent. */
-static BnView *pick(BnView *v, BnPoint at, BOOL disabled) {
-    BnMatrix back;
-    if (v->look.hidden || v->look.inert || v->wants & BN_NO_POINTER || (v->wants & BN_DISABLED && !disabled) || !bn_invert(to_parent(v), &back)) return NULL;
-    BnPoint p = bn_apply_to(back, at.x, at.y);
+BOOL bn_view_holds(const BnView *v, BnPoint p) {
     BnRect f = bn_view_frame(v);
-    BnRound shape = outline_of(&v->look, f, 0);
+    const BnSides *s = &v->slop;
+    return p.x >= -s->left && p.y >= -s->top && p.x < f.w + s->right && p.y < f.h + s->bottom;
+}
+
+int bn_reopeners;
+
+/* What is under a point given in the space of the view's parent. In what is `closed` to the pointer only those
+ * are found that want to be all the same. */
+static BnView *pick(BnView *v, BnPoint at, BOOL disabled, BOOL closed) {
+    BnMatrix back;
+    BOOL open = v->finds == BN_FINDS_ALL || !(closed || v->look.inert || v->wants & BN_NO_POINTER);
+    if (v->look.hidden || (!open && !bn_reopeners) || (v->wants & BN_DISABLED && !disabled) || !bn_invert(to_parent(v), &back)) return NULL;
+    BnPoint p = bn_apply_to(back, at.x, at.y);
+    BnRound shape = outline_of(&v->look, bn_view_frame(v), 0);
     BnRound inner = bn_round_in(shape, v->look.border);
-    if (!clips(v) || in_round(&inner, p.x, p.y)) {
+    BOOL shut = !open || v->finds == BN_FINDS_ITSELF;
+    if ((!shut || bn_reopeners) && (!clips(v) || in_round(&inner, p.x, p.y))) {
         for (BnView *c = v->last; c; c = c->prev) {
-            BnView *hit = pick(c, p, disabled);
+            BnView *hit = pick(c, p, disabled, shut);
             if (hit) return hit;
         }
     }
-    return p.x >= 0 && p.y >= 0 && p.x < f.w && p.y < f.h ? v : NULL;
+    return open && v->finds != BN_FINDS_INSIDE && bn_view_holds(v, p) ? v : NULL;
 }
 
 BnView *bn_pick(float x, float y, BOOL disabled) {
     BnPoint p = {x, y};
     if (!bn_host.stage) return NULL;
     for (BnView *c = bn_host.stage->last; c; c = c->prev) {
-        BnView *hit = pick(c, p, disabled);
+        BnView *hit = pick(c, p, disabled, FALSE);
         if (hit) return hit;
         if (c->layer > 0 && c->wants & BN_MODAL) return NULL; /* nothing behind it is in reach */
     }
     return NULL;
-}
-
-/* ---- scrolling ---- */
-
-void bn_scroll_room(const BnView *v, double *x, double *y) {
-    BnRect f = bn_view_frame(v);
-    const BnSides *b = &v->look.border;
-    *x = v->scroll_x ? max((double)v->extent_w - b->left - (f.w - b->left - b->right), 0) : 0;
-    *y = v->scroll_y ? max((double)v->extent_h - b->top - (f.h - b->top - b->bottom), 0) : 0;
-    /* Less than a pixel is the rounding of the frames. */
-    if (*x < 0.5) *x = 0;
-    if (*y < 0.5) *y = 0;
-}
-
-static void put_scroll(BnView *v, double x, double y) {
-    double rx, ry;
-    bn_scroll_room(v, &rx, &ry);
-    x = min(max(x, 0), rx);
-    y = min(max(y, 0), ry);
-    if (x == v->at_x && y == v->at_y) return;
-    v->at_x = x;
-    v->at_y = y;
-    bn_redraw(v);
-    if (v->wants & BN_WANTS_SCROLL) {
-        BnEvent e = {.kind = BN_EV_SCROLL, .id = v->id, .a = x, .b = y};
-        bn_push(e);
-    }
-}
-
-void bn_scroll_to(BnView *v, double x, double y, double ms) {
-    double rx, ry;
-    bn_scroll_room(v, &rx, &ry);
-    v->gliding = FALSE;
-    if (ms <= 0 || bn_host.still || !v->seen) { put_scroll(v, x, y); return; }
-    BnGlide g = {v->at_x, v->at_y, min(max(x, 0), rx), min(max(y, 0), ry), bn_now(), ms};
-    v->glide = g;
-    v->gliding = g.x != g.from_x || g.y != g.from_y;
-    if (v->gliding) bn_want_tick();
-}
-
-void bn_scroll_settle(BnView *v) {
-    if (v->kind == BN_KIND_SCROLL) put_scroll(v, v->at_x, v->at_y);
-}
-
-void bn_reveal(BnView *v) {
-    BnRect f = bn_view_frame(v);
-    BnBox own = {0, 0, f.w, f.h};
-    bn_reveal_part(v, own);
-}
-
-void bn_reveal_part(BnView *v, BnBox part) {
-    for (BnView *s = v->parent; s; s = s->parent) {
-        BnMatrix back;
-        if (s->kind != BN_KIND_SCROLL || !bn_invert(bn_view_world(s), &back)) continue;
-        BnRect sf = bn_view_frame(s);
-        BnBox b = bn_box_of(bn_mul(bn_view_world(v), back), part);
-        const BnSides *e = &s->look.border;
-        BnBox see = {e->left, e->top, sf.w - e->right, sf.h - e->bottom};
-        double dx = 0, dy = 0;
-        if (b.right > see.right) dx = b.right - see.right;
-        if (b.left - dx < see.left) dx = b.left - see.left;
-        if (b.bottom > see.bottom) dy = b.bottom - see.bottom;
-        if (b.top - dy < see.top) dy = b.top - see.top;
-        if (dx != 0 || dy != 0) bn_scroll_to(s, s->at_x + dx, s->at_y + dy, 0);
-    }
-}
-
-enum { BAR = 12, THUMB = 6, LEAST_THUMB = 24, LEAST_VIEW = 60 };
-
-BnBox bn_bar(const BnView *v, BOOL across, BnBox *track) {
-    BnBox none = {0, 0, 0, 0};
-    double rx, ry;
-    *track = none;
-    if (v->kind != BN_KIND_SCROLL || !v->bars) return none;
-    BnRect f = bn_view_frame(v);
-    bn_scroll_room(v, &rx, &ry);
-    double room = across ? rx : ry;
-    if (room <= 0 || f.w < LEAST_VIEW || f.h < LEAST_VIEW) return none;
-    const BnSides *b = &v->look.border;
-    BnBox t = {b->left, b->top, f.w - b->right, f.h - b->bottom};
-    /* The one that stands is where lines end, which is on the left if they are read from the right. */
-    float beside = bn_host.rtl ? t.left + BAR : t.right - BAR;
-    if (across) { t.top = t.bottom - BAR; if (ry > 0) *(bn_host.rtl ? &t.left : &t.right) = beside; }
-    else { *(bn_host.rtl ? &t.right : &t.left) = beside; if (rx > 0) t.bottom -= BAR; }
-    *track = t;
-    float page = across ? f.w - b->left - b->right : f.h - b->top - b->bottom, len = across ? t.right - t.left : t.bottom - t.top;
-    float thumb = min(max(len * page / (page + (float)room), LEAST_THUMB), len), at = (len - thumb) * (float)((across ? v->at_x : v->at_y) / room);
-    if (across) { t.left += at; t.right = t.left + thumb; } else { t.top += at; t.bottom = t.top + thumb; }
-    return t;
 }
 
 /* ---- drawing ---- */
@@ -574,6 +469,7 @@ static void draw_image(BnView *v, BnBox box, const BnRound *shape) {
 }
 
 static void draw_bars(BnView *v) {
+    enum { BAR = 12, THUMB = 6 };
     uint32_t ink = bn_ink();
     for (int across = 0; across < 2; across++) {
         BnBox track, t = bn_bar(v, across, &track);

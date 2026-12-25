@@ -404,8 +404,86 @@ static void page_hard_clipboard(void) {
     free(big), free(t), free(h);
 }
 
+/* As another program leaves it, in formats of these names alone. */
+static void leave(int n, const WCHAR *const *names, const void *const *bytes, const size_t *lens) {
+    if (!OpenClipboard(helper)) return;
+    EmptyClipboard();
+    for (int i = 0; i < n; i++) {
+        HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, lens[i]);
+        memcpy(GlobalLock(g), bytes[i], lens[i]);
+        GlobalUnlock(g);
+        SetClipboardData(RegisterClipboardFormatW(names[i]), g);
+    }
+    CloseClipboard();
+}
+
+/* Whether pasting data of this kind gives these bytes. */
+static BOOL pastes(const char *kind, const void *want, size_t len) {
+    Out o = ask(BN_ASK_PASTE_DATA, "p");
+    In in;
+    out_text(&o, kind), send(&o);
+    if (!answer(BN_TELL_DATA, "p", 2000, &in, NULL)) { printf("        %s: %s\n", kind, said("p", 0)); return FALSE; }
+    char *is = in_text(&in);
+    BOOL there = in_u8(&in);
+    size_t n = 0;
+    const uint8_t *bytes = there ? in_part(&in, &n) : NULL;
+    BOOL ok = strcmp(is, kind) == 0 && (want ? there && n == len && memcmp(bytes, want, len) == 0 : !there);
+    if (!ok) printf("        %s: %s, %zu bytes\n", kind, there ? "there" : "not there", n);
+    free(is);
+    return ok;
+}
+
+static BOOL has_picture(void) {
+    Out o = ask(BN_ASK_HAS_IMAGE, "h");
+    In in;
+    send(&o);
+    return answer(BN_TELL_HAS, "h", 2000, &in, NULL) && in_u8(&in) == 1;
+}
+
+/* Data of any kind, and pictures in the formats of other programs. */
+static void page_data(void) {
+    static const uint8_t cards[3] = {0, 1, 255};
+    Out o = ask(BN_ASK_COPY_DATA, "d");
+    out_u32(&o, 3);
+    out_text(&o, "application/x-cards"), out_bytes(&o, cards, sizeof cards);
+    out_text(&o, "text/plain"), out_bytes(&o, "a\ncard \xc3\xbc", 9);
+    out_text(&o, "text/html"), out_bytes(&o, "<b>card</b>", 11);
+    const char *s = asked(&o, "d");
+    size_t len = 0;
+    uint8_t *own = in_clipboard(L"application/x-cards", 0, &len);
+    BOOL there = own && len >= sizeof cards && memcmp(own, cards, sizeof cards) == 0;
+    free(own);
+    WCHAR *text = (WCHAR *)(void *)in_clipboard(NULL, CF_UNICODETEXT, &len);
+    check("data of any kind goes to the clipboard, a text as text", is_done(s) && there && text && wcscmp(text, L"a\r\ncard \xfc") == 0, "%s", s);
+    free(text);
+    check("and comes back, each kind", pastes("application/x-cards", cards, sizeof cards) && pastes("text/plain", "a\ncard \xc3\xbc", 9) && pastes("text/html", "<b>card</b>", 11), "it does not");
+    check("a kind that is not there is none", pastes("application/x-other", NULL, 0), "it is");
+
+    static const uint8_t jpeg[] = {0xff, 0xd8, 0xff, 0xe0, 1, 2, 3, 4}, gif[] = "GIF89a..", webp[] = "RIFF....WEBP....", junk[] = "no picture at all";
+    static const struct { const WCHAR *format; const uint8_t *bytes; size_t len; } pictures[] = {
+        {L"image/png", (const uint8_t *)"\x89PNG\r\n\x1a\n....", 12}, {L"JPEG", jpeg, sizeof jpeg}, {L"JFIF", jpeg, sizeof jpeg}, {L"image/jpeg", jpeg, sizeof jpeg},
+        {L"image/gif", gif, sizeof gif - 1}, {L"image/webp", webp, sizeof webp - 1}};
+    for (size_t i = 0; i < ARRAYSIZE(pictures); i++) {
+        /* Before it one that says it is a picture and is none. */
+        const WCHAR *names[2] = {L"PNG", pictures[i].format};
+        const void *bytes[2] = {junk, pictures[i].bytes};
+        const size_t lens[2] = {sizeof junk, pictures[i].len};
+        int first = i ? 0 : 1;
+        leave(2 - first, names + first, bytes + first, lens + first);
+        BOOL has = has_picture();
+        In in;
+        o = ask(BN_ASK_PASTE_IMAGE, "j"), send(&o);
+        size_t back = 0;
+        const uint8_t *got = answer(BN_TELL_IMAGE, "j", 2000, &in, NULL) && in_u8(&in) ? in_part(&in, &back) : NULL;
+        char name[100];
+        snprintf(name, sizeof name, "a picture that lies there as %ls alone is pasted", pictures[i].format);
+        check(name, has && got && back == pictures[i].len && memcmp(got, pictures[i].bytes, back) == 0, "has %d, %zu bytes", has, back);
+    }
+}
+
 static void page_clipboard(void) {
     page_hard_clipboard();
+    page_data();
     size_t len = 0;
     Out o = ask(BN_ASK_COPY, "c");
     out_text(&o, "a\nb \xc3\xbc"), out_u8(&o, 1), out_text(&o, "<b>\xc3\xbc</b>");
@@ -481,6 +559,19 @@ static BOOL value_is(const WCHAR *key, const WCHAR *name, const WCHAR *want) {
     return ok;
 }
 
+static DWORD start_again(const WCHAR *args, const WCHAR *in) {
+    WCHAR *line = joined(L"\"", self, L"\" ", args, NULL);
+    STARTUPINFOW si = {.cb = sizeof si};
+    PROCESS_INFORMATION pi;
+    DWORD code = 99;
+    if (!CreateProcessW(self, line, NULL, NULL, FALSE, 0, NULL, in, &si, &pi)) { free(line); return 98; }
+    for (int i = 0; i < 1000 && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT; i++) go_on(20);
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hProcess), CloseHandle(pi.hThread);
+    free(line);
+    return code;
+}
+
 static void page_links(void) {
     WCHAR *command = joined(L"\"", self, L"\" \"%1\"", NULL), *alone = joined(L"\"", self, L"\"", NULL);
     set_registry_text(L"Software\\Classes\\bloodtaken\\shell\\open\\command", NULL, L"\"C:\\windows\\system32\\cmd.exe\" \"%1\"");
@@ -494,6 +585,32 @@ static void page_links(void) {
     check("schemes are written down", is_done(s) && value_is(L"Software\\Classes\\bloodcheck\\shell\\open\\command", NULL, command) && value_is(L"Software\\Classes\\bloodcheck", L"URL Protocol", L"") && value_is(L"Software\\Classes\\bloodgone\\shell\\open\\command", NULL, command), "%s", s);
     check("and kinds of files", value_is(L"Software\\Classes\\" WIDE_ID L".1\\shell\\open\\command", NULL, command) && value_is(L"Software\\Classes\\.bcheck\\OpenWithProgids", WIDE_ID L".1", L"") && value_is(L"Software\\Classes\\.bcheck2\\OpenWithProgids", WIDE_ID L".1", L""), "they are not");
     check("and folders", value_is(L"Software\\Classes\\Directory\\shell\\" WIDE_ID L"\\command", NULL, command), "they are not");
+
+    /* A link with a quote in it makes arguments of what follows it. */
+    DWORD code = start_again(L"\"bloodcheck:x\" \"--nsh-unregister\"", folder);
+    check("a link with a quote in it does not take the app out of the registry", code == 0 && value_is(L"Software\\Classes\\bloodcheck", L"BloodApp", WIDE_ID), "it ended with %lu", code);
+
+    /* Another app, written down without quotes around a path with spaces, or without a command at all. */
+    WCHAR *dir = in_folder(L"Other Apps"), *other = joined(dir, L"\\an app.exe", NULL), *unquoted = joined(other, L" \"%1\"", NULL);
+    CreateDirectoryW(dir, NULL);
+    make_file(other, "x");
+    set_registry_text(L"Software\\Classes\\bloodspaces\\shell\\open\\command", NULL, unquoted);
+    set_registry_text(L"Software\\Classes\\blooddelegate\\shell\\open\\command", L"DelegateExecute", L"{00000000-0000-0000-0000-000000000001}");
+    static const char *const theirs[] = {"bloodspaces", "blooddelegate"};
+    for (int i = 0; i < 2; i++) {
+        WCHAR *scheme = wide(theirs[i]), *key = joined(L"Software\\Classes\\", scheme, NULL);
+        o = ask(41, "links"), out_words(&o, 3, "bloodcheck", "bloodgone", theirs[i]), out_u32(&o, 2);
+        out_text(&o, "Check"), out_words(&o, 2, "bcheck", "bcheck2"), out_u8(&o, 0);
+        out_text(&o, "Folders"), out_words(&o, 0), out_u8(&o, 1);
+        s = asked(&o, "links");
+        char name[100];
+        snprintf(name, sizeof name, "a scheme of another app stays its: %s", theirs[i]);
+        check(name, strstr(s, "failed 2") && value_is(key, L"BloodApp", NULL), "%s", s);
+        delete_registry_key(key);
+        free(scheme), free(key);
+    }
+    DeleteFileW(other), RemoveDirectoryW(dir);
+    free(dir), free(other), free(unquoted);
 
     /* All the way: Windows starts the app for a link, and the one that runs hears of it. */
     memset(events, 0, sizeof events);
@@ -557,19 +674,6 @@ static void page_links(void) {
 
 /* --- One of them --- */
 
-static DWORD start_again(const WCHAR *args, const WCHAR *in) {
-    WCHAR *line = joined(L"\"", self, L"\" ", args, NULL);
-    STARTUPINFOW si = {.cb = sizeof si};
-    PROCESS_INFORMATION pi;
-    DWORD code = 99;
-    if (!CreateProcessW(self, line, NULL, NULL, FALSE, 0, NULL, in, &si, &pi)) { free(line); return 98; }
-    for (int i = 0; i < 1000 && WaitForSingleObject(pi.hProcess, 0) == WAIT_TIMEOUT; i++) go_on(20);
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hProcess), CloseHandle(pi.hThread);
-    free(line);
-    return code;
-}
-
 static void page_once(void) {
     forget_posts();
     ShowWindow(bn_window(), SW_MINIMIZE);
@@ -590,6 +694,14 @@ static void page_once(void) {
     LRESULT took = SendMessageW(helper, WM_COPYDATA, 0, (LPARAM)&other);
     go_on(100);
     check("nonsense from another program harms nobody", !took, "it was taken");
+
+    /* An app that may run twice: what `instance_of` in system/app.blood asks of each start. */
+    forget_posts();
+    code = start_again(L"--once=4 bloodcheck:x", folder);
+    /* It goes on, and finds that it was not given the folder to work in. */
+    check("a start that stays for itself does", code == 2 && !answer(BN_TELL_LAUNCHED, "", 500, NULL, NULL), "it ended with %lu", code);
+    code = start_again(L"--once=2 bloodcheck:x", folder);
+    check("one that only brings a link hands it over", code == 0 && answer(BN_TELL_LAUNCHED, "", 3000, NULL, NULL), "it ended with %lu", code);
     free_wides(args), free(from);
 }
 
@@ -709,6 +821,39 @@ static void page_dialogs(void) {
     s = asked(&o, "f");
     check("a question with a field is refused at once", strstr(s, "failed 1") != NULL, "%s", s);
 
+    /* A box that loses something, and names no button for Enter: the one that cancels, else the last that loses nothing. */
+    static const struct { const char *buttons[3]; uint32_t lost, cancel, wanted; } lossy[] = {
+        {{"Delete", "Keep"}, 0, 1, 1}, {{"Delete", "Keep"}, 0, BN_SYS_NONE, 1}, {{"Keep", "Delete", "Not now"}, 1, 0, 0}, {{"Delete", "Keep", "Not now"}, 0, BN_SYS_NONE, 2}};
+    for (size_t i = 0; i < ARRAYSIZE(lossy); i++) {
+        uint32_t n = lossy[i].buttons[2] ? 3 : 2;
+        o = ask(BN_ASK_ALERT, "x");
+        out_text(&o, "Sure?"), out_text(&o, ""), out_words(&o, (int)n, lossy[i].buttons[0], lossy[i].buttons[1], lossy[i].buttons[2]);
+        out_u32(&o, lossy[i].cancel), out_u32(&o, BN_SYS_NONE), out_u8(&o, 0), out_u32(&o, lossy[i].lost);
+        send(&o);
+        d = window_like(NULL, L"Services", 6000);
+        go_on(600);
+        if (d) SetForegroundWindow(d);
+        go_on(200);
+        t = CreateThread(NULL, 0, close_later, d, 0, NULL);
+        CloseHandle(t);
+        type(VK_RETURN);
+        chosen = answer(BN_TELL_CHOSEN, "x", 10000, &answered, NULL) ? in_u32(&answered) : 77;
+        char name[100];
+        snprintf(name, sizeof name, "Enter spares what would be lost, box %zu", i + 1);
+        check(name, chosen == lossy[i].wanted, "button %u, not %u", chosen, lossy[i].wanted);
+    }
+
+    /* A drive of a network has no Recycle Bin. The scripts that run this under Wine make one of the folder's. */
+    if (GetDriveTypeW(L"Q:\\") == DRIVE_REMOTE) {
+        WCHAR *there = in_folder(L"net.txt");
+        make_file(there, "x");
+        o = ask(BN_ASK_TRASH, "t"), out_text(&o, "Q:\\net.txt");
+        s = asked(&o, "t");
+        check("what no Recycle Bin takes is not deleted", strstr(s, "failed 1") && GetFileAttributesW(there) != INVALID_FILE_ATTRIBUTES, "%s", s);
+        DeleteFileW(there);
+        free(there);
+    } else skip("there is no drive Q: of a network");
+
     o = ask(BN_ASK_TRASH, "t"), out_text(&o, na);
     s = asked(&o, "t");
     check("a file goes to the Recycle Bin", is_done(s) && GetFileAttributesW(a) == INVALID_FILE_ATTRIBUTES, "%s", s);
@@ -794,12 +939,28 @@ static void menu_text(HWND menu, char *out, size_t room) {
     }
 }
 
+/* A tray icon with this picture and an empty menu. */
+static const char *pictured(const char *tag, const char *picture) {
+    Out o = ask(BN_ASK_TRAY, tag);
+    out_text(&o, picture), out_text(&o, ""), out_text(&o, ""), out_u8(&o, 0), out_u8(&o, 0), out_u32(&o, 0);
+    return asked(&o, tag);
+}
+
 static void page_tray(void) {
     char text[500];
     const char *s = tray("Tip", FALSE, FALSE, "First");
     /* The first program that wants one may be ahead of the taskbar. */
     for (int i = 0; i < 10 && !is_done(s); i++) { go_on(1000); s = tray("Tip", FALSE, FALSE, "First"); }
     check("an icon comes beside the clock", is_done(s), "%s", s);
+    WCHAR *broken_png = in_folder(L"broken.png"), *gone = in_folder(L"gone.ico");
+    make_file(broken_png, "no picture");
+    char *bp = narrow(broken_png), *gp = narrow(gone);
+    s = pictured("bad", bp);
+    check("a picture that cannot be read is told", strstr(s, "failed 4") != NULL, "%s", s);
+    s = pictured("bad", gp);
+    check("and one that is not there", strstr(s, "failed 4") != NULL, "%s", s);
+    DeleteFileW(broken_png);
+    free(broken_png), free(gone), free(bp), free(gp);
     forget_posts();
     act(WM_CONTEXTMENU);
     HWND m = window_like(L"#32768", NULL, 3000);
@@ -922,7 +1083,7 @@ static void page_tray(void) {
     s = asked(&o, "m");
     check("what plays is shown, or it says that nothing shows it here", is_done(s) || strstr(s, "failed"), "%s", s);
     if (!is_done(s)) skip("this Windows has no player for apps");
-    const uint8_t none[] = {BN_ASK_MENU_BAR, BN_ASK_SHARE, BN_ASK_HANDOFF, BN_ASK_DOCK_MENU, BN_ASK_PICTURES, BN_ASK_PERFORM, BN_ASK_COPY_DATA, BN_ASK_PASTE_DATA, 200};
+    const uint8_t none[] = {BN_ASK_MENU_BAR, BN_ASK_SHARE, BN_ASK_HANDOFF, BN_ASK_DOCK_MENU, BN_ASK_PICTURES, BN_ASK_PERFORM, 200};
     for (size_t i = 0; i < sizeof none; i++) {
         o = ask(none[i], "x");
         s = asked(&o, "x");
@@ -971,8 +1132,11 @@ int main(void) {
     for (int i = 1; i < count; i++) out_wide(&given, args[i]);
     /* Started without a folder there has to be one that runs. */
     BOOL first = count > 1 && GetFileAttributesW(args[1]) != INVALID_FILE_ATTRIBUTES && GetFileAttributesW(args[1]) & FILE_ATTRIBUTE_DIRECTORY;
-    uint32_t started = bn_sys_start((const uint8_t *)ID, strlen(ID), (const uint8_t *)"Services", 8, 1, given.p, given.len);
+    /* `--once=N` first says how this start is to be taken. */
+    uint32_t once = count > 1 && wcsncmp(args[1], L"--once=", 7) == 0 ? (uint32_t)(args[1][7] - L'0') : 1;
+    uint32_t started = bn_sys_start((const uint8_t *)ID, strlen(ID), (const uint8_t *)"Services", 8, once, given.p, given.len);
     if (!started) return 0;
+    if (!first && count > 1 && wcsncmp(args[1], L"--once=", 7) == 0) return 2;
     if (!first) { printf("FAIL  %ls is no folder, and none runs yet\n", count > 1 ? args[1] : L"nothing"); return 2; }
     GetFullPathNameW(args[1], MAX_PATH, folder, NULL);
     const WCHAR *page = count > 2 ? args[2] : L"";

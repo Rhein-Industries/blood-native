@@ -235,7 +235,7 @@ static void set_text(BnView *v, BnIn *in) {
     PangoLayout *was = v->layout;
     v->layout = bn_text_layout(in, &t, 0, &links);
     if (!t.wrap && t.lines != 1) pango_layout_set_width(v->layout, -1);
-    gboolean relink = (links != NULL) != (v->links != NULL);
+    gboolean relink = (links != NULL) != (v->links != NULL) || (t.selectable != 0) != (v->inner != NULL);
     g_clear_pointer(&v->links, g_array_unref);
     v->links = links;
     if (t.selectable) {

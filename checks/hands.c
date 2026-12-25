@@ -260,6 +260,55 @@ static void zooms(void) {
     clear();
 }
 
+/* The words "read this" of view 1, where "this" is a link. */
+static void linked(gboolean selectable) {
+    begin(); create(1, 0, 0, BN_KIND_TEXT, 0); place(1, 10, 10, 200, 30); wants(1, BN_WANTS_PRESS | BN_WANTS_CONTEXT);
+    tell(BN_OP_CONTENT); u64(1); u32(11 + 8 + 5 + 29 + 8 + 4 + 3 + 29);
+    u8(0); u32(0); u8((uint8_t)selectable); u8(0); u32(2);
+    for (int i = 0; i < 2; i++) { str(i ? "this" : "read "); str(i ? "a:b" : ""); u32(0xff); f32(14); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str(""); }
+    end(); drain(50); rest();
+    double x = 0;
+    for (double at = 0; at < 200; at += 2) if (bn_link_at(bn_find(1), at, 10)) { x = at + 4; break; }
+    check(x > 20, "a text knows where its link is");
+    point_at(1, 10, 10); click(1);
+    expect("1 press 1", selectable ? "also where it can be selected a press beside a link is one on the text" : "a press beside a link is one on the text");
+    rest(); point_at(1, (float)x, 10); click(1);
+    Got g; int links = 0, presses = 0;
+    while ((g = next(150)).kind) { links += g.kind == BN_EV_LINK && !strcmp(g.text, "a:b"); presses += g.kind == BN_EV_PRESS; }
+    if (links != 1 || presses) fprintf(stderr, "      %d links, %d presses\n", links, presses);
+    check(links == 1 && !presses, "one on the link opens only that");
+    rest(); point_at(1, 10, 10); click(3);
+    check(strstr(heard(NULL), "1 context") != NULL, "and the other button asks for the menu of the text");
+    clear();
+}
+
+/* A row that is pressed, with words in it that can be selected. */
+static void words_in_row(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 10, 10, 300, 60); wants(1, BN_WANTS_PRESS | BN_WANTS_ACTIVE);
+    create(2, 1, 0, BN_KIND_TEXT, 0); place(2, 20, 10, 200, 30); letters(2, 0, TRUE, "some words to read");
+    end();
+    drain(50);
+    GtkLabel *l = GTK_LABEL(bn_find(2)->inner);
+    rest(); point_at(2, 20, 8); click(1);
+    expect("1 active, 1 idle, 1 press 1", "a click on words that can be selected presses the row around them");
+    rest(); point_at(2, 20, 8); button(1, TRUE); point_at(2, 23, 9); button(1, FALSE);
+    expect("1 active, 1 idle, 1 press 1", "also from a hand that trembles");
+    check(!gtk_label_get_selection_bounds(l, NULL, NULL), "which selects nothing");
+    rest(); point_at(2, 5, 8); button(1, TRUE); point_at(2, 40, 8); point_at(2, 80, 8); button(1, FALSE);
+    expect("1 active, 1 idle", "but not one that selects");
+    check(gtk_label_get_selection_bounds(l, NULL, NULL), "as that is what it does");
+    rest(); point_at(2, 20, 8); button(1, TRUE); drain(50);
+    begin(); remove_it(2); end(); button(1, FALSE); drain(100);
+    check(!bn_find(1)->active, "a row is let go when the words are gone meanwhile");
+    rest(); point_at(1, 40, 20); click(1);
+    expect("1 active, 1 idle, 1 press 1", "and can be pressed after that");
+    begin(); create(2, 1, 0, BN_KIND_TEXT, 0); place(2, 20, 10, 200, 30); letters(2, 0, TRUE, "some words to read"); end(); drain(50);
+    touch(1, 0, 60, 30); touch(1, 2, 60, 30);
+    expect("1 active, 1 idle, 1 press 1", "a finger presses it as well");
+    clear();
+}
+
 /* ---- fields ---- */
 
 static void one_field(gboolean many, const char *text, Ways ways) {
@@ -631,6 +680,45 @@ static void pastes(gboolean many) {
     begin(); end(); drain(50); has_input();
 }
 
+/* What was read for a view that is gone by then is not for the next one of its number. */
+static void late(gboolean many) {
+    copied(OF("text/plain;charset=utf-8", "late"));
+    one_field(many, "", (Ways){.tells = BN_TELLS_PASTE});
+    edit(BN_EDIT_PASTE);
+    begin(); remove_it(1); end();
+    one_field(many, "new", (Ways){.tells = BN_TELLS_PASTE});
+    drain(200);
+    check(shows(" new|"), "what comes late is not for another field of the same number");
+    clear();
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_FOCUSABLE | BN_WANTS_TEXT); tell(BN_OP_PASTE); u64(1); end();
+    begin(); remove_it(1); end();
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_FOCUSABLE | BN_WANTS_TEXT); end();
+    expect("", "nor for another view that the app draws");
+    clear();
+}
+
+/* Two megabytes, with letters of all lengths and both directions. */
+static void large(gboolean many) {
+    GString *all = g_string_new(NULL);
+    while (all->len < 2000000) g_string_append(all, "abc \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xf0\x9f\x98\x80 e\xcc\x81\n");
+    gsize len = all->len;
+    copied(gdk_content_provider_new_for_bytes("text/plain;charset=utf-8", g_string_free_to_bytes(all)));
+    one_field(many, "", (Ways){0});
+    double from = bn_now();
+    edit(BN_EDIT_PASTE);
+    gsize told = 0, n;
+    gboolean whole = TRUE;
+    while ((n = bn_next(1500))) {
+        uint8_t *p = malloc(n);
+        bn_read(p, n);
+        if (p[0] == BN_EV_TEXT) { told = n - BN_EVENT_HEAD; whole = g_utf8_validate((char *)p + BN_EVENT_HEAD, (gssize)told, NULL); }
+        free(p);
+    }
+    fprintf(stderr, "      %zu of %zu bytes in %.0f ms\n", told, len, bn_now() - from - 1500);
+    check(whole && (many ? told == len : told > 0 && told < len), many ? "a field of several lines takes a text of two megabytes" : "a line takes as much of one as it can hold, and no half letter");
+    clear();
+}
+
 int main(int argc, char **argv) {
     const char *part = argc > 1 ? argv[1] : "all";
     gboolean all = !strcmp(part, "all");
@@ -641,9 +729,9 @@ int main(int argc, char **argv) {
     if (!has_input()) { fprintf(stderr, "libXtst.so.6 and an X server are needed for a real mouse and keyboard\n"); return 2; }
     if (all || !strcmp(part, "fingers")) { taps(); shared(); for_itself(); found(); buttons(); }
     if (all || !strcmp(part, "scrolling")) { pulled(); zooms(); }
-    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); beside(FALSE); beside(TRUE); refont(FALSE); refont(TRUE); menus(); }
+    if (all || !strcmp(part, "fields")) { linked(FALSE); linked(TRUE); words_in_row(); inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); beside(FALSE); beside(TRUE); refont(FALSE); refont(TRUE); menus(); }
     if (all || !strcmp(part, "keys")) { first(); nowhere(); held_down(); }
-    if (all || !strcmp(part, "paste")) { pastes(FALSE); pastes(TRUE); }
+    if (all || !strcmp(part, "paste")) { pastes(FALSE); pastes(TRUE); late(FALSE); late(TRUE); large(FALSE); large(TRUE); }
     bn_close();
     check(complaints == 0, "GTK had nothing to complain about");
     fprintf(stderr, "%d passed, %d failed\n", passed, failed);

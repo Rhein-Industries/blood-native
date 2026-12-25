@@ -103,7 +103,7 @@ struct _BnView {
     gboolean shares;    /* it hears of fingers and leaves them to others all the same */
     guint reach;        /* how many views, from this one on inwards, can be pointed at whatever is around them */
     gboolean hovered, active;
-    GtkEventController *click, *links_click, *bar, *motion, *wheel, *carrier;
+    GtkEventController *click, *links_click, *text_click, *bar, *motion, *wheel, *carrier;
     GdkContentProvider *carried; /* what goes along when it is dragged */
     GSimpleAction *press; /* for screen readers */
 

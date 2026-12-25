@@ -19,6 +19,8 @@ static BnView *held(Ref r) {
 /* The next view outwards, also from an overlay to nothing. */
 static BnView *around(BnView *v) { return v->parent_id ? bn_find(v->parent_id) : NULL; }
 static gboolean is_native(BnView *v) { return v->inner && !v->holder; }
+/* A tap on words that can be selected is one on what is around them, too. */
+static gboolean takes_taps(BnView *v) { return is_native(v) && !v->layout; }
 
 static BnView *view_at(double x, double y, GtkWidget **hit) {
     *hit = gtk_widget_pick(GTK_WIDGET(bn_stage), x, y, GTK_PICK_INSENSITIVE);
@@ -290,7 +292,7 @@ static BnView *pressed_at(BnView *hit, double x, double y, const char **link) {
     for (BnView *v = hit; v; v = around(v)) {
         graphene_point_t p = inside(v, x, y);
         if ((*link = bn_link_at(v, (double)p.x, (double)p.y))) return v;
-        if (is_native(v)) return NULL;
+        if (takes_taps(v)) return NULL;
         if (v->wants & BN_WANTS_PRESS) return v;
         if (v->wants & BN_WANTS_POINTER && !v->shares) return NULL;
     }
@@ -490,7 +492,7 @@ static void taps(Finger *f) {
         bn_field_press(hit, (double)at.x, (double)at.y, FALSE);
         return;
     }
-    if (is_native(hit) && !f->link) return;
+    if (takes_taps(hit) && !f->link) return;
     bn_leave_field(w, hit);
     for (BnView *v = hit; v; v = around(v)) {
         if (v->wants & BN_FOCUSABLE) { bn_grab(v, FALSE); break; }

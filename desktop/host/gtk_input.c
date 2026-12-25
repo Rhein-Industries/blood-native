@@ -125,10 +125,13 @@ typedef struct { uint64_t id; guint64 born; } Asked;
  * one that goes on selects by itself. */
 static Asked fills;
 static guint lifting;
+static void end_through(void);
 
 static gboolean on_lifted(gpointer data) {
     (void)data;
     lifting = 0;
+    /* The text that heard the press may be gone. */
+    end_through();
     BnView *v = fills.id ? bn_find(fills.id) : NULL;
     if (v && v->born == fills.born && v == focus_view() && !bn_field_has_selection(v)) bn_field_select_all(v);
     fills.id = 0;
@@ -284,6 +287,10 @@ static gboolean is_finger(GtkGestureClick *g) {
     return e && gdk_event_get_event_type(e) >= GDK_TOUCH_BEGIN && gdk_event_get_event_type(e) <= GDK_TOUCH_CANCEL;
 }
 
+/* The view that is pressed through a text that can be selected. */
+static struct { uint64_t id; guint64 born; double x, y; } through;
+enum { THROUGH = 10 }; /* how far the mouse goes there before it only selects */
+
 static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
     (void)n;
     BnView *v = data;
@@ -297,6 +304,7 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
         return;
     }
     if (button != GDK_BUTTON_PRIMARY || v->kind == BN_KIND_CONTROL || bn_is_shielded(v)) return;
+    if (through.id == v->id && through.born == v->born) return;
     /* A press between a field and its border is meant for the field. */
     if (v->edit) {
         if (focus_view() != v) bn_grab(v, FALSE);
@@ -322,19 +330,74 @@ static const char *window_place(BnView *v, double x, double y, char out[PLACE_LE
     return out;
 }
 
+static void presses(GtkGestureClick *g, BnView *v, int n, double x, double y) {
+    if (!gtk_widget_contains(GTK_WIDGET(v), x, y)) return;
+    char at[PLACE_LEN];
+    bn_push((BnEvent){.kind = BN_EV_PRESS, .id = v->id, .a = n, .b = x, .c = y, .d = 1, .mods = mods_of(GTK_EVENT_CONTROLLER(g)), .text = window_place(v, x, y, at)});
+}
+
 static void on_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
     BnView *v = data;
     if (!v->active) return;
     bn_set_active(v, FALSE);
-    if (!gtk_widget_contains(GTK_WIDGET(v), x, y)) return;
-    char at[PLACE_LEN];
-    bn_push((BnEvent){.kind = BN_EV_PRESS, .id = v->id, .a = n, .b = x, .c = y, .d = 1, .mods = mods_of(GTK_EVENT_CONTROLLER(g)), .text = window_place(v, x, y, at)});
+    presses(g, v, n, x, y);
 }
 
 static void on_click_cancel(GtkGesture *g, GdkEventSequence *s, gpointer data) {
     (void)g, (void)s;
     bn_set_active(data, FALSE);
 }
+
+/* GTK's label keeps each press on a text that can be selected. A click presses what is around it all the same, and
+ * a drag selects. */
+static BnView *through_view(void) {
+    BnView *v = through.id ? bn_find(through.id) : NULL;
+    return v && v->born == through.born ? v : NULL;
+}
+
+static void end_through(void) {
+    BnView *v = through_view();
+    through.id = 0;
+    if (v) bn_set_active(v, FALSE);
+}
+
+static void on_text_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    (void)n;
+    BnView *v = data;
+    guint button = gtk_gesture_single_get_current_button(GTK_GESTURE_SINGLE(g));
+    if (is_finger(g)) return;
+    end_through();
+    if (button == GDK_BUTTON_SECONDARY) { if (v->wants & BN_WANTS_CONTEXT) on_pressed(g, n, x, y, v); return; }
+    if (button != GDK_BUTTON_PRIMARY || mods_of(GTK_EVENT_CONTROLLER(g)) & BN_SHIFT || bn_link_at(v, x, y)) return;
+    BnView *on = v;
+    while (on && !(on->wants & BN_WANTS_PRESS)) on = around(on);
+    if (!on || !gtk_widget_is_sensitive(GTK_WIDGET(on)) || bn_is_shielded(on)) return;
+    through.id = on->id;
+    through.born = on->born;
+    through.x = x;
+    through.y = y;
+    bn_set_active(on, TRUE);
+}
+
+static void on_text_moved(GtkGesture *g, GdkEventSequence *s, gpointer data) {
+    (void)data;
+    double x, y;
+    if (through.id && gtk_gesture_get_point(g, s, &x, &y) && hypot(x - through.x, y - through.y) >= THROUGH) end_through();
+}
+
+static void on_text_released(GtkGestureClick *g, int n, double x, double y, gpointer data) {
+    BnView *v = data, *on = is_finger(g) ? NULL : through_view();
+    if (!on) return;
+    gboolean pressed = on->active;
+    end_through();
+    graphene_point_t p;
+    if (!pressed || !gtk_widget_compute_point(GTK_WIDGET(v), GTK_WIDGET(on), &GRAPHENE_POINT_INIT((float)x, (float)y), &p)) return;
+    /* What a trembling hand selected. */
+    if (n == 1 && GTK_IS_LABEL(v->inner)) gtk_label_select_region(GTK_LABEL(v->inner), 0, 0);
+    presses(g, on, n, (double)p.x, (double)p.y);
+}
+
+static void on_text_cancel(GtkGesture *g, GdkEventSequence *s, gpointer data) { (void)g, (void)s, (void)data; end_through(); }
 
 /* A link opens where the pointer is let go, if that is still on it. */
 static void on_link_pressed(GtkGestureClick *g, int n, double x, double y, gpointer data) {
@@ -521,6 +584,16 @@ static GtkEventController *make_link_click(BnView *v) {
     g_signal_connect(g, "released", G_CALLBACK(on_link_released), v);
     return GTK_EVENT_CONTROLLER(g);
 }
+static GtkEventController *make_text_click(BnView *v) {
+    GtkGesture *g = gtk_gesture_click_new();
+    gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), 0);
+    gtk_event_controller_set_propagation_phase(GTK_EVENT_CONTROLLER(g), GTK_PHASE_CAPTURE);
+    g_signal_connect(g, "pressed", G_CALLBACK(on_text_pressed), v);
+    g_signal_connect(g, "update", G_CALLBACK(on_text_moved), v);
+    g_signal_connect(g, "released", G_CALLBACK(on_text_released), v);
+    g_signal_connect(g, "cancel", G_CALLBACK(on_text_cancel), v);
+    return GTK_EVENT_CONTROLLER(g);
+}
 static GtkEventController *make_bar(BnView *v) {
     GtkGesture *g = gtk_gesture_drag_new();
     gtk_gesture_single_set_button(GTK_GESTURE_SINGLE(g), 0);
@@ -580,7 +653,7 @@ void bn_offer_press(BnView *v) {
 }
 
 void bn_view_goes(BnView *v) {
-    GtkEventController **all[] = {&v->click, &v->links_click, &v->bar, &v->motion, &v->wheel, &v->carrier};
+    GtkEventController **all[] = {&v->click, &v->links_click, &v->text_click, &v->bar, &v->motion, &v->wheel, &v->carrier};
     for (size_t i = 0; i < G_N_ELEMENTS(all); i++) {
         if (*all[i]) let_go(v, *all[i]);
         *all[i] = NULL;
@@ -604,6 +677,7 @@ void bn_view_wants(BnView *v, uint32_t wants) {
     gtk_widget_set_focusable(GTK_WIDGET(v), (told & BN_FOCUSABLE) && !v->edit && !own);
     gtk_widget_set_sensitive(GTK_WIDGET(v), !off);
     attach(v, &v->links_click, linked, make_link_click);
+    attach(v, &v->text_click, v->layout && v->inner, make_text_click);
     gboolean clicks = wants & BN_WANTS_CONTEXT || (!own && !v->element && (v->edit || wants & (BN_WANTS_PRESS | BN_FOCUSABLE)));
     attach(v, &v->click, clicks, make_click);
     /* The one that came last hears of the pointer first. */

@@ -877,6 +877,12 @@ for _ in range(2):
         key("Escape")
 twins = lambda: [line for line in app.lines[start:] if line.startswith("Chosen { tag: twin,")]
 check("two boxes with one tag are both answered", until(lambda: len(twins()) == 2) and len(windows()) == 1, (twins(), windows()))
+app.ask("alert", "wait", "One moment")
+dialog()
+app.ask("close-alert", "wait")
+check("the app takes a box back, which is answered first", app.hears(r'^Chosen \{ tag: wait, button: Option.None, text:  \}') and app.hears(r'^Done \{ tag: wait \}') and until(lambda: len(windows()) == 1), (app.lines[-2:], windows()))
+app.ask("close-alert", "wait")
+check("one that is gone cannot be", app.hears(r'^Failed \{ tag: wait, .*Missing'), app.lines[-1:])
 app.ask("pick", "f", "file", HOME)
 box = dialog()
 settle(800)

@@ -81,6 +81,7 @@ void media_stop(void);
 void color_ask(const char *tag);
 void files_ask(uint8_t kind, const char *tag, In *in);
 void alert_ask(const char *tag, In *in);
+void alert_close(const char *tag);
 void recent_ask(const char *tag, In *in);
 void clipboard_ask(uint8_t kind, const char *tag, In *in);
 void clipboard_stop(void);

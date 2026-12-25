@@ -3,6 +3,7 @@
  * as soon as the main loop is free; what it answers changes the views at once. uikit_controller.m
  * starts all this, and uikit_view.m says what a view is. */
 #import "uikit_host.h"
+#include "../../system/host/system_host.h"
 #include <math.h>
 #include <stdatomic.h>
 #include <time.h>
@@ -257,7 +258,11 @@ void bn_leave_asked(uint32_t code) {
 
 /* iOS has no way for an app to end itself, and takes one that does for one that failed. What the app
  * shows last stays and answers nothing, until the user leaves it and comes back: then it begins anew. */
-void bn_quit(void) { over = YES; }
+void bn_quit(void) {
+    over = YES;
+    /* After what the app asked for last. */
+    dispatch_async(dispatch_get_main_queue(), ^{ bn_sys_stop(); });
+}
 
 /* ---- frames ---- */
 

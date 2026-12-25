@@ -164,8 +164,21 @@ void files_ask(uint8_t kind, const char *tag, In *in) {
 
 /* --- Message boxes --- */
 
+/* The latest open one of each tag, with what takes it away. */
+static GHashTable *boxes;
+
+typedef struct {
+    char *tag;
+    GCancellable *cancel;
+} Box;
+
 static void on_chosen(GObject *dialog, GAsyncResult *result, gpointer data) {
-    g_autofree char *tag = data;
+    Box *box = data;
+    g_autofree char *tag = box->tag;
+    if (g_hash_table_lookup(boxes, tag) == box->cancel) g_hash_table_remove(boxes, tag);
+    gboolean taken = g_cancellable_is_cancelled(box->cancel);
+    g_object_unref(box->cancel);
+    g_free(box);
     g_autoptr(GError) error = NULL;
     int button = gtk_alert_dialog_choose_finish(GTK_ALERT_DIALOG(dialog), result, &error);
     /* A box without a cancel button that is closed gives an error, and one without buttons only closes. */
@@ -174,6 +187,13 @@ static void on_chosen(GObject *dialog, GAsyncResult *result, gpointer data) {
     out_u32(o, error || button < 0 || !buttons || !buttons[0] ? BN_SYS_NONE : (uint32_t)button);
     out_text(o, "");
     tell(o);
+    if (taken) done(tag);
+}
+
+void alert_close(const char *tag) {
+    GCancellable *c = boxes ? g_hash_table_lookup(boxes, tag) : NULL;
+    if (c && !g_cancellable_is_cancelled(c)) g_cancellable_cancel(c);
+    else failed(tag, BN_NO_MISSING, "no message box of this name is open");
 }
 
 void alert_ask(const char *tag, In *in) {
@@ -195,7 +215,11 @@ void alert_ask(const char *tag, In *in) {
     guint count = g_strv_length(buttons);
     if (cancel < count) gtk_alert_dialog_set_cancel_button(dialog, (int)cancel);
     if (preferred < count) gtk_alert_dialog_set_default_button(dialog, (int)preferred);
-    gtk_alert_dialog_choose(dialog, app_window(), NULL, on_chosen, g_strdup(tag));
+    Box *box = g_new(Box, 1);
+    *box = (Box){g_strdup(tag), g_cancellable_new()};
+    if (!boxes) boxes = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    g_hash_table_insert(boxes, g_strdup(tag), box->cancel);
+    gtk_alert_dialog_choose(dialog, app_window(), box->cancel, on_chosen, box);
 }
 
 /* --- Recent files: the list that GTK's and most other desktops' apps share --- */

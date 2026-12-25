@@ -345,6 +345,7 @@ static NSMutableDictionary<NSString *, NSString *> *keys_of;
     if (found) { [found performClick:nil]; bn_wake_appkit(); return; }
     [self performSelector:_cmd withObject:title afterDelay:0.1 inModes:@[NSDefaultRunLoopMode, NSModalPanelRunLoopMode]];
 }
++ (void)close:(NSArray<NSString *> *)tags { for (NSString *t in tags) hand(ask(BN_ASK_CLOSE_ALERT, t)); }
 @end
 static void press_soon(NSString *title) { [BNPresser performSelector:@selector(press:) withObject:title afterDelay:0.2 inModes:@[NSDefaultRunLoopMode, NSModalPanelRunLoopMode]]; }
 static void give_up(void) { [NSObject cancelPreviousPerformRequestsWithTarget:[BNPresser class]]; }
@@ -387,6 +388,14 @@ static void boxes(void) {
     run(1500);
     CHECK([keys_of[@"Store"] isEqual:@"\r"]);
     give_up();
+    /* The app takes back the one that is open, and one that waits behind it. */
+    hand(box(@"f", @[@"Stay"], BN_SYS_NONE, 0));
+    [BNPresser performSelector:@selector(close:) withObject:@[@"g", @"f"] afterDelay:0.3 inModes:@[NSDefaultRunLoopMode, NSModalPanelRunLoopMode]];
+    hand(box(@"g", @[@"Too"], BN_SYS_NONE, 0));
+    run(1500);
+    CHECK(chosen(@"f") == BN_SYS_NONE); CHECK(chosen(@"g") == BN_SYS_NONE); CHECK(last(BN_TELL_DONE, @"f") && last(BN_TELL_DONE, @"g")); CHECK(!NSApp.modalWindow);
+    hand(ask(BN_ASK_CLOSE_ALERT, @"f")); run(50);
+    CHECK(refused(@"f") == BN_NO_MISSING);
     bn_show_window(YES);
     run(100);
 }

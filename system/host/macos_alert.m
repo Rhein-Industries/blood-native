@@ -9,7 +9,7 @@
     NSString *tag;
     NSAlert *alert;
     NSTextField *field;
-    BOOL needed;
+    BOOL needed, selected;
     NSUInteger cancel; /* its button in the order of the app, or NSNotFound */
     NSArray<NSNumber *> *order; /* the app's button behind each of the box */
     id hears; /* hears the key that a button stands for and cannot have itself */
@@ -18,6 +18,7 @@
 
 static NSMutableArray<BNAlert *> *alone; /* those that stand for themselves, the first of them open */
 static BNAlert *open_now;
+static BOOL closing; /* the app takes that one back */
 static NSMutableArray<BNAlert *> *sheets;
 
 @implementation BNAlert
@@ -32,7 +33,7 @@ static NSMutableArray<BNAlert *> *sheets;
 - (void)shown:(NSNotification *)n {
     (void)n;
     [NSNotificationCenter.defaultCenter removeObserver:self];
-    field.currentEditor.selectedRange = NSMakeRange(field.stringValue.length, 0);
+    if (!selected) field.currentEditor.selectedRange = NSMakeRange(field.stringValue.length, 0);
 }
 - (void)closed:(NSModalResponse)response {
     [NSNotificationCenter.defaultCenter removeObserver:self];
@@ -54,6 +55,8 @@ static void run_alone(void) {
         NSModalResponse r = [open_now->alert runModal];
         [open_now->alert.window orderOut:nil];
         [open_now closed:r];
+        if (closing) sys_done(open_now->tag);
+        closing = NO;
         [alone removeObject:open_now];
         open_now = nil;
     }
@@ -85,6 +88,10 @@ void sys_alert(NSString *tag, In *in) {
 #endif
     }
     uint32_t loses = sys_u32(in);
+    /* A list of actions is a message box here. */
+    sys_u8(in);
+    if (sys_u8(in)) for (int i = 0; i < 4; i++) sys_f64(in);
+    a->selected = sys_u8(in) != 0;
     /* AppKit puts the first button on the right, and three or more below each other from the top. Read
      * from left to right or from the top they stay as the app has them, but for the cancel button, which people
      * look for on the left or at the foot. Of three or more AppKit moves the one for Enter to the top, so
@@ -139,6 +146,36 @@ void sys_alert(NSString *tag, In *in) {
     [alone addObject:a];
     /* Not in the middle of what the app is doing, nor while a menu is open. */
     sys_calmly(^{ run_alone(); });
+}
+
+void sys_alert_close(NSString *tag) {
+    BNAlert *a = nil;
+    for (BNAlert *one in sheets) if ([one->tag isEqual:tag]) a = one;
+    if (a) {
+        NSWindow *w = a->alert.window;
+#ifndef GNUSTEP
+        [w.sheetParent endSheet:w returnCode:NSModalResponseAbort];
+#else
+        [NSApp endSheet:w returnCode:NSModalResponseAbort];
+#endif
+        /* AppKit may say it only later, and people that press meanwhile are too late. */
+        if ([sheets containsObject:a]) { [a closed:NSModalResponseAbort]; [sheets removeObject:a]; }
+        sys_done(tag);
+        return;
+    }
+    for (BNAlert *one in alone) if ([one->tag isEqual:tag]) a = one;
+    if (!a) { sys_failed(tag, BN_NO_MISSING, @"no message box of this name is open"); return; }
+    if (a == open_now) {
+        if (NSApp.modalWindow != a->alert.window) { sys_failed(tag, BN_NO_BROKEN, @"something else is open over the message box"); return; }
+        /* Its loop ends with the next event, and with it come the answers. */
+        closing = YES;
+        [NSApp stopModalWithCode:NSModalResponseAbort];
+        [NSApp postEvent:[NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0] atStart:NO];
+        return;
+    }
+    [a closed:NSModalResponseAbort];
+    [alone removeObject:a];
+    sys_done(tag);
 }
 
 /* The program may go on without the app, and nobody is left to answer. */

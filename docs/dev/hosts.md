@@ -31,6 +31,7 @@ A buffer comes from our own core, but treat it as foreign: check every length, a
 | `checks/window.sh` | presses the window's keys on a real app | Openbox, xdotool, xprop, Xvfb |
 | `checks/wayland.sh` | moves, sizes and enlarges a window on Wayland, with a mouse that the compositor takes for a real one; `checks/host.sh` runs it where it can | labwc, wl-clipboard, D-Bus |
 | `scripts/check-gnustep.sh` | runs the checks of the AppKit host on Linux, against GNUstep; `--types` checks the parts that only a Mac compiles | see the top of the script |
+| `scripts/check-uikit.sh` | runs the UIKit host on Linux with the services of the system, against an imitation of UIKit; `--types` only checks its types | see the top of the script |
 | `scripts/first-mac.sh` | everything on a Mac, and a list of what to look at by hand | a Mac |
 | `scripts/win32-check/run.sh` | builds the Win32 host with MinGW-w64 and runs it under Wine | see the top of the script |
 | `web/checks/check.sh` | drives an app in Chromium | Node with Playwright |

@@ -90,7 +90,7 @@ pub fn step(app: u64, event: [u8], now: f64) -> f64 needs { mobile.Host, system.
 
 | `system.Ask` | On iOS |
 |---|---|
-| `Alert` | A message box, with a line of text to fill in if it has an `input`. With `sheet` a list of actions from below, which on an iPad is a bubble that points at `at`. |
+| `Alert` | A message box, with a line of text to fill in if it has an `input`. With `sheet` a list of actions from below, which on an iPad is a bubble that points at `at`. Give one a `cancel` button: on an iPhone there is no other way out. `CloseAlert` takes either away. |
 | `Pictures` | The photo picker, which needs no permission. Upright, scaled and as JPEG unless you keep the format. |
 | `Files`, `.Open` | The document picker. You get copies in a temporary folder. A folder is no copy: the app may look into it until it ends. |
 | `Files`, all else | Refused. Write a file and `Share` it: “Save to Files” is among what iOS offers then. |
@@ -99,7 +99,7 @@ pub fn step(app: u64, event: [u8], now: f64) -> f64 needs { mobile.Host, system.
 | `Clipboard`, `CopyFiles`, `CopyData`, `PasteData` | Text with HTML, pictures, files and data. iOS may ask the user before the app reads what another one copied, and a no is `Failed` as `.Denied`. Asking what is there never asks. |
 | `Notify`, `Withdraw`, `WithdrawAll`, `MayNotify`, `Badge` | Notifications, also for later with `at`. Ask for the permission first. A `sound` is the name of a file in the app's package. |
 | `Push`, `PushDone`, `InFront`, `WithdrawThread` | What your server sends through Apple: see below. |
-| `Media` | The player on the lock screen. iOS shows it only while the app itself plays sound. |
+| `Media` | The player on the lock screen. iOS shows it only while the app itself plays sound. From the first `Playing` on, the app's sound silences that of others, until you ask with an empty `Media`. |
 | `Handoff` | An address the user can go on with on another device. |
 | `KeepAwake`, `LetSleep` | The screen stays on. |
 | `Perform` | `Cut`, `Copy`, `Paste` and `SelectAll`, for whatever has the focus. |
@@ -173,6 +173,7 @@ the user comes back to it.
 | `uikit_shared.m` | notifications, the player, Handoff and scaled pictures: `system/host/apple*.m`, which macOS has as well |
 | `uikit_look.m`, `uikit_text.m`, `uikit_canvas.m` | borders, text and drawing: `desktop/host/appkit_*.m` compiled for UIKit, with the names in `uikit_names.h` and the declarations in `desktop/host/appkit_shared.h` |
 | `uikit_post.m` | posts: `desktop/host/post.c` |
+| `checks/` | the declarations and the imitation of UIKit for `scripts/check-uikit.sh`, and what it checks; no part of an app |
 | `library.sh`, `app.sh` | build the library, and an app without Xcode's projects |
 
 `../host/mobile_host.h` is the border between the host and the library. `../run.blood` is the other
@@ -182,3 +183,8 @@ side of it, and it is not about iOS: a host for another system can use the same 
 
 `blood test mobile` runs the library side against a host that shows nothing. `mobile/checks/run.sh`
 builds the example as a static library for the machine you are on and drives it from C, as this host does.
+
+`scripts/check-uikit.sh` runs this host on Linux with the app in `services/`, against the imitation of UIKit in
+`checks/`: every request with its answers, links, remote notifications, sheets that come and go at a bad moment, and
+requests of random bytes. With `--types` it only checks the types. What it shows is that the host does what it should if
+UIKit behaves as the imitation does, which was written from Apple's documentation.

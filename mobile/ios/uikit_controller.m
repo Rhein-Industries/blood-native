@@ -168,12 +168,24 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return asked.turns ?: [super supportedInterfaceOrientations]; }
 
+/* How the interface stands when the device is held this way: it turns against the device. One that lies flat says nothing. */
+static UIInterfaceOrientation as_held(UIDevice *device) {
+    switch (device.orientation) {
+    case UIDeviceOrientationPortrait: return UIInterfaceOrientationPortrait;
+    case UIDeviceOrientationPortraitUpsideDown: return UIInterfaceOrientationPortraitUpsideDown;
+    case UIDeviceOrientationLandscapeLeft: return UIInterfaceOrientationLandscapeRight;
+    case UIDeviceOrientationLandscapeRight: return UIInterfaceOrientationLandscapeLeft;
+    default: return UIInterfaceOrientationUnknown;
+    }
+}
+
 /* iOS turns the screen when it stands in a way that is no longer allowed, and leaves it as it is when more is
  * allowed again: that is up to this. */
 - (void)turn:(UIInterfaceOrientationMask)which {
     if (which == asked.turns) return;
     UIDevice *device = UIDevice.currentDevice;
-    UIWindowScene *scene = self.viewIfLoaded.window.windowScene;
+    UIWindow *window = self.viewIfLoaded.window;
+    UIWindowScene *scene = window.windowScene;
     if (which && !_watches) {
         _watches = YES;
         _usual = scene ? scene.effectiveGeometry.interfaceOrientation : UIInterfaceOrientationUnknown;
@@ -181,21 +193,16 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
     }
     asked.turns = which;
     [self setNeedsUpdateOfSupportedInterfaceOrientations];
-    if (which || !_watches) return;
-    _watches = NO;
-    /* As the device is held, which it says only while it is asked to. One that lies flat says nothing. */
-    UIInterfaceOrientation to = _usual;
-    switch (device.orientation) {
-    case UIDeviceOrientationPortrait: to = UIInterfaceOrientationPortrait; break;
-    case UIDeviceOrientationPortraitUpsideDown: to = UIInterfaceOrientationPortraitUpsideDown; break;
-    /* The interface turns against the device. */
-    case UIDeviceOrientationLandscapeLeft: to = UIInterfaceOrientationLandscapeRight; break;
-    case UIDeviceOrientationLandscapeRight: to = UIInterfaceOrientationLandscapeLeft; break;
-    default: break;
+    /* The device says it only while it is asked to. */
+    UIInterfaceOrientation to = as_held(device);
+    if (!which) {
+        if (to == UIInterfaceOrientationUnknown) to = _usual;
+        if (_watches) [device endGeneratingDeviceOrientationNotifications];
+        _watches = NO;
     }
-    [device endGeneratingDeviceOrientationNotifications];
     UIInterfaceOrientationMask one = (UIInterfaceOrientationMask)1 << to;
-    if (to == UIInterfaceOrientationUnknown || !scene || !(self.supportedInterfaceOrientations & one) || scene.effectiveGeometry.interfaceOrientation == to) return;
+    /* The screen of an app around this one turns as that says. */
+    if (to == UIInterfaceOrientationUnknown || !scene || window.rootViewController != self || !(self.supportedInterfaceOrientations & one) || scene.effectiveGeometry.interfaceOrientation == to) return;
     UIWindowSceneGeometryPreferencesIOS *want = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:one];
     [scene requestGeometryUpdateWithPreferences:want errorHandler:^(NSError *e) { (void)e; /* it stays as it is */ }];
 }

@@ -484,6 +484,75 @@ static void selections(void) {
     drain(0);
 }
 
+/* What a node is told of when it is typed into. */
+static void tells(uint64_t id, uint32_t what, double most) {
+    tell(BN_OP_TYPING); u64(id);
+    for (int i = 0; i < 8; i++) u8(0);
+    u32(0); u32(0); u8(0); u32(what); f64(most);
+}
+
+static void put(const char *kind, const char *bytes) {
+    GBytes *b = g_bytes_new(bytes, strlen(bytes));
+    GdkContentProvider *p = gdk_content_provider_new_for_bytes(kind, b);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), p);
+    g_object_unref(p);
+    g_bytes_unref(b);
+}
+
+static void paste_in(uint64_t id) { begin(); tell(BN_OP_PASTE); u64(id); end(); }
+
+/* A text that looks like something, files and pictures, for a drawn text that wants all of it. */
+static void looks_and_files(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_TEXT | BN_FOCUSABLE); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 3);
+    create(2, 0, 1, BN_KIND_VIEW, 0); wants(2, BN_WANTS_TEXT | BN_FOCUSABLE);
+    tell(BN_OP_COPY); str("Hi"); str("<b>Hi</b>");
+    tell(BN_OP_PASTE); u64(1);
+    end();
+    expect("1 got h<meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\"><b>Hi</b> tHi", "a text is copied with its look, and pasted with it");
+    paste_in(2);
+    expect("2 pasted Hi", "or without, where only text is asked for");
+    begin(); tell(BN_OP_COPY); str("plain"); end();
+    paste_in(1);
+    expect("1 got tplain", "the next copy has none of it");
+    begin(); tells(2, BN_TELLS_PASTE, 0); end();
+    paste_in(2);
+    expect("2 got tplain, 2 pasted plain", "and one that is told and does not hold it back gets the text as well");
+    put("image/png", "four");
+    paste_in(1);
+    expect("1 got fimage.png||image/png|4||b", "a picture that is too large is only named");
+    begin(); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 0); end();
+    paste_in(1);
+    char *got = g_strdup(heard(NULL)), **said = g_strsplit(got, "|", -1), *all = NULL;
+    gboolean ok = g_strv_length(said) == 6 && !strcmp(said[0], "1 got fimage.png") && !strcmp(said[2], "image/png") && !strcmp(said[3], "4") && !strcmp(said[5], "t");
+    check(ok && g_file_get_contents(said[1], &all, NULL, NULL) && !strcmp(all, "four"), "another comes as a file that is the app's to delete");
+    if (ok) g_unlink(said[1]);
+    char *path = ok ? g_strdup(said[1]) : NULL;
+    g_free(all); g_strfreev(said); g_free(got);
+    if (path) {
+        char *uri = g_strconcat("file://", path, "\r\nhttps://example.com/\r\n", NULL), *want = g_strdup_printf("1 got f%s|%s|||| lhttps://example.com/", strrchr(path, '/') + 1, path);
+        put("text/uri-list", uri);
+        paste_in(1);
+        expect(want, "files come with their paths, and links as such, also where nothing is any more");
+        g_free(want); g_free(uri);
+    }
+    g_free(path);
+    /* Two bytes a letter, with a mark before them, as some programs write it. */
+    GBytes *wide = g_bytes_new_static("\xff\xfe<\0i\0>\0\xfc\0", 10);
+    GdkContentProvider *p = gdk_content_provider_new_for_bytes("text/html", wide);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), p);
+    paste_in(1);
+    expect("1 got h<i>\xc3\xbc", "HTML in two bytes a letter is read");
+    g_object_unref(p);
+    g_bytes_unref(wide);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), NULL);
+    paste_in(1);
+    expect("1 got ", "there is an answer also where there is nothing");
+    put("text/html", "<i>late</i>");
+    begin(); tell(BN_OP_PASTE); u64(1); remove_it(1); remove_it(2); end();
+    expect("", "and none for a node that is gone");
+}
+
 /* The letters on the keys, as `setxkbmap` names them. */
 static void layout(const char *name) {
     GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, "setxkbmap", name, NULL);
@@ -948,7 +1017,7 @@ int main(int argc, char **argv) {
         if (!has_input()) return 2;
         if (!strcmp(mode, "asked")) { bars(); inside_a_bar(); edges(); }
         else if (!strcmp(mode, "drop")) { drops(argv[0]); carries(); }
-        else { beside_a_field(); inside_a_card(); selections(); other_letters(); own_font(); fonts(); looks(); }
+        else { beside_a_field(); inside_a_card(); selections(); looks_and_files(); other_letters(); own_font(); fonts(); looks(); }
         bn_close();
     }
     if (r) return r;

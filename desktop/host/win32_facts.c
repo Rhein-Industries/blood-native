@@ -458,6 +458,16 @@ static void network(void) {
 
 /* ---- what the other files call ---- */
 
+void bn_hand(int kind) {
+    static int last;
+    if (kind == last) return;
+    last = kind;
+    /* Of keys the app hears itself. */
+    if (kind == BN_HAND_KEYS) return;
+    add_news("last_input", kind == BN_HAND_TOUCH ? "touch" : "pointer");
+    tell();
+}
+
 void bn_facts_settings(BOOL always) {
     BOOL reads = FALSE;
     SystemParametersInfoW(SPI_GETSCREENREADER, 0, &reads, 0);

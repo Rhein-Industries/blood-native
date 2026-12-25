@@ -80,6 +80,7 @@ void media_ask(const char *tag, In *in);
 void media_stop(void);
 void color_ask(const char *tag);
 void files_ask(uint8_t kind, const char *tag, In *in);
+void pictures_ask(const char *tag, In *in);
 void alert_ask(const char *tag, In *in);
 void alert_close(const char *tag);
 void recent_ask(const char *tag, In *in);
@@ -88,6 +89,8 @@ void clipboard_stop(void);
 void notices_ask(uint8_t kind, const char *tag, In *in);
 void notices_stop(void);
 void launcher_ask(uint8_t kind, const char *tag, In *in);
+/* Does what a menu item with this role does. FALSE if Linux has no such command. */
+gboolean carry_out_role(const char *role);
 void menus_ask(uint8_t kind, const char *tag, In *in);
 void menus_settled(void);
 void menus_stop(void);

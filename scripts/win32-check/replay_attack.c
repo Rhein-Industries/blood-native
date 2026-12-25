@@ -107,7 +107,13 @@ static void content(uint32_t kind) {
         break;
     }
     case BN_KIND_IMAGE: put8(roll(6)); put32(one_in(3) ? any_number() : 0); putf(roll(3)); puts_(one_in(2) ? DOT : one_in(2) ? "data:broken" : "C:\\nowhere.png"); break;
-    case BN_KIND_SCROLL: put8(roll(2)); put8(roll(2)); put8(roll(2)); break;
+    case BN_KIND_SCROLL:
+        put8(roll(2)); put8(roll(2)); put8(roll(2));
+        if (one_in(3)) break;
+        put8(!one_in(5)); put8(roll(4)); put8(roll(2)); putf(one_in(4) ? number() : 0); putf(one_in(4) ? number() : 0);
+        for (int i = 0; i < 4; i++) putf(one_in(5) ? number() : 0);
+        putf(one_in(4) ? number() : 1); putf(one_in(2) ? number() : 1); put8(roll(3)); put8(roll(4));
+        break;
     case BN_KIND_INPUT: put8(roll(9)); put8(roll(5)); put8(roll(2)); put8(one_in(5)); put32(one_in(3) ? roll(9) : 0); put32(any_number()); any_style(); puts_(words()); puts_(words()); break;
     case BN_KIND_CANVAS: drawing(); break;
     case BN_KIND_CONTROL: put8(roll(7)); putd(one_in(9) ? number() : roll(100) / 100.0); putd(one_in(9) ? number() : 0); putd(one_in(9) ? number() : 1); puts_(words()); break;
@@ -116,7 +122,7 @@ static void content(uint32_t kind) {
     close_part(at);
 }
 static void random_access(void) {
-    uint32_t told = any_number() & 0xfff;
+    uint32_t told = any_number() & (one_in(3) ? 0x100fff : 0xfff);
     put8(roll(52)); put32(told);
     for (int i = 0; i < 4; i++) put8(roll(5));
     puts_(words()); puts_(words()); puts_(words());
@@ -124,6 +130,13 @@ static void random_access(void) {
     if (told & 512) { put32(roll(9)); put32(roll(9)); }
     if (told & 1024) for (int i = 0; i < 3; i++) putd(number());
     if (told & 2048) for (int i = 0; i < 3; i++) put64(roll(80));
+    if (told & 0x100000) {
+        uint32_t n = roll(4);
+        puts_(words()); put64(0); put64(roll(20)); put64(roll(20));
+        for (int i = 0; i < 4; i++) putf(number());
+        put32(n);
+        while (n--) { put64(roll(20)); put64(roll(20)); for (int i = 0; i < 4; i++) putf(number()); }
+    }
 }
 
 enum { NODES = 60 };
@@ -131,7 +144,41 @@ static uint32_t kinds[NODES]; /* what the last buffer said a node is */
 
 static void change_one(void) {
     uint64_t id = roll(NODES);
-    switch (roll(20)) {
+    switch (roll(24)) {
+    case 20:
+        op(BN_OP_TOUCH, id);
+        for (int i = 0; i < 4; i++) putf(one_in(4) ? number() : roll(20));
+        put8(roll(one_in(2) ? 256 : 16)); put8(one_in(3)); putf(one_in(3) ? 300 : 0); put8(roll(5));
+        break;
+    case 21:
+        if (one_in(2)) {
+            op(BN_OP_TYPING, id);
+            for (int i = 0; i < 7; i++) put8(roll(4));
+            put8(roll(5)); put32(one_in(2) ? any_number() : 0); put32(one_in(2) ? any_number() : 0); put8(roll(8)); put32(roll(32)); putd(one_in(3) ? number() : 0);
+        } else if (one_in(2)) {
+            uint32_t n = roll(4);
+            op(BN_OP_MENU, id); put16(n);
+            while (n--) { puts_(words()); puts_(words()); }
+        } else {
+            uint32_t n = roll(3);
+            op(BN_OP_CARRY, id); put16(n);
+            while (n--) puts_("C:\\nowhere.txt");
+            puts_(words());
+        }
+        break;
+    case 22: case 23:
+        switch (roll(11)) {
+        case 0: command(BN_OP_FINGER); put32(roll(5)); put64(one_in(2) ? 0 : id); break;
+        case 1: command(BN_OP_TAKE_DROP); put8(roll(2)); break;
+        case 2: op(BN_OP_INSERT, id); puts_(words()); break;
+        case 3: op(BN_OP_END_COMPOSING, id); break;
+        case 4: command(BN_OP_EDIT); put8(roll(8)); put64(one_in(3) ? 0 : id); break;
+        case 5: { uint32_t n = roll(4); command(BN_OP_TAKE_KEYS); put16(n); while (n--) { put32(roll(3)); puts_(one_in(3) ? "*" : one_in(2) ? "a" : "Enter"); } break; }
+        case 6: command(BN_OP_TYPE_INTO); put64(one_in(2) ? 0 : id); break;
+        case 7: op(BN_OP_ZOOM_TO, id); putf(number()); putf(number()); putf(number()); put8(roll(2)); break;
+        default: command(BN_OP_PASS_KEY); put8(roll(2));
+        }
+        break;
     case 0: case 1: case 2: case 3: {
         uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
         kinds[id] = kind;
@@ -140,10 +187,10 @@ static void change_one(void) {
     }
     case 4: op(BN_OP_REMOVE, id); break;
     case 5: op(BN_OP_MOVE, id); put64(roll(NODES)); break;
-    case 6: case 7: case 8: op(BN_OP_FRAME, id); for (int i = 0; i < 4; i++) putf(number()); for (int i = 0; i < 4; i++) putf(roll(9)); break;
+    case 6: case 7: case 8: op(BN_OP_FRAME, id); for (int i = 0; i < 4; i++) putf(number()); for (int i = 0; i < 4; i++) putf(roll(9)); if (one_in(3)) { put8(roll(16)); for (int i = 0; i < 4; i++) putf(one_in(3) ? number() : roll(20)); } break;
     case 9: case 10: op(BN_OP_LOOK, id); look(); break;
     case 11: case 12: case 13: op(BN_OP_CONTENT, id); content(one_in(30) ? roll(8) : kinds[id]); break;
-    case 14: case 15: op(BN_OP_WANTS, id); put32(any_number() & (one_in(4) ? 0x3fffff : 0xfff) & ~(uint32_t)BN_WINDOW_DRAG); break;
+    case 14: case 15: op(BN_OP_WANTS, id); put32(any_number() & (one_in(4) ? 0x7ffffff : 0xfff) & ~(uint32_t)BN_WINDOW_DRAG); break;
     case 16: op(BN_OP_ACCESS, id); random_access(); break;
     case 17: op(BN_OP_EXTENT, id); putf(number() * 5); putf(number() * 5); break;
     case 18:
@@ -181,7 +228,14 @@ static void poke(void) {
     HWND w = bn_host.window;
     double x = roll(300), y = roll(300);
     LPARAM at = MAKELPARAM((int)(x * bn_host.scale), (int)(y * bn_host.scale));
-    switch (roll(15)) {
+    switch (roll(18)) {
+    case 15: {
+        static const struct { UINT msg; WPARAM w; } all[] = {{WM_MBUTTONDOWN, 0}, {WM_MBUTTONUP, 0}, {WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON1)}, {WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON1)}, {WM_XBUTTONDOWN, MAKEWPARAM(0, XBUTTON2)}, {WM_XBUTTONUP, MAKEWPARAM(0, XBUTTON2)}};
+        uint32_t i = roll(ARRAYSIZE(all));
+        SendMessageW(w, all[i].msg, all[i].w, at);
+        break;
+    }
+    case 16: bn_wheel((float)x, (float)y, 0, one_in(2) ? 1 : -0.3, one_in(2), TRUE); break;
     case 0: case 1: case 2: { const char *t = one_in(2) ? "" : words(); bn_probe(what[roll(ARRAYSIZE(what))], roll(NODES), one_in(2), roll(200), (const uint8_t *)t, strlen(t)); break; }
     case 3: { const char *k = names[roll(ARRAYSIZE(names))]; bn_probe(BN_EV_KEY, 0, one_in(3), 0, (const uint8_t *)k, strlen(k)); break; }
     case 4: SendMessageW(w, WM_MOUSEMOVE, 0, at); break;
@@ -194,7 +248,7 @@ static void poke(void) {
     }
     case 8: SendMessageW(w, one_in(3) ? WM_KEYUP : WM_KEYDOWN, keys[roll(ARRAYSIZE(keys))], one_in(4) ? 0x40000001 : 1); break;
     case 9: SendMessageW(w, WM_CHAR, one_in(4) ? roll(0x10000) : 'a' + roll(26), 1); break;
-    case 10: bn_touched((int)roll(4), (float)x, (float)y); break;
+    case 10: for (uint32_t n = 1 + roll(4); n; n--) bn_finger(roll(3), (int)roll(4), (float)roll(300), (float)roll(300), NULL); break;
     case 11: if (one_in(6)) SendMessageW(w, WM_CAPTURECHANGED, 0, 0); else SendMessageW(w, one_in(2) ? WM_KILLFOCUS : WM_SETFOCUS, 0, 0); break;
     case 12:
         if (one_in(8)) SendMessageW(w, WM_SETTINGCHANGE, 0, 0);
@@ -213,6 +267,9 @@ static void poke(void) {
     default: if (one_in(8)) read_names(); break;
     }
 }
+
+/* A menu that opens on the way holds everything up until somebody closes it. */
+static void CALLBACK close_menus(HWND w, UINT msg, UINT_PTR id, DWORD now) { (void)w; (void)msg; (void)id; (void)now; EndMenu(); }
 
 /* With SHOW set it says what it is at, as the last word of a program that hangs or falls over. */
 static void at_work(const char *what, unsigned n) {
@@ -509,6 +566,7 @@ void page_attack(void) {
     said(ANY);
     static const struct { const char *name; void (*run)(void); } parts[] = {{"lost", lost_pictures}, {"deep", deep}, {"list", long_list}, {"texts", texts}, {"cut", cut_short},
         {"broken", broken_bytes}, {"random", random_updates}, {"extremes", extremes}};
+    SetTimer(NULL, 0, 100, close_menus);
     const char *only = getenv("ONLY"), *from = getenv("FIRST"); /* one of them, and the round it starts with */
     if (from) first = (uint32_t)atoi(from);
     for (size_t i = 0; i < ARRAYSIZE(parts); i++) if (!only || strcmp(only, parts[i].name) == 0) parts[i].run();

@@ -1,6 +1,8 @@
 /* Ported from nsh crates/nsh-platform-linux/src/{app,window,system}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
  * Bytes, buses and keys, starting once, and who answers what. */
 #include "linux.h"
+/* For `bn_push`: the role `quit` asks the app what its own window asks. */
+#include "../../desktop/host/gtk_host.h"
 #include <gio/gdesktopappinfo.h>
 
 char *app_id, *app_name;
@@ -301,6 +303,20 @@ static void on_activate(GApplication *app, gpointer data) {
     present();
 }
 
+/* The bus takes no part of a name that starts with a digit, so such a part gets a `_` before it. NULL if the id is no
+ * name even so. */
+static char *bus_name_of(const char *id) {
+    g_auto(GStrv) parts = g_strsplit(id, ".", -1);
+    for (int i = 0; parts[i]; i++)
+        if (g_ascii_isdigit(parts[i][0])) {
+            char *was = parts[i];
+            parts[i] = g_strconcat("_", was, NULL);
+            g_free(was);
+        }
+    g_autofree char *name = g_strjoinv(".", parts);
+    return g_application_id_is_valid(name) ? g_steal_pointer(&name) : NULL;
+}
+
 uint32_t bn_sys_start(const uint8_t *id, size_t id_len, const uint8_t *name, size_t name_len, uint32_t single,
                       const uint8_t *args, size_t args_len) {
     app_id = g_strndup((const char *)id, id_len);
@@ -308,8 +324,9 @@ uint32_t bn_sys_start(const uint8_t *id, size_t id_len, const uint8_t *name, siz
     /* The desktop matches the window with the app's entry by this name. */
     g_set_prgname(app_id);
     g_set_application_name(app_name);
-    if (single && g_application_id_is_valid(app_id)) {
-        application = g_application_new(app_id, G_APPLICATION_HANDLES_COMMAND_LINE | G_APPLICATION_HANDLES_OPEN);
+    g_autofree char *bus_name = single ? bus_name_of(app_id) : NULL;
+    if (bus_name) {
+        application = g_application_new(bus_name, G_APPLICATION_HANDLES_COMMAND_LINE | G_APPLICATION_HANDLES_OPEN);
         g_signal_connect(application, "command-line", G_CALLBACK(on_command_line), NULL);
         g_signal_connect(application, "open", G_CALLBACK(on_open), NULL);
         g_signal_connect(application, "activate", G_CALLBACK(on_activate), NULL);
@@ -360,6 +377,35 @@ void bn_sys_refresh(const uint8_t *folder, size_t len) {
                   NULL, NULL);
 }
 
+/* --- What a menu item does by its role --- */
+
+/* Those that a focused field does itself, by GTK's names of its actions. */
+static const char *const field_actions[][2] = {{"undo", "text.undo"},     {"redo", "text.redo"},     {"cut", "clipboard.cut"},
+                                               {"copy", "clipboard.copy"}, {"paste", "clipboard.paste"}, {"selectAll", "selection.select-all"}};
+
+gboolean carry_out_role(const char *role) {
+    GtkWindow *window = app_window();
+    if (!window) return FALSE;
+    for (size_t i = 0; i < G_N_ELEMENTS(field_actions); i++)
+        if (!strcmp(role, field_actions[i][0])) {
+            GtkWidget *focus = gtk_window_get_focus(window);
+            if (focus) gtk_widget_activate_action(focus, field_actions[i][1], NULL);
+            return TRUE;
+        }
+    /* The app is asked before it quits or its window closes, as when its owner does either. */
+    if (!strcmp(role, "quit")) bn_push((BnEvent){.kind = BN_EV_CLOSE, .code = BN_CLOSE_QUIT});
+    else if (!strcmp(role, "close")) gtk_window_close(window);
+    else if (!strcmp(role, "minimize") || !strcmp(role, "hide")) gtk_window_minimize(window);
+    else if (!strcmp(role, "zoom")) {
+        if (gtk_window_is_maximized(window)) gtk_window_unmaximize(window);
+        else gtk_window_maximize(window);
+    } else if (!strcmp(role, "toggleFullScreen")) {
+        if (gtk_window_is_fullscreen(window)) gtk_window_unfullscreen(window);
+        else gtk_window_fullscreen(window);
+    } else return FALSE;
+    return TRUE;
+}
+
 /* --- Requests --- */
 
 void bn_sys_ask(const uint8_t *bytes, size_t len) {
@@ -387,8 +433,13 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
     case BN_ASK_COLOR: color_ask(tag); break;
     case BN_ASK_SHARE: failed(tag, BN_NO_UNAVAILABLE, "Linux has no way to share with other apps"); break;
     case BN_ASK_HANDOFF: failed(tag, BN_NO_UNAVAILABLE, "Linux cannot hand an address to another device"); break;
-    case BN_ASK_PICTURES: failed(tag, BN_NO_UNAVAILABLE, "Linux has no dialog for pictures: open files instead"); break;
-    case BN_ASK_PERFORM: failed(tag, BN_NO_UNAVAILABLE, "Linux does nothing for a menu item by itself"); break;
+    case BN_ASK_PICTURES: pictures_ask(tag, &in); break;
+    case BN_ASK_PERFORM: {
+        g_autofree char *role = in_text(&in);
+        if (carry_out_role(role)) done(tag);
+        else failed(tag, BN_NO_UNAVAILABLE, "Linux has nothing that does `%s`", role);
+        break;
+    }
     case BN_ASK_DOCK_MENU: failed(tag, BN_NO_UNAVAILABLE, "docks on Linux take no menu from an app that runs"); break;
     default: failed(tag, BN_NO_UNAVAILABLE, "this version of the package cannot do that"); break;
     }

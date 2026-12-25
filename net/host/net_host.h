@@ -51,6 +51,7 @@ enum {
     BN_NET_WHY_MISSING = 8,  // this system has no network library
     BN_NET_WHY_PROXY = 9,
     BN_NET_WHY_LARGE = 10,   // a message over BN_NET_MOST. The words are that number
+    BN_NET_WHY_PROTOCOL = 11, // what the server says is no HTTP
 };
 
 // Begins a call and returns its number, never 0. What fails comes as an event.
@@ -62,7 +63,8 @@ size_t bn_net_next(uint64_t call);
 // Takes the next event. `size` is what bn_net_next returned.
 void bn_net_read(uint64_t call, uint8_t *out, size_t size);
 // Hands over more of the body, or bytes for a connection. `kind`: BN_NET_DATA, or for a WebSocket whose
-// protocol the host speaks BN_NET_TEXT or BN_NET_BINARY. Returns how many bytes wait to go out.
+// protocol the host speaks BN_NET_TEXT or BN_NET_BINARY. Returns how many bytes wait to go out,
+// or all bits once the call is over: then nothing goes out any more.
 uint64_t bn_net_write(uint64_t call, const uint8_t *bytes, size_t size, uint32_t kind);
 // Nothing more is written. For a WebSocket as above, `code` and the reason go into its close frame.
 void bn_net_finish(uint64_t call, uint32_t code, const uint8_t *reason, size_t size);

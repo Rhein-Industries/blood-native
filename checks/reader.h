@@ -31,13 +31,14 @@ static void later(uint8_t what) {
     case 4: tell(BN_OP_READER_FOCUS); u64(12); break;
     case 5: tell(BN_OP_READER_FOCUS); u64(4); break;
     case 6: drawn_text(4, "One more word\nand more", 4, 8); break;
+    case 7: shown(27, 20, 21, BN_KIND_TEXT, 0); letters(27, 0, FALSE, "New here"); break;
     default: break;
     }
     end();
 }
 
 static int reader_views(void) {
-    if (!bn_open((const uint8_t *)"Reader", 6, 500, 500)) return 2;
+    if (!open_it()) return 2;
     begin();
     shown(4, 0, 0, BN_KIND_VIEW, BN_ROLE_TEXT_FIELD); wants(4, BN_FOCUSABLE | BN_WANTS_TEXT); drawn_text(4, "One word\nand more", 4, 4);
     shown(5, 0, 4, BN_KIND_VIEW, BN_ROLE_CODE); said(5, BN_ROLE_CODE, 0, "Rust", "", "");
@@ -61,9 +62,18 @@ static int reader_views(void) {
     shown(21, 20, 24, BN_KIND_TEXT, 0); letters(21, 0, FALSE, "");
     shown(22, 0, 20, BN_KIND_VIEW, 0); said(22, 0, SAID_LIVE, "", "", ""); u8(2);
     shown(23, 22, 0, BN_KIND_TEXT, 0); letters(23, 0, FALSE, "");
+    /* One with actions of its own for more and less, whose lines leave out the breaks. */
+    shown(25, 0, 22, BN_KIND_VIEW, BN_ROLE_SPIN_BUTTON); said(25, BN_ROLE_SPIN_BUTTON, 1024 | SAID_ACTS, "Guests", "", ""); f64(2); f64(0); f64(INFINITY); u16(2); str("increment"); str("One more"); str("decrement"); str("One less");
+    shown(26, 0, 25, BN_KIND_VIEW, BN_ROLE_TEXT_FIELD); said(26, BN_ROLE_TEXT_FIELD, SAID_TEXT, "Poem", "", "");
+    str("Zwölf\nשלום"); u64(0); u64(6); u64(6);
+    for (int i = 0; i < 4; i++) f32(0);
+    u32(2); u64(0); u64(6); for (int i = 0; i < 4; i++) f32(0);
+    u64(7); u64(15); for (int i = 0; i < 4; i++) f32(0);
+    /* A field for a number. */
+    shown(28, 0, 26, BN_KIND_INPUT, BN_ROLE_SPIN_BUTTON); field(28, FALSE, "7"); said(28, BN_ROLE_SPIN_BUTTON, 1024, "Seats", "", ""); f64(7); f64(1); f64(9);
     /* Each does something that the script wants to hear of. */
-    static const char *const steps[] = {"polite", "urgent", "announce at once", "announce", "read heading", "read field", "type"};
-    shown(30, 0, 22, BN_KIND_VIEW, BN_ROLE_GROUP);
+    static const char *const steps[] = {"polite", "urgent", "announce at once", "announce", "read heading", "read field", "type", "add"};
+    shown(30, 0, 28, BN_KIND_VIEW, BN_ROLE_GROUP);
     said(30, BN_ROLE_GROUP, SAID_ACTS, "Steps", "", "");
     u16(G_N_ELEMENTS(steps));
     for (size_t i = 0; i < G_N_ELEMENTS(steps); i++) { char n[2] = {(char)('0' + i), 0}; str(n); str(steps[i]); }
@@ -74,6 +84,7 @@ static int reader_views(void) {
         char *heard_it = NULL;
         if (g.kind == BN_EV_ACTION && g.id == 30) later((uint8_t)(*g.text - '0'));
         else if (g.kind == BN_EV_ACTION || (g.kind == BN_EV_KEY && g.a)) heard_it = g_strdup_printf("%" G_GUINT64_FORMAT " %s", g.id, g.text);
+        else if (g.kind == BN_EV_SELECT) heard_it = g_strdup_printf("%" G_GUINT64_FORMAT " selects %g %g", g.id, g.a, g.b);
         else if (g.kind == BN_EV_FOCUS && g.a) heard_it = g_strdup_printf("%" G_GUINT64_FORMAT " focus", g.id);
         if (!heard_it) continue;
         begin(); letters(31, 0, FALSE, heard_it); end();

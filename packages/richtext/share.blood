@@ -1,0 +1,188 @@
+/// Working together on one document: the changes of an editor as steps and JSON, and those of others taken in.
+///
+/// One place, such as a server, has the list of all steps in their order: the version of a document is how many there
+/// are. An editor sends the steps it made since the version it knows, and the list takes them only when nobody was
+/// faster. Otherwise the editor first takes in what came in between: its own steps are taken back, the others' are made,
+/// and its own are made again where their places are now. That way all editors end with the same document. It is the way
+/// of prosemirror-collab, and the JSON of the steps is ProseMirror's.
+///
+/// With a server of the app's own:
+///
+///     s.doc.core.share("anna", version)                                   // the document came with its version
+///     if s.doc.core.unsent() is .Some(mine) { send(mine.to_json(schema)) } // after each change
+///     s.doc.core.receive(Changes.from_json(schema, got)?)?                // what the server has, own changes too
+namespace richtext
+
+/// Steps from one version of a document to a later one, and who made each.
+@derive(Eq) pub struct Changes {
+    /// The version that the first step was made in.
+    pub version: u64
+    pub steps: Vec<Step>
+    /// As many as steps: the name that each editor was given in `Editor.share`.
+    pub clients: Vec<str>
+}
+
+/// The version after the last step.
+pub fn Changes.end(c: Changes) -> u64 { c.version + c.steps.len() }
+
+/// As `version`, `steps` and `clientIDs`.
+pub fn Changes.to_json(c: Changes, schema: Schema) -> std.json.Value {
+    let o = std.json.object()
+    let (steps, names): (buf<std.json.Value>, buf<std.json.Value>) = (std.buf.new<std.json.Value>(), std.buf.new<std.json.Value>())
+    for s in c.steps { steps.push(s.to_json(schema)) }
+    for who in c.clients { names.push(.Str { value: who.clone() }) }
+    put_pos(mut o, "version", c.version)
+    put_member(mut o, "steps", .List { items: steps })
+    put_member(mut o, "clientIDs", .List { items: names })
+    o.finish()
+}
+
+/// Reads what `Changes.to_json` wrote. It comes from outside, so all of it is checked, but for whether the steps fit the
+/// document: `receive` does that.
+pub fn Changes.from_json(schema: Schema, json: std.json.Value) -> Changes fails { Error } {
+    let version = (json.get_view("version") ?? fail json_error("Changes need a `version`")).as_u64() ?? fail json_error("`version` is a whole number")
+    let list = json.get_view("steps") ?? fail json_error("Changes need `steps`")
+    let names = json.get_view("clientIDs") ?? fail json_error("Changes need `clientIDs`")
+    if !list.is_array() || !names.is_array() || list.len() != names.len() { fail json_error("`steps` and `clientIDs` are lists of the same length") }
+    let out = Changes { version, steps: [], clients: [] }
+    for i in 0..list.len() {
+        out.steps.push(Step.from_json(schema, list.at_view(i) ?? continue)?)
+        out.clients.push((names.at_view(i) ?? continue).as_str() ?? fail json_error("`clientIDs` are texts"))
+    }
+    out
+}
+
+/// A step made here that the others do not have yet.
+priv struct OwnStep { step: Step, inverted: Step }
+
+/// What an editor that shares its document knows of the others.
+priv struct Share { client: str, version: u64, own: Vec<OwnStep> = [] }
+
+/// Has this editor share its document from now on. `client` is a name that no other editor of the document has, and
+/// `version` that of the document as it is now.
+pub fn Editor.share(mut e: Editor, client: str, version: u64 = 0) {
+    e.sharing = .Some(Share { client: client.clone(), version })
+    e.state.history.keeps_items = true
+}
+
+/// The version that all changes from others are in.
+pub fn Editor.version(e: Editor) -> Option<u64> { match e.sharing { .Some(s) => .Some(s.version), .None => .None } }
+
+/// The changes made here that the others do not have yet, to send. None when there are none, or the editor does not share
+/// its document. They stay unsent until they come back with `receive`: send them again when the server refused them or
+/// did not answer.
+pub fn Editor.unsent(e: Editor) -> Option<Changes> {
+    let .Some(s) = e.sharing else { return .None }
+    if s.own.is_empty() { return .None }
+    .Some(Changes { version: s.version, steps: s.own.map({ x => x.step.clone() }), clients: Vec.filled(s.own.len(), s.client.clone()) })
+}
+
+/// Takes in changes from the list that all share, this editor's own ones too, which are sent then. Those it has already
+/// are left out. The cursor stays where it is in the text, and undo goes on to take back only what was done here. Fails,
+/// and nothing changes, when changes in between are missing or one does not fit: then get the document anew.
+pub fn Editor.receive(mut e: Editor, changes: Changes) fails { Error } {
+    let .Some(s) = e.sharing else { fail state_error("The editor does not share its document: call `share` first") }
+    if changes.clients.len() != changes.steps.len() { fail state_error("There is not one client for each step") }
+    if changes.version > s.version { fail state_error("Changes from version ${s.version} to ${changes.version} are missing") }
+    let from = s.version - changes.version
+    let end = changes.steps.len()
+    if from >= end { return }
+    let version = changes.end()
+    // Its own come back first, as the list takes them only when nothing else was there.
+    let mine: u64 = 0
+    while from < end && mine < s.own.len() && changes.clients[from] == s.client {
+        from += 1
+        mine += 1
+    }
+    let own = s.own.slice(mine, s.own.len())
+    if from == end {
+        e.sharing = .Some(Share { client: s.client.clone(), version, own })
+        return
+    }
+    let schema: view Schema = e.kit.schema
+    let tr = e.state.tr()
+    let i = own.len()
+    while i > 0 {
+        i -= 1
+        tr.transform.step(schema, own[i].inverted.clone())?
+    }
+    for k in from..end { tr.transform.step(schema, changes.steps[k].clone())? }
+    // Its own again, where their places are now. One whose place is gone goes too.
+    let left: Vec<OwnStep> = []
+    for k in 0..own.len() {
+        let undone = own.len() - k
+        let mapping: view Mapping = tr.transform.mapping
+        let .Some(moved) = own[k].step.map_over(mapping.part(undone, mapping.len())) else { continue }
+        if (try tr.transform.step(schema, moved.clone())) is .Err(_) { continue }
+        let at = tr.transform.steps.len() - 1
+        tr.transform.set_mirror(undone - 1, at)
+        left.push(OwnStep { step: moved, inverted: tr.transform.inverted[at].clone() })
+    }
+    tr.origin = .Some(.Remote { name: changes.clients[from].clone() })
+    tr.is_undoable = false
+    tr.rebased = .Some(own.len())
+    keep_cursor(mut tr, e.state)
+    let was = std.mem.replace(mut e.sharing, .Some(Share { client: s.client.clone(), version, own: left }))
+    try { let _ = e.apply(tr)? } catch { x => {
+        e.sharing = was
+        fail x
+    } }
+}
+
+/// Keeps a selection in text before what others write at its place, and the styles that were chosen for what comes next.
+priv fn keep_cursor(mut tr: Transaction, state: EditorState) {
+    if !(state.selection is .Text { .. }) { return }
+    let mapping: view Mapping = tr.transform.mapping
+    let next = Selection.between(tr.transform.doc, mapping.map(state.selection.anchor(), .Before), mapping.map(state.selection.head(), .Before))
+    if next == tr.selection(state.schema) || (try tr.set_selection(next)) is .Err(_) { return }
+    tr.is_selection_set = false
+    if next.cursor() is .Some(_) && state.stored_marks is .Some(marks) { tr.set_stored_marks(.Some(marks.clone())) }
+}
+
+/// Notes the steps that an editor made by itself. Those of `Editor.receive` it knows.
+fn Editor.note_own(mut e: Editor, trs: Vec<Transaction>) {
+    let .Some(s) = e.sharing else { return }
+    let own = s.own.clone()
+    for tr in trs {
+        if tr.rebased is .Some(_) { continue }
+        for i in 0..tr.transform.steps.len() { own.push(OwnStep { step: tr.transform.steps[i].clone(), inverted: tr.transform.inverted[i].clone() }) }
+    }
+    e.sharing = .Some(Share { own, ..s.clone() })
+}
+
+/// The one list of steps that editors share, with the document they lead to: for a server written in Blood, or to try
+/// working together in one process.
+pub struct SharedDoc {
+    pub schema: Schema
+    pub doc: Node
+    priv changes: Changes
+}
+
+/// A document to share, at `version`.
+pub fn SharedDoc.new(schema: Schema, doc: Node, version: u64 = 0) -> SharedDoc { SharedDoc { schema: schema.clone(), doc: doc.clone(), changes: Changes { version, steps: [], clients: [] } } }
+
+pub fn SharedDoc.version(d: SharedDoc) -> u64 { d.changes.end() }
+
+/// Takes what an editor sent. False when others were faster: the editor then has to take their changes in first. Fails, and
+/// nothing changes, when a step does not fit or the document would not follow its schema.
+pub fn SharedDoc.take(mut d: SharedDoc, changes: Changes) -> bool fails { Error } {
+    if changes.clients.len() != changes.steps.len() { fail state_error("There is not one client for each step") }
+    if changes.version != d.version() { return false }
+    let t = Transform.new(d.doc.clone())
+    for s in changes.steps { t.step(d.schema, s.clone())? }
+    if part_to_check(t) is .Some(r) { check_between(t.doc, d.schema, r.from, r.to)? }
+    d.doc = (move t).into_doc()
+    for i in 0..changes.steps.len() {
+        d.changes.steps.push(changes.steps[i].clone())
+        d.changes.clients.push(changes.clients[i].clone())
+    }
+    true
+}
+
+/// The changes since a version, for an editor that has it. None for a version that is older than the list or newer than it.
+pub fn SharedDoc.since(d: SharedDoc, version: u64) -> Option<Changes> {
+    if version < d.changes.version || version > d.version() { return .None }
+    let from = version - d.changes.version
+    let n = d.changes.steps.len()
+    .Some(Changes { version, steps: d.changes.steps.slice(from, n), clients: d.changes.clients.slice(from, n) })
+}

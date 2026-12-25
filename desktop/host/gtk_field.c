@@ -388,10 +388,9 @@ static void make_edit(BnView *v, gboolean many) {
         g_signal_connect(b, "notify::has-selection", G_CALLBACK(on_select), v);
         g_signal_connect(gtk_scrolled_window_get_vadjustment(GTK_SCROLLED_WINDOW(scroller)), "value-changed", G_CALLBACK(on_scrolled), v);
     } else {
-        /* GTK hides a bare text widget from screen readers, as it is a part of an entry elsewhere. One with a list stays a
-         * text box, which says that the list is open: GTK would not say of a combo box that one can write there. */
-        GtkAccessibleRole role = v->role == BN_ROLE_SPIN_BUTTON ? GTK_ACCESSIBLE_ROLE_SPIN_BUTTON : GTK_ACCESSIBLE_ROLE_TEXT_BOX;
-        t = g_object_new(GTK_TYPE_TEXT, "accessible-role", role, NULL);
+        /* GTK hides a bare text widget from screen readers, as it is a part of an entry elsewhere. One with a list is a
+         * text box, too, which says that the list is open: GTK would not say of a combo box that one can write there. */
+        t = g_object_new(GTK_TYPE_TEXT, "accessible-role", GTK_ACCESSIBLE_ROLE_TEXT_BOX, NULL);
         bn_view_set_inner(v, t);
         g_signal_connect(t, "changed", G_CALLBACK(on_text), v);
         g_signal_connect(t, "activate", G_CALLBACK(on_submit), v);

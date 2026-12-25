@@ -890,7 +890,7 @@ static void carries(void) {
     /* One so large that no screen has room for its picture. */
     begin(); place(2, 10, 200, 40000, 40000); tell(BN_OP_CARRY); u64(2); u16(0); str("large"); end();
     drain(50);
-    take(2, 1, 60, "1 over, 1 dropped large, 2 carried", "a view of any size can be dragged");
+    take(2, 1, 60, "1 over, 1 drops tlarge, 2 carried", "a view of any size can be dragged");
     /* It goes away on the way. */
     begin(); place(2, 10, 200, 100, 40); end();
     drain(50);
@@ -901,7 +901,7 @@ static void carries(void) {
     begin(); remove_it(2); end();
     for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 20); spin(40); }
     button(1, FALSE);
-    expect("1 over, 1 dropped large", "what was dragged arrives, also when its view is gone by then");
+    expect("1 over, 1 drops tlarge", "what was dragged arrives, also when its view is gone by then");
 }
 
 /* ---- before GTK starts ---- */

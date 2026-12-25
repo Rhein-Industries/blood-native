@@ -163,7 +163,8 @@ enum {
     BN_TELL_TEXT = 5,   /* flag, and if it is 1 what COPY has */
     BN_TELL_IMAGE = 6,  /* flag, and if it is 1 what COPY_IMAGE has */
     BN_TELL_HAS = 7,    /* flag */
-    BN_TELL_AUTOSTART = 8, /* flag. Made in Blood where the setting is a file */
+    /* flag on; flag "waits for the person to allow it", which may be left out. Made in Blood where the setting is a file */
+    BN_TELL_AUTOSTART = 8,
     BN_TELL_RECENT = 9, /* a count and so many files, each text path, MIME type, f64 milliseconds since 1970 */
     BN_TELL_SHORTCUT_READY = 10, /* text: the keys as people read them */
     BN_TELL_NOTICE_PRESSED = 11, /* text: the button's id, empty for the notification itself */

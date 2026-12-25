@@ -88,6 +88,131 @@ static void ask_dialog(uint8_t kind, const char *tag, In *in) {
     else gtk_file_dialog_open(dialog, over, NULL, on_opened, data);
 }
 
+/* --- Pictures: a dialog for them, and each made ready as macos_files.m does --- */
+
+typedef struct {
+    char *tag;
+    uint32_t limit, largest; /* 0 for any size */
+    double quality;          /* below 0 if none was asked for */
+    gboolean keeps;
+    GPtrArray *files; /* GFile */
+} Pick;
+
+static void pick_free(Pick *p) {
+    g_free(p->tag);
+    g_clear_pointer(&p->files, g_ptr_array_unref);
+    g_free(p);
+}
+
+/* Adds what BN_TELL_PICTURES says of one picture: its path, name, type, width and height. The person's own file if it
+ * will do, else one made of it. FALSE if it cannot be read. */
+static gboolean make_ready(const char *path, const Pick *pick, Out *out) {
+    int width = 0, height = 0;
+    GdkPixbufFormat *format = gdk_pixbuf_get_file_info(path, &width, &height);
+    g_autoptr(GdkPixbuf) read = format ? gdk_pixbuf_new_from_file(path, NULL) : NULL;
+    if (!read) return FALSE;
+    g_auto(GStrv) types = gdk_pixbuf_format_get_mime_types(format);
+    g_autofree char *kind = gdk_pixbuf_format_get_name(format), *name = g_path_get_basename(path);
+    const char *turned = gdk_pixbuf_get_option(read, "orientation");
+    g_autoptr(GdkPixbuf) upright = gdk_pixbuf_apply_embedded_orientation(read);
+    width = gdk_pixbuf_get_width(upright), height = gdk_pixbuf_get_height(upright);
+    gboolean jpeg = !strcmp(kind, "jpeg"), png = !strcmp(kind, "png"), common = jpeg || png || !strcmp(kind, "gif") || !strcmp(kind, "webp");
+    gboolean too_large = pick->largest && (uint32_t)MAX(width, height) > pick->largest;
+    g_autofree char *made = NULL;
+    const char *mime = types[0];
+    if (too_large || (turned && atoi(turned) > 1) || (!common && !pick->keeps) || (jpeg && pick->quality >= 0)) {
+        g_autoptr(GdkPixbuf) image = g_object_ref(upright);
+        if (too_large) {
+            double by = (double)pick->largest / MAX(width, height);
+            width = MAX(1, (int)(width * by + 0.5)), height = MAX(1, (int)(height * by + 0.5));
+            g_object_unref(image);
+            image = gdk_pixbuf_scale_simple(upright, width, height, GDK_INTERP_BILINEAR);
+        }
+        g_autofree char *folder = g_dir_make_tmp("blood-pictures-XXXXXX", NULL), *stem = g_strdup(name);
+        char *dot = strrchr(stem, '.');
+        if (dot && dot != stem) *dot = 0;
+        g_autofree char *called = g_strconcat(stem, png ? ".png" : ".jpg", NULL);
+        if (!folder || !image) return FALSE;
+        made = g_build_filename(folder, called, NULL);
+        char quality[8];
+        g_snprintf(quality, sizeof quality, "%d", pick->quality >= 0 ? (int)(MIN(pick->quality, 1) * 100 + 0.5) : 90);
+        gboolean saved = png ? gdk_pixbuf_save(image, made, "png", NULL, NULL) : gdk_pixbuf_save(image, made, "jpeg", NULL, "quality", quality, NULL);
+        if (!saved) return FALSE;
+        g_free(name);
+        name = g_steal_pointer(&called);
+        mime = png ? "image/png" : "image/jpeg";
+    }
+    out_text(out, made ? made : path);
+    out_text(out, name);
+    out_text(out, mime);
+    out_u32(out, (uint32_t)width);
+    out_u32(out, (uint32_t)height);
+    return TRUE;
+}
+
+/* Reading and writing large pictures takes a while, which the window does not wait for. */
+static void ready_thread(GTask *task, gpointer source, gpointer data, GCancellable *cancel) {
+    (void)source, (void)cancel;
+    Pick *p = data;
+    g_autoptr(GByteArray) all = g_byte_array_new();
+    uint32_t count = 0;
+    for (guint i = 0; i < p->files->len && count < p->limit; i++) {
+        g_autofree char *path = g_file_get_path(p->files->pdata[i]);
+        if (path && make_ready(path, p, all)) count++;
+    }
+    if (p->files->len && !count) failed(p->tag, BN_NO_INVALID, "none of these files is a picture that can be read");
+    else {
+        Out *o = event(BN_TELL_PICTURES, p->tag);
+        out_u32(o, count);
+        g_byte_array_append(o, all->data, all->len);
+        tell(o);
+    }
+    g_task_return_boolean(task, TRUE);
+}
+
+static void on_picked(GObject *dialog, GAsyncResult *result, gpointer data) {
+    Pick *p = data;
+    GError *error = NULL;
+    if (p->limit > 1) {
+        g_autoptr(GListModel) files = gtk_file_dialog_open_multiple_finish(GTK_FILE_DIALOG(dialog), result, &error);
+        for (guint i = 0; files && i < g_list_model_get_n_items(files); i++) g_ptr_array_add(p->files, g_list_model_get_item(files, i));
+    } else {
+        GFile *file = gtk_file_dialog_open_finish(GTK_FILE_DIALOG(dialog), result, &error);
+        if (file) g_ptr_array_add(p->files, file);
+    }
+    if (error && !was_dismissed(error)) {
+        failed_with(p->tag, error);
+        pick_free(p);
+        return;
+    }
+    g_clear_error(&error);
+    g_autoptr(GTask) task = g_task_new(NULL, NULL, NULL, NULL);
+    g_task_set_task_data(task, p, (GDestroyNotify)pick_free);
+    g_task_run_in_thread(task, ready_thread);
+}
+
+void pictures_ask(const char *tag, In *in) {
+    Pick *p = g_new0(Pick, 1);
+    p->tag = g_strdup(tag);
+    p->limit = in_u32(in);
+    p->largest = in_u32(in);
+    gboolean has_quality = in_u8(in);
+    p->quality = has_quality ? MAX(in_f64(in), 0) : -1;
+    p->keeps = in_u8(in);
+    p->files = g_ptr_array_new_with_free_func(g_object_unref);
+    g_autoptr(GtkFileDialog) dialog = gtk_file_dialog_new();
+    g_autoptr(GtkFileFilter) filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(filter, "Pictures");
+    static const char *const endings[] = {"jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif", "avif"};
+    for (size_t i = 0; i < G_N_ELEMENTS(endings); i++) gtk_file_filter_add_suffix(filter, endings[i]);
+    g_autoptr(GListStore) filters = g_list_store_new(GTK_TYPE_FILE_FILTER);
+    g_list_store_append(filters, filter);
+    gtk_file_dialog_set_filters(dialog, G_LIST_MODEL(filters));
+    gtk_file_dialog_set_default_filter(dialog, filter);
+    if (p->limit > 1) gtk_file_dialog_open_multiple(dialog, app_window(), NULL, on_picked, p);
+    else gtk_file_dialog_open(dialog, app_window(), NULL, on_picked, p);
+}
+
 /* --- Opening things --- */
 
 static void tell_whether(char *tag, gboolean ok, GError *error) {
@@ -184,6 +309,7 @@ void alert_ask(const char *tag, In *in) {
         failed(tag, BN_NO_UNAVAILABLE, "a message box on Linux has no field to type in");
         return;
     }
+    uint32_t destructive = in_u32(in);
     for (int i = 0; buttons[i]; i++) {
         char *written = buttons[i];
         buttons[i] = plain_label(written);
@@ -194,6 +320,11 @@ void alert_ask(const char *tag, In *in) {
     /* A number of no button stands for none. GTK would give it back as if somebody had pressed it. */
     guint count = g_strv_length(buttons);
     if (cancel < count) gtk_alert_dialog_set_cancel_button(dialog, (int)cancel);
+    /* Without a button for Enter the first one would get it, which must not be the one that loses something. */
+    if (preferred >= count && destructive < count) {
+        preferred = cancel;
+        for (guint i = count; (preferred >= count || preferred == destructive) && i-- > 0;) preferred = i;
+    }
     if (preferred < count) gtk_alert_dialog_set_default_button(dialog, (int)preferred);
     gtk_alert_dialog_choose(dialog, app_window(), NULL, on_chosen, g_strdup(tag));
 }
@@ -247,8 +378,13 @@ void recent_ask(const char *tag, In *in) {
         gtk_recent_manager_remove_item(manager, uri, NULL);
     } else if (change == 3) {
         GList *all = gtk_recent_manager_get_items(manager);
-        for (GList *l = all; l; l = l->next)
-            if (gtk_recent_info_has_application(l->data, app_name)) gtk_recent_manager_remove_item(manager, gtk_recent_info_get_uri(l->data), NULL);
+        for (GList *l = all; l; l = l->next) {
+            gsize used_by = 0;
+            g_strfreev(gtk_recent_info_get_applications(l->data, &used_by));
+            /* GTK takes a file off the list whole, so one that another app used too stays. */
+            if (used_by == 1 && gtk_recent_info_has_application(l->data, app_name))
+                gtk_recent_manager_remove_item(manager, gtk_recent_info_get_uri(l->data), NULL);
+        }
         g_list_free_full(all, (GDestroyNotify)gtk_recent_info_unref);
     }
     /* GTK writes a change down a while later, which an app that ends now would not see. This writes it. */

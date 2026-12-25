@@ -46,10 +46,10 @@ that is left.
 | `drag_keyboard` | `.Stays` | what a finger that scrolls does with the keyboard on the screen: `.Hides`, `.Follows` |
 | `tap_keyboard` | `.Auto` | what a tap beside the focused field does: `.Hides`, `.HidesUnlessPressed`, `.Stays` |
 
-The GTK, Windows, Android and web hosts read only `x`, `y` and `bars`; there the rest does what the platform does. So
-`by_user: false` does not stop the user from scrolling on those four. The macOS host also reads `by_user`, `bounce`,
-`wheel`, `smooth_wheel`, `fling`, `bar_inset` and the zoom, and the iOS host `by_user`, `bounce`, `fling`, `bar_inset`
-and `drag_keyboard`. Neither of the two was run on its system.
+The Linux host reads all of these but the last two, which are about a keyboard on the screen. The Windows and macOS hosts
+also read `by_user`, `bounce`, `wheel`, `fling`, `bar_inset` and the zoom, macOS `smooth_wheel` as well, and the iOS host `by_user`, `bounce`, `fling`,
+`bar_inset` and `drag_keyboard`; none of the three was run on its system. The Android and web hosts read only `x`, `y` and
+`bars`, so `by_user: false` does not stop the user from scrolling there.
 
 ```blood
 pub fn wide(mut v: native.View<Msg>) {
@@ -82,13 +82,13 @@ While you draw:
 
 The core also has `v.scroll_state(key)` (at rest, dragged or gliding, and how far it is pulled past an edge),
 `v.on_scrolling(key)` and `v.on_pull(key, far, msg)` for a pull that loads anew. They work in a test with `rig`. Of
-the hosts only the macOS one reports how a view is scrolled, and it was never run on a Mac, so **on the systems that
-were tried they stay silent**. For a pull to refresh, use `base.scroll_area`, which follows the pointer itself.
+the hosts, those of Linux, Windows and macOS report how a view is scrolled; **Android, iOS and the web stay silent**. For a
+pull to refresh everywhere, use `base.scroll_area`, which follows the pointer itself.
 
 ## Zoom
 
-`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. Of the hosts only the
-macOS one zooms a scroll view, and it was never run on a Mac. To zoom what you draw yourself, use
+`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. The
+hosts of Linux, Windows and macOS zoom a scroll view; the others do not. To zoom what you draw yourself, use
 [`v.on_pinch`](gestures.md#pinch).
 
 ## Scroll area of the components

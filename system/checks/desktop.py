@@ -804,7 +804,7 @@ got = app.answers("long", 3, "long", "long", "40000")
 shalom = "\u05e9\u05dc\u05d5\u05dd <b>&amp; \U0001f600" * 40000
 check("a very long text in two directions arrives whole", len(got) == 3 and any(shalom in one for one in got) and notices.last("Notify")[3] == shalom, [one[:80] for one in got])
 app.ask("autostart", "", "ask")
-check("a request without a tag is answered too", app.hears("^Autostart { tag: , on: false }"), app.lines[-1:])
+check("a request without a tag is answered too", app.hears("^Autostart { tag: , on: false, needs_approval: false }"), app.lines[-1:])
 
 # --- Recent files and starting at login ---
 

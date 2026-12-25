@@ -89,12 +89,12 @@ to a tested app.
 | Platform | State on this branch |
 |---|---|
 | **Linux**, GTK 4 | Works. All tests, the checks on real widgets, and use with mouse, keyboard and a screen reader's interface run on Ubuntu 24.04 with GTK 4.14 under X11. On Wayland the window was checked (size, title bar, moving and sizing, the last selection), and fingers and the gestures of a touchpad, which were made up as there is no touchscreen: under labwc, without a screen. Nobody has tried it on real hardware yet. |
-| **macOS**, AppKit | Written, but never run on a Mac. Its checks run on Linux against GNUstep, an open-source stand-in for AppKit, and pass but for one: headings are not held in sight while a page scrolls. What GNUstep lacks, such as notifications, tray icons and the Dock, was only checked against declarations written by hand. If you have a Mac, `scripts/first-mac.sh` tries everything and says what to look at. |
+| **macOS**, AppKit | Written, but never run on a Mac. Its checks run on Linux against GNUstep, an open-source stand-in for AppKit, and pass. What GNUstep lacks, such as notifications, tray icons and the Dock, was only checked against declarations written by hand. If you have a Mac, `scripts/first-mac.sh` tries everything and says what to look at. |
 | **Terminals** | Works on Linux: the same `draw` and `on`, drawn in character cells by the package `console`. Never run on a Mac or on Windows; under Wine a program for Windows starts, takes letters, Tab, Enter and Escape, and ends well. |
 | **Windows**, Win32 and Direct2D | Written, but never run on Windows. Its checks pass on Linux under Wine. |
 | **iOS**, UIKit | Written, but never compiled with Apple's tools or run on a phone: see [its notes](mobile/ios/README.md). |
 | **Web**, HTML elements | Works in Playwright's Chromium, Firefox and WebKit, where its checks ran. Safari itself, the keyboards of phones and screen readers are untried: see [its notes](web/README.md). |
-| **Android** | Nothing in this branch. |
+| **Android** 9 and later, arm64 | Written, but never run on a phone or an emulator. Its checks pass on Linux against Android's own code, with Robolectric: see [its notes](mobile/android/README.md). |
 
 Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
 checks pass.

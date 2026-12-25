@@ -37,8 +37,10 @@ static double on_screen(cairo_t *cr, double length) {
 static gboolean is_legible(cairo_t *cr, double size, double squeeze) {
     cairo_matrix_t m;
     cairo_get_matrix(cr, &m);
+    size *= (double)bn_zoomed;
     double most = on_screen(cr, size), area = fabs(m.xx * m.yy - m.xy * m.yx) * size * size * squeeze;
-    return most <= 2000 && area / MAX(most, 1e-9) >= 0.1;
+    double least = area / MAX(most, 1e-9);
+    return most <= (double)BN_MOST_LETTERS && least >= 0.1 && most <= least * (double)BN_MOST_FLAT;
 }
 
 static void line_to(cairo_t *cr, double x, double y) { keep_near(cr, &x, &y); cairo_line_to(cr, x, y); }
@@ -327,16 +329,16 @@ static BnRect rect(BnIn *in) {
     return r;
 }
 
-/* A picture as Cairo needs it, kept with the texture, which is kept while it is in use. */
+/* A picture as Cairo needs it, kept with the texture, which is kept while it is in use. NULL if it is too large for
+ * Cairo, where one side may have 32767 points. */
 static cairo_surface_t *surface_of(GdkTexture *t) {
     static const char *const key = "bn-surface";
     cairo_surface_t *s = g_object_get_data(G_OBJECT(t), key);
     if (s) return s;
     s = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, gdk_texture_get_width(t), gdk_texture_get_height(t));
-    if (cairo_surface_status(s) == CAIRO_STATUS_SUCCESS) {
-        gdk_texture_download(t, cairo_image_surface_get_data(s), (gsize)cairo_image_surface_get_stride(s));
-        cairo_surface_mark_dirty(s);
-    }
+    if (cairo_surface_status(s) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(s); return NULL; }
+    gdk_texture_download(t, cairo_image_surface_get_data(s), (gsize)cairo_image_surface_get_stride(s));
+    cairo_surface_mark_dirty(s);
     g_object_set_data_full(G_OBJECT(t), key, s, (GDestroyNotify)cairo_surface_destroy);
     return s;
 }
@@ -347,6 +349,8 @@ static void draw_image(cairo_t *cr, BnIn *in, double alpha) {
     GdkTexture *t = dst.w > 0 && dst.h > 0 ? bn_texture(uri) : NULL;
     g_free(uri);
     if (!t) return;
+    cairo_surface_t *from = surface_of(t);
+    if (!from) { g_object_unref(t); return; }
     if (src.w <= 0 || src.h <= 0) src = (BnRect){0, 0, (float)gdk_texture_get_width(t), (float)gdk_texture_get_height(t)};
     cairo_save(cr);
     /* What the app has drawn so far of a path stays as it is. */
@@ -356,7 +360,7 @@ static void draw_image(cairo_t *cr, BnIn *in, double alpha) {
     cairo_clip(cr);
     cairo_translate(cr, dst.x, dst.y);
     cairo_scale(cr, dst.w / src.w, dst.h / src.h);
-    cairo_set_source_surface(cr, surface_of(t), -src.x, -src.y);
+    cairo_set_source_surface(cr, from, -src.x, -src.y);
     cairo_paint_with_alpha(cr, alpha);
     cairo_restore(cr);
     cairo_append_path(cr, path);

@@ -79,7 +79,7 @@ enum {
     MSG_TRAY = WM_APP + 0x51, /* the user did something with a tray icon; the high word of l is its number */
     MSG_MENU,                 /* the menu of the tray icon with the number w is to open now */
 };
-enum { TIMER_REST = 1, TIMER_DISPLAYS };
+enum { TIMER_REST = 1, TIMER_DISPLAYS, TIMER_TRAY };
 
 /* A function of a library that may not be there. */
 FARPROC of_library(const WCHAR *library, const char *name);
@@ -89,6 +89,14 @@ FARPROC of_library(const WCHAR *library, const char *name);
 WCHAR *registry_text(const WCHAR *key, const WCHAR *name); /* NULL if there is none; the caller frees it */
 LSTATUS set_registry_text(const WCHAR *key, const WCHAR *name, const WCHAR *text);
 void delete_registry_key(const WCHAR *key); /* with all that is in it */
+
+/* --- paths: windows_files.c --- */
+
+/* Writes a path the way Explorer does: with `\`, and without the `\\?\` before it that only programs know. FALSE if
+ * the path would then name something else, or if it is one of a device. */
+BOOL as_explorer(WCHAR *path);
+/* Whether two paths are the same to Windows. */
+BOOL same_path(const WCHAR *a, const WCHAR *b);
 
 /* --- pictures: windows_pictures.c --- */
 
@@ -135,7 +143,7 @@ void window_stop(void);
 
 /* --- who does what --- */
 
-BOOL start_once(BOOL single, const uint8_t *args, size_t args_len); /* FALSE if another one runs, and has them now */
+BOOL start_once(uint32_t single, const uint8_t *args, size_t args_len); /* FALSE if another one runs, and has them now */
 BOOL received(const COPYDATASTRUCT *data);
 void links_ask(const char *tag, In *in);
 void autostart_ask(const char *tag, In *in);
@@ -156,7 +164,8 @@ void tray_ask(uint8_t kind, const char *tag, In *in);
 void tray_message(WPARAM w, LPARAM l);
 void tray_menu(UINT number);
 void tray_again(void);  /* the taskbar is a new one */
-void tray_colors(void); /* or looks different */
+void tray_retry(void);  /* or was busy */
+void tray_colors(void); /* or looks different, or has another size */
 void tray_settled(void);
 void tray_stop(void);
 void shortcuts_ask(uint8_t kind, const char *tag, In *in);

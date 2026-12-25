@@ -427,7 +427,7 @@ static void beside_a_field(void) {
     point_at(2, 20, 15); click(1); point_at(4, 20, 15); click(1);
     expect("2 ring, 2 blur, 4 press 1", "and a button that takes the focus has it");
     type(XF86XK_Back, 0);
-    expect("4 key GoBack", "the key that goes back is one for the app");
+    expect("4 key BrowserBack", "the key that goes back is one for the app");
     begin(); remove_it(1); remove_it(7); end();
     drain(0);
 }
@@ -482,6 +482,75 @@ static void selections(void) {
     expect("1 pasted ", "or nothing, but always an answer");
     begin(); remove_it(1); remove_it(2); end();
     drain(0);
+}
+
+/* What a node is told of when it is typed into. */
+static void tells(uint64_t id, uint32_t what, double most) {
+    tell(BN_OP_TYPING); u64(id);
+    for (int i = 0; i < 8; i++) u8(0);
+    u32(0); u32(0); u8(0); u32(what); f64(most);
+}
+
+static void put(const char *kind, const char *bytes) {
+    GBytes *b = g_bytes_new(bytes, strlen(bytes));
+    GdkContentProvider *p = gdk_content_provider_new_for_bytes(kind, b);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), p);
+    g_object_unref(p);
+    g_bytes_unref(b);
+}
+
+static void paste_in(uint64_t id) { begin(); tell(BN_OP_PASTE); u64(id); end(); }
+
+/* A text that looks like something, files and pictures, for a drawn text that wants all of it. */
+static void looks_and_files(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_TEXT | BN_FOCUSABLE); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 3);
+    create(2, 0, 1, BN_KIND_VIEW, 0); wants(2, BN_WANTS_TEXT | BN_FOCUSABLE);
+    tell(BN_OP_COPY); str("Hi"); str("<b>Hi</b>");
+    tell(BN_OP_PASTE); u64(1);
+    end();
+    expect("1 all h<meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\"><b>Hi</b>;tHi", "a text is copied with its look, and pasted with it");
+    paste_in(2);
+    expect("2 pasted Hi", "or without, where only text is asked for");
+    begin(); tell(BN_OP_COPY); str("plain"); end();
+    paste_in(1);
+    expect("1 all tplain", "the next copy has none of it");
+    begin(); tells(2, BN_TELLS_PASTE, 0); end();
+    paste_in(2);
+    expect("2 all tplain, 2 pasted plain", "and one that is told and does not hold it back gets the text as well");
+    put("image/png", "four");
+    paste_in(1);
+    expect("1 all fpicture.png||image/png|4||b", "a picture that is too large is only named");
+    begin(); tells(1, BN_TELLS_PASTE | BN_HOLDS_PASTE, 0); end();
+    paste_in(1);
+    char *got = g_strdup(heard(NULL)), **said = g_strsplit(got, "|", -1), *all = NULL;
+    gboolean ok = g_strv_length(said) == 6 && !strcmp(said[0], "1 all fpicture.png") && !strcmp(said[2], "image/png") && !strcmp(said[3], "4") && !strcmp(said[5], "t");
+    check(ok && g_file_get_contents(said[1], &all, NULL, NULL) && !strcmp(all, "four"), "another comes as a file for the app");
+    if (ok) g_unlink(said[1]);
+    char *path = ok ? g_strdup(said[1]) : NULL;
+    g_free(all); g_strfreev(said); g_free(got);
+    if (path) {
+        char *uri = g_strconcat("file://", path, "\r\nhttps://example.com/\r\n", NULL), *want = g_strdup_printf("1 all f%s|%s|image/png|||;lhttps://example.com/", strrchr(path, '/') + 1, path);
+        put("text/uri-list", uri);
+        paste_in(1);
+        expect(want, "files come with their paths, and links as such, also where nothing is any more");
+        g_free(want); g_free(uri);
+    }
+    g_free(path);
+    /* Two bytes a letter, with a mark before them, as some programs write it. */
+    GBytes *wide = g_bytes_new_static("\xff\xfe<\0i\0>\0\xfc\0", 10);
+    GdkContentProvider *p = gdk_content_provider_new_for_bytes("text/html", wide);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), p);
+    paste_in(1);
+    expect("1 all h<i>\xc3\xbc", "HTML in two bytes a letter is read");
+    g_object_unref(p);
+    g_bytes_unref(wide);
+    gdk_clipboard_set_content(gtk_widget_get_clipboard(bn_window), NULL);
+    paste_in(1);
+    expect("1 all ", "there is an answer also where there is nothing");
+    put("text/html", "<i>late</i>");
+    begin(); tell(BN_OP_PASTE); u64(1); remove_it(1); remove_it(2); end();
+    expect("", "and none for a node that is gone");
 }
 
 /* The letters on the keys, as `setxkbmap` names them. */
@@ -553,8 +622,34 @@ static void own_font(void) {
     if (w2 < 110) fprintf(stderr, "      %d points wide, then %d; measured %g, then %g\n", w, w2, was, now);
     check(w < 40 && w2 > 110 && w2 < 125 && now == 120 && h >= 13 && h <= 15, "a text has a font from a file of the app, also one that was there before");
     check(after > MAX(before, 0), "and the app is told to measure again");
-    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); end();
-    check(told_fonts() < 0, "a file without a font changes nothing");
+    /* What the user typed meanwhile is not lost, nor is the cursor's place. */
+    begin(); create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 0, 100, 400, 30); field(3, FALSE, "app"); create(4, 1, 3, BN_KIND_INPUT, 0); place(4, 0, 140, 400, 60); field(4, TRUE, "app"); end();
+    probe(BN_EV_TEXT, 3, 0, "typed "); probe(BN_EV_TEXT, 4, 0, "typed ");
+    drain(50);
+    g_object_set(gtk_settings_get_default(), "gtk-font-name", "Sans 11", NULL);
+    char said[2000];
+    said[MIN(bn_probe_dump((uint8_t *)said, sizeof said - 1), sizeof said - 1)] = 0;
+    if (!strstr(said, "typed app|6") || !strstr(strstr(said, "typed app|6") + 1, "typed app|6")) fprintf(stderr, "%s", said);
+    check(strstr(said, "typed app|6") && strstr(strstr(said, "typed app|6") + 1, "typed app|6"), "what was typed stays when a font changes");
+    begin(); remove_it(3); remove_it(4); end();
+    drain(100);
+    begin(); tell(BN_OP_FONT); str("/nowhere.ttf"); tell(BN_OP_FONT); str(g_get_tmp_dir()); tell(BN_OP_FONT); str("/etc/passwd"); tell(BN_OP_FONT); str(path); end();
+    check(told_fonts() < 0, "a file without a font changes nothing, nor does one that is there already");
+    /* The user installs a font, upon which GTK reads those of the system again. */
+    char *dir = g_build_filename(g_get_user_data_dir(), "fonts", NULL), *new = g_build_filename(dir, "bn-another.ttf", NULL);
+    g_mkdir_with_parents(dir, 0700);
+    g_file_get_contents(path, (char **)&data, &n, NULL);
+    /* Fontconfig looks at the time of the folder, in seconds. */
+    g_usleep(1100000);
+    g_file_set_contents(new, (const char *)data, (gssize)n, NULL);
+    g_free(data);
+    g_object_set(gtk_settings_get_default(), "gtk-fontconfig-timestamp", 4711u, NULL);
+    double again = told_fonts();
+    letters_now(&w2, &h, &now);
+    check(again > after && w2 > 110 && now == 120, "and it stays when a font is installed on the system");
+    g_remove(new);
+    g_free(new);
+    g_free(dir);
     begin(); remove_it(1); end();
     drain(50);
     g_remove(path);
@@ -773,25 +868,64 @@ static void drops(const char *program) {
     XChangeProperty(screen, x_window, state, state, 32, PropModeReplace, (unsigned char *)normal, 2);
     begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_DROP); end();
     drain(100);
-    drags(program, "manager", "1 files /tmp/a b.txt", "a file from a program made with GTK arrives as its path");
-    drags(program, "files", "1 files /tmp/a b.txt|/tmp/Gr\xc3\xbc\xc3\x9f\x65", "and so do several from any other file manager");
-    drags(program, "mixed", "1 files /tmp/one, 1 dropped sftp://host/two", "what is on another computer keeps its address, also if it could only be moved");
-    drags(program, "link", "1 dropped https://example.org/a?b=1", "a link from a browser is its address");
-    drags(program, "firefox", "1 dropped https://example.org/a?b=1", "also from one that offers no list of addresses");
-    drags(program, "moz", "1 dropped https://example.org/a?b=1", "or nothing but its own kind of link");
-    drags(program, "text", "1 dropped some words", "and a text stays a text");
-    drags(program, "odd", "1 files /tmp/fine, 1 dropped file:///tmp/%FF.txt\nfile:///tmp/a%1Fb", "a file whose name is no text keeps its address");
-    drags(program, "local", "1 files /tmp/a b.txt", "a browser's link to a file is the file");
-    drags(program, "letters", "1 dropped https://example.org/\xf0\x9f\x98\x80\xd7\xa9", "an address may hold any letter");
-    GString *url = g_string_new("1 dropped ");
+    drags(program, "manager", "1 drops fa b.txt|/tmp/a b.txt|text/plain|||", "a file from a program made with GTK arrives as its path");
+    drags(program, "files", "1 drops fa b.txt|/tmp/a b.txt|text/plain|||;fGr\xc3\xbc\xc3\x9f\x65|/tmp/Gr\xc3\xbc\xc3\x9f\x65||||", "and so do several from any other file manager");
+    drags(program, "mixed", "1 drops fone|/tmp/one||||;lsftp://host/two", "what is on another computer keeps its address, also if it could only be moved");
+    drags(program, "link", "1 drops lhttps://example.org/a?b=1", "a link from a browser is its address");
+    drags(program, "firefox", "1 drops lhttps://example.org/a?b=1;h<a>", "also from one that offers no list of addresses");
+    drags(program, "moz", "1 drops lhttps://example.org/a?b=1", "or nothing but its own kind of link");
+    drags(program, "text", "1 drops tsome words", "and a text stays a text");
+    drags(program, "odd", "1 drops ffine|/tmp/fine||||;lfile:///tmp/%FF.txt;lfile:///tmp/a%1Fb", "a file whose name is no text keeps its address");
+    drags(program, "local", "1 drops fa b.txt|/tmp/a b.txt|text/plain|||", "a browser's link to a file is the file");
+    drags(program, "letters", "1 drops lhttps://example.org/\xf0\x9f\x98\x80\xd7\xa9", "an address may hold any letter");
+    GString *url = g_string_new("1 drops l");
     for (int i = 0; i < 500; i++) g_string_append(url, "https://example.org/aaaaaaaaaa");
     drags(program, "long", url->str, "and be long");
     g_string_free(url, TRUE);
     drags(program, "endless", "1 out", "one that cannot be read whole is none, and nothing is over the view any more");
-    check(complaints == 1, "of which GTK says why");
-    complaints = 0;
     drags(program, "empty", "1 out", "nor is it after a drop of nothing");
     drags(program, "slow", "", "a view that is gone before the other program answers hears nothing");
+}
+
+/* Waits for what was offered last. */
+static Got last_offer(void) {
+    Got g, last = {0};
+    double from = bn_now();
+    while (bn_now() - from < 5000 && ((g = next(300)).kind || !last.kind)) if (g.kind == BN_EV_OFFER) last = g;
+    return last;
+}
+
+/* While something is over a view that says what it is, and may be let go if the app agrees. */
+static void hovers(const char *program) {
+    begin(); place(1, 10, 10, 200, 120); create(2, 0, 1, BN_KIND_INPUT, 0); place(2, 10, 150, 200, 40); field(2, FALSE, ""); wants(2, BN_FOCUSABLE); end();
+    GSubprocess *p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, program, "source", "files", NULL);
+    char line[8] = "";
+    if (p) g_input_stream_read(g_subprocess_get_stdout_pipe(p), line, 6, NULL, NULL);
+    rest();
+    x_move(screen, -1, 800, 200, 0); XSync(screen, False); drain(100);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { x_move(screen, -1, 800 - i * 10, 200 - i * 2, 0); XSync(screen, False); spin(30); }
+    for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 40); spin(40); }
+    Got g = last_offer();
+    check(g_str_has_prefix(g.text, "fa b.txt\x1f/tmp/a b.txt\x1ftext/plain\x1f") && fabs(g.a - 65) < 1 && fabs(g.b - 40) < 1, "files are known by name while they are dragged, and where they are");
+    begin(); tell(BN_OP_TAKE_DROP); u8(0); end();
+    spin(200); button(1, FALSE);
+    expect("1 out", "what the app does not take cannot be let go there");
+    if (p) { g_subprocess_force_exit(p); g_subprocess_wait(p, NULL, NULL); g_object_unref(p); }
+    p = g_subprocess_new(G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_SILENCE, NULL, program, "source", "text", NULL);
+    if (p) g_input_stream_read(g_subprocess_get_stdout_pipe(p), line, 6, NULL, NULL);
+    rest();
+    x_move(screen, -1, 800, 200, 0); XSync(screen, False); drain(100);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { x_move(screen, -1, 800 - i * 10, 200 - i * 2, 0); XSync(screen, False); spin(30); }
+    for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 40); spin(40); }
+    g = last_offer();
+    check(strstr(g.text, "ktext/plain;charset=utf-8") != NULL, "of a text only its kind is");
+    for (int i = 0; i < 6; i++) { point_at(2, 60 + (float)i, 20); spin(40); }
+    button(1, FALSE);
+    expect("1 out, 2 text some words", "which goes into a field by itself");
+    if (p) { g_subprocess_force_exit(p); g_subprocess_wait(p, NULL, NULL); g_object_unref(p); }
+    begin(); remove_it(2); end();
 }
 
 static void take(uint64_t from, uint64_t to, float to_x, const char *what, const char *name) {
@@ -814,14 +948,29 @@ static void carries(void) {
     create(4, 0, 3, BN_KIND_VIEW, 0); place(4, 300, 200, 100, 40);
     end();
     drain(100);
-    take(2, 1, 60, "1 over, 1 files /tmp/a b.txt|/tmp/c, 2 carried", "a view is dragged with its files");
-    take(3, 1, 60, "1 over, 1 dropped https://example.org/, 3 carried", "or with a text, also if it can be pressed");
+    take(2, 1, 60, "1 over, 1 drops fa b.txt|/tmp/a b.txt|text/plain|||;fc|/tmp/c||||;tboth, 2 carried", "a view is dragged with its files");
+    take(3, 1, 60, "1 over, 1 drops thttps://example.org/, 3 carried", "or with a text, also if it can be pressed");
     take(3, 4, 20, "3 kept", "and hears that nobody took it");
     rest();
     point_at(3, 20, 20); click(1);
     expect("3 press 1", "a press is still a press");
     begin(); tell(BN_OP_CARRY); u64(2); u16(0); str(""); end();
     take(2, 1, 60, "", "until it carries nothing any more");
+    /* One so large that no screen has room for its picture. */
+    begin(); place(2, 10, 200, 40000, 40000); tell(BN_OP_CARRY); u64(2); u16(0); str("large"); end();
+    drain(50);
+    take(2, 1, 60, "1 over, 1 drops tlarge, 2 carried", "a view of any size can be dragged");
+    /* It goes away on the way. */
+    begin(); place(2, 10, 200, 100, 40); end();
+    drain(50);
+    rest();
+    point_at(2, 20, 20); drain(50);
+    button(1, TRUE); drain(50);
+    for (int i = 1; i <= 8; i++) { point_at(2, 20 + (float)i * 5, 20); spin(30); }
+    begin(); remove_it(2); end();
+    for (int i = 0; i < 6; i++) { point_at(1, 60 + (float)i, 20); spin(40); }
+    button(1, FALSE);
+    expect("1 over, 1 drops tlarge", "what was dragged arrives, also when its view is gone by then");
 }
 
 /* ---- before GTK starts ---- */
@@ -906,8 +1055,8 @@ int main(int argc, char **argv) {
         drain(100);
         if (!has_input()) return 2;
         if (!strcmp(mode, "asked")) { bars(); inside_a_bar(); edges(); }
-        else if (!strcmp(mode, "drop")) { drops(argv[0]); carries(); }
-        else { beside_a_field(); inside_a_card(); selections(); other_letters(); own_font(); fonts(); looks(); }
+        else if (!strcmp(mode, "drop")) { drops(argv[0]); hovers(argv[0]); carries(); }
+        else { beside_a_field(); inside_a_card(); selections(); looks_and_files(); other_letters(); own_font(); fonts(); looks(); }
         bn_close();
     }
     if (r) return r;

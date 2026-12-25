@@ -37,6 +37,13 @@ changes the library that a sample no longer fits.
 The script also follows links and checks that files named in the text exist. `scripts/docs.py --web` asks other sites as well.
 `scripts/docs.py --app` makes the app of [Your first app](../first-app.md) in an empty folder and builds it.
 
+## Components
+
+Each component of `base/` has a page in `docs/elements/`, a line in [the index there](../elements/README.md) and a use in
+`examples/gallery/`. `scripts/docs.py` fails if one of the three is missing. A page has the same parts in the same order as
+the others: what it is, a sample, options, messages, keys, screen readers, differences from nsh, platforms.
+`scripts/docs_test.py` tests the check.
+
 ## Pictures
 
 Take them from a real window. Put them next to the page and describe them in the brackets: `![The counter: ...](first-app.png)`.

@@ -102,6 +102,35 @@ static void goes_and_comes(void) {
     CHECK(bn_window.isVisible);
 }
 
+/* A second is spent filling the screen or leaving it, and what is asked meanwhile is held. */
+static void hidden_while_it_turns(void) {
+    apply();
+    bn_window_turns(YES);
+    bn_show_window(NO);
+    bn_set_mode(BN_MODE_NORMAL); /* asked after it, which does not undo it */
+    CHECK(bn_window.isVisible);
+    bn_window_turns(NO);
+    run(100);
+    CHECK(!bn_window.isVisible);
+    bn_show_window(YES);
+    run(100);
+    CHECK(bn_window.isVisible);
+}
+
+/* Out of sight, what was decoded of pictures goes. */
+static void forgets_out_of_sight(void) {
+    apply();
+    NSString *dot = @"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
+    CGImageRef before = CGImageRetain(bn_load_image(dot));
+    CHECK(before != NULL); CHECK(bn_load_image(dot) == before);
+    bn_show_window(NO);
+    run(100);
+    CHECK(bn_load_image(dot) != before);
+    CGImageRelease(before);
+    bn_show_window(YES);
+    run(100);
+}
+
 static void surroundings(void) {
     bn_tell_surroundings();
     run(50);
@@ -317,13 +346,29 @@ static void tables(void) {
     CHECK([column accessibilityRows].count == 2); CHECK([column accessibilityHeader] == bn_find(11));
     /* Only the rows in view are there: they say which they are. A column stays the same element. */
     begin(); said_of(5, BN_ROLE_ROW, PLACE, 0, 2, 0, "", "", ""); u32(501); u32(1000); apply();
-    CHECK(t.accessibilityRowCount == 1000);
-    CHECK(bn_find(5).accessibilityIndex == 500);
-    CHECK([t accessibilityCellForColumn:0 row:500] == bn_find(12));
+    /* The row of headers says nothing and comes before them. */
+    CHECK(t.accessibilityRowCount == 1001);
+    CHECK(bn_find(3).accessibilityIndex == 0); CHECK(bn_find(5).accessibilityIndex == 501);
+    CHECK([t accessibilityCellForColumn:0 row:501] == bn_find(12));
+    CHECK([t accessibilityCellForColumn:0 row:0] == bn_find(10));
     CHECK(t.accessibilityColumns[1] == column);
     CHECK([t isAccessibilitySelectorAllowed:@selector(accessibilityRows)]);
     CHECK(![bn_find(5) isAccessibilitySelectorAllowed:@selector(accessibilityRows)]);
     CHECK([bn_find(1) accessibilityRows] == nil);
+    /* Only the columns in view, behind a cell with the number of the row, and a header over both. */
+    begin();
+    make(14, 5, 0, 0, 200, 0, 20, 20); said_of(14, BN_ROLE_ROW_HEADER, 0, 0, 0, 0, "501", "", "");
+    make(15, 3, 0, 0, 200, 0, 20, 20); said_of(15, BN_ROLE_COLUMN_HEADER, 0, 0, 0, 0, "Goods", "", "");
+    said_of(12, BN_ROLE_CELL, PLACE, 0, 0, 0, "Tea", "", ""); u32(7); u32(9);
+    said_of(13, BN_ROLE_CELL, PLACE, 0, 0, 0, "3", "", ""); u32(8); u32(9);
+    said_of(10, BN_ROLE_COLUMN_HEADER, PLACE, 0, 0, 0, "Name", "", ""); u32(7); u32(9);
+    said_of(11, BN_ROLE_COLUMN_HEADER, PLACE, 0, 0, 0, "Price", "", ""); u32(8); u32(9);
+    apply();
+    CHECK(t.accessibilityColumnCount == 10);
+    CHECK([t accessibilityCellForColumn:0 row:501] == bn_find(14)); CHECK([t accessibilityCellForColumn:8 row:501] == bn_find(13));
+    CHECK(NSEqualRanges(bn_find(12).accessibilityColumnIndexRange, NSMakeRange(7, 1)));
+    CHECK([bn_find(13).accessibilityColumnHeaderUIElements isEqual:@[bn_find(11)]]);
+    CHECK([bn_find(14).accessibilityColumnHeaderUIElements isEqual:@[bn_find(15)]] == NO);
 }
 
 static void drawn_texts(void) {
@@ -354,7 +399,8 @@ static void drawn_texts(void) {
 }
 
 const Check app_checks[] = {
-    {"the app is asked before it ends", asked_to_end}, {"it lives on without its window", goes_and_comes}, {"what surrounds it", surroundings},
+    {"the app is asked before it ends", asked_to_end}, {"it lives on without its window", goes_and_comes},
+    {"hidden while it turns", hidden_while_it_turns}, {"pictures go out of sight", forgets_out_of_sight}, {"what surrounds it", surroundings},
     {"the standard menus", standard_menus}, {"edits by command", edits}, {"commands about nothing", unknown_commands}, {"turns in the system's loops", turns_in_loops},
     {"what the host leaves to others", companion}, {"actions of the app's own", own_actions}, {"tables", tables}, {"texts that the app draws", drawn_texts}, {NULL, NULL}
 };

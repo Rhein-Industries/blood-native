@@ -55,6 +55,7 @@ scripts/check.sh types tests    # only these parts; the head of the script lists
 | Types and ownership | `blood check` |
 | Lint, which has to find nothing in what you changed | `blood lint` |
 | All tests, in parts, for 8 GB of memory | `scripts/test.py` |
+| A new app of `blood-native`, from the first command to its package | `scripts/check.sh app` |
 | Real widgets of this platform, on Linux without a display through Xvfb | `scripts/check.sh widgets` |
 | What a screen reader is told of the task list and of every page of the gallery, on Linux | `scripts/check.sh access` |
 | The hosts, a phone's loop, WebAssembly and browsers, each with its own tools | `scripts/check.sh host mobile wasm web gnustep win32` |
@@ -74,7 +75,8 @@ A `skipped` or `refused` test counts as a failure. Do not run two `blood` comman
 - **Docs.** If a page describes what you changed, change the page. After that run `scripts/docs.py` and commit `docs/samples/`.
 - **Honest words.** Say what you ran and where, and what you only compiled. Leave no stub that pretends to work.
 - **Files that scripts write** stay in step: `scripts/gallery.py` after a new page of the gallery, `blood pkg lock` after a change
-  of dependencies.
+  of dependencies, and `blood run writer.main` after one of what `blood-native new` or its programs for the platforms contain.
+  It writes them to `packages/cli/made`, where `blood check` finds out when new apps would not compile any more.
 
 Follow the style of the code around it. `blood guide naming` and `blood guide style` say what is usual in Blood.
 

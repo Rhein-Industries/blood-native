@@ -1,0 +1,144 @@
+// Ported in part from nsh crates/nsh-testing/src/{module,screen}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The view as data, for checks that go through all of it: where everything is, what assistive technologies
+/// read, and how texts look.
+namespace testing
+
+/// A node in the layout, with what it holds. Overlays stand in the window, behind the page.
+pub struct LayoutNode {
+    pub id: u64
+    /// The keys on the way to it: see `Element.path`.
+    pub path: str
+    pub kind: native.Kind
+    /// The box around it in the window, transforms applied.
+    pub bounds: layout.Rect
+    /// Neither it nor what it holds is drawn.
+    pub hidden: bool
+    /// Something around it cuts a part of it off, or all: a box that clips, a scroll view or the window.
+    pub clipped: bool
+    /// The size of all that a scroll view holds, and of its own box for any other node.
+    pub content: layout.Size
+    pub inside: Vec<LayoutNode> = []
+}
+
+/// Where layout put everything, from the window inwards.
+pub fn Driver.layout_tree<S, Msg>(d: Driver<S, Msg>) -> LayoutNode { layout_node(d.platform.screen, d.app.scene, 0) }
+
+priv fn layout_node(s: Screen, scene: native.Scene, i: u64) -> LayoutNode {
+    let n = scene.nodes[i]
+    let r = s.drawn[i]
+    let v = s.visible[i]
+    let inside: Vec<LayoutNode> = []
+    // `kids` is in the order of drawing; what was declared first comes first here.
+    for k in i + 1..s.end[i] { if s.parent[k] == i { inside.push(layout_node(s, scene, k)) } }
+    if i == 0 { for t in s.tops { if t != 0 { inside.push(layout_node(s, scene, t)) } } }
+    LayoutNode {
+        id: n.id, path: path_of(s, scene.nodes, i), kind: n.kind, bounds: r, hidden: s.hidden[i], clipped: !s.hidden[i] && (v.w < r.w || v.h < r.h),
+        content: match n.content {
+            .Scroll(_) => layout.Size { w: std.f64.max(n.extent.w + n.border.right, n.frame.w), h: std.f64.max(n.extent.h + n.border.bottom, n.frame.h) }
+            _ => layout.Size { w: n.frame.w, h: n.frame.h }
+        },
+        inside: move inside,
+    }
+}
+
+/// The one inside it, however deep, whose path ends with `key`, or `.None`.
+pub fn LayoutNode.find(n: LayoutNode, key: str) -> Option<LayoutNode> {
+    if n.path == key || n.path.ends_with("/$key") { return .Some(n.clone()) }
+    for x in n.inside { if x.find(key) is .Some(found) { return .Some(found) } }
+    .None
+}
+
+/// Something that assistive technologies meet: a view with a role or a label, and what stands in it.
+pub struct AccessNode {
+    pub id: u64
+    pub path: str
+    pub role: native.Role
+    /// Its label, else the texts in it.
+    pub name: str
+    pub enabled: bool
+    pub focused: bool
+    /// What it is told to be besides: checked, expanded, its value and so on.
+    pub access: native.Access
+    pub inside: Vec<AccessNode> = []
+}
+
+/// What assistive technologies read, from the window inwards and in the order it was declared. Views without a role
+/// and a label are left out, not what is in them. While a modal overlay is open there is nothing else.
+pub fn Driver.accessibility<S, Msg>(d: Driver<S, Msg>) -> AccessNode {
+    let s = d.platform.screen
+    let scene = d.app.scene
+    let from = open_modal(s, scene.nodes) ?? 0
+    let root = AccessNode {
+        id: native.ROOT, path: "window", role: .None, name: d.platform.title.clone(), enabled: true, focused: d.platform.focused == 0, access: native.Access {}
+    }
+    if from == 0 { access_inside(s, scene, d.platform.focused, 0, mut root.inside) } else { access_node(s, scene, d.platform.focused, from, mut root.inside) }
+    move root
+}
+
+priv fn access_inside(s: Screen, scene: native.Scene, focused: u64, i: u64, mut out: Vec<AccessNode>) {
+    let k = i + 1
+    while k < s.end[i] { access_node(s, scene, focused, k, mut out); k = s.end[k] }
+}
+
+priv fn access_node(s: Screen, scene: native.Scene, focused: u64, i: u64, mut out: Vec<AccessNode>) {
+    if s.silent[i] || s.hidden[i] { return }
+    let n = scene.nodes[i]
+    let role = role_of(n)
+    if n.access.skipped || (role == .None && n.access.label.is_empty() && !n.access.one) || !s.shown[i] { access_inside(s, scene, focused, i, mut out); return }
+    let node = AccessNode {
+        id: n.id, path: path_of(s, scene.nodes, i), role, name: name_of(s, scene.nodes, i), enabled: !is_off(s, scene.nodes, i),
+        focused: n.id == focused, access: n.access.clone(),
+    }
+    // One that is read as one thing has nothing in it to go to.
+    if !n.access.one { access_inside(s, scene, focused, i, mut node.inside) }
+    out.push(move node)
+}
+
+/// The tree as text, one line for each view: its role, its name and what it says about itself. For
+/// `std.r#test.expect(d.accessibility().text(), "...")`.
+pub fn AccessNode.text(n: AccessNode) -> str {
+    let out = ""
+    access_lines(n, 0, mut out)
+    out.trim_end()
+}
+
+priv fn access_lines(n: AccessNode, depth: u64, mut out: str) {
+    let a = n.access
+    let what: Vec<str> = []
+    if a.level > 0 { what.push("level ${a.level}") }
+    if !a.value.is_empty() { what.push("value ${quoted(a.value)}") }
+    if a.range is .Some(r) { what.push("at ${shown_number(r.now)} of ${shown_number(r.min)} to ${shown_number(r.max)}") }
+    if a.position > 0 { what.push("${a.position} of ${a.count}") }
+    if !a.hint.is_empty() { what.push("hint ${quoted(a.hint)}") }
+    if !a.description.is_empty() { what.push("description ${quoted(a.description)}") }
+    if a.current != .No { what.push("current") }
+    if a.popup != .None { what.push("opens something") }
+    if a.live != .Off { what.push("live") }
+    if a.actions.len() > 0 { what.push("actions ${std.text.join([x.name.clone() for x in a.actions], " ")}") }
+    match a.checked { .Yes => what.push("checked"), .No => what.push("unchecked"), .Mixed => what.push("mixed"), .Unset => {} }
+    match a.pressed { .Yes => what.push("pressed"), .No => what.push("not pressed"), .Mixed => what.push("half pressed"), .Unset => {} }
+    match a.selected { .Yes => what.push("selected"), .No => what.push("unselected"), _ => {} }
+    match a.expanded { .Yes => what.push("expanded"), .No => what.push("collapsed"), _ => {} }
+    if a.read_only { what.push("read-only") }
+    if a.required { what.push("required") }
+    if a.invalid { what.push("invalid") }
+    if a.busy { what.push("busy") }
+    if !n.enabled { what.push("disabled") }
+    if n.focused && n.id != native.ROOT { what.push("focused") }
+    let role = if n.id == native.ROOT { "window" } else if n.role == .None { "view" } else { role_name(n.role) }
+    out.push("${std.text.repeat("  ", depth)}$role ${quoted(n.name)}${if what.len() == 0 { "" } else { " [${std.text.join(what, ", ")}]" }}\n")
+    for x in n.inside { access_lines(x, depth + 1, mut out) }
+}
+
+/// The part of a text that reads `words`, with its style and its link. `on` names the text or something that
+/// holds it, and the test fails if there is no such part. What the app left open is `0` or empty in the style.
+pub fn Driver.span<S, Msg>(d: Driver<S, Msg>, on: str, words: str) -> native.Span needs { std.r#test.Asserts } {
+    let none = native.Span { text: "" }
+    let i = one(d, on) catch { f => { wrong(d, "span($on)", f); return none } }
+    let known: Vec<str> = []
+    for k in i..d.platform.screen.end[i] {
+        if d.app.scene.nodes[k].content is .Text(t) { for x in t.spans { if x.text.trim() == words { return x.clone() }; known.push(x.text.clone()) } }
+    }
+    wrong(d, "span($on)", about(d, "no part of it reads ${quoted(words)}; it has ${screen_texts(known, 1000)}", [i]))
+    none
+}

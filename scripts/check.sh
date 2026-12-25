@@ -9,6 +9,7 @@
 #   types    types and ownership of everything
 #   lint     what `blood lint` finds
 #   tests    all tests without a window, in parts, as all at once take more than 9 GB of memory
+#   app      a new app of `blood-native`, from the first command to its package
 #   widgets  the real widgets of this platform, work in the background, and real keys on a real window
 #   access   what a screen reader is told and can do: the task list and every page of the gallery (Linux)
 #   system   the package `system` against stand-ins for a desktop (Linux)
@@ -23,7 +24,7 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-all=(docs types lint tests widgets access system host mobile wasm web gnustep win32)
+all=(docs types lint tests app widgets access system host mobile wasm web gnustep win32)
 asked=$#
 for part; do
     [[ " ${all[*]} " == *" $part "* ]] || { sed -n '2,/^$/s/^#$/# /; 2,/^set/s/^# //p' "$0"; exit 2; }
@@ -43,7 +44,7 @@ program() { [ -x "$out/$1" ] || blood build "$1.main" -o "$out/$1" >&2 || return
 # A Python that can speak to screen readers and to a desktop.
 python() { local p; for p in python3 /usr/bin/python3 python3.12; do "$p" -c "import gi; gi.require_version('Atspi', '2.0')" 2>/dev/null && { echo "$p"; return; }; done; return 1; }
 
-docs() { scripts/docs.py --check && scripts/gallery.py --check; }
+docs() { python3 -B scripts/docs_test.py && scripts/docs.py --check && scripts/gallery.py --check; }
 types() { blood check; }
 # Named one by one, as it would find fault with the packages that are fetched, too.
 lint() {
@@ -52,6 +53,9 @@ lint() {
     blood lint "${files[@]}"
 }
 tests() { scripts/test.py --timeout 120; }
+
+app_needs() { tools git && { ! linux >/dev/null || { tools xdotool && { [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || tools xvfb-run; }; }; }; }
+app() { scripts/check-app.sh; }
 
 widgets_needs() { linux >/dev/null || return 0; [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ] || tools xvfb-run; }
 widgets() {

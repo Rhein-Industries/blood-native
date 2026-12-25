@@ -139,7 +139,7 @@ void page_controls(void) {
     /* The wheel. */
     f = frame_at("last/list");
     BnView *list = view_at("last/list");
-    list->gliding = FALSE;
+    list->move.gliding = FALSE;
     list->at_y = 0;
     hand_to(f->x + 40, f->y + 40);
     said(0);
@@ -285,7 +285,7 @@ void page_input(void) {
     send(MOUSEEVENTF_WHEEL, 0, 0, (DWORD)-WHEEL_DELTA);
     same("a view that takes the wheel", said(MAIN), "wheel pad=0,1");
     send(MOUSEEVENTF_WHEEL, 0, 0, 30);
-    same("a finer wheel", said(MAIN), "wheel pad=0,-0.25~");
+    same("a finer wheel", said(MAIN), "wheel pad=0,-12~");
     send(MOUSEEVENTF_HWHEEL, 0, 0, WHEEL_DELTA);
     same("a wheel that goes sideways", said(MAIN), "wheel pad=1,0");
 
@@ -399,9 +399,13 @@ static void check_drops(void) {
     static const WCHAR text[] = L"Dropped \x20ac", names[] = L"C:\\one.txt\0C:\\two \xfc.txt\0";
     DROPFILES head = {sizeof head, {0, 0}, FALSE, TRUE};
     drag(CF_UNICODETEXT, wide_data(NULL, 0, text, ARRAYSIZE(text)), "target");
-    same("text is dropped", said(MAIN), "drag target=1; drag target=0; drop target=Dropped \xe2\x82\xac");
+    same("text is dropped", said(MAIN), "drag target=1; drag target=0; drop target=tDropped \xe2\x82\xac");
     drag(CF_HDROP, wide_data(&head, sizeof head, names, ARRAYSIZE(names)), "target");
-    same("files are dropped", said(MAIN), "drag target=1; drag target=0; files target=C:\\one.txt|C:\\two \xc3\xbc.txt");
+    /* Windows knows what a text is called, Wine does not. */
+    const char *s = said(MAIN), *kind = strstr(s, "text/plain") ? "text/plain" : "";
+    char want[300];
+    snprintf(want, sizeof want, "drag target=1; drag target=0; drop target=fone.txt|C:\\one.txt|%s|||&ftwo \xc3\xbc.txt|C:\\two \xc3\xbc.txt|%s|||", kind, kind);
+    same("files are dropped", s, want);
     drag(CF_UNICODETEXT, wide_data(NULL, 0, text, ARRAYSIZE(text)), "off");
     same("other views take nothing", said(MAIN), "");
 }

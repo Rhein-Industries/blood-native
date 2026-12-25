@@ -12,6 +12,7 @@ pub extern service Backend {
     fn stop() = "bn_sys_stop"
     fn opens(kind: [u8]) -> u32 = "bn_sys_opens"
     fn refresh(folder: [u8]) = "bn_sys_refresh"
+    fn post(of: [u8], bytes: [u8]) = "bn_post"
 }
 
 /// Stands between a window and the desktop: hands requests to the host, answers those that are only a
@@ -27,12 +28,18 @@ pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, pl
         if app.starts_hidden { desktop.Host.start_hidden() }
         let at: [f64; 3] = [mode_number(place.mode).to_f64(), place.x ?? std.f64.NAN, place.y ?? std.f64.NAN]
         Backend.opened(at)
-        try { provide { Installed } { register(app, program)? } } catch {
+        // With a scheme that no app may have the desktop is told of the kinds of files alone.
+        let told: App = app.to_owned()
+        if links_mistake(app) is .Some(why) {
+            tell(.Failed { tag: LINKS, why, reason: .Invalid })
+            told.schemes = []
+        }
+        try { provide { Installed } { register(told, program)? } } catch {
             appdata.Refused { why } => tell(.Failed { tag: LINKS, why, reason: .Unavailable })
             e => tell(.Failed { tag: LINKS, why: "$e" })
         }
         // Also without any, so that an app which no longer opens something leaves nothing behind.
-        if HERE is .Windows { Backend.ask(encode_links(app)) }
+        if HERE is .Windows { Backend.ask(encode_links(told)) }
         for e in openings(app, launch) { tell(e) }
     }
     fn send(post: native.Post) {
@@ -46,7 +53,8 @@ pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, pl
             return
         }
         if Backend.offer(bytes) != 0 { return }
-        if Ask.of(post) is .Some(a) {
+        // The others are for the desktop alone.
+        if Ask.of(post) is .Some(a) && a is .Files { .. } | .Pictures { .. } | .OpenUrl { .. } | .Share { .. } {
             match Provider.answer(a) {
                 .Now(e) => { tell(e); return }
                 .Later => return
@@ -54,6 +62,8 @@ pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, pl
             }
         }
         match kind_of(bytes) {
+            // Shown at once it would be wrong, and forgotten when the app ends.
+            ASK_NOTIFY if !(HERE is .MacOs) && is_for_later(bytes) => tell(.Failed { tag: tag_of(bytes), why: "this system shows no notification later", reason: .Unavailable })
             ASK_AUTOSTART if HERE is .Linux => {
                 let (tag, set) = decode_autostart(bytes)
                 try { tell(.Autostart { tag: tag.clone(), on: autostart(app, program, set)? }) } catch {
@@ -61,6 +71,7 @@ pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, pl
                     e => tell(.Failed { tag, why: "$e" })
                 }
             }
+            ASK_NOTIFY if !(HERE is .MacOs) => Backend.ask(with_sound(bytes, sound_beside(FLAVOR, program, sound_of(bytes))))
             ASK_WINDOW_CHANGE => {
                 let (tag, change) = decode_change(bytes)
                 if change is .Put(p) { Backend.ask(Ask.Window { tag, change: .Put(p.fitted_to(displays_now())) }.post().bytes) } else { Backend.ask(bytes) }
@@ -68,19 +79,34 @@ pub layer Desk(app: view App, move program: str, launch: view appdata.Launch, pl
             _ => Backend.ask(bytes)
         }
     }
+    fn takes_url(url: str) -> bool {
+        let a = Ask.OpenUrl { tag: FROM_WINDOW, url: url.clone() }
+        if Backend.offer(a.post().bytes) != 0 { return true }
+        match Provider.answer(a) {
+            .Now(e) => { tell(e); true }
+            .Later => true
+            .Desktop => native.Outside.takes_url(url)
+        }
+    }
     fn next() -> Option<native.Post> {
         while true {
             let post = native.Outside.next()?
             if post.of != POST { return .Some(post) }
-            match decode_event(post.bytes) {
-                // Only what does not work is news.
-                .Some(.Done { tag }) if tag == LINKS => continue
+            let event = decode_event(post.bytes)
+            // Nobody asked for an answer to a link that was pressed.
+            let nobodys = event is .Some(e) && e.tag() == .Some(FROM_WINDOW)
+            if event is .Some(e) && e.tag() == .Some(LINKS_ASKED) {
+                let .Some(mine) = for_app(e) else { continue }
+                if mine is .Failed { why, .. } && app.logs { std.sys.Stdio.eprintln(one_line("system: `$LINKS` failed: $why")) }
+                return .Some(mine.post())
+            }
+            match event {
                 .Some(.Window(w)) => if app.keeps_window { let _ = keep_placement(app, w.placement) }
                 .Some(.Launched(again)) => for e in openings(app, again) { tell(e) }
-                .Some(.Failed { tag, why, reason }) => if app.logs { std.sys.Stdio.eprintln("system: `$tag` failed (${reason.name()}): $why") }
+                .Some(.Failed { tag, why, reason }) => if app.logs { std.sys.Stdio.eprintln(one_line("system: `$tag` failed (${reason.name()}): $why")) }
                 _ => {}
             }
-            return .Some(post)
+            if !nobodys { return .Some(post) }
         }
         .None
     }
@@ -104,8 +130,33 @@ priv fn mistake(bytes: Vec<u8>) -> Option<str> {
         ASK_PASTE_DATA => kinds_mistake(decode_kinds(bytes))
         ASK_HANDOFF => match decode_handoff(bytes) { .Some(url) => url_mistake(url), .None => .None }
         ASK_WINDOW_CHANGE => change_mistake(decode_change(bytes).1)
+        ASK_OPEN_PATH | ASK_REVEAL | ASK_TRASH | ASK_COPY_FILES | ASK_RECENT => paths_mistake(decode_paths(bytes))
         _ => .None
     }
+}
+
+/// A relative path would be read against the folder that the app happens to run in, which is that of whoever started it,
+/// and some systems refuse it anyway. So every system refuses it, before anything is opened or thrown away.
+priv fn paths_mistake(paths: Vec<str>) -> Option<str> {
+    for path in paths { if !is_absolute(path) { return .Some("`$path` is not an absolute path") } }
+    .None
+}
+
+/// How the system writes its paths.
+priv const FLAVOR: std.path.PathFlavor = match std.os.target() { .Windows => .Windows, _ => .Posix }
+
+/// The sound of a notification as the desktop takes it. An absolute path and a name of the system's sounds
+/// stay. A path among the app's assets, as `appdata.Notification.sound` has it, is that of the file beside the
+/// program, or nothing if there is none, so that the system plays its own.
+priv fn sound_beside(flavor: std.path.PathFlavor, program: str, sound: str) -> str needs { std.sys.Fs } {
+    let is_asset = sound.starts_with("asset:")
+    // Names in a sound theme have neither folders nor endings, and those of Windows start so.
+    let is_name = !is_asset && (sound.starts_with("ms-winsoundevent:") || !(sound.contains("/") || sound.contains("\\") || sound.contains(".")))
+    if is_name || (!is_asset && is_absolute(sound)) { return sound.clone() }
+    let .Some(named) = (appdata.Notification { id: "", title: "", sound: .Some(sound.clone()) }).sound_path() else { return "" }
+    let folder = std.path.parent_in(flavor, program) catch { std.NotFound { .. } => return "" }
+    let file = std.path.join_in(flavor, folder, named)
+    if resolved(file) is .Some(_) && !is_folder(file) { file } else { "" }
 }
 
 /// A kind of data is a MIME type: other names mean something else on every system.
@@ -125,4 +176,13 @@ priv fn displays_now() -> Vec<Display> needs { Backend } {
     let bytes: Vec<u8> = [0 for _ in 0..Backend.displays(mut none).to_u64()]
     let _ = Backend.displays(mut bytes)
     decode_displays(bytes)
+}
+
+/// What the app gets of an event from the host.
+priv fn for_app(e: Event) -> Option<Event> {
+    match e {
+        .Done { tag } if tag == LINKS_ASKED => .None
+        .Failed { tag, why, reason } if tag == LINKS_ASKED => .Some(.Failed { tag: LINKS, why: why.clone(), reason })
+        other => .Some(other.clone())
+    }
 }

@@ -265,8 +265,9 @@ static LRESULT CALLBACK helper_proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         KillTimer(w, wp);
         if (wp == TIMER_REST) window_rests();
         if (wp == TIMER_DISPLAYS) tell_displays();
+        if (wp == TIMER_TRAY) tray_retry();
         return 0;
-    case WM_SETTINGCHANGE: case WM_THEMECHANGED: tray_colors(); break;
+    case WM_SETTINGCHANGE: case WM_THEMECHANGED: case WM_DISPLAYCHANGE: case WM_DPICHANGED: tray_colors(); break;
     /* A menu runs a loop of its own. The app's window knows how to let the app go on meanwhile. */
     case WM_ENTERMENULOOP: case WM_EXITMENULOOP: if (bn_window()) SendMessageW(bn_window(), msg, wp, lp); break;
     /* The session ends with the app's window, which is asked. */
@@ -337,13 +338,14 @@ static BOOL hand_over(const uint8_t *args, size_t len) {
     return took != FALSE;
 }
 
-BOOL start_once(BOOL single, const uint8_t *args, size_t args_len) {
+BOOL start_once(uint32_t single, const uint8_t *args, size_t args_len) {
     WCHAR *name = joined(L"Local\\blood-app-", app_id, NULL);
     for (WCHAR *c = name + 6; *c; c++) if (*c == L'\\') *c = L'_';
+    /* See `instance_of` in system/app.blood. */
     if (single && !only_one) only_one = CreateMutexW(NULL, FALSE, name);
     BOOL other = single && only_one && GetLastError() == ERROR_ALREADY_EXISTS;
     free(name);
-    if (!other || !hand_over(args, args_len)) return TRUE;
+    if (!other || single == 4 || !hand_over(args, args_len)) return TRUE;
     CloseHandle(only_one);
     only_one = NULL;
     return FALSE;
@@ -363,8 +365,9 @@ static WCHAR *program_path(void) {
 static BOOL has_forget(const uint8_t *args, size_t len) {
     In in = {args, args + len};
     WCHAR **all = in_wides(&in);
-    BOOL found = FALSE;
-    for (WCHAR **a = all; *a; a++) found |= wcscmp(*a, L"--nsh-unregister") == 0;
+    /* Only alone. A link may hold a quote, and what follows it would be arguments of their own: nobody who can give
+     * the app a link may make it take itself out of the registry. */
+    BOOL found = all[0] && !all[1] && wcscmp(all[0], L"--nsh-unregister") == 0;
     free_wides(all);
     return found;
 }
@@ -381,7 +384,7 @@ uint32_t bn_sys_start(const uint8_t *id, size_t id_len, const uint8_t *name, siz
         forget_app();
         return 0;
     }
-    if (!start_once(single != 0, args, args_len)) return 0;
+    if (!start_once(single, args, args_len)) return 0;
     /* A program with a manifest has decided this itself. The displays are asked for before the window. */
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     /* The taskbar puts the windows with this name together, and notifications go by it. A package has one. */
@@ -407,7 +410,7 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
         break;
     case BN_ASK_ALERT: on_thread(alert_job, kind, tag, &in); break;
     case BN_ASK_COPY: case BN_ASK_COPY_IMAGE: case BN_ASK_COPY_FILES: case BN_ASK_PASTE: case BN_ASK_PASTE_IMAGE:
-    case BN_ASK_PASTE_FILES: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE:
+    case BN_ASK_PASTE_FILES: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE: case BN_ASK_COPY_DATA: case BN_ASK_PASTE_DATA:
         clipboard_ask(kind, tag, &in);
         break;
     case BN_ASK_NOTIFY: case BN_ASK_WITHDRAW: case BN_ASK_WITHDRAW_ALL: case BN_ASK_MAY_NOTIFY: notices_ask(kind, tag, &in); break;

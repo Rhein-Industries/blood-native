@@ -1,6 +1,7 @@
 """Tries land.py (first argument) in a small world of its own: a bare repository as GitHub and a stand-in for the compiler."""
-import json,os,shutil,subprocess,sys,time
+import json,os,shutil,signal,subprocess,sys,time
 SCRIPT=os.path.abspath(sys.argv[1]); W='/tmp/claude-0/s/582132403189/scratchpad/tmp/land-world'
+STEWARD=os.environ.get('STEWARD','/tmp/claude-0/s/582132403189/scratchpad/steward.py')
 def sh(c,cwd=None):
     r=subprocess.run(c,shell=True,cwd=cwd,text=True,capture_output=True)
     if r.returncode: raise SystemExit(f'{c}\n{r.stdout}{r.stderr}')
@@ -100,12 +101,21 @@ def t_steward():
     "one process works for all calls: takes over from a call that is stopped, rehearses, lands, and begins anew with a new script"
     REH(); order([B()]); shutil.copy(SCRIPT,W+'/s/land.py'); p=land(branch('one',{'one.blood':'1'}),SECS='30'); until(tests)
     e={**os.environ,'LAND_ROOT':W+'/s','LAND_REPO':W+'/r','LAND_NAME':'A','LAND_LOOK':'0.3','LAND_WAIT':'0.3','LAND_WRITES':'A'}
-    s=subprocess.Popen(['python3','/tmp/claude-0/s/582132403189/scratchpad/steward.py'],env=e,stdout=open(W+'/s/steward.log','a'),stderr=subprocess.STDOUT); time.sleep(0.5)
+    s=subprocess.Popen(['python3',STEWARD],env=e,stdout=open(W+'/s/steward.log','a'),stderr=subprocess.STDOUT); time.sleep(0.5)
     q=land(branch('two',{'two.blood':'1'})); time.sleep(0.5); p.terminate(); assert p.wait(5)==143; until(lambda:'proved on' in log()); assert open(W+'/s/steward.log').read().count('at work')==1
     b=branch('bad',{'bad.blood':'BROKEN'}); end(land(b),6); assert q.poll() is None
     order([{'who':'A','since':0},B()]); end(q,0); assert 'two.blood' in files() and listed()==['B'],listed()
     os.utime(W+'/s/land.py'); until(lambda: open(W+'/s/steward.log').read().count('at work')==2); order([]); end(land(W+'/s/wt-one'),0); assert 'one.blood' in files(),'files'; until(lambda:listed()==[],8)  # the turn is given back just after the answer
     s.terminate(); c=s.wait(5); assert c==143,f'steward ended with {c}'
+def t_again():
+    "asked to begin anew: the turn stays, the run has the repaired commit, also with a new script"
+    order([]); shutil.copy(SCRIPT,W+'/s/land.py'); e={**os.environ,'LAND_ROOT':W+'/s','LAND_REPO':W+'/r','LAND_NAME':'A','LAND_LOOK':'0.3','LAND_WAIT':'0.3','LAND_WRITES':'A','SECS':'4'}
+    s=subprocess.Popen(['python3',STEWARD],env=e,stdout=open(W+'/s/steward.log','a'),stderr=subprocess.STDOUT); time.sleep(0.5)
+    w=branch('one',{'one.blood':'1'}); p=land(w); until(tests); order([{'who':'A','since':0,'first':time.time(),'go':time.time()},B()])
+    for i in '23':
+        open(w+'/one.blood','w').write(i); sh('git commit -qam more',w); q=land(w); time.sleep(0.5); n=len(tests()); i=='3' and os.utime(W+'/s/land.py'); s.send_signal(signal.SIGUSR1); until(lambda:len(tests())>n); assert listed()[0]=='A',listed()
+    end(q,0); end(p,0); assert sh('git show nsh-port:one.blood',W+'/hub.git')=='3' and len(tests())==3 and open(W+'/s/steward.log').read().count('at work')==2,tests()
+    until(lambda:listed()==['B'],8); s.terminate(); assert s.wait(5)==143
 def t_third():
     "third in the list: no rehearsal yet; second: it begins"
     REH(); os.makedirs(W+'/s/slots/wait'); open(f'{W}/s/slots/wait/1-{os.getpid()}','w'); C={**B(),'who':'C'}; order([B(),C]); p=land(branch('one',{'one.blood':'1'})); time.sleep(4); assert not tests() and listed()==['B','C','A']
@@ -122,6 +132,9 @@ def t_versions_bad():
     "the newest one is broken: the older one still lands"
     order([B()]); w=branch('one',{'one.blood':'1'}); p=land(w); time.sleep(0.5); open(w+'/one.blood','w').write('BROKEN'); sh('git commit -qam more',w); q=land(w)
     time.sleep(0.5); order([{'who':'A','since':0}]); end(q,6); end(p,0); assert sh('git show nsh-port:one.blood',W+'/hub.git')=='1'
+def t_suspects():
+    "two are broken and found in the turn itself: the good one lands first, both hear it when their turn comes"
+    order([B()]); b=[land(branch(n,{n+'.blood':'BROKEN'})) for n in ('bad1','bad2')]; g=land(branch('good',{'good.blood':'1'})); time.sleep(1); order([{'who':'A','since':0}]); end(g,0); [end(p,6) for p in b]; assert files()>={'good.blood'} and not files()&{'bad1.blood','bad2.blood'}
 def t_killed():
     "stopped in a rehearsal: nothing goes on in the folder, the next one can go"
     REH(); order([B()]); w=branch('one',{'one.blood':'1'}); p=land(w,SECS='30'); until(tests); p.terminate(); p.wait(10); time.sleep(0.5); assert not subprocess.run(['pgrep','-f',W+'/s/bb'],capture_output=True).stdout

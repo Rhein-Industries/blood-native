@@ -24,7 +24,7 @@ NAMES = {'session_01KbH56zYQ5onMdxPAvJf6UH': 'A', 'session_01KbH571eirr2TaTCc6B3
          'session_01KbH573Cox5fxxSPbz6VWhH': 'C', 'session_01KbH56xprUpMJxrQFRLXuyS': 'D'}
 GENERATED = {'package.lock', 'examples/gallery/main.blood'}
 MEMBERS = 'workspace.blood'    # its list of members is joined name by name, not line by line
-MOST = 8    # branches in one landing
+MOST = 10    # branches in one landing
 LONG = int(os.environ.get('LAND_LONG', 1800))    # seconds of a turn
 NEED = int(os.environ.get('LAND_NEED', 720))    # what a landing needs of it
 FREE = int(os.environ.get('LAND_FREE', 600))    # after which a machine without a place in the order lands
@@ -143,9 +143,9 @@ def mark(reqs, **how):
 
 
 def pick():
-    """What lands next on this machine: one that has to be tried alone, or all others together."""
+    """What lands next on this machine: all together that nobody suspects, else the first that has to be tried alone."""
     reqs = newest()
-    return reqs[:1] if reqs and reqs[0].get('alone') else [r for r in reqs if not r.get('alone')][:MOST]
+    return [r for r in reqs if not r.get('alone')][:MOST] or reqs[:1]
 
 
 def fetch():

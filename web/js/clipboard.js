@@ -24,14 +24,39 @@ function command(text, html) {
   return done
 }
 
-/** Copies `text`, and `html` with it unless that is null. */
-export async function copy(text, html) {
+/** Copies `text`, and `html` with it unless that is null. What moves the focus for a moment runs in `quietly`. */
+export async function copy(text, html, quietly) {
   if (command(text, html)) return
-  if (!navigator.clipboard) throw new Error('this page may not use the clipboard')
-  if (html === null) return navigator.clipboard.writeText(text)
   const part = (type, data) => new Blob([data], { type })
-  return navigator.clipboard.write([new ClipboardItem({ 'text/plain': part('text/plain', text), 'text/html': part('text/html', html) })])
+  try {
+    if (!navigator.clipboard) throw new Error('this page may not use the clipboard')
+    if (html === null) await navigator.clipboard.writeText(text)
+    else await navigator.clipboard.write([new ClipboardItem({ 'text/plain': part('text/plain', text), 'text/html': part('text/html', html) })])
+  } catch (error) {
+    // Safari copies in the old way only what is selected.
+    if (!quietly(() => selected(text, html))) throw error
+  }
 }
+
+/** The same with a text selected for it. */
+function selected(text, html) {
+  const was = document.activeElement
+  const area = Object.assign(document.createElement('textarea'), { value: text, readOnly: true })
+  area.style.cssText = 'position:fixed;opacity:0'
+  document.body.append(area)
+  area.select()
+  const done = command(text, html)
+  area.remove()
+  if (was !== document.body) was?.focus({ preventScroll: true })
+  return done
+}
+
+const dataUrl = (blob) => new Promise((done, fail) => {
+  const reader = new FileReader()
+  reader.onload = () => done(reader.result)
+  reader.onerror = () => fail(reader.error)
+  reader.readAsDataURL(blob)
+})
 
 async function png(blob) {
   const picture = await createImageBitmap(blob, { imageOrientation: 'from-image' })
@@ -49,7 +74,11 @@ export function copyImage(type, bytes) {
   const blob = new Blob([bytes], { type })
   // Safari writes only as long as the press lasts, so what takes time comes as a promise.
   const parts = { 'image/png': type === 'image/png' ? blob : png(blob) }
-  if (type !== 'image/png' && ClipboardItem.supports?.(`web ${type}`)) parts[`web ${type}`] = blob
+  if (type !== 'image/png') {
+    // A PNG has no more than the first picture of a GIF, so the whole of it goes along for those who take HTML.
+    parts['text/html'] = dataUrl(blob).then((url) => new Blob([`<img src="${url}">`], { type: 'text/html' }))
+    if (ClipboardItem.supports?.(`web ${type}`)) parts[`web ${type}`] = blob
+  }
   return navigator.clipboard.write([new ClipboardItem(parts)])
 }
 

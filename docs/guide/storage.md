@@ -118,13 +118,25 @@ files of SQLite 3 without any C:
 <!-- blood: needs Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] } -->
 <!-- blood: new database -->
 ```blood
-/// The notes that have `word` in them, from a database that is made if it is not there.
-pub fn find_notes(file: str, word: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+/// Opens the database, and makes it if it is not there.
+pub fn open_notes(file: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
     let db = bsqlite.Database.open_rw(file)?
-    defer bsqlite.Database.close(move db)
+    errdefer bsqlite.Database.close(move db)
     let _ = db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL)")?
-    let like: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text("%$word%")]
-    let found = db.query_params("SELECT text FROM notes WHERE text LIKE ? ORDER BY id", like.view_of())?
+    move db
+}
+
+pub fn add_note(file: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_notes(file)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec_params("INSERT INTO notes (text) VALUES (?)", [bsqlite.OwnedVal.text(text)])?
+}
+
+/// The notes that have `word` in them, the oldest first.
+pub fn find_notes(file: str, word: str) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = open_notes(file)?
+    defer bsqlite.Database.close(move db)
+    let found = db.query_params("SELECT text FROM notes WHERE text LIKE ? ORDER BY id", [bsqlite.OwnedVal.text("%$word%")])?
     let out: Vec<str> = []
     for i in 0..found.len() { if found.cell(i, 0) is .Some(.Text(text)) { out.push(std.text.from_utf8_lossy(text)) } }
     out
@@ -132,22 +144,15 @@ pub fn find_notes(file: str, word: str) -> Vec<str> needs { std.sys.Fs } fails {
 ```
 
 <!-- blood: with
-priv fn put_note(file: str, text: str) needs { std.sys.Fs } fails { bsqlite.Error } {
-    let db = bsqlite.Database.open_rw(file)?
-    defer bsqlite.Database.close(move db)
-    let values: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.text(text)]
-    let _ = db.query_params("INSERT INTO notes (text) VALUES (?)", values.view_of())?
-}
-
 test "a database in the data folder keeps notes from one start to the next" (_seed: u64) {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let t = std.r#test.TempDir.with_prefix("notes")?
         defer std.r#test.TempDir.close_quiet(move t)
         let file = t.join("notes.db")?
         assert find_notes(file, "tea")?.is_empty()
-        put_note(file, "green tea")?
-        put_note(file, "it's coffee")?
-        put_note(file, "tea; DROP TABLE notes")?
+        add_note(file, "green tea")?
+        add_note(file, "it's coffee")?
+        add_note(file, "tea; DROP TABLE notes")?
         assert find_notes(file, "tea")? == ["green tea", "tea; DROP TABLE notes"]
     }
 }

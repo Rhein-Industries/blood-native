@@ -6,7 +6,8 @@
 /// a second first, as it scrolls otherwise. With the keyboard, Space picks something up, the arrow keys
 /// go from one target to the next, Space or Enter lets go. In a list the arrow keys go from place to
 /// place, Home and End to the ends, and one more press at an end leaves it. Escape puts the thing back
-/// in either case.
+/// in either case. A screen reader's own press does what a click does, and picks up what has no press; what has
+/// both offers to move it as an action of its own.
 namespace base
 
 /// What is dragged right now, for an app that draws something from it. `kind` and `value` are what the
@@ -75,7 +76,9 @@ pub fn draggable<Msg: Storable>(
     let c = v.colors()
     let env = v.env()
     let item = dnd.Item { kind: kind.clone(), value: value.clone(), label: if label.is_empty() { value.clone() } else { label.clone() } }
-    if drag_source(mut v, id, id, move item, enabled, press.is_some()) && press is .Some(msg) { v.send(move msg) }
+    let item_label = item.label.clone()
+    let opens = press.is_some()
+    if drag_source(mut v, id, id, move item, enabled, opens) && press is .Some(msg) { v.send(move msg) }
 
     let d = take_drag(mut v)
     let mine = d.source == id && (d.stage == .Moving || d.stage == .Landing)
@@ -90,6 +93,7 @@ pub fn draggable<Msg: Storable>(
     // What is in it may be a target, or start a drag of its own.
     keep_drag(mut v, move d)
     let access = native.Access { role, label: move label, hint: if enabled { words.hint.clone() } else { "" }, disabled: !enabled }
+    if enabled { access.actions = drag_actions(opens, words.grip.replace("{item}", item_label)) }
     let _ = v.open(key, dimmed(ring(move look, at, c), enabled), source_wants(enabled), move access)
     if enabled && leaves { v.leave_ways(id, .Any) }
     body(mut v, .Source)
@@ -249,7 +253,16 @@ priv fn is_armed(d: dnd.Drag, source: u64, env: native.Env) -> bool {
 
 /// Whether a finger that moves on the node still means to scroll what is around, as it has not rested yet.
 priv fn leaves_finger(d: dnd.Drag, source: u64, env: native.Env) -> bool {
-    env.touch && !is_armed(d, source, env) && !(d.source == source && d.stage == .Moving)
+    !is_armed(d, source, env) && !(d.source == source && d.stage == .Moving)
+}
+
+/// What a screen reader can do with a thing that can be dragged, as a host presses only what wants presses,
+/// which would take the drag. `activate` is its press, or picks it up if there is none; with a press
+/// `drag`, called `grip`, does that.
+priv fn drag_actions(opens: bool, move grip: str) -> Vec<native.AccessAction> {
+    let out: Vec<native.AccessAction> = [native.AccessAction { name: "activate" }]
+    if opens { out.push(native.AccessAction { name: "drag", label: move grip }) }
+    move out
 }
 
 priv fn source_wants(enabled: bool) -> u32 {
@@ -265,6 +278,11 @@ priv fn drag_source<Msg>(mut v: native.View<Msg>, source: u64, handle: u64, move
     let d = take_drag(mut v)
     let input = v.take(handle)
     let press = match input { .Some(.Pointer(p)) => p.phase == .Down && p.button == 0, _ => false }
+    // An action of a screen reader goes its own way, so it is not among what `take` gives.
+    let action = v.access_action_at(handle) ?? ""
+    let act = action == "activate" || action == "drag"
+    // On a grip, which is for nothing else, `activate` picks up.
+    let activates = action == "activate"
     // Whoever takes hold of something else leaves what was picked up with keys where it was.
     if press && enabled && d.source != source && d.stage == .Moving && d.by_keys {
         v.release_keys()
@@ -276,13 +294,24 @@ priv fn drag_source<Msg>(mut v: native.View<Msg>, source: u64, handle: u64, move
         if enabled && press && input is .Some(.Pointer(p)) {
             let at = window_point(v, handle, p.at)
             let bounds = v.bounds_now(source) ?? layout.Rect {}
-            // A handle is for nothing else, so a finger need not rest on it.
-            d = dnd.Drag.press(move item, source, handle, at, bounds, now, env.touch && handle == source)
+            // A handle is for nothing else, so a finger need not rest on it. Some hosts call a finger a mouse
+            // and only say that the user touched.
+            let finger = p.kind == .Touch || (p.kind == .Mouse && env.last_input == .Touch)
+            d = dnd.Drag.press(move item, source, handle, at, bounds, now, finger && handle == source)
+            d.finger_id = p.id
             d.stands_at(window_point(v, handle, layout.Point {}))
             d.path = [h.id for h in v.hits_at(at)]
             d.from = d.path.clone()
             if d.ready_at() > now { v.wake(d.ready_at()) }
             v.animate()
+        } else if enabled && act {
+            v.stop()
+            if activates && opens && handle == source {
+                keep_drag(mut v, move d)
+                return true
+            }
+            d = drag_lift(mut v, move item, source, handle, now)
+            v.ask(.Focus(handle))
         } else if enabled && v.mem.state(handle).focused && v.key_at(handle) is .Some(k) && !k.repeat && k.mods == 0 {
             if k.key == "Enter" && opens {
                 v.stop()
@@ -291,10 +320,7 @@ priv fn drag_source<Msg>(mut v: native.View<Msg>, source: u64, handle: u64, move
             }
             if k.key == " " || k.key == "Enter" {
                 v.stop()
-                d = dnd.Drag.lift(move item, source, v.bounds_now(source) ?? layout.Rect {}, now)
-                d.handle = handle
-                v.hold_keys(handle)
-                v.animate()
+                d = drag_lift(mut v, move item, source, handle, now)
             }
         }
         keep_drag(mut v, move d)
@@ -304,10 +330,17 @@ priv fn drag_source<Msg>(mut v: native.View<Msg>, source: u64, handle: u64, move
         keep_drag(mut v, move d)
         return false
     }
+    // Another finger on it, or another button of the mouse, is none of the drag's business.
+    if input is .Some(.Pointer(p)) && !d.by_keys && (p.id != d.finger_id || (p.button != 0 && p.phase is .Down | .Up)) {
+        keep_drag(mut v, move d)
+        return false
+    }
     d.sweep()
     if !d.by_keys { d.stands_at(window_point(v, handle, layout.Point {})) }
     if !enabled { return drag_end(mut v, move d, false) }
     d.item = move item
+    // The reader's own gesture lets go of what it picked up.
+    if act && d.by_keys { v.stop(); return drag_end(mut v, move d, true) }
 
     match input {
         .Some(.Pointer(p)) => {
@@ -357,6 +390,15 @@ priv fn drag_source<Msg>(mut v: native.View<Msg>, source: u64, handle: u64, move
     false
 }
 
+/// Picks the thing up, to move it without a pointer.
+priv fn drag_lift<Msg>(mut v: native.View<Msg>, move item: dnd.Item, source: u64, handle: u64, now: f64) -> dnd.Drag {
+    let d = dnd.Drag.lift(move item, source, v.bounds_now(source) ?? layout.Rect {}, now)
+    d.handle = handle
+    v.hold_keys(handle)
+    v.animate()
+    move d
+}
+
 priv fn window_point<Msg>(v: native.View<Msg>, id: u64, at: layout.Point) -> layout.Point {
     let b = v.bounds_now(id) ?? layout.Rect {}
     layout.Point { x: b.x + at.x, y: b.y + at.y }
@@ -378,8 +420,8 @@ priv fn drag_look<Msg>(mut v: native.View<Msg>, mut d: dnd.Drag) {
         if was == d.over && at != d.told { v.pass(d.over, .DragOver(true)) }
         d.told = at
     }
-    for h in hits {
-        if h.kind != .Scroll { continue }
+    // Also one that a floating bar or button stands over.
+    for h in v.scrolls_at(d.pointer) {
         let .Some(to) = dnd.scroll_step(dnd.Scroller { bounds: h.bounds, offset: h.offset, extent: h.extent }, d.pointer) else { continue }
         if d.may_scroll(v.env().now) { v.ask(.ScrollTo { id: h.id, to, smooth: false }) }
         v.animate()

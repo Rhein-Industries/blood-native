@@ -1,0 +1,325 @@
+// Ported in part from nsh crates/nsh-core/src/element/{animated,builder,scrollable}.rs and animation/{ops,animator}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Values that move by themselves, and nodes that follow them. A value is a number with a name, which `on` sets in
+/// motion and `draw` ties to what it moves. The app is not drawn again while it runs.
+///
+///     // in draw
+///     v.view("card", look) { mut v => … }
+///     v.bind("card", .Opacity, native.animated("seen", 1.0))
+///     v.bind("card", .Rotate, native.animated("turn").to([0.0, 1.0], [0.0, 180.0]))
+///     // in on
+///     .Hide => cx.animate("seen", .Timing { to: 0.3, ms: 200.0 })
+///     .Turn => cx.animate_then("turn", .Spring { to: 1.0 }) { finished => .Turned(finished) }
+///
+/// A value is there for as long as `draw` names it, in `bind` or `value_of`; when it no longer does, whatever moves it
+/// ends. Names count from the part of the app that uses them, as those of timers do: see `View.part`.
+///
+/// Values run as they are told to, also for a user who wants less motion: ask `cx.env.reduced_motion` and take
+/// `set_value` then. Ready motions, layouts and shared elements see to that themselves.
+namespace native
+
+/// A number or a color that changes over time, or one worked out from others. `native.animated` makes one from a name.
+pub struct Animated { priv term: Term }
+
+priv enum Term {
+    Fixed(f64)
+    /// `at` is the node that the name counts from, `0` for the part of the app at hand.
+    Named { name: str, from: f64, at: u64 }
+    Mapped { of: Box<Animated>, range: animate.Range }
+    Clamped { of: Box<Animated>, min: Box<Animated>, max: Box<Animated>, snap: bool }
+    Math { op: animate.MathOp, a: Box<Animated>, b: Box<Animated> }
+    Scroll { id: u64, what: Scrolled }
+}
+
+/// What a scrolling node tells of itself, as bits.
+@derive(Copy, Eq) priv enum Scrolled { X, Y, PullX, PullY }
+
+/// The value called `name`, which starts at `from`. `cx.animate` and its like move it.
+pub fn animated(name: str, from: f64 = 0.0) -> Animated { Animated { term: .Named { name: name.clone(), from, at: 0 } } }
+
+/// The same for a component, which has values of its own beside those of the app: the name counts from the node `id`.
+/// Move it with `View.animate_value`.
+pub fn animated_in(id: u64, name: str, from: f64 = 0.0) -> Animated { Animated { term: .Named { name: name.clone(), from, at: id } } }
+
+/// A number that stays, to reckon with.
+pub fn fixed(x: f64) -> Animated { Animated { term: .Fixed(x) } }
+
+/// How far the scrolling node `id` is scrolled from the top, in points: for a header that shrinks, or a picture that
+/// moves more slowly than the page. What is bound to it moves with each step of the scrolling.
+pub fn scrolled(id: u64) -> Animated { Animated { term: .Scroll { id, what: .Y } } }
+
+/// The same from the left.
+pub fn scrolled_across(id: u64) -> Animated { Animated { term: .Scroll { id, what: .X } } }
+
+/// How far the scrolling node `id` is pulled past its top: `0` at rest, and more the farther it is pulled.
+pub fn pulled(id: u64) -> Animated { Animated { term: .Scroll { id, what: .PullY } } }
+
+/// The same past its left edge.
+pub fn pulled_across(id: u64) -> Animated { Animated { term: .Scroll { id, what: .PullX } } }
+
+/// Takes the value through points: at `input[i]` it is `output[i]`, with straight lines between. `input` goes up. Outside
+/// of it the first and the last output stay; `through` has more to say.
+pub fn Animated.to(move a: Animated, move input: Vec<f64>, move output: Vec<f64>) -> Animated { Animated.through(move a, animate.numbers(move input, move output)) }
+
+/// The same from numbers to colors.
+pub fn Animated.to_colors(move a: Animated, move input: Vec<f64>, move output: Vec<style.Color>) -> Animated { Animated.through(move a, animate.colors(move input, move output)) }
+
+/// `to` with a range that has an easing, or goes on past its ends.
+pub fn Animated.through(move a: Animated, move range: animate.Range) -> Animated { Animated { term: .Mapped { of: Box.new(move a), range: move range } } }
+
+priv fn math(op: animate.MathOp, move a: Animated, move b: Animated) -> Animated { Animated { term: .Math { op, a: Box.new(move a), b: Box.new(move b) } } }
+
+pub fn Animated.add(move a: Animated, move b: Animated) -> Animated { math(.Add, move a, move b) }
+pub fn Animated.sub(move a: Animated, move b: Animated) -> Animated { math(.Sub, move a, move b) }
+pub fn Animated.mul(move a: Animated, move b: Animated) -> Animated { math(.Mul, move a, move b) }
+/// Dividing by `0` gives `0`.
+pub fn Animated.div(move a: Animated, move b: Animated) -> Animated { math(.Div, move a, move b) }
+/// What is left of it after dividing by `b`, never below `0` for a `b` above that: an angle within one turn.
+pub fn Animated.rem(move a: Animated, move b: Animated) -> Animated { math(.Mod, move a, move b) }
+/// `add` for a number that stays.
+pub fn Animated.plus(move a: Animated, x: f64) -> Animated { math(.Add, move a, fixed(x)) }
+/// `mul` for a number that stays: `-1.0` for the other way.
+pub fn Animated.times(move a: Animated, x: f64) -> Animated { math(.Mul, move a, fixed(x)) }
+
+/// Follows the changes of the value but stays between `min` and `max`: from how far a page is scrolled it makes a header that
+/// hides as the user goes down, and comes back as soon as he goes up.
+///
+///     v.bind("header", .Y, native.scrolled(list).within(0.0, 56.0).snapping().times(-1.0))
+pub fn Animated.within(move a: Animated, min: f64, max: f64) -> Animated { Animated.within_moving(move a, fixed(min), fixed(max)) }
+
+/// `within` between ends that move themselves.
+pub fn Animated.within_moving(move a: Animated, move min: Animated, move max: Animated) -> Animated {
+    Animated { term: .Clamped { of: Box.new(move a), min: Box.new(move min), max: Box.new(move max), snap: false } }
+}
+
+/// Right after `within`: it does not rest between its ends. When the scrolling that it follows is over it goes on to the
+/// nearer one, though to the far one only if the page was scrolled that far.
+pub fn Animated.snapping(move a: Animated) -> Animated {
+    let Animated { term } = move a
+    match move term {
+        .Clamped { of, min, max, .. } => Animated { term: .Clamped { of, min, max, snap: true } }
+        other => Animated { term: move other }
+    }
+}
+
+// ---- what a node can have from a value ----
+
+/// What of a node follows a value. Opacity, moves, turns and scales come on top of what its style has; the others take
+/// the place of it. A move is in points, a turn in degrees.
+@derive(Copy, Eq, Show) pub enum Moved {
+    Opacity, X, Y, Rotate, RotateX, RotateY, Scale, ScaleX, ScaleY
+    /// These take `Animated.to_colors`.
+    Background, BorderColor
+    /// The color of all of a text.
+    Color
+    /// Of all four corners.
+    Radius
+    /// How large it is drawn. What is in it and beside it stays where the layout put it.
+    Width, Height
+    /// How far from the edge a node stays that is held in sight: see `style.Style.sticky`.
+    StickyTop, StickyLeft
+}
+
+/// Has a property of the node called `key`, declared before in this container, follow `value`.
+pub fn View.bind<Msg>(mut v: View<Msg>, key: str, what: Moved, value: Animated) {
+    let .Some(id) = v.meant(key) else { return }
+    v.bind_at(id, what, value)
+}
+
+/// `bind` for the node `id`, for components.
+pub fn View.bind_at<Msg>(mut v: View<Msg>, id: u64, what: Moved, value: Animated) {
+    let at = v.at
+    let source = v.mem.value_key(value, at)
+    v.move_of(id) { mut m => m.binds.push(Tied { prop: prop_of(what), source }) }
+}
+
+/// Has the attribute `name` of an element follow `value`: a number, or a color. See `View.element`.
+pub fn View.bind_attr<Msg>(mut v: View<Msg>, key: str, name: str, value: Animated) {
+    let .Some(id) = v.meant(key) else { return }
+    let at = v.at
+    let source = v.mem.value_key(value, at)
+    v.move_of(id) { mut m => m.binds.push(Tied { prop: .Attr, source, name: name.clone() }) }
+}
+
+/// The number that `value` is at. The app is drawn in each frame while that changes, so take `bind` where it does.
+pub fn View.value_of<Msg>(mut v: View<Msg>, value: Animated) -> f64 { v.read_value(value).number() }
+
+/// The color that `value` is at: see `value_of`.
+pub fn View.color_of<Msg>(mut v: View<Msg>, value: Animated) -> style.Color { v.read_value(value).color() }
+
+fn View.read_value<Msg>(mut v: View<Msg>, value: Animated) -> animate.Value {
+    let at = v.at
+    let key = v.mem.value_key(value, at)
+    let now = v.mem.motion.values.value(key) ?? animate.Value.Number(0.0)
+    v.mem.motion.read.push((key, now))
+    now
+}
+
+/// Moves a value of a component: see `animated_in`. `Cx.animate` is the same for apps. It is for an event or a change, not
+/// for every draw.
+pub fn View.animate_value<Msg>(mut v: View<Msg>, id: u64, name: str, driver: animate.Driver) {
+    v.mem.motion.asks.push(.Start { key: child_id(id, name, VALUE), driver: driver.clone(), run: 0 })
+}
+
+/// Puts a value of a component at `x`: see `animated_in`.
+pub fn View.set_value<Msg>(mut v: View<Msg>, id: u64, name: str, x: f64) { v.mem.motion.asks.push(.Set { key: child_id(id, name, VALUE), x }) }
+
+// ---- what `on` does with values ----
+
+/// What was asked for in `on` or by a component, for when the view stands that it is about.
+priv enum Order {
+    Start { key: u64, driver: animate.Driver, run: u64 }
+    Set { key: u64, x: f64 }
+    Stop { key: u64 }
+    Offset { key: u64, by: OffsetBy }
+    Play { id: u64, timeline: animate.Timeline, run: u64 }
+    StopPlay { id: u64 }
+    ResetPlay { id: u64 }
+    /// Plays a motion on a node, or stops it, or puts the node back to rest.
+    Motion { id: u64, play: Play }
+    StopMotion { id: u64 }
+    ResetMotion { id: u64 }
+    /// The change at hand moves the layout, all of it or what the node `of` changes.
+    Layout { of: u64, animation: animate.LayoutAnimation }
+}
+
+@derive(Copy) priv enum OffsetBy { To(f64), Flatten, Extract }
+
+/// Takes the place of the copy in `child_id`, so that no node gets the same id as a value or a timeline.
+priv const VALUE: u64 = 0xfffffffffffffffd
+priv const TIMELINE: u64 = 0xfffffffffffffffc
+
+/// Sets the value called `key` in motion, from where it is and in place of what moves it: with a `.Timing`, on a
+/// `.Spring`, or slowing down by itself with a `.Decay`. A spring or a decay without a velocity of its own goes on with
+/// the one that the value has.
+pub fn Cx.animate<Msg>(mut cx: Cx<Msg>, key: str, driver: animate.Driver) { cx.asks.push(.Start { key: child_id(cx.at, key, VALUE), driver: driver.clone(), run: 0 }) }
+
+/// `animate` with a message for when that is over: `finished` is false if something stopped it or took its place, or if no
+/// view names the value.
+pub fn Cx.animate_then<Msg>(mut cx: Cx<Msg>, key: str, driver: animate.Driver, ended: (bool) -> Msg) {
+    let run = cx.wait_for(ended)
+    cx.asks.push(.Start { key: child_id(cx.at, key, VALUE), driver: driver.clone(), run })
+}
+
+/// Puts the value called `key` at `x` at once, and stops what moves it.
+pub fn Cx.set_value<Msg>(mut cx: Cx<Msg>, key: str, x: f64) { cx.asks.push(.Set { key: child_id(cx.at, key, VALUE), x }) }
+
+/// Stops the value called `key` where it is.
+pub fn Cx.stop_value<Msg>(mut cx: Cx<Msg>, key: str) { cx.asks.push(.Stop { key: child_id(cx.at, key, VALUE) }) }
+
+/// Where the value called `key` was when the update began, or `.None` if no view names it. What this update asks for shows
+/// in the next.
+pub fn Cx.value<Msg>(cx: Cx<Msg>, key: str) -> Option<f64> { cx.known.lookup(child_id(cx.at, key, VALUE)) }
+
+/// Adds `x` to what the value called `key` reads as, without touching what moves it: a drag on top of a motion.
+pub fn Cx.offset_value<Msg>(mut cx: Cx<Msg>, key: str, x: f64) { cx.asks.push(.Offset { key: child_id(cx.at, key, VALUE), by: .To(x) }) }
+
+/// Makes the offset a part of the value, which reads the same.
+pub fn Cx.flatten_offset<Msg>(mut cx: Cx<Msg>, key: str) { cx.asks.push(.Offset { key: child_id(cx.at, key, VALUE), by: .Flatten }) }
+
+/// Makes the value a part of the offset, which reads the same: a drag then counts from `0` on top of where the last one
+/// left it.
+pub fn Cx.extract_offset<Msg>(mut cx: Cx<Msg>, key: str) { cx.asks.push(.Offset { key: child_id(cx.at, key, VALUE), by: .Extract }) }
+
+/// Takes the value called `key` through keyframes, as CSS plays them: `cx.keyframes("y", animate.through([0.0, -20.0, 0.0]),
+/// animate.KeyframeTiming { ms: 600.0, iterations: .Some(3) })`.
+pub fn Cx.keyframes<Msg>(mut cx: Cx<Msg>, key: str, frames: Vec<animate.Keyframe>, timing: animate.KeyframeTiming) {
+    let value = child_id(cx.at, key, VALUE)
+    cx.asks.push(.Play { id: child_id(value, "keyframes", TIMELINE), timeline: animate.keyframes(value, frames, timing), run: 0 })
+}
+
+/// One step of a timeline that moves the value called `key`: see `play`.
+pub fn Cx.step<Msg>(cx: Cx<Msg>, key: str, driver: animate.Driver) -> animate.Timeline { animate.run(child_id(cx.at, key, VALUE), driver) }
+
+/// `keyframes` as a step of a timeline.
+pub fn Cx.step_frames<Msg>(cx: Cx<Msg>, key: str, frames: Vec<animate.Keyframe>, timing: animate.KeyframeTiming) -> animate.Timeline {
+    animate.keyframes(child_id(cx.at, key, VALUE), frames, timing)
+}
+
+/// Plays several steps as one, in place of what was played as `name`:
+///
+///     let hop = [animate.sequence([cx.step("a$i", .Timing { to: -30.0, ms: 200.0 }), cx.step("a$i", .Spring { to: 0.0 })]) for i in 0..5]
+///     cx.play("hop", animate.stagger(move hop, 80.0, .First))
+///
+/// Each step starts at the very end of the one before it. `animate` has `sequence`, `parallel`, `stagger` and `delay`, and
+/// `Timeline.repeat` and `forever` for loops.
+pub fn Cx.play<Msg>(mut cx: Cx<Msg>, name: str, move timeline: animate.Timeline) { cx.asks.push(.Play { id: child_id(cx.at, name, TIMELINE), timeline: move timeline, run: 0 }) }
+
+/// `play` with one message for when all of it is over: see `animate_then`.
+pub fn Cx.play_then<Msg>(mut cx: Cx<Msg>, name: str, move timeline: animate.Timeline, ended: (bool) -> Msg) {
+    let run = cx.wait_for(ended)
+    cx.asks.push(.Play { id: child_id(cx.at, name, TIMELINE), timeline: move timeline, run })
+}
+
+/// Stops what was played as `name`. Its values stay where they are.
+pub fn Cx.stop_play<Msg>(mut cx: Cx<Msg>, name: str) { cx.asks.push(.StopPlay { id: child_id(cx.at, name, TIMELINE) }) }
+
+/// Stops what was played as `name`, or has ended since, and puts its values back to where it began.
+pub fn Cx.reset_play<Msg>(mut cx: Cx<Msg>, name: str) { cx.asks.push(.ResetPlay { id: child_id(cx.at, name, TIMELINE) }) }
+
+/// Keeps both messages that the end of an animation may lead to, and returns the number they wait for.
+fn Cx.wait_for<Msg>(mut cx: Cx<Msg>, ended: (bool) -> Msg) -> u64 {
+    cx.runs += 1
+    let run = cx.runs
+    for finished in [true, false] { cx.later.push(Later<Msg> { at: cx.env.now, msg: ended(finished), run, finished }) }
+    run
+}
+
+/// Hands what `on` asked for over to the memory, before the timers in `cx` are: their numbers are its own from then on.
+fn Cx.hand_over<Msg>(mut cx: Cx<Msg>, mut m: Motions) {
+    let base = m.last_run
+    if cx.runs > 0 {
+        for l in mut cx.later { if l.run != 0 && l.run <= cx.runs { l.run += base } }
+        m.last_run += cx.runs
+        cx.runs = 0
+    }
+    for a in move std.mem.take(mut cx.asks) {
+        m.asks.push(match move a {
+            .Start { key, driver, run } => Order.Start { key, driver, run: if run == 0 { 0 } else { run + base } }
+            .Play { id, timeline, run } => Order.Play { id, timeline, run: if run == 0 { 0 } else { run + base } }
+            other => move other
+        })
+    }
+}
+
+/// Lets the messages come that waited for what is over at `now`.
+fn Motions.tell<Msg: Storable>(mut m: Motions, mut later: Vec<Later<Msg>>, now: f64) {
+    for (run, finished) in std.mem.take(mut m.told) {
+        later.retain { l => l.run != run || l.finished == finished }
+        for l in mut later { if l.run == run { l.run = 0; l.at = now } }
+    }
+}
+
+// ---- how the core knows values ----
+
+/// A number that stands for what `a` is worked out from. The same formula has the same one in every draw, so what it
+/// remembers, as `within` does, stays.
+fn Animated.key(a: Animated, at: u64) -> u64 {
+    match a.term {
+        .Fixed(x) => mix(1, x.to_bits())
+        .Named { name, at: own, .. } => child_id(if own == 0 { at } else { own }, name, VALUE)
+        .Mapped { of, range } => {
+            let h = mix(mix(2, of.view().key(at)), range.input.len())
+            for x in range.input { h = mix(h, x.to_bits()) }
+            match range.output {
+                .Numbers(all) => for x in all { h = mix(h, x.to_bits()) }
+                .Colors(all) => for c in all { h = mix(h, c.rgba.to_u64() + 7) }
+            }
+            h = mix(h, side_code(range.left) * 3 + side_code(range.right))
+            easing_key(h, range.easing)
+        }
+        .Clamped { of, min, max, snap } => mix(mix(mix(mix(3, of.view().key(at)), min.view().key(at)), max.view().key(at)), if snap { 1 } else { 0 })
+        .Math { op, a: x, b: y } => mix(mix(mix(4, match op { .Add => 0, .Sub => 1, .Mul => 2, .Div => 3, .Mod => 4 }), x.view().key(at)), y.view().key(at))
+        .Scroll { id, what } => scroll_key(id, what)
+    }
+}
+
+priv fn side_code(x: animate.Extrapolate) -> u64 { match x { .Extend => 0, .Clamp => 1, .Identity => 2 } }
+
+fn scroll_key(id: u64, what: Scrolled) -> u64 { child_id(id, match what { .X => "x", .Y => "y", .PullX => "pull x", .PullY => "pull y" }, VALUE - 2) }
+
+/// Two curves that go through the same five places count as the same.
+fn easing_key(h: u64, e: animate.Easing) -> u64 {
+    let out = h
+    for i in 1..6u64 { out = mix(out, animate.ease(e, i.to_f64() * 0.17).to_bits()) }
+    out
+}

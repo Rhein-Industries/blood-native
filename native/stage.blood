@@ -1,0 +1,944 @@
+// Ported in part from nsh crates/nsh-core/src/{transition,ops}.rs, animation/{animator,ops,motion}.rs and core/layout_scope.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What moves right now, whatever began it: values of the app, motions of nodes, and boxes on their way to a new
+/// place. All of it are values of one `animate.Animator`, and tracks that tie them to nodes.
+///
+/// The nodes that `draw` declares and the layout places are where things are to be. `Scene.stage` starts what
+/// their change begins and puts what moves on top, before the difference to what is on screen is worked out. While nothing
+/// but that changes, `Scene.step_motions` and `Scene.restage` bring it to the next frame without the app. A host with
+/// `CAN_MOTION` gets the tracks themselves as curves: see curves.blood.
+namespace native
+
+/// Whatever of a node can move. These are the codes on the wire, from `0`.
+@derive(Copy, Eq) enum Prop {
+    Opacity, X, Y, Rotate, RotateX, RotateY, Scale, ScaleX, ScaleY
+    Background, BorderColor, Color
+    RadiusTl, RadiusTr, RadiusBr, RadiusBl
+    Left, Top, Width, Height
+    StickyTop, StickyLeft
+    Attr
+    /// All four corners, which go to the hosts one by one.
+    Radius
+}
+
+fn prop_of(m: Moved) -> Prop {
+    match m {
+        .Opacity => .Opacity, .X => .X, .Y => .Y, .Rotate => .Rotate, .RotateX => .RotateX, .RotateY => .RotateY
+        .Scale => .Scale, .ScaleX => .ScaleX, .ScaleY => .ScaleY, .Background => .Background, .BorderColor => .BorderColor
+        .Color => .Color, .Radius => .Radius, .Width => .Width, .Height => .Height, .StickyTop => .StickyTop, .StickyLeft => .StickyLeft
+    }
+}
+
+/// The groups of a transition that would ease again what a track moves already.
+priv fn Prop.group(p: Prop) -> u32 {
+    match p {
+        .Opacity => style.TRANSITION_OPACITY
+        .X | .Y | .Rotate | .RotateX | .RotateY | .Scale | .ScaleX | .ScaleY => style.TRANSITION_TRANSFORM
+        .Background | .BorderColor | .Color => style.TRANSITION_COLORS
+        .RadiusTl | .RadiusTr | .RadiusBr | .RadiusBl | .Radius => style.TRANSITION_SHAPE
+        .Left | .Top | .Width | .Height => style.TRANSITION_FRAME
+        .StickyTop | .StickyLeft | .Attr => 0
+    }
+}
+
+// Where a track comes from. Those of one node with the same property add up; where they take the place of what the style
+// has, the last one counts.
+/// A value that `View.bind` ties to it.
+const TIED: u32 = 0
+/// The one motion that the node has at a time: coming, leaving, drawing the eye.
+const OWN: u32 = 1
+/// What goes on for as long as the node is there.
+const ONGOING: u32 = 2
+/// A change of the layout, which fades it in or out besides.
+const LAID: u32 = 3
+
+/// Nine values in a row belong to the motion of a node in one of these places, by `animate.Channel.index`, and the timeline
+/// that plays it has the number `TIMELINE_AT` behind the first.
+priv const CHANNELS: u64 = 0xfffffffffffffff0
+priv const TIMELINE_AT: u64 = 15
+priv const FLIGHT: u64 = 0xffffffffffffffef
+
+fn channels_of(id: u64, slot: u32) -> u64 { child_id(id, "channels", CHANNELS + slot.to_u64()) & ~15u64 }
+
+/// What a motion that plays on a node is for.
+@derive(Copy, Eq) enum How {
+    Enter, Exit, Once
+    /// For as long as it is declared, and on its way back to rest after that.
+    Repeat, Settle
+    /// As `Enter` and `Exit`, because the layout changes.
+    Create, Delete
+}
+
+@derive(Copy) struct NodePlay { node: u64, slot: u32, how: How }
+
+/// A box on its way to another place: `p` goes from 0 to 1, and four values follow it.
+@derive(Copy) struct Flight { to: layout.Rect, p: u64 }
+
+/// One property of a node that follows a value.
+struct Tracked { prop: Prop, slot: u32, source: u64, name: str = "", last: Option<animate.Value> = .None }
+
+/// A node that something moves, with what it would be without that.
+struct Actor { id: u64, at: u64, look: style.Look, frame: layout.Rect, stick: Option<Stick>, tracks: Vec<Tracked> }
+
+/// Everything that moves.
+struct Motions {
+    values: animate.Animator = animate.animator()
+    /// The values that are there because `draw` names them, and those that it did in the last pass.
+    named: Set<u64> = Set.new()
+    used: Set<u64> = Set.new()
+    /// What the last pass read, with what it was.
+    read: Vec<(u64, animate.Value)> = []
+    /// Some node of the last pass has `Moves`.
+    declared: bool = false
+    /// The nodes whose scrolling moves a value.
+    sources: Set<u64> = Set.new()
+    /// Those of them that tell how they are scrolled for values alone.
+    silent: Set<u64> = Set.new()
+    /// Which value is what of them, as `Drive` says it.
+    scrolls: Map<u64, (u64, u8)> = Map.new()
+    /// The timeline that moves each value, and for those that go round for ever since when and in what time.
+    players: Map<u64, u64> = Map.new()
+    rounds: Map<u64, (f64, f64)> = Map.new()
+    /// The time of the update at hand.
+    now: f64 = 0.0
+    asks: Vec<Order> = []
+    last_run: u64 = 0
+    /// The numbers that the ends of values and timelines are waited for with.
+    runs: Map<u64, u64> = Map.new()
+    /// What of that is over, and whether it got to its end.
+    told: Vec<(u64, bool)> = []
+    plays: Map<u64, NodePlay> = Map.new()
+    /// For each node a bit for each place in which it has values.
+    acting: Map<u64, u32> = Map.new()
+    /// What goes on on nodes, by what tells one motion from another.
+    ongoing: Map<u64, u64> = Map.new()
+    flights: Map<u64, Flight> = Map.new()
+    /// Whose flight each value is that goes from 0 to 1.
+    flown: Map<u64, u64> = Map.new()
+    /// The nodes that are gone and still to be seen, by the outermost.
+    ghosts: Set<u64> = Set.new()
+    actors: Vec<Actor> = []
+    /// The nodes that follow others, by the one that they follow, and those that turned to another one.
+    followed: Map<u64, u64> = Map.new()
+    turned: Set<u64> = Set.new()
+    /// A node of the last picture has a way to leave.
+    may_leave: bool = false
+    /// What a shared element looked like, by its name: see flights.blood.
+    holders: Map<u64, Holding> = Map.new()
+    /// Of shared elements on their way: those whose corners change, that lie in front, that cut what is in them, and the nodes
+    /// that are hidden or scaled as long as another one is on its way.
+    morphs: Set<u64> = Set.new()
+    lifted: Set<u64> = Set.new()
+    cut: Map<u64, animate.SharedResize> = Map.new()
+    veiled: Vec<(u64, u64)> = []
+    scaled: Vec<(u64, u64)> = []
+    /// Something moved that is not on screen yet.
+    dirty: bool = false
+    /// What moved needs more than `restage`: a node to be drawn from it, or to go.
+    redraw: bool = false
+    /// The pass at hand is the first for a frame that the host shows.
+    frame_due: bool = false
+    /// When the values were last brought up to date for a frame.
+    last_frame: f64 = 0.0
+    /// The size of the window that things were last laid out in.
+    room: layout.Size = layout.Size {}
+    /// How a hand began to move values: see grips.blood.
+    grabbed: Map<u64, f64> = Map.new()
+    /// What a host that plays tracks knows, by node.
+    sent: Map<u64, Vec<SentTrack>> = Map.new()
+    /// Counts what is done to values, to see which curves are old.
+    epochs: Map<u64, u64> = Map.new()
+    epoch: u64 = 0
+    /// Until when the curves reach that end before what they show does.
+    renew_at: Option<f64> = .None
+}
+
+/// Whether there is nothing to do for motions in this update.
+priv fn Motions.is_idle(m: Motions) -> bool {
+    !m.declared && !m.may_leave && m.asks.is_empty() && m.acting.is_empty() && m.flights.is_empty() && m.ghosts.is_empty() && m.actors.is_empty() && m.named.is_empty()
+        && m.holders.is_empty() && m.followed.is_empty() && m.sent.is_empty()
+}
+
+/// Starts another pass over `draw`.
+fn Motions.begin(mut m: Motions) {
+    m.used.clear()
+    m.read.clear()
+    m.sources.clear()
+    m.scrolls.clear()
+    m.silent.clear()
+    m.declared = false
+}
+
+// ---- values ----
+
+/// The value in the animator that stands for `a`, which is made if it is not there. `at` is the part of the app that says it.
+fn Memory.value_key(mut m: Memory, a: Animated, at: u64) -> u64 {
+    let key = a.key(at)
+    let there = m.motion.values.has(key)
+    let _ = m.motion.used.insert(key)
+    match a.term {
+        .Fixed(x) => if !there { m.motion.values.add(key, sound(x)) }
+        .Named { from, .. } => if !there { m.motion.values.add(key, sound(from)) }
+        .Mapped { of, range } => {
+            let input = m.value_key(of.view(), at)
+            if !there { m.motion.values.map(key, input, range.clone()) }
+        }
+        .Clamped { of, min, max, snap } => {
+            let input = m.value_key(of.view(), at)
+            let lo = m.operand(min.view(), at)
+            let hi = m.operand(max.view(), at)
+            if !there { m.motion.values.diff_clamp(key, input, lo, hi, snap) }
+        }
+        .Math { op, a: x, b: y } => {
+            let first = m.operand(x.view(), at)
+            let second = m.operand(y.view(), at)
+            if !there { m.motion.values.math(key, op, first, second) }
+        }
+        .Scroll { id, what } => {
+            let _ = m.motion.sources.insert(id)
+            m.motion.scrolls.insert(key, (id, match what { .X => 0, .Y => 1, .PullX => 2, .PullY => 3 }))
+            if !there { m.motion.values.add(key, m.scrolled_by(id, what)) }
+        }
+    }
+    if !there { let _ = m.motion.named.insert(key) }
+    key
+}
+
+priv fn Memory.operand(mut m: Memory, a: Animated, at: u64) -> animate.Operand {
+    match a.term { .Fixed(x) => .Const(sound(x)), _ => .Of(m.value_key(a, at)) }
+}
+
+priv fn sound(x: f64) -> f64 { if x.is_finite() { x } else { 0.0 } }
+
+priv fn Memory.scrolled_by(m: Memory, id: u64, what: Scrolled) -> f64 {
+    let past = (m.scrolling.lookup(id) ?? ScrollState {}).past
+    match what { .X => m.scroll(id).x, .Y => m.scroll(id).y, .PullX => (-past.x).max(0.0), .PullY => (-past.y).max(0.0) }
+}
+
+/// Brings the values up to date that follow the scrolling of a node, once `event` was noted.
+fn Memory.feed_scroll(mut m: Memory, event: Event) {
+    if !m.motion.sources.contains(event.id) { return }
+    let changed = false
+    let settles = false
+    for what in [Scrolled.X, .Y, .PullX, .PullY] {
+        let key = scroll_key(event.id, what)
+        let now = m.scrolled_by(event.id, what)
+        if m.motion.values.get(key) is .Some(x) && x != now { m.motion.values.set(key, now); changed = true }
+        // Bars that hide halfway go on to an end once it rests.
+        if event.input is .Scrolling(s) && s.phase == .Rest && m.motion.values.has(key) && m.motion.values.settle(key) { m.motion.touched(key); settles = true }
+    }
+    // It begins now, not with the first frame.
+    if settles { m.motion.advance(m.env.now, false, mut m.passed) }
+    if changed { m.motion.moved() }
+}
+
+/// Something about the values changed: what is on screen has to follow.
+fn Motions.moved(mut m: Motions) {
+    m.dirty = true
+    if m.has_read_news() { m.redraw = true }
+}
+
+/// Whether what the last pass read is another number now.
+priv fn Motions.has_read_news(m: Motions) -> bool {
+    for r in m.read { if !same_reading(m.values.value(r.0) ?? .Number(0.0), r.1) { return true } }
+    false
+}
+
+priv fn same_reading(a: animate.Value, b: animate.Value) -> bool {
+    match a { .Number(x) => b is .Number(y) && x == y, .Color(x) => b is .Color(y) && x == y }
+}
+
+/// Notes that the way of `key` is another one from here on.
+fn Motions.touched(mut m: Motions, key: u64) {
+    m.epoch += 1
+    m.epochs.insert(key, m.epoch)
+}
+
+/// The values that `on` can read: those with a name.
+fn Motions.known(m: Motions) -> Map<u64, f64> {
+    let out: Map<u64, f64> = Map.new()
+    for key in m.named.items_view() { if m.values.get(key) is .Some(x) { out.insert(key, x) } }
+    move out
+}
+
+/// Drops the values that the view no longer names. What moves one of them ends.
+priv fn Motions.drop_unused(mut m: Motions) {
+    let gone: Vec<u64> = [key for key in m.named.items_view() if !m.used.contains(key)]
+    for key in gone {
+        let _ = m.named.remove(key)
+        m.values.remove(key)
+        let _ = m.epochs.remove(key)
+        let _ = m.players.remove(key)
+    }
+}
+
+/// Does what was asked for. `out` gets the events of nodes that hear of it, `reduced` is for a user who wants less motion.
+priv fn Motions.obey(mut m: Motions, mut out: Vec<Event>, index: Map<u64, u64>, reduced: bool) {
+    for order in move std.mem.take(mut m.asks) {
+        match move order {
+            .Start { key, driver, run } => {
+                let started = m.values.start(key, driver)
+                m.hear_ends(mut out)
+                m.touched(key)
+                let _ = m.players.remove(key)
+                if run != 0 { if started { m.runs.insert(key, run) } else { m.told.push((run, false)) } }
+            }
+            .Set { key, x } => { m.values.set(key, sound(x)); m.touched(key) }
+            .Stop { key } => { m.values.stop(key); m.touched(key) }
+            .Offset { key, by } => {
+                match by { .To(x) => m.values.set_offset(key, sound(x)), .Flatten => m.values.flatten_offset(key), .Extract => m.values.extract_offset(key) }
+                m.touched(key)
+            }
+            .Play { id, timeline, run } => {
+                m.show_channels(timeline, index)
+                m.values.play(id, timeline)
+                m.hear_ends(mut out)
+                m.note_player(id, timeline)
+                if run != 0 { m.runs.insert(id, run) }
+            }
+            .StopPlay { id } => m.values.stop_timeline(id)
+            .ResetPlay { id } => m.values.reset(id)
+            .Motion { id, play } => if index.contains(id) { m.perform(id, OWN, play, .Once, reduced, mut out) }
+            .StopMotion { id } => m.values.stop_timeline(channels_of(id, OWN) + TIMELINE_AT)
+            .ResetMotion { id } => {
+                m.values.stop_timeline(channels_of(id, OWN) + TIMELINE_AT)
+                m.release(id, OWN)
+            }
+            // Those are looked at once it is known what the layout changed.
+            .Layout { .. } => {}
+        }
+        m.hear_ends(mut out)
+    }
+}
+
+/// Notes what the timeline `id` moves from now on.
+priv fn Motions.note_player(mut m: Motions, id: u64, t: animate.Timeline) {
+    for key in t.keys() { m.touched(key); m.players.insert(key, id) }
+    if t.rounds() is .Some(r) { m.rounds.insert(id, (m.now + r.0, r.1)) } else { let _ = m.rounds.remove(id) }
+}
+
+/// The values of nodes that a timeline moves are there from its start on, and shown.
+priv fn Motions.show_channels(mut m: Motions, t: animate.Timeline, index: Map<u64, u64>) {
+    let keys = t.keys()
+    if keys.all({ key => m.values.has(key) }) { return }
+    let blocks: Map<u64, u64> = Map.new()
+    for id in index.keys_view() { blocks.insert(channels_of(id, OWN), id) }
+    let starts = first_values(t)
+    for key in keys {
+        if m.values.has(key) { continue }
+        let .Some(id) = blocks.lookup(key & ~15u64) else { continue }
+        let i = key & 15
+        if i >= 9 { continue }
+        m.values.add(key, starts.lookup(key) ?? animate.all_channels()[i].rest())
+        m.acting.insert(id, (m.acting.lookup(id) ?? 0) | 1 << OWN)
+    }
+}
+
+/// Where the first step of a timeline puts each value at once, if it does: what comes in later is not seen before.
+priv fn first_values(t: animate.Timeline) -> Map<u64, f64> {
+    let out: Map<u64, f64> = Map.new()
+    let seen: Set<u64> = Set.new()
+    note_first(t, mut out, mut seen)
+    move out
+}
+priv fn note_first(t: animate.Timeline, mut out: Map<u64, f64>, mut seen: Set<u64>) {
+    match t {
+        .Run { key, driver } => if seen.insert(key) && driver is .Timing { to, ms, .. } && ms <= 0.0 { out.insert(key, to) }
+        .Delay(_) => {}
+        .Loop { child, .. } => note_first(child.view(), mut out, mut seen)
+        .Sequence(all) | .Parallel { children: all, .. } => { for x in all { note_first(x, mut out, mut seen) } }
+    }
+}
+
+// ---- motions of nodes ----
+
+/// Plays a motion on the node `id`, in place of the one that it has there.
+fn Motions.perform(mut m: Motions, id: u64, slot: u32, play: Play, how: How, reduced: bool, mut out: Vec<Event>) {
+    let base = channels_of(id, slot)
+    if reduced && !play.always {
+        m.values.stop_timeline(base + TIMELINE_AT)
+        m.hear_ends(mut out)
+        for (channel, x) in play.motion.ends() {
+            let key = base + channel.index()
+            if m.values.has(key) { m.values.set(key, x) } else { m.values.add(key, x) }
+            m.touched(key)
+        }
+        m.acting.insert(id, (m.acting.lookup(id) ?? 0) | 1 << slot)
+        m.calm(id, slot)
+        out.push(Event { id, input: .MotionEnded(true) })
+        return
+    }
+    m.values.play_motion(base + TIMELINE_AT, base, play.motion, false)
+    m.begin_play(id, slot, how, mut out)
+    m.note_player(base + TIMELINE_AT, play.motion.timeline(base, false))
+}
+
+/// Notes what the timeline that just began to play in this place is for. The one before it hears that it is over first.
+priv fn Motions.begin_play(mut m: Motions, id: u64, slot: u32, how: How, mut out: Vec<Event>) {
+    m.hear_ends(mut out)
+    let base = channels_of(id, slot)
+    m.plays.insert(base + TIMELINE_AT, NodePlay { node: id, slot, how })
+    m.acting.insert(id, (m.acting.lookup(id) ?? 0) | 1 << slot)
+}
+
+/// Moves the channels of a node back to rest, and lets them go then.
+priv fn Motions.settle(mut m: Motions, id: u64, slot: u32, ms: f64, how: How, mut out: Vec<Event>) {
+    let base = channels_of(id, slot)
+    let steps: Vec<animate.Timeline> = []
+    for c in animate.all_channels() {
+        let key = base + c.index()
+        let .Some(x) = m.values.get(key) else { continue }
+        // A turn goes on to where it is upright.
+        let rest = match c { .Rotate | .RotateX | .RotateY => (x / 360.0).round() * 360.0, _ => c.rest() }
+        steps.push(animate.run(key, .Timing { to: rest, ms, easing: .EaseOut }))
+    }
+    let all = animate.parallel(move steps)
+    m.values.play(base + TIMELINE_AT, all)
+    m.begin_play(id, slot, how, mut out)
+    m.note_player(base + TIMELINE_AT, all)
+}
+
+/// How long something takes to get back to rest that is no longer wanted.
+priv const SETTLE_MS: f64 = 200.0
+
+/// Lets the values of a node go if they change nothing any more.
+priv fn Motions.calm(mut m: Motions, id: u64, slot: u32) {
+    let base = channels_of(id, slot)
+    for c in animate.all_channels() { if m.values.get(base + c.index()) is .Some(x) && (x - c.rest()).abs() > 1e-9 { return } }
+    m.release(id, slot)
+}
+
+/// Lets the values of a node go, whatever they are.
+fn Motions.release(mut m: Motions, id: u64, slot: u32) {
+    let base = channels_of(id, slot)
+    if m.values.is_playing(base + TIMELINE_AT) { m.values.stop_timeline(base + TIMELINE_AT) }
+    m.values.forget(base + TIMELINE_AT)
+    m.values.remove_motion(base)
+    let _ = m.rounds.remove(base + TIMELINE_AT)
+    for i in 0..9u64 { let _ = m.epochs.remove(base + i); let _ = m.players.remove(base + i) }
+    let left = (m.acting.lookup(id) ?? 0) & ~(1u32 << slot)
+    if left == 0 { let _ = m.acting.remove(id) } else { m.acting.insert(id, left) }
+}
+
+/// Works out what follows from what ended.
+fn Motions.hear_ends(mut m: Motions, mut out: Vec<Event>) {
+    let ended = m.values.take_ended()
+    m.follow_ends(move ended, mut out)
+}
+
+fn Motions.follow_ends(mut m: Motions, move ended: Vec<animate.Ended>, mut out: Vec<Event>) {
+    for e in ended {
+        if m.runs.remove(e.id) is .Some(run) { m.told.push((run, e.finished)) }
+        if m.flown.lookup(e.id) is .Some(id) && !e.timeline {
+            if e.finished { m.land(id) }
+            continue
+        }
+        let .Some(p) = m.plays.lookup(e.id) else { continue }
+        let _ = m.plays.remove(e.id)
+        m.dirty = true
+        match p.how {
+            .Exit | .Delete => { let _ = m.ghosts.remove(p.node); m.redraw = true }
+            .Settle => m.release(p.node, p.slot)
+            .Repeat => {}
+            .Enter | .Once | .Create => {
+                if e.finished { m.calm(p.node, p.slot) }
+                if p.how != .Create { out.push(Event { id: p.node, input: .MotionEnded(e.finished) }) }
+            }
+        }
+    }
+}
+
+// ---- boxes on their way ----
+
+/// The names of the four values of a flight, in the order of `Prop.Left` and so on.
+priv const SIDES: [str; 4] = ["left", "top", "width", "height"]
+
+priv fn side_key(id: u64, i: u64) -> u64 { child_id(id, SIDES[i], FLIGHT) }
+
+/// Sends the box of the node `id` from `from` to `to`.
+fn Motions.fly(mut m: Motions, id: u64, from: layout.Rect, to: layout.Rect, driver: animate.Driver) {
+    m.land(id)
+    let p = child_id(id, "way", FLIGHT)
+    m.values.add(p, 0.0)
+    let a = [from.x, from.y, from.w, from.h]
+    let b = [to.x, to.y, to.w, to.h]
+    for i in 0..4u64 { m.values.map(side_key(id, i), p, animate.numbers([0.0, 1.0], [a[i], b[i]]).extended()) }
+    let _ = m.values.start(p, driver)
+    m.flights.insert(id, Flight { to, p })
+    m.flown.insert(p, id)
+    m.touched(p)
+}
+
+/// Ends the way of a node: its box is where the layout has it.
+fn Motions.land(mut m: Motions, id: u64) {
+    let .Some(f) = m.flights.remove(id) else { return }
+    let _ = m.flown.remove(f.p)
+    m.values.remove(f.p)
+    for i in 0..4u64 { m.values.remove(side_key(id, i)) }
+    let _ = m.epochs.remove(f.p)
+    m.land_shared(id)
+    m.dirty = true
+}
+
+// ---- tracks ----
+
+/// What moves the node `n`.
+fn Motions.tracks_of(m: Motions, n: Node) -> Vec<Tracked> {
+    let out: Vec<Tracked> = []
+    if n.moves is .Some(kept) {
+        for b in kept.view().binds {
+            if b.prop == .Radius {
+                for prop in [Prop.RadiusTl, .RadiusTr, .RadiusBr, .RadiusBl] { out.push(Tracked { prop, slot: TIED, source: b.source }) }
+            } else { out.push(Tracked { prop: b.prop, slot: TIED, source: b.source, name: b.name.clone() }) }
+        }
+    }
+    if m.acting.lookup(n.id) is .Some(slots) {
+        for slot in [OWN, ONGOING, LAID] {
+            if slots >> slot & 1 == 0 { continue }
+            let base = channels_of(n.id, slot)
+            let props = [Prop.Opacity, .X, .Y, .Rotate, .RotateX, .RotateY, .Scale, .ScaleX, .ScaleY]
+            for i in 0..9u64 { if m.values.has(base + i) { out.push(Tracked { prop: props[i], slot, source: base + i }) } }
+        }
+    }
+    if m.flights.contains(n.id) {
+        let props = [Prop.Left, .Top, .Width, .Height]
+        for i in 0..4u64 { out.push(Tracked { prop: props[i], slot: LAID, source: side_key(n.id, i) }) }
+    }
+    m.add_morphs(n.id, mut out)
+    move out
+}
+
+/// `look` without the times for what tracks move, which would come after them.
+priv fn without_easing(mut look: style.Look, groups: u32) {
+    if groups == 0 { return }
+    if look.transition is .Some(t) {
+        let left = t.props & ~groups
+        look.transition = if left == 0 { Option<style.Transition>.None } else { .Some(style.Transition { props: left, ..t }) }
+    }
+    if look.effects is .Some(e) && !e.view().transitions.is_empty() {
+        look.effect { x =>
+            for t in mut x.transitions { t = style.Transition { props: t.props & ~groups, ..t } }
+            x.transitions.retain { t => t.props != 0 }
+        }
+    }
+}
+
+const SHOWS_LOOK: u32 = 1
+const SHOWS_FRAME: u32 = 2
+const SHOWS_CONTENT: u32 = 4
+
+/// Gives `n` what its tracks say at this moment, on top of what it is without them. Leaves out the places whose bits are
+/// in `but`. Returns what of the node is another one then. `out` gets the attributes of an element that are.
+fn Actor.show(a: Actor, values: animate.Animator, but: u32, mut n: Node, mut out: Vec<Attr>) -> u32 {
+    let opacity = 1.0
+    let x = 0.0
+    let y = 0.0
+    let turn = 0.0
+    let across = 0.0
+    let along = 0.0
+    let sx = 1.0
+    let sy = 1.0
+    let look = a.look.clone()
+    let frame = a.frame
+    let stick = a.stick
+    let ink: Option<style.Color> = .None
+    let groups: u32 = 0
+    for t in a.tracks {
+        if but >> t.slot & 1 != 0 { continue }
+        let .Some(value) = values.value(t.source) else { continue }
+        groups |= t.prop.group()
+        if value is .Color(c) {
+            match t.prop {
+                .Background => look.bg = c
+                .BorderColor => { look.border_top = c; look.border_right = c; look.border_bottom = c; look.border_left = c }
+                .Color => ink = .Some(c)
+                .Attr => note_attr(mut n, t.name, .Color(c), mut out)
+                _ => {}
+            }
+            continue
+        }
+        let v = value.number()
+        if !v.is_finite() { continue }
+        match t.prop {
+            .Opacity => opacity *= v.clamp(0.0, 1.0)
+            .X => x += v
+            .Y => y += v
+            .Rotate => turn += v
+            .RotateX => across += v
+            .RotateY => along += v
+            .Scale => { sx *= v; sy *= v }
+            .ScaleX => sx *= v
+            .ScaleY => sy *= v
+            .RadiusTl => look.radius.tl = v.max(0.0)
+            .RadiusTr => look.radius.tr = v.max(0.0)
+            .RadiusBr => look.radius.br = v.max(0.0)
+            .RadiusBl => look.radius.bl = v.max(0.0)
+            .Left => frame.x = v
+            .Top => frame.y = v
+            .Width => frame.w = v.max(0.0)
+            .Height => frame.h = v.max(0.0)
+            .StickyTop => if stick is .Some(s) { stick = .Some(Stick { top: .Some(v), ..s }) }
+            .StickyLeft => if stick is .Some(s) { stick = .Some(Stick { left: .Some(v), ..s }) }
+            .Attr => note_attr(mut n, t.name, .Number(v), mut out)
+            .Background | .BorderColor | .Color | .Radius => {}
+        }
+    }
+    look.opacity *= opacity
+    let in_space = look.effects is .Some(e) && !e.view().depth.is_empty()
+    if in_space {
+        let more: Vec<style.Step> = []
+        if x != 0.0 { more.push(.MoveX(style.Offset { px: x })) }
+        if y != 0.0 { more.push(.MoveY(style.Offset { px: y })) }
+        if turn != 0.0 { more.push(.Rotate(turn)) }
+        if across != 0.0 { more.push(.RotateX(across)) }
+        if along != 0.0 { more.push(.RotateY(along)) }
+        if sx != 1.0 { more.push(.ScaleX(sx)) }
+        if sy != 1.0 { more.push(.ScaleY(sy)) }
+        if !more.is_empty() { look.effect { e => e.depth.append_move(more.clone()) } }
+    } else {
+        let t = look.transform
+        // Without an eye in front of it, what is turned in space is narrow.
+        look.transform = style.Transform {
+            x: t.x + x, y: t.y + y, rotate: t.rotate + turn
+            scale_x: t.scale_x * sx * (along * std.f64.PI / 180.0).cos(), scale_y: t.scale_y * sy * (across * std.f64.PI / 180.0).cos(), ..t
+        }
+    }
+    without_easing(mut look, groups)
+    let changed: u32 = if n.look == look { 0 } else { SHOWS_LOOK }
+    n.look = move look
+    if n.frame != frame || n.stick != stick { n.frame = frame; n.stick = stick; changed |= SHOWS_FRAME }
+    if ink is .Some(c) && n.repaint(c) { changed |= SHOWS_CONTENT }
+    changed
+}
+
+/// Draws all of a text in one color. Returns whether it had another one.
+priv fn Node.repaint(mut n: Node, c: style.Color) -> bool {
+    if !(n.content is .Text(t) && t.spans.any({ s => s.style.color != c })) { return false }
+    let was = std.mem.replace(mut n.content, .None)
+    n.content = match move was {
+        .Text(t) => {
+            let g = move t
+            for s in mut g.spans { s.style.color = c }
+            .Text(move g)
+        }
+        other => move other
+    }
+    n.stamp = 0
+    true
+}
+
+/// Sets an attribute of an element, and notes it in `out` if it was another one.
+priv fn note_attr(mut n: Node, name: str, move value: Value, mut out: Vec<Attr>) {
+    if !(n.content is .Native(e) && e.attrs.value(name) != value) { return }
+    let was = std.mem.replace(mut n.content, .None)
+    n.content = match move was {
+        .Native(e) => .Native((move e).with(name, value.clone()))
+        other => move other
+    }
+    out.push(Attr { name: name.clone(), value: move value })
+}
+
+/// Takes out the tracks whose values are gone. Returns whether there were any.
+priv fn Actor.drop_dead(mut a: Actor, values: animate.Animator) -> bool {
+    let count = a.tracks.len()
+    a.tracks.retain { t => values.has(t.source) }
+    a.tracks.len() != count
+}
+
+/// Whether a value of its tracks is another one than when this was last asked.
+priv fn Actor.has_news(mut a: Actor, values: animate.Animator) -> bool {
+    let news = false
+    for t in mut a.tracks {
+        let now = values.value(t.source)
+        let same = match (now, t.last) { (.Some(x), .Some(y)) => same_reading(x, y), (.None, .None) => true, _ => false }
+        if !same { t.last = now; news = true }
+    }
+    news
+}
+
+// ---- from one picture to the next ----
+
+/// Starts what the change from the last picture to `nodes` begins, puts what moves on top of `nodes`, and returns what has
+/// to change natively. `p` tells what became of the nodes that were there.
+fn Scene.stage<Msg: Storable>(mut s: Scene, mut nodes: Vec<Node>, p: Pairs, mut later: Vec<Later<Msg>>) -> Vec<Op> needs { Gauge } {
+    let m = std.mem.replace(mut s.mem.motion, Motions {})
+    m.redraw = false
+    m.dirty = false
+    m.now = s.mem.env.now
+    if m.is_idle() {
+        m.room = layout.Size { w: s.mem.env.width, h: s.mem.env.height }
+        s.mem.motion = move m
+        return changes(s.nodes, nodes, s.mem.index, p)
+    }
+    let env = s.mem.env
+    let out: Vec<Event> = []
+    m.drop_unused()
+    m.drop_gone(s.mem.index)
+    m.hear_ends(mut out)
+    let laid = m.take_layout(env)
+    m.obey(mut out, s.mem.index, env.reduced_motion)
+    let flying = s.share(mut m, mut nodes, p, mut out)
+    m.come_and_go(nodes, p, laid, flying, env.reduced_motion, mut out)
+    m.move_boxes(s.nodes, nodes, p, laid, flying)
+    m.lift(mut nodes)
+    // What takes no time is over at once, and the rest counts from here.
+    m.advance(env.now, false, mut out)
+    m.cast(nodes)
+    let ops: Vec<Op> = []
+    if env.can(CAN_MOTION) {
+        ops = changes(s.nodes, nodes, s.mem.index, p)
+        m.send_tracks(nodes, env.now, mut ops)
+    } else {
+        let unheard: Vec<Attr> = []
+        for a in mut m.actors {
+            let _ = a.has_news(m.values)
+            let _ = a.show(m.values, 0, mut nodes[a.at], mut unheard)
+        }
+        ops = changes(s.nodes, nodes, s.mem.index, p)
+    }
+    m.room = layout.Size { w: env.width, h: env.height }
+    m.dirty = false
+    m.tell(mut later, env.now)
+    // Those that are over at once are heard of right after this.
+    for e in move out {
+        if !s.hears_end(nodes, e.id) { continue }
+        s.mem.passed.push(move e)
+        s.mem.wake_at = .Some(env.now)
+    }
+    // Drawing read something that this update changed.
+    if m.redraw { s.mem.wants_frame = true }
+    m.hold(nodes)
+    m.may_leave = m.declared && nodes.any({ n => n.moves is .Some(b) && b.view().exit.is_some() && !n.leaves })
+    s.mem.motion = move m
+    move ops
+}
+
+/// Whether the node `id` wants to know when its motion ends.
+priv fn Scene.hears_end(s: Scene, nodes: Vec<Node>, id: u64) -> bool {
+    let .Some(i) = s.mem.index.lookup(id) else { return false }
+    i < nodes.len() && nodes[i].id == id && nodes[i].moves is .Some(m) && m.view().hears_end
+}
+
+/// Lets go of what belongs to nodes that are no longer there.
+priv fn Motions.drop_gone(mut m: Motions, index: Map<u64, u64>) {
+    let gone: Vec<u64> = [id for id in m.acting.keys_view() if !index.contains(id)]
+    for id in gone { for slot in [OWN, ONGOING, LAID] { if (m.acting.lookup(id) ?? 0) >> slot & 1 != 0 { m.release(id, slot) } } }
+    let landed: Vec<u64> = [id for id in m.flights.keys_view() if !index.contains(id)]
+    for id in landed { m.land(id) }
+    let ended: Vec<u64> = [id for id in m.ongoing.keys_view() if !index.contains(id)]
+    for id in ended { let _ = m.ongoing.remove(id) }
+}
+
+/// Brings everything to `now`: for a frame that is shown, or to see what is over.
+fn Motions.advance(mut m: Motions, now: f64, frame: bool, mut out: Vec<Event>) {
+    let t = if frame { m.values.tick_frame(now) } else { m.values.tick(now) }
+    if frame { m.last_frame = now }
+    if t.changed { m.dirty = true }
+    let animate.Tick { ended, .. } = move t
+    m.follow_ends(move ended, mut out)
+    if m.has_read_news() { m.redraw = true }
+}
+
+/// Finds the nodes that something moves, and what they are without it.
+priv fn Motions.cast(mut m: Motions, nodes: Vec<Node>) {
+    m.actors.clear()
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        if n.moves.is_none() && !m.acting.contains(n.id) && !m.flights.contains(n.id) && !m.is_morphing(n.id) { continue }
+        let tracks = m.tracks_of(n)
+        if tracks.is_empty() { continue }
+        m.actors.push(Actor { id: n.id, at: i, look: n.look.clone(), frame: n.frame, stick: n.stick, tracks: move tracks })
+    }
+}
+
+/// Starts and ends the motions of nodes that come, go, come back, or go on.
+priv fn Motions.come_and_go(mut m: Motions, nodes: Vec<Node>, p: Pairs, laid: LaidOut, flying: Set<u64>, reduced: bool, mut out: Vec<Event>) {
+    // How many of the children of each container come at once, and which of them each one is.
+    let turns = turns_of(nodes, { i => p.from[i] == NONE && !nodes[i].leaves && nodes[i].moves is .Some(x) && x.view().enter.is_some() })
+    for i in 1..nodes.len() {
+        let n = nodes[i]
+        if n.leaves || flying.contains(n.id) { continue }
+        let id = n.id
+        let anew = p.from[i] == NONE
+        let own: Option<view Moves> = if n.moves is .Some(b) { .Some(b.view()) } else { .None }
+        if anew {
+            // Another view with the same name starts from the beginning.
+            if m.acting.lookup(id) is .Some(slots) { for slot in [OWN, ONGOING, LAID] { if slots >> slot & 1 != 0 { m.release(id, slot) } } }
+            let _ = m.ongoing.remove(id)
+            m.land(id)
+            if own is .Some(x) && x.enter is .Some(play) {
+                let wait = turns.wait(nodes, i)
+                let late = Play { motion: play.motion.clone(), key: play.key, always: play.always }
+                late.motion.timing.delay += wait
+                m.perform(id, OWN, late, .Enter, reduced, mut out)
+            } else if laid.create is .Some(t) && p.from[n.up] != NONE {
+                m.fade(id, t, 1.0, .Create, mut out)
+            }
+        } else if m.ghosts.remove(id) {
+            // It was on its way out.
+            let slots = m.acting.lookup(id) ?? 0
+            if slots >> OWN & 1 != 0 {
+                let ms = if own is .Some(x) && x.enter is .Some(play) { play.motion.timing.ms } else { SETTLE_MS }
+                m.settle(id, OWN, ms, .Enter, mut out)
+            }
+            if slots >> LAID & 1 != 0 { m.settle(id, LAID, SETTLE_MS, .Create, mut out) }
+        }
+        let goes: Option<Play> = if own is .Some(x) && x.repeat is .Some(play) && (!reduced || play.always) { .Some(play.clone()) } else { .None }
+        let had = m.ongoing.lookup(id)
+        if goes is .Some(play) {
+            if had != .Some(play.key) {
+                m.perform(id, ONGOING, play, .Repeat, false, mut out)
+                m.ongoing.insert(id, play.key)
+            }
+        } else if had.is_some() {
+            let _ = m.ongoing.remove(id)
+            if reduced { m.release(id, ONGOING) } else { m.settle(id, ONGOING, SETTLE_MS, .Settle, mut out) }
+        }
+    }
+    let away = turns_of(nodes, { i => nodes[i].leaves && !m.ghosts.contains(nodes[i].id) })
+    for i in 1..nodes.len() {
+        let n = nodes[i]
+        if !n.leaves || nodes[n.up].leaves || m.ghosts.contains(n.id) { continue }
+        let _ = m.ghosts.insert(n.id)
+        let _ = m.ongoing.remove(n.id)
+        if (m.acting.lookup(n.id) ?? 0) >> ONGOING & 1 != 0 { m.release(n.id, ONGOING) }
+        m.land(n.id)
+        let play: Option<Play> = if n.moves is .Some(b) && b.view().exit is .Some(x) { .Some(x.clone()) } else { .None }
+        if play is .Some(x) { m.leave(n.id, x, away.wait(nodes, i), mut out) } else if laid.delete is .Some(t) { m.fade(n.id, t, 0.0, .Delete, mut out) } else { let _ = m.ghosts.remove(n.id); m.redraw = true }
+    }
+}
+
+/// Plays the way out of a node, from where it is if it has not yet come.
+priv fn Motions.leave(mut m: Motions, id: u64, play: Play, wait: f64, mut out: Vec<Event>) {
+    let base = channels_of(id, OWN)
+    let way = play.motion.clone()
+    way.timing.delay += wait
+    for t in mut way.tracks { if !t.frames.is_empty() && m.values.get(base + t.channel.index()) is .Some(x) { t.frames[0].value = x } }
+    m.values.play_motion(base + TIMELINE_AT, base, way, false)
+    m.begin_play(id, OWN, .Exit, mut out)
+    m.note_player(base + TIMELINE_AT, way.timeline(base, false))
+}
+
+/// Has a node come or go as a layout animation says: `to` is 1 or 0.
+fn Motions.fade(mut m: Motions, id: u64, t: animate.LayoutTransition, to: f64, how: How, mut out: Vec<Event>) {
+    let base = channels_of(id, LAID)
+    let key = base + (match t.property { .Opacity => animate.Channel.Opacity, .Scale => animate.Channel.Scale }).index()
+    if !m.values.has(key) { m.values.add(key, 1.0 - to) }
+    let one = animate.run(key, t.pace.driver(to))
+    m.values.play(base + TIMELINE_AT, one)
+    m.begin_play(id, LAID, how, mut out)
+    m.note_player(base + TIMELINE_AT, one)
+}
+
+/// The place of each child among those that `stagger` lets come or go together.
+priv struct Turns { place: Map<u64, (u64, u64)> }
+
+priv fn turns_of(nodes: Vec<Node>, counts: (u64) -> bool) -> Turns {
+    let place: Map<u64, (u64, u64)> = Map.new()
+    let many: Map<u64, u64> = Map.new()
+    for i in 1..nodes.len() {
+        let up = nodes[i].up
+        if !(nodes[up].moves is .Some(m) && m.view().stagger.is_some()) || !counts(i) { continue }
+        let n = many.lookup(up) ?? 0
+        place.insert(i, (n, 0))
+        many.insert(up, n + 1)
+    }
+    let keys = place.keys()
+    for i in keys { place.insert(i, ((place.lookup(i) ?? (0, 0)).0, many.lookup(nodes[i].up) ?? 0)) }
+    Turns { place: move place }
+}
+
+/// How long the node at `i` waits for the others.
+priv fn Turns.wait(t: Turns, nodes: Vec<Node>, i: u64) -> f64 {
+    let .Some(at) = t.place.lookup(i) else { return 0.0 }
+    let .Some(m) = nodes[nodes[i].up].moves else { return 0.0 }
+    let .Some(s) = m.view().stagger else { return 0.0 }
+    s.gap * animate.stagger_gaps(at.0, at.1, s.from).min(s.most.to_f64())
+}
+
+// ---- without the app ----
+
+/// Brings what moves to the time of `env.now`. `frame` says that the host shows a frame for it.
+fn Scene.step_motions<Msg: Storable>(mut s: Scene, frame: bool, mut later: Vec<Later<Msg>>) {
+    if !s.mem.motion.values.animating() { return }
+    let now = s.mem.env.now
+    let due = s.mem.motion.deadline(now) is .Some(t) && t <= now
+    if frame && !due && s.mem.motion.values.frame_rate() is .Some(hz) && now - s.mem.motion.last_frame < 1000.0 / hz - 1.0 { return }
+    if !frame && !due && !s.mem.env.can(CAN_MOTION) { return }
+    let m = std.mem.replace(mut s.mem.motion, Motions {})
+    let out: Vec<Event> = []
+    m.advance(now, frame, mut out)
+    m.tell(mut later, now)
+    s.mem.motion = move m
+    for e in move out { if s.hears_end(s.nodes, e.id) { s.mem.passed.push(move e) } }
+}
+
+/// When something is over that somebody waits for, or a curve has to go on.
+fn Motions.deadline(m: Motions, now: f64) -> Option<f64> { sooner(m.values.deadline(now), m.renew_at) }
+
+/// Brings the native views to where everything is now, without drawing or laying out anything.
+fn Scene.restage(mut s: Scene) -> Vec<Op> {
+    let ops: Vec<Op> = []
+    if !s.mem.motion.dirty { return move ops }
+    let m = std.mem.replace(mut s.mem.motion, Motions {})
+    m.dirty = false
+    let can = s.mem.env.can(CAN_MOTION)
+    for a in mut m.actors {
+        // What is over has no values any more.
+        let fewer = a.drop_dead(m.values)
+        if can || !a.has_news(m.values) && !fewer { continue }
+        let set: Vec<Attr> = []
+        let changed = a.show(m.values, 0, mut s.nodes[a.at], mut set)
+        if changed & SHOWS_LOOK != 0 { ops.push(.Look { at: a.at }) }
+        if changed & SHOWS_FRAME != 0 { ops.push(.Frame { at: a.at }) }
+        if changed & SHOWS_CONTENT != 0 { ops.push(.Content { at: a.at }) }
+        if !set.is_empty() { ops.push(.Attrs { at: a.at, set: move set }) }
+    }
+    m.actors.retain { a => !a.tracks.is_empty() }
+    if can { m.send_tracks(s.nodes, s.mem.env.now, mut ops) }
+    s.mem.motion = move m
+    move ops
+}
+
+/// Whether a frame is needed for what moves: not if the host plays it, if nobody looks, or if none of it can be seen.
+fn Memory.needs_motion_frame(m: Memory) -> bool {
+    let a = m.motion.values
+    if !a.animating() || m.env.background { return false }
+    for r in m.motion.read { if a.in_motion(r.0) { return true } }
+    if m.env.can(CAN_MOTION) { return false }
+    for x in m.motion.actors { if x.tracks.any({ t => a.in_motion(t.source) }) && m.is_in_sight(x) { return true } }
+    false
+}
+
+/// How far beyond the edge of what shows a node still counts as in sight, as motions bring it from there.
+priv const NEARBY: f64 = 200.0
+
+/// Whether something of a node may be seen: it is not hidden, and in what every box around it shows.
+priv fn Memory.is_in_sight(m: Memory, a: Actor) -> bool {
+    if a.at >= m.places.len() || m.places[a.at].id != a.id { return true }
+    let r = m.bounds_at(a.at)
+    let up = a.at
+    while up != NONE {
+        if m.places[up].hidden { return false }
+        if up != a.at && m.places[up].clips && !near(r, m.bounds_at(up)) { return false }
+        up = m.places[up].up
+    }
+    near(r, layout.Rect { w: m.env.width, h: m.env.height })
+}
+
+priv fn near(r: layout.Rect, page: layout.Rect) -> bool {
+    r.x < page.x + page.w + NEARBY && r.x + r.w > page.x - NEARBY && r.y < page.y + page.h + NEARBY && r.y + r.h > page.y - NEARBY
+}
+
+/// How many frames a second what moves needs, `.None` for as many as the screen shows. For hosts that can save some.
+pub fn Session.frame_rate<S, Msg>(a: Session<S, Msg>) -> Option<f64> { if a.scene.mem.wants_frame { .None } else { a.scene.mem.motion.values.frame_rate() } }
+
+/// What `on` gets for an update.
+fn Memory.cx<Msg>(m: Memory) -> Cx<Msg> {
+    let cx = Cx.new<Msg>(m.env, m.regional())
+    cx.known = m.motion.known()
+    move cx
+}
+
+/// Takes the times out of a look for a user who wants less motion, so that every host has its changes at once. What goes on by
+/// itself is the host's to stop.
+fn Node.stand_still(mut n: Node) { without_easing(mut n.look, 0xffffffff) }

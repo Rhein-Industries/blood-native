@@ -1,0 +1,588 @@
+// Ported in part from nsh crates/nsh-core/src/core/{follow,shared,shared_layout,layout_scope}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Boxes that move because the layout did, and those that take their place from another node: one that follows
+/// another, and shared elements, where one view grows out of another one that it takes the place of.
+///
+///     // in the list
+///     v.shared("photo", "photo-${p.id}")
+///     // on the page that opens in place of it
+///     v.shared("large", "photo-${p.id}")
+///
+/// Hosts know nothing of all this. They get frames, or curves of them.
+namespace native
+
+// ---- layouts that move ----
+
+/// How the change at hand moves the layout.
+struct LaidOut {
+    create: Option<animate.LayoutTransition> = .None
+    delete: Option<animate.LayoutTransition> = .None
+    update: Option<animate.Pace> = .None
+    /// The nodes whose changes move, each with its pace.
+    parts: Vec<(u64, animate.Pace)> = []
+}
+
+/// Whether what the layout changes moves in this update: not after the window got another size, nor for a user who wants less
+/// motion.
+priv fn Motions.may_glide(m: Motions, env: Env) -> bool { !env.reduced_motion && (m.room == (layout.Size {}) || m.room == (layout.Size { w: env.width, h: env.height })) }
+
+/// Whether nodes that are gone fade out in this update.
+fn Motions.deletes(m: Motions, env: Env) -> bool {
+    m.may_glide(env) && m.asks.any({ x => x is .Layout { of: 0, animation } && animation.delete.is_some() })
+}
+
+/// Takes out what was asked for the layout. An animation of all of it goes before those of parts.
+fn Motions.take_layout(mut m: Motions, env: Env) -> LaidOut {
+    let out = LaidOut {}
+    let glides = m.may_glide(env)
+    let rest: Vec<Order> = []
+    for x in move std.mem.take(mut m.asks) {
+        match move x {
+            .Layout { of, animation } => if glides {
+                let animate.LayoutAnimation { create, update, delete } = move animation
+                if of == 0 {
+                    out.create = move create
+                    out.update = move update
+                    out.delete = move delete
+                } else if move update is .Some(p) { out.parts.push((of, move p)) }
+            }
+            other => rest.push(move other)
+        }
+    }
+    m.asks = move rest
+    move out
+}
+
+/// The nodes whose frames a change of the node at `of` moves: it and what is in it, the children of all that is around it,
+/// and what is in those of them that got another size.
+priv fn touched_by(old: Vec<Node>, nodes: Vec<Node>, p: Pairs, of: u64) -> Vec<bool> {
+    let around: Vec<bool> = Vec.filled(nodes.len(), false)
+    let up = of
+    while up != 0 { up = nodes[up].up; around[up] = true }
+    let out: Vec<bool> = Vec.filled(nodes.len(), false)
+    for i in 1..nodes.len() {
+        let u = nodes[i].up
+        let j = p.from[u]
+        let resized = j != NONE && (old[j].frame.w != nodes[u].frame.w || old[j].frame.h != nodes[u].frame.h)
+        out[i] = i == of || around[u] || out[u] && (resized || is_in(nodes, u, of))
+    }
+    move out
+}
+
+priv fn is_in(nodes: Vec<Node>, at: u64, of: u64) -> bool {
+    let i = at
+    while i > of { i = nodes[i].up }
+    i == of
+}
+
+/// The box of a node on its way, as it is seen now.
+priv fn Motions.box_now(m: Motions, id: u64) -> Option<layout.Rect> {
+    if !m.flights.contains(id) { return .None }
+    let at = [m.values.number(side_key(id, i)) for i in 0..4u64]
+    .Some(layout.Rect { x: at[0], y: at[1], w: at[2].max(0.0), h: at[3].max(0.0) })
+}
+
+/// Sends the boxes on their way that the layout put elsewhere, and ends the ways that lead to where no box is any more.
+/// `flying` are those of shared elements.
+fn Motions.move_boxes(mut m: Motions, old: Vec<Node>, nodes: Vec<Node>, p: Pairs, laid: LaidOut, flying: Set<u64>) {
+    if laid.update.is_none() && laid.parts.is_empty() && m.flights.is_empty() && m.turned.is_empty() { return }
+    // What a node had without what moved it.
+    let own: Map<u64, layout.Rect> = Map.new()
+    for a in m.actors { own.insert(a.id, a.frame) }
+    let parts: Vec<(Vec<bool>, u64)> = []
+    for k in 0..laid.parts.len() { for i in 1..nodes.len() { if nodes[i].id == laid.parts[k].0 { parts.push((touched_by(old, nodes, p, i), k)) } } }
+    let turned = std.mem.take(mut m.turned)
+    for i in 1..nodes.len() {
+        let j = p.from[i]
+        let n = nodes[i]
+        if j == NONE || n.leaves || flying.contains(n.id) { continue }
+        let was = own.lookup(n.id) ?? old[j].frame
+        let same = match m.flights.lookup(n.id) { .Some(f) => f.to == n.frame, .None => was == n.frame }
+        if same { continue }
+        let pace: Option<animate.Pace> = .None
+        if n.moves is .Some(b) && b.view().follows.is_some() {
+            // Only another node to follow is a way to go. Else it stays where that one is.
+            if turned.contains(n.id) && b.view().follows is .Some(f) { pace = f.pace.clone() }
+        } else if laid.update is .Some(x) { pace = .Some(x.clone()) } else {
+            for (inside, k) in parts { if inside[i] { pace = .Some(laid.parts[k].1.clone()) } }
+        }
+        let from = m.box_now(n.id) ?? was
+        if pace is .Some(x) && (from.w > 0.0 || from.h > 0.0) && from != n.frame { m.fly(n.id, from, n.frame, x.driver(1.0)) } else { m.land(n.id) }
+    }
+}
+
+// ---- views that are gone and still to be seen ----
+
+/// The place behind the node at `at` and everything declared inside it.
+priv fn past(nodes: Vec<Node>, at: u64) -> u64 {
+    let end = at + 1
+    while end < nodes.len() && nodes[end].up >= at { end += 1 }
+    end
+}
+
+/// Puts nodes that are no longer declared back into `nodes` where they were, if they have a way to leave: as they were on
+/// screen, out of the layout, and for nobody to press or hear.
+fn Scene.graft(s: Scene, mut nodes: Vec<Node>, mut index: Map<u64, u64>) {
+    let m = s.mem.motion
+    let deletes = m.deletes(s.mem.env)
+    if s.nodes.is_empty() || !m.may_leave && m.ghosts.is_empty() && !deletes { return }
+    let old = s.nodes
+    // The last child of each old container that stays, by its new place.
+    let last: Vec<u64> = Vec.filled(old.len(), NONE)
+    let back: Vec<(u64, u64, u64)> = []
+    let i: u64 = 1
+    while i < old.len() {
+        let o = old[i]
+        if index.lookup(o.id) is .Some(j) {
+            if nodes[nodes[j].up].id == old[o.up].id { last[o.up] = j }
+            i += 1
+            continue
+        }
+        let end = past(old, i)
+        let goes = if o.leaves { m.ghosts.contains(o.id) } else {
+            let own: Option<bool> = if o.moves is .Some(b) && b.view().exit is .Some(x) { .Some(x.always) } else { .None }
+            let still = s.mem.env.reduced_motion && own != .Some(true)
+            !still && (own.is_some() || deletes) && o.frame.w > 0.0 && o.frame.h > 0.0 && !o.look.hidden
+        }
+        if goes && index.lookup(old[o.up].id) is .Some(up) { back.push((if last[o.up] == NONE { up + 1 } else { past(nodes, last[o.up]) }, i, up)) }
+        i = end
+    }
+    s.insert_back(mut nodes, mut index, move back)
+}
+
+/// Puts old nodes into `nodes`: each before the place, from the old place, into the node at the third.
+priv fn Scene.insert_back(s: Scene, mut nodes: Vec<Node>, mut index: Map<u64, u64>, move back: Vec<(u64, u64, u64)>) {
+    let m = s.mem.motion
+    if back.is_empty() { return }
+    let back = move back
+    back.sort_by { a, b => a.0.cmp(b.0) }
+    let bases: Map<u64, u64> = Map.new()
+    for k in 0..m.actors.len() { bases.insert(m.actors[k].id, k) }
+    let all = std.mem.take(mut nodes)
+    let count = all.len()
+    let moved: Vec<u64> = Vec.filled(count, 0)
+    let k: u64 = 0
+    let at: u64 = 0
+    for n in move all {
+        while k < back.len() && back[k].0 == at { s.put_back(mut nodes, back[k].1, moved[back[k].2], bases); k += 1 }
+        moved[at] = nodes.len()
+        let one = move n
+        one.up = moved[one.up]
+        nodes.push(move one)
+        at += 1
+    }
+    while k < back.len() { s.put_back(mut nodes, back[k].1, moved[back[k].2], bases); k += 1 }
+    index.clear()
+    for j in 0..nodes.len() { index.insert(nodes[j].id, j) }
+}
+
+/// Adds the old node at `from` and all in it behind `nodes`, as something that leaves the node at `up`.
+priv fn Scene.put_back(s: Scene, mut nodes: Vec<Node>, from: u64, up: u64, bases: Map<u64, u64>) {
+    let first = nodes.len()
+    for i in from..past(s.nodes, from) {
+        let n = s.nodes[i].clone()
+        let was_gone = n.leaves
+        if bases.lookup(n.id) is .Some(k) {
+            let a = s.mem.motion.actors[k]
+            n.look = a.look.clone()
+            n.frame = a.frame
+            n.stick = a.stick
+            // What it follows is about to be forgotten, so it stays as it is seen. The motion on the way out goes on.
+            if !was_gone { let _ = a.show(s.mem.motion.values, if i == from { 1u32 << OWN | 1u32 << LAID } else { 0 }, mut n, mut Vec<Attr>.new()) }
+        }
+        n.up = if i == from { up } else { first + (n.up - from) }
+        if n.whole is .Some(w) {
+            n.content = .Text(w.view().text.clone())
+            n.stamp = w.view().stamp
+        }
+        n.whole = .None
+        n.wants = if n.parent == 0 || i == from { NO_POINTER | PASSIVE | DISABLED } else { 0 }
+        n.touch = Touch {}
+        n.menu = []
+        n.carry = .None
+        n.leaves = true
+        if i == from {
+            n.access.hidden = true
+            if !was_gone {
+                let b = if n.parent == 0 { layout.Sides {} } else { s.nodes[s.nodes[i].up].border }
+                n.free_box(b.left, b.top)
+            }
+        }
+        // Only the way out of the outermost counts from here.
+        n.moves = if i == from && !was_gone && n.moves is .Some(b) && b.view().exit is .Some(x) { .Some(Box.new(Moves { exit: .Some(x.clone()) })) } else { .None }
+        n.anchor = .None
+        nodes.push(move n)
+    }
+}
+
+/// Takes the box out of the layout and leaves it where it is.
+priv fn Node.free_box(mut n: Node, left: f64, top: f64) {
+    let f = n.frame
+    n.box.position = .Absolute
+    n.box.inset = layout.Edges { left: .Px(f.x - left), top: .Px(f.y - top), right: .Auto, bottom: .Auto }
+    n.box.margin = layout.Edges {}
+    n.box.width = .Px(f.w)
+    n.box.height = .Px(f.h)
+    n.box.min_width = .Auto
+    n.box.min_height = .Auto
+    n.box.max_width = .Auto
+    n.box.max_height = .Auto
+    n.box.fit_width = .None
+    n.box.fit_height = .None
+    n.box.aspect = .None
+    n.box.content_box = false
+    n.box.fixed = false
+}
+
+// ---- a view that follows another one ----
+
+/// The node that a view follows, and how it gets from one to the next.
+struct Follows { target: u64, pace: Option<animate.Pace> }
+
+/// Lays the node called `key` along the node `target`, wherever that is in the same container: the mark under the open tab,
+/// the box behind what is chosen. In a column it is as high as that and beside it, otherwise as wide and above or below, less
+/// its own margins; across, its style says where it is. So give it a place of its own, as in
+/// `style.new().absolute().bottom(0.0).h(2.0)`.
+///
+///     v.follow("mark", v.id_of("tab-${s.open}"), .Some(animate.spring_pace(style.spring(280.0).with_ratio(0.85))))
+///
+/// To another node it goes at `pace`, or at once without one and for less motion. Where that one moves, it is
+/// there with it. Without a `target`, or while none of that shows, its style alone says where it is.
+pub fn View.follow<Msg>(mut v: View<Msg>, key: str, target: Option<u64>, pace: Option<animate.Pace> = .None) {
+    let .Some(id) = v.meant(key) else { return }
+    let f = Follows { target: target ?? 0, pace: pace.clone() }
+    v.move_of(id) { mut m => m.follows = .Some(f.clone()) }
+}
+
+/// Places what follows others, once the layout is known.
+fn Scene.place_followers(mut s: Scene, mut nodes: Vec<Node>) {
+    if !s.mem.motion.declared && s.mem.motion.followed.is_empty() { return }
+    let now: Map<u64, u64> = Map.new()
+    for i in 1..nodes.len() {
+        let .Some(kept) = nodes[i].moves else { continue }
+        let .Some(f) = kept.view().follows else { continue }
+        let target = f.target
+        let id = nodes[i].id
+        if nodes[i].look.hidden || target == 0 { continue }
+        let .Some(at) = s.mem.index.lookup(target) else { continue }
+        if at >= nodes.len() || nodes[at].id != target || at == i { continue }
+        let up = nodes[i].up
+        s.mem.follow_around(at)
+        let .Some(r) = s.mem.frame_in(at, up) else { continue }
+        let b = nodes[i].box
+        let of = nodes[up].frame.w - nodes[up].border.left - nodes[up].border.right
+        let g = nodes[i].frame
+        if nodes[up].box.dir is .Column | .ColumnReverse {
+            g.y = r.y + points(b.margin.top, of)
+            g.h = (r.h - points(b.margin.top, of) - points(b.margin.bottom, of)).max(0.0)
+        } else {
+            g.x = r.x + points(b.margin.left, of)
+            g.w = (r.w - points(b.margin.left, of) - points(b.margin.right, of)).max(0.0)
+        }
+        nodes[i].frame = g
+        s.mem.places[i].frame = g
+        now.insert(id, target)
+        if s.mem.motion.followed.lookup(id) is .Some(was) && was != target { let _ = s.mem.motion.turned.insert(id) }
+    }
+    s.mem.motion.followed = move now
+}
+
+/// The box of the node at `at` inside of the one at `around`, as far as what scrolls between them shows it.
+priv fn Memory.frame_in(m: Memory, at: u64, around: u64) -> Option<layout.Rect> {
+    let r = m.places[at].frame
+    if m.places[at].hidden { return .None }
+    let up = m.places[at].up
+    while up != around {
+        if up == NONE || m.places[up].hidden { return .None }
+        r = m.moved_by(up, r)
+        let f = m.places[up].frame
+        if m.places[up].kind == .Scroll {
+            let x = r.x.max(f.x)
+            let y = r.y.max(f.y)
+            r = layout.Rect { x, y, w: (r.x + r.w).min(f.x + f.w) - x, h: (r.y + r.h).min(f.y + f.h) - y }
+            if r.w < 0.0 || r.h < 0.0 { return .None }
+        }
+        up = m.places[up].up
+    }
+    // The container's own scrolling moves both alike.
+    .Some(r)
+}
+
+// ---- shared elements ----
+
+/// What a node shares its name for.
+struct Shared { name: str, bounds: bool, resize: animate.SharedResize, pace: animate.Pace }
+
+/// How a shared element moves.
+pub struct SharedOptions {
+    pub pace: animate.Pace = animate.Pace {}
+    /// How what is in it follows while it changes its size.
+    pub resize: animate.SharedResize = .Layout
+    /// The two are only the bounds of something: their box moves, and what the old one shows fades into what the new one does.
+    /// Without it the new one alone is seen from the start, for a picture that is the same in both.
+    pub bounds: bool = false
+}
+
+/// Says that the node called `key` is the same thing as others of this `name`. When one of them takes the place of another in
+/// an update, it starts where that one was and as large as it was, and moves to its own place, with its corners. It
+/// goes for a row that opens, for the two sides of an `if`, and for pages over each other: there the one on the page in
+/// front counts, and it flies back when that page goes.
+///
+/// One that nobody saw, because it was scrolled away or hidden, leads nowhere, and for less motion the new one is there at
+/// once. What scrolls or cuts around the new one cuts it on its way, too.
+pub fn View.shared<Msg>(mut v: View<Msg>, key: str, name: str, move options: SharedOptions = SharedOptions {}) {
+    let .Some(id) = v.meant(key) else { return }
+    let s = Shared { name: name.clone(), bounds: options.bounds, resize: options.resize, pace: options.pace.clone() }
+    v.move_of(id) { mut m => m.shared = .Some(s.clone()) }
+}
+
+/// Lets names that `shared` gives inside of the container being filled count only among those in a container of the same
+/// `scope`: for two lists that show the same things.
+pub fn View.shared_scope<Msg>(mut v: View<Msg>, scope: str) {
+    let id = v.here()
+    v.move_of(id) { mut m => m.scope = .Some(scope.clone()) }
+}
+
+/// Gives up the names of the shared elements in the container being filled, as of a page that is on its way out: another
+/// node with such a name has it from now on, and starts from there.
+pub fn View.give_up_shared<Msg>(mut v: View<Msg>) {
+    let id = v.here()
+    v.move_of(id) { mut m => m.gives_up = true }
+}
+
+/// The node that has a shared name, and what it looks like.
+struct Holding { id: u64, rect: layout.Rect = layout.Rect {}, radius: style.Corners = style.Corners {}, seen: bool = false, covers: bool = false }
+
+/// The nodes that have shared names now, by a number for name and scope. Of several with one it is the last.
+priv fn sharers(nodes: Vec<Node>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    let off: Vec<bool> = Vec.with_capacity(nodes.len())
+    let scopes: Vec<u64> = Vec.with_capacity(nodes.len())
+    for i in 0..nodes.len() {
+        let n = nodes[i]
+        let gone = n.look.hidden || n.leaves || i > 0 && off[n.up]
+        let scope = if i == 0 { 0 } else { scopes[n.up] }
+        if n.moves is .Some(b) {
+            let m = b.view()
+            if m.gives_up { gone = true }
+            if m.scope is .Some(name) { scope = child_id(ROOT, name, 0) }
+            if m.shared is .Some(x) && !gone { out.insert(child_id(scope, x.name, 0), i) }
+        }
+        off.push(gone)
+        scopes.push(scope)
+    }
+    move out
+}
+
+/// Whether nothing behind the box shows through it.
+priv fn covers(n: Node) -> bool {
+    n.look.bg.rgba & 0xff == 0xff && n.look.opacity == 1.0 && n.look.blur == 0.0 && n.look.transform == (style.Transform {}) && n.look.effects.is_none()
+}
+
+/// Remembers where shared elements are in the picture that is about to be replaced.
+fn Scene.note_holders(mut s: Scene) {
+    if s.mem.motion.holders.is_empty() { return }
+    for key in s.mem.motion.holders.keys() {
+        let .Some(h) = s.mem.motion.holders.lookup(key) else { continue }
+        let .Some(i) = s.find(h.id) else { continue }
+        let r = s.mem.bounds_at(i)
+        // On its way it is somewhere else than where the layout has it.
+        if s.mem.motion.box_now(h.id) is .Some(b) {
+            let f = s.mem.places[i].frame
+            r = layout.Rect { x: r.x + b.x - f.x, y: r.y + b.y - f.y, w: b.w, h: b.h }
+        }
+        h.rect = r
+        h.seen = r.w > 0.0 && r.h > 0.0 && s.mem.shows_some(i, r)
+        s.mem.motion.holders.insert(key, h)
+    }
+}
+
+/// Whether anything of a box shows that is at `r` in the window.
+priv fn Memory.shows_some(m: Memory, at: u64, r: layout.Rect) -> bool {
+    let up = m.places[at].up
+    let window = layout.Rect { w: m.env.width, h: m.env.height }
+    if !meets(r, window) { return false }
+    while up != NONE {
+        if m.places[up].hidden || m.places[up].clips && !meets(r, m.bounds_at(up)) { return false }
+        up = m.places[up].up
+    }
+    true
+}
+priv fn meets(a: layout.Rect, b: layout.Rect) -> bool { a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y }
+
+/// Remembers who has the shared names in the picture that is shown from now on.
+fn Motions.hold(mut m: Motions, nodes: Vec<Node>) {
+    if !m.declared { m.holders.clear(); return }
+    let now: Map<u64, Holding> = Map.new()
+    let all = sharers(nodes)
+    for key in all.keys_view() {
+        let .Some(i) = all.lookup(key) else { continue }
+        // Its own look, without what moves it.
+        let radius = nodes[i].look.radius
+        for a in m.actors { if a.at == i { radius = a.look.radius } }
+        now.insert(key, Holding { id: nodes[i].id, radius, covers: covers(nodes[i]) })
+    }
+    m.holders = move now
+}
+
+/// The nodes that take a shared name over from another one, as places of both: the new one and what had it.
+priv fn Motions.handovers(m: Motions, nodes: Vec<Node>, reduced: bool) -> Vec<(u64, Holding)> {
+    let out: Vec<(u64, Holding)> = []
+    if m.holders.is_empty() || reduced { return move out }
+    let all = sharers(nodes)
+    for key in all.keys_view() {
+        let .Some(i) = all.lookup(key) else { continue }
+        if m.holders.lookup(key) is .Some(h) && h.id != nodes[i].id && h.seen { out.push((i, h)) }
+    }
+    move out
+}
+
+/// Puts what a shared element showed that is gone behind the one that takes its place, where bounds are shared, to fade there.
+fn Scene.graft_shared(s: Scene, mut nodes: Vec<Node>, mut index: Map<u64, u64>) {
+    let m = s.mem.motion
+    if m.holders.is_empty() || !m.declared { return }
+    let back: Vec<(u64, u64, u64)> = []
+    for (i, h) in m.handovers(nodes, s.mem.env.reduced_motion) {
+        if !(nodes[i].moves is .Some(b) && b.view().shared is .Some(x) && x.bounds) || index.contains(h.id) { continue }
+        if s.find(h.id) is .Some(j) { back.push((past(nodes, i), j, nodes[i].up)) }
+    }
+    s.insert_back(mut nodes, mut index, move back)
+}
+
+/// Starts the ways of shared elements. Returns all nodes that move because of them.
+fn Scene.share(s: Scene, mut m: Motions, mut nodes: Vec<Node>, p: Pairs, mut out: Vec<Event>) -> Set<u64> needs { Gauge } {
+    let flying: Set<u64> = Set.new()
+    for (i, h) in m.handovers(nodes, s.mem.env.reduced_motion) {
+        let .Some(kept) = nodes[i].moves else { continue }
+        let .Some(x) = kept.view().shared else { continue }
+        let (bounds, resize, pace) = (x.bounds, x.resize, x.pace.clone())
+        let id = nodes[i].id
+        let to = nodes[i].frame
+        let r = s.mem.bounds_at(i)
+        let zoom = if to.w > 0.0 && r.w > 0.0 { r.w / to.w } else { 1.0 }
+        // Where the old one was, in the box that the new one is in.
+        let from = layout.Rect { x: to.x + (h.rect.x - r.x) / zoom, y: to.y + (h.rect.y - r.y) / zoom, w: h.rect.w / zoom, h: h.rect.h / zoom }
+        if p.from[i] == NONE { for slot in [OWN, ONGOING, LAID] { if (m.acting.lookup(id) ?? 0) >> slot & 1 != 0 { m.release(id, slot) } } }
+        m.fly(id, from, to, pace.driver(1.0))
+        m.morph(id, h.radius, nodes[i].look.radius)
+        let _ = flying.insert(id)
+        let _ = m.lifted.insert(id)
+        match resize {
+            .Layout => if from.w != to.w || from.h != to.h {
+                for (j, start) in s.inside_at(nodes, i, layout.Size { w: from.w, h: from.h }) {
+                    let end = nodes[j].frame
+                    let own = if nodes[j].kind == .Text { beside(start, end, nodes[j]) } else { start }
+                    if own == end { continue }
+                    m.fly(nodes[j].id, own, end, pace.driver(1.0))
+                    let _ = flying.insert(nodes[j].id)
+                }
+            }
+            .Clip | .Scale => {
+                nodes[i].look.clip = true
+                m.cut.insert(id, resize)
+                if resize == .Scale { for j in i + 1..past(nodes, i) { if nodes[j].up == i { m.scale_with(id, nodes[j], from, to); let _ = flying.insert(nodes[j].id) } } }
+            }
+        }
+        let old = s.mem.index.lookup(h.id)
+        if old is .Some(j) && nodes[j].leaves {
+            // What the old one shows goes along on top, and is gone at the end.
+            let ghost = nodes[j].id
+            m.ghosts.insert(ghost)
+            m.fly(ghost, from, to, pace.driver(1.0))
+            nodes[j].look.clip = true
+            let _ = m.lifted.insert(ghost)
+            let _ = flying.insert(ghost)
+            m.fade(ghost, animate.LayoutTransition { pace: pace.clone() }, 0.0, .Delete, mut out)
+            if !(h.covers && covers(nodes[i])) { m.fade(id, animate.LayoutTransition { pace: pace.clone() }, 1.0, .Create, mut out) }
+        } else if old is .Some(j) {
+            // It is still there, on a page behind this one or further up in a list, and must not be seen twice.
+            m.veil(nodes[j].id, id)
+        }
+    }
+    move flying
+}
+
+/// A text keeps the size that it has in the end, so that its lines do not break anew: only its place moves, by the edge that
+/// it lines up with.
+priv fn beside(start: layout.Rect, end: layout.Rect, n: Node) -> layout.Rect {
+    let by = match n.content { .Text(t) => match t.align { .Center => 0.5, .End | .Right => 1.0, _ => 0.0 }, _ => 0.0 }
+    layout.Rect { x: start.x + (start.w - end.w) * by, y: start.y, w: end.w, h: end.h }
+}
+
+/// The names of the values for corners, in the order of `Prop.RadiusTl` and so on.
+priv const CORNERS: [str; 4] = ["tl", "tr", "br", "bl"]
+priv fn corner_key(id: u64, i: u64) -> u64 { child_id(id, CORNERS[i], CHANNELS_END) }
+priv const CHANNELS_END: u64 = 0xffffffffffffffee
+
+/// Has the corners of a node on its way change with it.
+priv fn Motions.morph(mut m: Motions, id: u64, from: style.Corners, to: style.Corners) {
+    if from == to { return }
+    let .Some(f) = m.flights.lookup(id) else { return }
+    let a = [from.tl, from.tr, from.br, from.bl]
+    let b = [to.tl, to.tr, to.br, to.bl]
+    for i in 0..4u64 { m.values.map(corner_key(id, i), f.p, animate.numbers([0.0, 1.0], [a[i], b[i]]).extended()) }
+    let _ = m.morphs.insert(id)
+}
+
+/// Has a child of a node on its way keep the shape that it has in the end, scaled to the width of the node.
+priv fn Motions.scale_with(mut m: Motions, id: u64, child: Node, from: layout.Rect, to: layout.Rect) {
+    let .Some(f) = m.flights.lookup(id) else { return }
+    if to.w <= 0.0 { return }
+    let base = channels_of(child.id, LAID)
+    let k = from.w / to.w
+    let c = child.frame
+    // Scaled about its middle it has to be moved to where the scaled picture has that.
+    let (mx, my) = (c.x + c.w / 2.0, c.y + c.h / 2.0)
+    let shift = layout.Point { x: mx * k - mx, y: my * k - my + (from.h - to.h * k) / 2.0 }
+    let ends: Vec<(animate.Channel, f64, f64)> = [(.X, shift.x, 0.0), (.Y, shift.y, 0.0), (.Scale, k, 1.0)]
+    for (channel, a, b) in ends { m.values.map(base + channel.index(), f.p, animate.numbers([0.0, 1.0], [a, b]).extended()) }
+    m.acting.insert(child.id, (m.acting.lookup(child.id) ?? 0) | 1u32 << LAID)
+    m.scaled.push((id, child.id))
+}
+
+/// Hides the node `id` until the way of `by` is over.
+priv fn Motions.veil(mut m: Motions, id: u64, by: u64) {
+    let key = channels_of(id, LAID) + animate.Channel.Opacity.index()
+    m.values.add(key, 0.0)
+    m.acting.insert(id, (m.acting.lookup(id) ?? 0) | 1u32 << LAID)
+    m.veiled.push((id, by))
+}
+
+/// Undoes what belongs to the way of a shared element that is over.
+fn Motions.land_shared(mut m: Motions, id: u64) {
+    if m.morphs.remove(id) { for i in 0..4u64 { m.values.remove(corner_key(id, i)) } }
+    let shown: Vec<u64> = [x.0 for x in m.veiled if x.1 == id]
+    m.veiled.retain { x => x.1 != id }
+    for other in shown { m.release(other, LAID) }
+    let straight: Vec<u64> = [x.1 for x in m.scaled if x.0 == id]
+    m.scaled.retain { x => x.0 != id }
+    for other in straight { m.release(other, LAID) }
+    // What lay in front of others for that goes back, and nothing is cut any more.
+    if m.lifted.remove(id) { m.redraw = true }
+    let _ = m.cut.remove(id)
+}
+
+fn Motions.is_morphing(m: Motions, id: u64) -> bool { m.morphs.contains(id) }
+
+fn Motions.add_morphs(m: Motions, id: u64, mut out: Vec<Tracked>) {
+    if !m.morphs.contains(id) { return }
+    let props = [Prop.RadiusTl, .RadiusTr, .RadiusBr, .RadiusBl]
+    for i in 0..4u64 { out.push(Tracked { prop: props[i], slot: LAID, source: corner_key(id, i) }) }
+}
+
+/// In front of everything beside it. One more is left for a sticky node: see `Node.depth`.
+priv const IN_FRONT: i32 = 0x3fffffff
+
+/// Puts shared elements on their way in front, with all that they are in.
+fn Motions.lift(m: Motions, mut nodes: Vec<Node>) {
+    if m.lifted.is_empty() { return }
+    for i in 1..nodes.len() {
+        if !m.lifted.contains(nodes[i].id) { continue }
+        if m.cut.contains(nodes[i].id) || nodes[i].leaves { nodes[i].look.clip = true }
+        let at = i
+        while at != 0 {
+            if nodes[at].parent == 0 { break }
+            nodes[at].look.z = IN_FRONT
+            at = nodes[at].up
+        }
+    }
+}

@@ -3,6 +3,7 @@
 package blood.host;
 
 import android.annotation.SuppressLint;
+import android.app.Activity;
 import android.content.BroadcastReceiver;
 import android.content.ComponentCallbacks2;
 import android.content.Context;
@@ -35,6 +36,7 @@ import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityManager;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.TextView;
+import java.lang.ref.WeakReference;
 import java.nio.BufferUnderflowException;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -61,7 +63,12 @@ public final class AppView extends ViewGroup implements Screen {
 
     private Program program;
     private final Events events = new Events();
-    private final Handler handler = new Handler(Looper.getMainLooper());
+    static final Handler main = new Handler(Looper.getMainLooper());
+    private final Handler handler = main;
+    /** All that show an app, in the order they were made. */
+    private static final List<WeakReference<AppView>> all = new ArrayList<>();
+    final Services services;
+    private Network network;
     private final Runnable drain = this::drain, tick = this::tick, frame = this::frame;
     private final LongSparseArray<NodeView> nodes = new LongSparseArray<>();
     private final Touch touch = new Touch(this);
@@ -97,6 +104,101 @@ public final class AppView extends ViewGroup implements Screen {
         setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
         config = new Configuration(context.getResources().getConfiguration());
         adopt();
+        all.add(new WeakReference<>(this));
+        services = new Services(this);
+        services.begin();
+    }
+
+    // ---- finding a view ----
+
+    /** Those that show an app. */
+    private static List<AppView> open() {
+        List<AppView> out = new ArrayList<>();
+        all.removeIf(r -> r.get() == null);
+        for (WeakReference<AppView> r : all) if (r.get() != null && !r.get().closed) out.add(r.get());
+        return out;
+    }
+
+    /** The view that shows a program, or null. */
+    static AppView showing(Program p) {
+        for (AppView v : open()) if (v.program == p) return v;
+        return null;
+    }
+
+    /** The view with this number in an activity, or null. */
+    static AppView at(Activity a, int place) {
+        for (AppView v : open()) if (Actions.activity(v.getContext()) == a && place-- == 0) return v;
+        return null;
+    }
+
+    /** Its number among those of its activity, which is the same for the one that Android makes in its place. */
+    int place() {
+        int n = 0;
+        for (AppView v : open()) {
+            if (v == this) return n;
+            if (Actions.activity(v.getContext()) == Actions.activity(getContext())) n++;
+        }
+        return n;
+    }
+
+    static Activity anyActivity() {
+        for (AppView v : open()) if (Actions.activity(v.getContext()) != null) return Actions.activity(v.getContext());
+        return null;
+    }
+
+    /** {@link #tell} for every app in this process. From any thread. */
+    public static void tellAll(String of, byte[] bytes) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            main.post(() -> tellAll(of, bytes));
+            return;
+        }
+        for (AppView v : open()) v.tell(of, bytes);
+    }
+
+    // ---- for code in Java ----
+
+    /**
+     * Tells the app what its activity was started with: a link, a file to open, what another app shares, a notification
+     * that was pressed. {@link AppActivity} does so by itself. An activity of your own hands over its intent when it is
+     * made for the first time, and each that comes to {@code onNewIntent}.
+     *
+     * @return whether the app hears of it
+     */
+    public boolean receive(Intent intent) {
+        return !closed && Arrivals.take(this, intent);
+    }
+
+    /**
+     * An object for whoever calls back in Java, such as {@code android.speech.RecognitionListener}. The app hears of
+     * each call as {@code android.Event.Called} with this tag. Methods that give something back give nothing, 0 or false.
+     */
+    public Object listener(String tag, Class<?>... interfaces) {
+        return Phone.listener(program, tag, interfaces);
+    }
+
+    @Override public Object listener(String tag, String[] interfaces) throws ClassNotFoundException {
+        Class<?>[] types = new Class<?>[interfaces.length];
+        for (int i = 0; i < types.length; i++) types[i] = Class.forName(interfaces[i], false, getContext().getClassLoader());
+        return listener(tag, types);
+    }
+
+    @Override public Context context() {
+        return getContext().getApplicationContext();
+    }
+
+    @Override public Activity activity() {
+        return Actions.activity(getContext());
+    }
+
+    /**
+     * The view that stands for a node, or null: to point at it with something of the system's, such as a menu.
+     * Change nothing about it, as it belongs to the app.
+     *
+     * @param id what {@code native.View.latest} says of it in Blood
+     */
+    @Override public View viewOf(long id) {
+        NodeView v = nodes.get(id);
+        return v == null ? null : v.inner != null ? v.inner : v;
     }
 
     /** The program it shows. */
@@ -114,7 +216,10 @@ public final class AppView extends ViewGroup implements Screen {
         events.clear();
         handler.removeCallbacks(tick);
         removeCallbacks(frame);
+        services.close();
+        if (next != program) Phone.forget(getContext(), program);
         program = next;
+        services.begin();
         marks = null;
         framing = posted = started = closed = stopped = goesBack = false;
         listenForBack(false);
@@ -243,7 +348,9 @@ public final class AppView extends ViewGroup implements Screen {
 
     /** Stops calling the program, which goes on to exist. Nothing brings this view back to life. */
     public void close() {
+        services.close();
         closed = true;
+        all.removeIf(r -> r.get() == null || r.get() == this);
         events.clear();
         handler.removeCallbacks(drain);
         handler.removeCallbacks(tick);
@@ -260,13 +367,28 @@ public final class AppView extends ViewGroup implements Screen {
         units = new Units(new ContextThemeWrapper(getContext(), dark ? android.R.style.Theme_DeviceDefault : android.R.style.Theme_DeviceDefault_Light));
         painter = new LookPainter(units);
         gauge = new ControlBox.Gauge(units);
-        rtl = config.getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        rtl = way != 0 ? way == 2 : config.getLayoutDirection() == LAYOUT_DIRECTION_RTL;
         // The core makes texts as large as the user wants them; a different size is a different text for it.
         fonts = Objects.hash(config.densityDpi, config.fontScale, units.bolder, config.getLocales()) & 0x7fffffff;
     }
 
+    /** Which way the app reads: 0 as the system has it, 1 from the left, 2 from the right. */
+    private int way;
+
+    @Override public void reads(int next) {
+        if (next == way) return;
+        way = next;
+        boolean now = way != 0 ? way == 2 : config.getLayoutDirection() == LAYOUT_DIRECTION_RTL;
+        // Not now, as the app may be in the middle of an update of these views.
+        if (now != rtl) handler.post(() -> { if (!closed && started) rebuild(); });
+    }
+
     /** What the app itself wants: 0 as the system has it, 1 light, 2 dark. */
     private int appearance;
+
+    boolean isNight() {
+        return isDark();
+    }
 
     private boolean isDark() {
         return appearance != 0 ? appearance == 2 : (config.uiMode & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
@@ -343,6 +465,7 @@ public final class AppView extends ViewGroup implements Screen {
     private void tellFacts(String... more) {
         if (closed || !started) return;
         Map<String, String> now = Surroundings.of(this, config);
+        now.put("network", network != null ? network.now() : null);
         now.put("reserved", avoids ? "" : Surroundings.covered(this, insets));
         now.values().removeIf(java.util.Objects::isNull);
         now.entrySet().removeIf(e -> e.getValue().equals(facts.get(e.getKey())));
@@ -359,6 +482,10 @@ public final class AppView extends ViewGroup implements Screen {
     };
 
     private final AccessibilityManager.TouchExplorationStateChangeListener reading = on -> tellFacts();
+
+    void networkChanged() {
+        tellFacts();
+    }
 
     private boolean seen = true;
 
@@ -529,8 +656,9 @@ public final class AppView extends ViewGroup implements Screen {
 
     @Override public void post(String of, byte[] bytes) {
         PostListener to = outside.get(of);
-        if (to == null) Log.w("blood", "nobody takes what the app sends to " + of);
         // It may answer, and the app is still busy.
+        if (to == null && Services.takes(of)) handler.post(() -> { if (!closed) services.ask(of, bytes); });
+        else if (to == null) Log.w("blood", "nobody takes what the app sends to " + of);
         else handler.post(() -> to.onPost(bytes));
     }
 
@@ -1021,6 +1149,8 @@ public final class AppView extends ViewGroup implements Screen {
         changes.addAction(Intent.ACTION_TIME_CHANGED);
         getContext().registerReceiver(clock, changes);
         if (!closed) listenForBack(goesBack);
+        network = Network.listen(this);
+        tellFacts();
         if (readers != null) readers.addTouchExplorationStateChangeListener(reading);
         if (!isInTouchMode() || findFocus() == null) requestFocus();
     }
@@ -1029,6 +1159,8 @@ public final class AppView extends ViewGroup implements Screen {
         listenForBack(false);
         getContext().getApplicationContext().unregisterComponentCallbacks(system);
         getContext().unregisterReceiver(clock);
+        if (network != null) network.stop(getContext());
+        network = null;
         if (readers != null) readers.removeTouchExplorationStateChangeListener(reading);
         touch.end();
         dropKeys();

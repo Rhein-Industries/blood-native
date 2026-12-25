@@ -112,6 +112,17 @@ final class Wire {
         return new String(bytes(), StandardCharsets.UTF_8);
     }
 
+    /** A text that may be missing. */
+    String maybe() {
+        return flag() ? str() : null;
+    }
+
+    java.util.List<String> texts() {
+        java.util.List<String> all = new java.util.ArrayList<>();
+        for (int left = u32(); left > 0; left--) all.add(str());
+        return all;
+    }
+
     /** A color as Android has it, {@code 0xAARRGGBB}. */
     int color() {
         return Integer.rotateRight(u32(), 8);

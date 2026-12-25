@@ -901,6 +901,7 @@ public final class AppView extends ViewGroup implements Screen {
 
     /** A tap on a node that text is typed into. */
     void typeInto(NodeView v) {
+        if (v.typing != null) v.typing.forget();
         if (v.requestFocus()) showKeyboard();
     }
 
@@ -1228,6 +1229,7 @@ public final class AppView extends ViewGroup implements Screen {
             return heldBack && (down || e.isCanceled() || back());
         }
         View f = findFocus();
+        if (f instanceof NodeView && ((NodeView) f).typing != null && !Keys.isModifier(code)) ((NodeView) f).typing.forget();
         String name = Keys.name(e);
         int mods = Keys.mods(e.getMetaState());
         boolean plain = (mods & ~Wire.SHIFT) == 0, tab = plain && "Tab".equals(name);

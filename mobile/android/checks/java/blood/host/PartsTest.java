@@ -432,6 +432,37 @@ public class PartsTest {
         assertEquals(before, log());
     }
 
+    /** What a keyboard takes back is counted in the units of Java's texts, and the key takes a whole letter. */
+    @Test public void aKeyboardTakesBackItsEmojiAndNoMore() {
+        open("typed");
+        NodeView term = s.find("term");
+        s.tap(term);
+        InputConnection c = keyboard(term, new EditorInfo());
+        c.commitText("ab\ud83d\ude00", 1);
+        assertEquals("one emoji", 1, backs(() -> c.deleteSurroundingText(2, 0)));
+        assertEquals("and the letters before it", 2, backs(() -> c.deleteSurroundingText(2, 0)));
+        assertEquals("of others nothing is known", 3, backs(() -> c.deleteSurroundingText(3, 0)));
+        c.commitText("x\ud83d\udc68\u200d\ud83d\udc69\u200d\ud83d\udc67", 1);
+        assertEquals("a family", 1, backs(() -> c.deleteSurroundingTextInCodePoints(5, 0)));
+        c.commitText("\ud83d\ude00", 1);
+        assertEquals("the key for it", 1, backs(() -> {
+            c.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DEL));
+            c.sendKeyEvent(new KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DEL));
+        }));
+        assertEquals(1, backs(() -> c.deleteSurroundingText(1, 0)));
+        c.commitText("\ud83d\ude00", 1);
+        s.tap(term);
+        assertEquals("the cursor may be elsewhere", 2, backs(() -> c.deleteSurroundingText(2, 0)));
+        assertEquals("nothing is asked for", 0, backs(() -> c.deleteSurroundingText(-3, 0)));
+    }
+
+    private int backs(Runnable does) {
+        String before = log();
+        does.run();
+        Stage.idle();
+        return log().substring(before.length()).split("key:Backspace", -1).length - 1;
+    }
+
     @Test public void aHardwareKeyboardTypesPastesAndLeaves() {
         open("typed");
         NodeView term = s.find("term");

@@ -468,7 +468,12 @@ void bn_finger(uint32_t pointer, int phase, float x, float y, const BnHow *how);
 BOOL bn_touch_step(double now);
 void bn_finger_given(uint32_t finger, uint64_t to); /* it belongs to this view alone, or with 0 it may scroll */
 void bn_touch_forget(BnView *v);
-BOOL bn_pointer_message(HWND w, UINT msg, WPARAM wp, LPARAM lp); /* whether it was one of a finger or a pen, and used */
+BOOL bn_is_finger(uint32_t pointer); /* it is down */
+/* What a message of Windows says of a finger or a pen: POINTER_FLAG_* and POINTER_CHANGE_*, and a place in points. */
+typedef struct { uint32_t id; UINT msg; uint32_t flags; int change; BOOL pen, barrel; float x, y; BnHow how; } BnContact;
+BOOL bn_contact(const BnContact *c); /* whether it was used */
+BOOL bn_pointer_message(HWND w, UINT msg, WPARAM wp, LPARAM lp); /* the same for a message */
+void bn_touch_stop(void); /* the window closes */
 
 /* ---- win32_type.c ---- */
 
@@ -506,7 +511,7 @@ void bn_edit_free(BnEdit *e);
 void bn_edit_draw(BnView *v, BnBox inside);
 void bn_edit_focus(BnView *v, BOOL on); /* with NULL, no field has the keys */
 void bn_edit_select_all(BnView *v);
-BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods); /* whether the field used it */
+BOOL bn_edit_key(BnView *v, UINT vk, uint32_t mods, BOOL repeat); /* whether the field used it */
 void bn_edit_char(BnView *v, WCHAR c);
 void bn_edit_typed(BnView *v, UINT vk, LPARAM info); /* a key went down whose characters follow */
 void bn_edit_type(BnView *v, const WCHAR *text);   /* in place of what is selected */
@@ -528,6 +533,7 @@ void bn_edit_show(BnView *v, int at);
 BOOL bn_edit_search(const BnView *v);
 BOOL bn_edit_password(const BnView *v);
 BOOL bn_edit_readonly(const BnView *v);
+BOOL bn_edit_selects(BnView *v); /* something in it is selected */
 const WCHAR *bn_edit_hint(const BnView *v);
 BOOL bn_edit_blink(BnView *v); /* whether its cursor blinks */
 void bn_edit_menu(BnView *v, float x, float y);

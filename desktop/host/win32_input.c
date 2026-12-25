@@ -408,9 +408,11 @@ void bn_selected_do(int what) {
     }
 }
 
-/* Whether a shortcut was for the selected text. */
+/* Whether a shortcut was for the selected text. A field that has the keys goes before it, but for a copy while nothing
+ * is selected there: who writes below a text can copy from it. */
 static BOOL text_key(UINT vk, uint32_t mods) {
     if (!selected || mods != BN_CTRL || (vk != 'A' && vk != 'C' && vk != VK_INSERT)) return FALSE;
+    if (bn_host.focus && bn_host.focus->edit && (vk == 'A' || bn_edit_selects(bn_host.focus))) return FALSE;
     bn_selected_do(vk == 'A' ? BN_EDIT_SELECT_ALL : BN_EDIT_COPY);
     return TRUE;
 }
@@ -905,7 +907,8 @@ static void let_go(void) {
 }
 
 void bn_press_at(BnView *v, float x, float y, int clicks, int finger) {
-    if (!bn_can_press(v) || !bn_enabled(v)) return;
+    /* Something may have come in front of it meanwhile, or taken it out of sight. */
+    if (!bn_can_press(v) || !bn_enabled(v) || !visible(v) || !bn_is_reached(v)) return;
     BnPoint p = bn_local(v, x, y);
     if (!bn_view_holds(v, p)) return;
     Place at = place_of(x, y);
@@ -1062,7 +1065,7 @@ static const char *key_name(UINT vk, LPARAM info, uint32_t *mods, char buf[8]) {
         {VK_PRIOR, "PageUp"}, {VK_NEXT, "PageDown"}, {VK_SHIFT, "Shift"}, {VK_LSHIFT, "Shift"}, {VK_RSHIFT, "Shift"}, {VK_CONTROL, "Control"},
         {VK_LCONTROL, "Control"}, {VK_RCONTROL, "Control"}, {VK_MENU, "Alt"}, {VK_LMENU, "Alt"}, {VK_RMENU, "Alt"}, {VK_LWIN, "Meta"},
         {VK_RWIN, "Meta"}, {VK_APPS, "ContextMenu"}, {VK_CAPITAL, "CapsLock"}, {VK_SNAPSHOT, "PrintScreen"}, {VK_PAUSE, "Pause"}, {VK_CANCEL, "Pause"}, {VK_SPACE, " "},
-        {VK_CLEAR, "Clear"}, {VK_NUMLOCK, "NumLock"}, {VK_SCROLL, "ScrollLock"}, {VK_HELP, "Help"}, {VK_SLEEP, "Standby"}, {VK_PLAY, "MediaPlay"}, {VK_ZOOM, "ZoomToggle"},
+        {VK_CLEAR, "Clear"}, {VK_NUMLOCK, "NumLock"}, {VK_SCROLL, "ScrollLock"}, {VK_HELP, "Help"}, {VK_SELECT, "Select"}, {VK_PRINT, "Print"}, {VK_EXECUTE, "Execute"}, {VK_SLEEP, "Standby"}, {VK_PLAY, "MediaPlay"}, {VK_ZOOM, "ZoomToggle"},
         {VK_CONVERT, "Convert"}, {VK_NONCONVERT, "NonConvert"},
         {VK_BROWSER_BACK, "BrowserBack"}, {VK_BROWSER_FORWARD, "BrowserForward"}, {VK_BROWSER_REFRESH, "BrowserRefresh"}, {VK_BROWSER_STOP, "BrowserStop"},
         {VK_BROWSER_SEARCH, "BrowserSearch"}, {VK_BROWSER_FAVORITES, "BrowserFavorites"}, {VK_BROWSER_HOME, "BrowserHome"},
@@ -1335,7 +1338,8 @@ void bn_pass_key(BOOL on) {
         else bn_control_key(v, w.vk, w.mods, TRUE, FALSE);
         return;
     }
-    if (v->edit && bn_edit_key(v, w.vk, w.mods)) return;
+    if (v->edit && text_key(w.vk, w.mods)) return;
+    if (v->edit && bn_edit_key(v, w.vk, w.mods, (w.info & 0x40000000) != 0)) return;
     for (int i = 0; i < w.n; i++) if (!bn_type_char(w.chars[i])) bn_edit_char(v, w.chars[i]);
 }
 
@@ -1382,6 +1386,7 @@ BOOL bn_key(UINT msg, WPARAM key, LPARAM info) {
 }
 
 void bn_input_stop(void) {
+    bn_touch_stop();
     n_taken = n_waiting = 0;
     buttons_down = 0;
     memset(down_keys, 0, sizeof down_keys);
@@ -1405,7 +1410,7 @@ static BOOL use_key(UINT msg, UINT vk, LPARAM info, const char *name, uint32_t m
         return TRUE;
     }
     if (v && v->edit && down) {
-        if (bn_edit_key(v, vk, mods)) { typed[vk & 255] = TRUE; drop_chars(); return TRUE; }
+        if (text_key(vk, mods) || bn_edit_key(v, vk, mods, repeat)) { typed[vk & 255] = TRUE; drop_chars(); return TRUE; }
         /* What the field gets to write comes as WM_CHAR. */
         if (name && letters(name) == 1 && !(mods & ~(uint32_t)BN_SHIFT) && !bn_edit_readonly(v)) { typed[vk & 255] = TRUE; bn_edit_typed(v, vk, info); return TRUE; }
     }

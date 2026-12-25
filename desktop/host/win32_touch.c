@@ -35,12 +35,13 @@ typedef struct {
     BOOL stays;         /* it went where `raw` keeps it */
     BOOL active;        /* `press` looks pressed */
     int other;
+    /* Of two that zoom: how far they were apart, how large the content was, and what of it was between them. */
+    double span, zoom;
+    BnPoint of;
 } Finger;
 
 static Finger fingers[FINGERS];
 
-/* Two fingers that zoom a view: how far they were apart, and what of the content was between them. */
-static struct { double span, zoom; BnPoint of; } pinch;
 
 static int number(const Finger *f) { return (int)(f - fingers) + 1; }
 
@@ -225,6 +226,8 @@ static double span(const Finger *a, const Finger *b) { return max(hypot((double)
 static void zoom_begins(Finger *f) {
     BnView *v = zoomable(f->hit);
     if (!v) return;
+    /* Two are enough. */
+    for (int i = 0; i < FINGERS; i++) if (fingers[i].down && fingers[i].state == ZOOMS && fingers[i].pan == v) { no_press(f); f->state = DONE; return; }
     for (int i = 0; i < FINGERS; i++) {
         Finger *o = &fingers[i];
         if (!o->down || o == f || (o->state != WAITS && o->state != SCROLLS) || !o->hit || zoomable(o->hit) != v) continue;
@@ -235,9 +238,9 @@ static void zoom_begins(Finger *f) {
         f->caught = o->caught = NULL;
         f->other = i;
         o->other = (int)(f - fingers);
-        pinch.span = span(f, o);
-        pinch.zoom = v->zoom;
-        pinch.of = bn_content_at(v, between(f, o, v));
+        f->span = o->span = span(f, o);
+        f->zoom = o->zoom = v->zoom;
+        f->of = o->of = bn_content_at(v, between(f, o, v));
         bn_scroll_pull(v, 0, 0, 0, 0);
         return;
     }
@@ -245,7 +248,7 @@ static void zoom_begins(Finger *f) {
 
 static void zooms(const Finger *f) {
     const Finger *o = &fingers[f->other];
-    bn_zoom(f->pan, pinch.zoom * span(f, o) / pinch.span, pinch.of, between(f, o, f->pan));
+    bn_zoom(f->pan, f->zoom * span(f, o) / f->span, f->of, between(f, o, f->pan));
 }
 
 /* The one that is left goes on scrolling. */
@@ -259,9 +262,20 @@ static void zoom_ends(Finger *f, double now) {
 
 /* ---- the end ---- */
 
+/* What the finger held on its way back from past an edge goes on, unless another one has it by now. */
+static void lets_go(Finger *f) {
+    for (BnView *v = f->hit; v && v != bn_host.stage; v = v->parent) {
+        if (v->kind != BN_KIND_SCROLL || (v != f->caught && ((v->past_x == 0 && v->past_y == 0) || bn_scroll_moves(v)))) continue;
+        BOOL busy = FALSE;
+        for (int i = 0; i < FINGERS; i++) busy |= &fingers[i] != f && fingers[i].down && (fingers[i].pan == v || (fingers[i].state == WAITS && fingers[i].hit && bn_within(fingers[i].hit, v)));
+        if (!busy) bn_scroll_let_go(v, 0, 0);
+    }
+    f->caught = NULL;
+}
+
 static void taps(Finger *f) {
     BnView *press = f->press, *hit = f->hit;
-    if (!hit || f->caught) return;
+    if (!hit) return;
     BOOL here = press && bn_view_holds(press, bn_local(press, f->x, f->y));
     if (press ? !here : hypotf(f->x - f->from_x, f->y - f->from_y) >= SLOP) return;
     bn_type_end();
@@ -285,7 +299,7 @@ static void taps(Finger *f) {
 static void goes_up(Finger *f, int phase) {
     State was = f->state;
     double now = bn_message_time();
-    BOOL taps_it = !f->given && (was == WAITS || was == OWNED);
+    BOOL taps_it = !f->given && !f->caught && (was == WAITS || was == OWNED);
     if (was == ZOOMS) zoom_ends(f, now);
     /* A short tap is seen, too. */
     if (phase == 2 && was == WAITS && f->press && !native(f->press) && bn_view_holds(f->press, bn_local(f->press, f->x, f->y))) set_active(f, TRUE);
@@ -302,7 +316,8 @@ static void goes_up(Finger *f, int phase) {
         BOOL rests = phase == 3 || now - f->at > 60;
         bn_scroll_let_go(f->pan, rests ? 0 : f->vx, rests ? 0 : f->vy);
     }
-    if (f->caught) bn_scroll_let_go(f->caught, 0, 0);
+    f->pan = NULL;
+    lets_go(f);
     if (phase == 2 && taps_it) taps(f);
     memset(f, 0, sizeof *f);
 }
@@ -349,6 +364,11 @@ void bn_finger(uint32_t pointer, int phase, float x, float y, const BnHow *how) 
     f->at = now;
 }
 
+BOOL bn_is_finger(uint32_t pointer) {
+    for (int i = 0; i < FINGERS; i++) if (fingers[i].down && fingers[i].pointer == pointer) return TRUE;
+    return FALSE;
+}
+
 BOOL bn_touch_step(double now) {
     BOOL more = FALSE;
     for (int i = 0; i < FINGERS; i++) {
@@ -382,9 +402,9 @@ void bn_finger_given(uint32_t id, uint64_t to) {
     if (f->state == AS_MOUSE) return;
     if (f->state == ZOOMS) zoom_ends(f, bn_now());
     if (f->state == SCROLLS && f->pan) bn_scroll_let_go(f->pan, 0, 0);
-    if (f->caught) bn_scroll_let_go(f->caught, 0, 0);
     no_press(f);
-    f->pan = f->caught = NULL;
+    f->pan = NULL;
+    lets_go(f);
     f->state = OWNED;
     f->given = TRUE;
 }
@@ -414,51 +434,84 @@ static BOOL for_system(float x, float y) {
     return FALSE;
 }
 
+/* The fingers and the pen that are left to the system until they are lifted, and the pen whose button is down. */
+static uint32_t left[FINGERS], button_pen;
+
+static BOOL is_left(uint32_t id, BOOL gone) {
+    for (int i = 0; i < FINGERS; i++) {
+        if (!id || left[i] != id) continue;
+        if (gone) left[i] = 0;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL bn_contact(const BnContact *c) {
+    const float x = c->x, y = c->y;
+    BOOL down = c->msg == WM_POINTERDOWN, lost = c->msg == WM_POINTERCAPTURECHANGED || (c->flags & POINTER_FLAG_CANCELED) != 0, up = c->msg == WM_POINTERUP || lost;
+    if (is_left(c->id, up || down) && !down) return FALSE;
+    if (down && !lost && for_system(x, y)) {
+        for (int i = 0; i < FINGERS; i++) if (!left[i]) { left[i] = c->id; return FALSE; }
+    }
+    /* The button at the side of a pen is the second one of a mouse, also while the pen is only near. */
+    if (c->pen && !lost && button_pen != c->id && ((down && c->barrel) || c->change == POINTER_CHANGE_SECONDBUTTON_DOWN)) {
+        bn_finger(c->id, 3, x, y, NULL);
+        button_pen = c->id;
+        bn_mouse_down(2, x, y);
+        return TRUE;
+    }
+    if (c->pen && button_pen == c->id) {
+        if (!up && c->change != POINTER_CHANGE_SECONDBUTTON_UP) return TRUE;
+        button_pen = 0;
+        if (lost) bn_mouse_lost(); else bn_mouse_up(2, x, y);
+        return TRUE;
+    }
+    if (c->msg == WM_POINTERUPDATE && c->pen && !lost && !(c->flags & POINTER_FLAG_INCONTACT)) { bn_pen_over(x, y, &c->how); return TRUE; }
+    if (down && c->pen) bn_mouse_leave();
+    bn_finger(c->id, lost ? 3 : down ? 0 : up ? 2 : 1, x, y, &c->how);
+    return TRUE;
+}
+
 BOOL bn_pointer_message(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
-    static UINT32 left; /* the one that is left to the system */
-    static BOOL pen_menu;
-    UINT32 id = LOWORD(wp);
+    BnContact c = {.id = LOWORD(wp), .msg = msg, .flags = HIWORD(wp), .how = {BN_POINTS_TOUCH, 0.5f, 0, 0}};
     POINTER_INPUT_TYPE type = PT_POINTER;
+    if (!GetPointerType(c.id, &type)) {
+        /* Windows may have forgotten one that it took away. */
+        BOOL ours = msg == WM_POINTERCAPTURECHANGED && (button_pen == c.id || bn_is_finger(c.id));
+        c.pen = button_pen == c.id;
+        return ours && bn_contact(&c);
+    }
     /* Windows turns what is not used here into messages of a mouse. */
-    if (!GetPointerType(id, &type) || (type != PT_TOUCH && type != PT_PEN)) return FALSE;
-    BnHow how = {BN_POINTS_TOUCH, 0.5f, 0, 0};
-    BOOL barrel = FALSE, touches = TRUE;
+    if (type != PT_TOUCH && type != PT_PEN) return FALSE;
     POINTER_PEN_INFO pen;
     POINTER_TOUCH_INFO touch;
     memset(&pen, 0, sizeof pen);
     memset(&touch, 0, sizeof touch);
     if (type == PT_PEN) {
-        how.points = BN_POINTS_PEN;
-        if (GetPointerPenInfo(id, &pen)) {
-            if (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) how.points = BN_POINTS_ERASER;
-            if (pen.penMask & PEN_MASK_PRESSURE) how.pressure = (float)min(pen.pressure, 1024) / 1024;
-            if (pen.penMask & PEN_MASK_TILT_X) how.right = (float)pen.tiltX;
-            if (pen.penMask & PEN_MASK_TILT_Y) how.down = (float)pen.tiltY;
-            barrel = (pen.penFlags & PEN_FLAG_BARREL) != 0;
-            touches = (pen.pointerInfo.pointerFlags & POINTER_FLAG_INCONTACT) != 0;
+        c.pen = TRUE;
+        c.how.points = BN_POINTS_PEN;
+        if (GetPointerPenInfo(c.id, &pen)) {
+            if (pen.penFlags & (PEN_FLAG_ERASER | PEN_FLAG_INVERTED)) c.how.points = BN_POINTS_ERASER;
+            if (pen.penMask & PEN_MASK_PRESSURE) c.how.pressure = (float)min(pen.pressure, 1024) / 1024;
+            if (pen.penMask & PEN_MASK_TILT_X) c.how.right = (float)pen.tiltX;
+            if (pen.penMask & PEN_MASK_TILT_Y) c.how.down = (float)pen.tiltY;
+            c.barrel = (pen.penFlags & PEN_FLAG_BARREL) != 0;
+            c.flags = pen.pointerInfo.pointerFlags;
+            c.change = pen.pointerInfo.ButtonChangeType;
         }
-    } else if (GetPointerTouchInfo(id, &touch) && touch.touchMask & TOUCH_MASK_PRESSURE) {
-        how.pressure = (float)min(touch.pressure, 1024) / 1024;
+    } else if (GetPointerTouchInfo(c.id, &touch)) {
+        if (touch.touchMask & TOUCH_MASK_PRESSURE) c.how.pressure = (float)min(touch.pressure, 1024) / 1024;
+        c.flags = touch.pointerInfo.pointerFlags;
     }
     POINT p = {(short)LOWORD(lp), (short)HIWORD(lp)};
     ScreenToClient(w, &p);
-    float x = (float)p.x / bn_host.scale, y = (float)p.y / bn_host.scale;
-    if (msg == WM_POINTERDOWN) left = for_system(x, y) ? id : 0;
-    if (left && left == id) return FALSE;
-    if (msg == WM_POINTERDOWN && barrel) {
-        /* The button at the side of a pen is the second one of a mouse. */
-        pen_menu = TRUE;
-        bn_mouse_down(2, x, y);
-        return TRUE;
-    }
-    if (pen_menu && (msg == WM_POINTERUP || msg == WM_POINTERCAPTURECHANGED)) {
-        pen_menu = FALSE;
-        bn_mouse_up(2, x, y);
-        return TRUE;
-    }
-    if (pen_menu) return TRUE;
-    if (msg == WM_POINTERUPDATE && !touches) { bn_pen_over(x, y, &how); return TRUE; }
-    if (msg == WM_POINTERDOWN && type == PT_PEN) bn_mouse_leave();
-    bn_finger(id, msg == WM_POINTERDOWN ? 0 : msg == WM_POINTERUPDATE ? 1 : msg == WM_POINTERUP ? 2 : 3, x, y, &how);
-    return TRUE;
+    c.x = (float)p.x / bn_host.scale;
+    c.y = (float)p.y / bn_host.scale;
+    return bn_contact(&c);
+}
+
+void bn_touch_stop(void) {
+    memset(fingers, 0, sizeof fingers);
+    memset(left, 0, sizeof left);
+    button_pen = 0;
 }

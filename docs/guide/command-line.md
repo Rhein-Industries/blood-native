@@ -109,7 +109,7 @@ pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) {
 ```
 
 `Open` is for a file of one of the kinds in `system.App.opens`, `Link` for an address with one of its `schemes`. See
-[Files](files.md#files-that-open-the-app).
+[Files](files.md#files-that-open-the-app) and [The desktop around the window](../system.md#links-files-and-shared-texts).
 
 ## End with a status
 

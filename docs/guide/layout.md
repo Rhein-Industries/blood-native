@@ -88,7 +88,7 @@ pub fn form(mut v: native.View<bool>) {
 
 `absolute()` places a box by `top`, `left`, `right` and `bottom` inside the box around it, and `fixed()` inside the
 window. `fill()` is `absolute().inset(0.0)`. `sticky().top(0.0)` keeps a heading in sight while its parent scrolls
-past. So far the GTK host does that; the others scroll it along.
+past, on the hosts that can: see [Scrolling](scrolling.md#sticking). The others scroll it along.
 
 For what floats above the window and closes again, such as a menu or a dialog, use `v.overlay` or the components of
 `base`, not `absolute`.

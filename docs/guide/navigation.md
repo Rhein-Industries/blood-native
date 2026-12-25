@@ -115,8 +115,9 @@ pub fn letter_of(url: str) -> Option<str> {
 
 On a desktop, an app started with `system.run` names its schemes in `system.App.schemes` and hears
 `system.Event.Link(url)`: see [Command line](command-line.md#one-app-at-a-time). In a browser the link is the address:
-see above. **No host for phones hands a link to the app yet.** `appdata.LinkInbox` keeps links, and `appdata.AppLinks`
-says which an app claims.
+see above. On iOS the package `system` brings `system.Event.Link` too: see
+[the notes for iOS](../../mobile/ios/README.md#asking-the-system-for-things); it was never run on iOS. **The Android
+host hands no link to the app yet.** `appdata.LinkInbox` keeps links, and `appdata.AppLinks` says which an app claims.
 
 `base.link` shows a link and opens web addresses in the browser. An address without a scheme, such as `/orders/42`, is
 only reported, with `base.link_with`.

@@ -46,9 +46,10 @@ that is left.
 | `drag_keyboard` | `.Stays` | what a finger that scrolls does with the keyboard on the screen: `.Hides`, `.Follows` |
 | `tap_keyboard` | `.Auto` | what a tap beside the focused field does: `.Hides`, `.HidesUnlessPressed`, `.Stays` |
 
-The GTK, Windows, macOS and web hosts read only `x`, `y` and `bars`; there the rest does what the platform does. So
-`by_user: false` does not stop the user from scrolling on those four. The iOS host also reads `by_user`, `bounce`,
-`fling`, `bar_inset` and `drag_keyboard`. `zoom_min` and `zoom_max` are read by no host yet.
+The GTK, Windows, Android and web hosts read only `x`, `y` and `bars`; there the rest does what the platform does. So
+`by_user: false` does not stop the user from scrolling on those four. The macOS host also reads `by_user`, `bounce`,
+`wheel`, `smooth_wheel`, `fling`, `bar_inset` and the zoom, and the iOS host `by_user`, `bounce`, `fling`, `bar_inset`
+and `drag_keyboard`. Neither of the two was run on its system.
 
 ```blood
 pub fn wide(mut v: native.View<Msg>) {
@@ -80,14 +81,15 @@ While you draw:
 ## How it is scrolled
 
 The core also has `v.scroll_state(key)` (at rest, dragged or gliding, and how far it is pulled past an edge),
-`v.on_scrolling(key)` and `v.on_pull(key, far, msg)` for a pull that loads anew. They work in a test with `rig`. No
-host in this branch reports how a view is scrolled, so **on a real system they stay silent**. For a pull to refresh,
-use `base.scroll_area`, which follows the pointer itself.
+`v.on_scrolling(key)` and `v.on_pull(key, far, msg)` for a pull that loads anew. They work in a test with `rig`. Of
+the hosts only the macOS one reports how a view is scrolled, and it was never run on a Mac, so **on the systems that
+were tried they stay silent**. For a pull to refresh, use `base.scroll_area`, which follows the pointer itself.
 
 ## Zoom
 
-`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. No host in this
-branch zooms a scroll view yet. To zoom what you draw yourself, use [`v.on_pinch`](gestures.md#pinch).
+`native.ScrollAxes` has `zoom_min` and `zoom_max`, and `Cx.zoom_to` and `v.zoom_of` go with them. Of the hosts only the
+macOS one zooms a scroll view, and it was never run on a Mac. To zoom what you draw yourself, use
+[`v.on_pinch`](gestures.md#pinch).
 
 ## Scroll area of the components
 
@@ -115,8 +117,8 @@ time to load more.
 ## Sticking
 
 `style.new().sticky()` with an offset such as `.top(0.0)` keeps a box in view while what is around it scrolls. A host
-says whether it can with `native.CAN_STICK`, which `v.env().can` asks. Where it cannot, the box scrolls along. Of the
-hosts in this branch, the GTK host says that it can.
+says whether it can with `native.CAN_STICK`, which `v.env().can` asks. Where it cannot, the box scrolls along. The GTK,
+Windows and macOS hosts say that they can.
 
 ## What differs per platform
 

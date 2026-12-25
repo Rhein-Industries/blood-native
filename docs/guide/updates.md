@@ -50,10 +50,14 @@ may update the app is fixed when it is packaged. Set one of `github` (`owner/rep
 | Key | Meaning |
 |---|---|
 | `id`, `version` | the app and the version that runs |
+| `name` | the app's name, for the prompt |
 | `github` or `url` | where the manifest is |
 | `publicKey` | needed with `url`; with it unsigned manifests are refused |
 | `channels` | other manifests by name, such as `beta` |
 | `source`, `allowHttp` | `"runtime"` to name the feed in code; plain HTTP only then |
+
+In an app made with `blood-native`, write `[updater]` in `app.toml`, with `github`, or `url` and `public_key`.
+`app.About.settings().updater` is then this configuration, with the app's id, name and version.
 
 ## Check, download, install
 

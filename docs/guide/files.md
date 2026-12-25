@@ -96,6 +96,8 @@ What to know:
 
 ## The dialogs
 
+[The desktop around the window](../system.md) has all that `system` can be asked for. This section is about files.
+
 An `appdata.FileDialog` has these fields. All are optional:
 
 | Field | What it is |
@@ -144,10 +146,13 @@ latter was never run on Windows. On macOS the package of the app has to say it, 
 | Windows | never run on Windows | written; the file dialogs were not checked |
 | macOS | never run on a Mac | checked against GNUstep, never on a Mac |
 | Terminal | `console` runs no jobs | no |
-| iOS, Android, web | the hosts run no jobs, see below | no |
+| iOS | the host runs no jobs, see below | picking, sharing and more, never run on iOS |
+| Android, web | the hosts run no jobs | no |
 
 The hosts for phones and for the browser have no `run_working`. On a phone, `appdata` finds the app's folders (see
-[Storage](storage.md)), and reading a file there is up to your own code.
+[Storage](storage.md)), and reading a file there is up to your own code. On iOS the package `system` picks files,
+pictures and shares, with a layer around the step of the app in place of `system.run`: see
+[the notes for iOS](../../mobile/ios/README.md#asking-the-system-for-things).
 
 In a browser there are no paths to the user's files. The package `web` picks files (`web.pick_files`), offers a
 download (`web.download`) and keeps private files of the app (`web.read_file`, `web.write_file`). The answers come as

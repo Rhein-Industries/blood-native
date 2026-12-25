@@ -82,8 +82,8 @@ pub fn code(text: str, mut v: native.View<CodeMsg>) {
 }
 ```
 
-**No host in this branch reads `keyboard`, `autofill` or `on_return` yet.** The core sends them; the hosts skip them.
-`max_len` and `purpose` work.
+**Of the hosts only the macOS one reads `keyboard`, `autofill` and `on_return` so far**, and it was never run on a Mac.
+The others skip them. `max_len` and `purpose` work.
 
 The keyboard on the screen covers part of the window. `v.env().insets.keyboard` says how much:
 `base.safe_area` with `edges: base.SafeEdges { keyboard: true }` moves its content up.
@@ -125,7 +125,7 @@ from `on`, `cx.blur()` takes it away. In a dialog (`base.dialog`) Tab stays insi
 
 - The fields are the platform's: input methods, selection, spelling and the context menu behave as there.
 - The keyboard on the screen and autofill matter on phones. The Android and iOS hosts were never run on a device.
-- `v.on_caret`, `v.on_composing` and `v.on_typing` are told by no host in this branch; `rig` does send them.
+- Of the hosts only the macOS one tells `v.on_caret`, `v.on_composing` and `v.on_typing`; `rig` sends them too.
 - A browser keeps some keys for itself, and a terminal cannot tell some apart, such as Cmd.
 
 ## Traps

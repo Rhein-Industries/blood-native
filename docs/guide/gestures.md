@@ -160,7 +160,7 @@ host code; no gesture in it was tried on a real touch screen or touchpad.
 | Host | Fingers | Drag inside a scrolling list | Ctrl and wheel to `on_pinch` |
 |---|---|---|---|
 | Linux, GTK | sent as a mouse | the node keeps the pointer it takes | only with `v.on_wheel` on the node too |
-| macOS | mouse and trackpad as a mouse | the node keeps the pointer | only with `on_wheel` too |
+| macOS | mouse and trackpad as a mouse | the node keeps the pointer | yes |
 | Windows | mouse and fingers | shared | only with `on_wheel` too |
 | Android | fingers | shared | only with `on_wheel` too |
 | iOS | fingers | the node keeps the finger | only with `on_wheel` too |
@@ -170,7 +170,8 @@ host code; no gesture in it was tried on a real touch screen or touchpad.
 - "Keeps the pointer" means that a node with `on_pan`, `on_pinch`, `on_long_press` or `pointer_at` takes a finger that
   goes down on it from scrolling. On the web and on iOS, think before you put a long press on every row of a long list.
 - The web host passes on one pointer, so two fingers do not pinch there.
-- No host in this branch reports a pinch of a touchpad as such.
+- The macOS host passes the pinch and the turn of a trackpad to `on_pinch`; it was never run on a Mac. The others report
+  no pinch of a touchpad as such.
 - A GTK app never sees `env.touch`: see [Device and environment](device-and-environment.md#what-each-host-reports).
 
 ## Traps

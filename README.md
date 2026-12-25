@@ -94,7 +94,7 @@ to a tested app.
 | **Windows**, Win32 and Direct2D | Written, but never run on Windows. Its checks pass on Linux under Wine. |
 | **iOS**, UIKit | Written, but never compiled with Apple's tools or run on a phone: see [its notes](mobile/ios/README.md). |
 | **Web**, HTML elements | Works in Playwright's Chromium, Firefox and WebKit, where its checks ran. Safari itself, the keyboards of phones and screen readers are untried: see [its notes](web/README.md). |
-| **Android** 9 and later, arm64 | Written, but never run on a phone or an emulator. Its checks pass on Linux against Android's own code, with Robolectric: see [its notes](mobile/android/README.md). |
+| **Android** 9 and later, arm64 | Never run on a phone or an emulator with a screen. Its checks pass on Linux against Android's own code, with Robolectric, and its library runs in Android 9's own runtime: see [its notes](mobile/android/README.md). |
 
 Hosts for the other platforms are being written on branches of their own. A row changes when one has landed here and its
 checks pass.

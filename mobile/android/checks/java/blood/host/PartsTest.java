@@ -624,7 +624,8 @@ public class PartsTest {
         int[] at = new int[3];
         int i = 0;
         for (NodeView n : s.all()) {
-            if (n.text == null || !n.text.text.toString().startsWith("/storage")) continue;
+            String shown = n.text == null ? "" : n.text.text.toString();
+            if (!shown.startsWith("/storage") && !shown.startsWith("\u2026")) continue;
             android.text.Layout l = n.text.fit(n.inside().width());
             if (i == 3) {
                 // Without an ellipsis the letters go on up to the edge, and not beyond it.
@@ -642,9 +643,12 @@ public class PartsTest {
                 continue;
             }
             assertEquals(1, l.getLineCount());
-            assertTrue(l.getEllipsisCount(0) > 0);
+            // At its end Android cuts a text. At its start and in its middle the core has, and the ellipsis is in the text.
+            assertEquals(i == 0, l.getEllipsisCount(0) > 0);
+            assertEquals(i == 0 ? -1 : shown.lastIndexOf('\u2026'), shown.indexOf('\u2026'));
             assertTrue(l.getLineMax(0) <= n.getWidth() + 2);
-            at[i] = l.getEllipsisStart(0);
+            at[i] = i == 0 ? l.getEllipsisStart(0) : shown.indexOf('\u2026');
+            if (i > 0) assertTrue(shown, shown.length() - at[i] > 4);
             i++;
         }
         assertEquals(4, i);
@@ -758,5 +762,199 @@ public class PartsTest {
         s.find("term").requestFocus();
         s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_TAB, KeyEvent.META_SHIFT_ON | KeyEvent.META_SHIFT_LEFT_ON, 0);
         assertTrue("and back to what is above", above.isFocused());
+    }
+
+    // ---- keys that somebody has before the field ----
+
+    @Test public void aBoxHasItsKeysBeforeTheFieldInIt() {
+        open("keys");
+        NodeView line = s.find("Say");
+        line.field.requestFocus();
+        Stage.idle();
+        line.field.getText().append("ab\ncd");
+        Stage.idle();
+        s.type(KeyEvent.KEYCODE_ENTER);
+        assertEquals("first:Enter ", log());
+        assertEquals("the field has not seen it", "ab\ncd", line.field.getText().toString());
+        int at = line.field.getSelectionStart();
+        s.type(KeyEvent.KEYCODE_DPAD_UP);
+        assertEquals("first:Enter first:ArrowUp ", log());
+        assertEquals(at, line.field.getSelectionStart());
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON, 0);
+        s.key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_K, KeyEvent.META_CTRL_ON, 0);
+        assertEquals("first:Enter first:ArrowUp first:k ", log());
+        // Those of the same name with other modifiers, and all others, are the field's.
+        s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER, KeyEvent.META_SHIFT_ON, 0);
+        s.key(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER, KeyEvent.META_SHIFT_ON, 0);
+        s.type(KeyEvent.KEYCODE_X);
+        assertEquals("ab\ncd\nx", line.field.getText().toString());
+        assertEquals("first:Enter first:ArrowUp first:k ", log());
+        // An input method that is at work has its keys to itself.
+        InputConnection c = line.field.onCreateInputConnection(new EditorInfo());
+        c.setComposingText("hal", 1);
+        s.type(KeyEvent.KEYCODE_ENTER);
+        c.finishComposingText();
+        Stage.idle();
+        assertEquals("first:Enter first:ArrowUp first:k ", log());
+        // So has a password.
+        s.find("Secret").field.requestFocus();
+        Stage.idle();
+        s.type(KeyEvent.KEYCODE_DPAD_UP);
+        assertEquals("first:Enter first:ArrowUp first:k ", log());
+        // Outside of the box nobody has asked for them.
+        s.find("Find").field.requestFocus();
+        Stage.idle();
+        s.type(KeyEvent.KEYCODE_DPAD_UP);
+        assertEquals("first:Enter first:ArrowUp first:k ", log());
+    }
+
+    @Test public void lettersGoToAFieldFromAnywhereAndAreNotLost() {
+        open("keys");
+        NodeView all = s.find("All");
+        (all.inner != null ? all.inner : all).requestFocus();
+        Stage.idle();
+        s.type(KeyEvent.KEYCODE_H);
+        s.type(KeyEvent.KEYCODE_I);
+        NodeView find = s.find("Find");
+        assertTrue(find.field.isFocused());
+        assertEquals("hi", find.field.getText().toString());
+        // An app's own menu for the text in the field, and what it types itself.
+        s.tap(s.find("All"));
+        assertEquals(0, find.field.getSelectionStart());
+        assertEquals(2, find.field.getSelectionEnd());
+        NodeView line = s.find("Say");
+        line.field.getText().append("ab");
+        line.field.setSelection(0, 1);
+        s.tap(s.find("Smile"));
+        assertEquals("\ud83d\ude00b", line.field.getText().toString());
+        s.view.flush();
+        Stage.idle();
+        assertEquals("\ud83d\ude00b", line.field.getText().toString());
+    }
+
+    // ---- several fingers, and slow ones ----
+
+    @Test public void twoFingersOnAListMoveItAsFarAsOne() {
+        open("gestures");
+        NodeView list = scroller("Row 1");
+        float[] a = by(on("Row 4"), 0, 0), b = by(a, 60, 0);
+        s.finger(MotionEvent.ACTION_DOWN, a);
+        s.fingers(MotionEvent.ACTION_POINTER_DOWN | 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT, a, b);
+        for (int i = 1; i <= 10; i++) {
+            Stage.pass(16);
+            s.fingers(MotionEvent.ACTION_MOVE, by(a, 0, -10 * i), by(b, 0, -10 * i));
+        }
+        int far = list.getScrollY();
+        assertTrue("" + far, far > px(70) && far <= px(100));
+        // The one that stays goes on from there, without a jump and without a fling of the other.
+        s.fingers(MotionEvent.ACTION_POINTER_UP | 1 << MotionEvent.ACTION_POINTER_INDEX_SHIFT, by(a, 0, -100), by(b, 0, -100));
+        assertFalse(list.scrolling.moving());
+        Stage.pass(16);
+        s.finger(MotionEvent.ACTION_MOVE, by(a, 0, -110));
+        assertEquals(far + px(10), list.getScrollY(), 1);
+        s.finger(MotionEvent.ACTION_UP, by(a, 0, -110));
+    }
+
+    @Test public void aFingerThatHardlyMovesIsFollowed() {
+        open("nested");
+        NodeView outer = scroller("Row 1").around();
+        float[] at = on("Col 1");
+        s.finger(MotionEvent.ACTION_DOWN, at);
+        at = drag(at, 0, -40);
+        int before = outer.getScrollY();
+        // A third of a pixel at a time.
+        for (int i = 1; i <= 120; i++) {
+            Stage.pass(8);
+            s.finger(MotionEvent.ACTION_MOVE, new float[] {at[0], at[1] - i / 3f});
+        }
+        assertEquals(before + 40, outer.getScrollY(), 1);
+    }
+
+    // ---- another activity, and what goes wrong ----
+
+    private void ctrl(int code) {
+        s.key(KeyEvent.ACTION_DOWN, code, KeyEvent.META_CTRL_ON, 0);
+        s.key(KeyEvent.ACTION_UP, code, KeyEvent.META_CTRL_ON, 0);
+        Stage.pass(100);
+    }
+
+    @Test public void aTurnedDeviceKeepsWhatTheAppAskedFor() {
+        open("told");
+        ctrl(KeyEvent.KEYCODE_D);
+        ctrl(KeyEvent.KEYCODE_P);
+        s.recreate();
+        Stage.pass(100);
+        s.layout();
+        assertEquals("Night", s.activity().getTitle().toString());
+        assertEquals("it stays dark", 0xff000000, s.view.units.context.getTheme().obtainStyledAttributes(new int[] {android.R.attr.colorBackground}).getColor(0, 0) & 0xff000000);
+        assertTrue(luminance() < 0.3f);
+        // The page over the first one goes back, and not the whole app.
+        assertTrue("back is still the app's", s.view.back());
+        Stage.idle();
+        assertTrue(log(), log().contains("gone "));
+        assertFalse(s.view.back());
+    }
+
+    private float luminance() {
+        android.util.TypedValue v = new android.util.TypedValue();
+        s.view.units.context.getTheme().resolveAttribute(android.R.attr.colorBackground, v, true);
+        return android.graphics.Color.luminance(v.resourceId != 0 ? s.view.units.context.getColor(v.resourceId) : v.data);
+    }
+
+    @Test(timeout = 60000) public void anAppThatKeepsFilesEndsAsWellWhenItFailsAgainAndAgain() {
+        open("told");
+        for (int i = 1; i <= 4; i++) {
+            assertFalse(s.view.hasStopped());
+            // Without the way up, which would go well.
+            s.key(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_T, KeyEvent.META_CTRL_ON, 0);
+        }
+        assertTrue(s.view.hasStopped());
+    }
+
+    /** One whose every step fails, also the one that should bring it back. */
+    @Test(timeout = 20000) public void anAppThatNeverRecoversIsOver() {
+        int[] tries = {0};
+        s = new Stage(new Program() {
+            @Override public double step(Screen screen, byte[] event, double now) { throw new Trap("always"); }
+            @Override public double recover(Screen screen, String why, double now) { tries[0]++; throw new Trap("again"); }
+            @Override public byte[] save() { return null; }
+            @Override public void stop() {}
+        });
+        Stage.idle();
+        assertTrue("" + tries[0], tries[0] > 1 && tries[0] < 20);
+    }
+
+    @Test public void whatTheSystemTurnsDownDoesNotEndTheApp() {
+        open("told");
+        Stage.Host.refuses = true;
+        try {
+            ctrl(KeyEvent.KEYCODE_D);
+        } finally {
+            Stage.Host.refuses = false;
+        }
+        assertFalse(s.view.hasStopped());
+        ctrl(KeyEvent.KEYCODE_S);
+        assertTrue(log(), log().contains("stored "));
+    }
+
+    @Test public void moreThanAndroidKeepsIsNotHandedOver() {
+        s = new Stage(new Program() {
+            @Override public double step(Screen screen, byte[] event, double now) { return FOREVER; }
+            @Override public byte[] save() { return new byte[2_000_000]; }
+            @Override public void stop() {}
+        });
+        android.os.Bundle out = new android.os.Bundle();
+        s.controller.saveInstanceState(out);
+        assertEquals(null, out.getByteArray("blood.host.state"));
+    }
+
+    @Test public void wordsThatComeBeforeThereIsASizeAreHeard() {
+        open("told");
+        AppView other = new AppView(s.activity(), Stage.program("parts told"));
+        other.tell("weather", "rain".getBytes());
+        other.measure(View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(900, View.MeasureSpec.EXACTLY));
+        other.layout(0, 0, 900, 900);
+        assertTrue(new String(other.program().save()).contains("heard:rain "));
+        other.close();
     }
 }

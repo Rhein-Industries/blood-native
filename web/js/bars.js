@@ -30,7 +30,9 @@ export class Bars {
     scroller.classList.toggle('bn-hide-bars', this.own)
   }
 
-  set(x, y, shown) {
+  /** Whether the user scrolls each way, whether bars show, and how far they stay from the edges: top, right, bottom, left. */
+  set(x, y, shown, inset = [0, 0, 0, 0]) {
+    this.inset = inset
     const now = `${x} ${y} ${shown}`
     if (now === this.now) return this.place()
     this.now = now
@@ -57,6 +59,7 @@ export class Bars {
       e.stopPropagation()
       el.setPointerCapture(e.pointerId)
       el.classList.add('bn-held')
+      this.onHold?.(true)
       const from = down ? e.clientY : e.clientX
       const was = down ? this.scroller.scrollTop : this.scroller.scrollLeft
       const move = (m) => {
@@ -66,6 +69,7 @@ export class Bars {
       const end = () => {
         el.classList.remove('bn-held')
         el.removeEventListener('pointermove', move)
+        this.onHold?.(false)
         this.show()
       }
       el.addEventListener('pointermove', move)
@@ -77,15 +81,18 @@ export class Bars {
   /** Puts the bars where the scrolled part says. */
   place() {
     const s = this.scroller
+    const [top, right, bottom, left] = this.inset
     for (const b of this.bars) {
       const page = b.down ? s.clientHeight : s.clientWidth
       const all = b.down ? s.scrollHeight : s.scrollWidth
       const need = all > page + 1
       b.el.style.display = need ? '' : 'none'
       if (!need) continue
-      const length = Math.max(LEAST, (page * page) / all)
+      const room = Math.max(LEAST, page - (b.down ? top + bottom : left + right))
+      const length = Math.max(LEAST, (room * page) / all)
       const at = b.down ? s.scrollTop : s.scrollLeft
-      b.ratio = (all - page) / Math.max(1, page - length)
+      b.ratio = (all - page) / Math.max(1, room - length)
+      b.el.style.margin = `${b.down ? top : 0}px ${b.down ? right : 0}px ${b.down ? 0 : bottom}px ${b.down ? 0 : left}px`
       b.el.style[b.down ? 'height' : 'width'] = `${length}px`
       b.el.style.transform = `translate${b.down ? 'Y' : 'X'}(${at / b.ratio}px)`
     }

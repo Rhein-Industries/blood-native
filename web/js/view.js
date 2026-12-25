@@ -1,14 +1,17 @@
 // Ported from nsh crates/nsh-platform-web/web/nsh.js (Apache-2.0, Copyright 2026 Longbridge), changed.
 // The elements behind the nodes, and the changes an update brings.
 
-import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, readTyping, indexOfByte } from './wire.js'
+import { Kind, Wants, Ev, Reader, WIRE_VERSION, readLook, readText, readImage, readField, readControl, readAccess, readTyping, readTouch, readScroll, readStick, indexOfByte } from './wire.js'
 import { borderUsed, borderWithin, lookCss } from './look.js'
 import { fillText, textSlack, textCss, openableUrl } from './text.js'
 import { makeControl, setControl } from './control.js'
 import { clearAccess, describe, setAccess, setHidden } from './access.js'
 import { replay } from './canvas.js'
 import { Bars } from './bars.js'
-import { limit } from './field.js'
+import { limit, setKeyboard, setSelection } from './field.js'
+import { touchAction } from './fingers.js'
+import { stickCss, moveStuck } from './stick.js'
+import { Zoom } from './zoom.js'
 import { Typing } from './typing.js'
 
 const NONE = [0, 0, 0, 0]
@@ -57,24 +60,20 @@ class View {
     }
   }
 
+  /** The element that stands among its siblings: the view, or the box it is held in sight in. */
+  get outer() { return this.track ?? this.el }
   get disabled() { return (this.wants & Wants.DISABLED) !== 0 }
   /** The events it gets, which are none while it is disabled. */
   get told() { return this.disabled ? 0 : this.wants }
   /** The element that shows the focus. The field to type into cannot be seen. */
   get shown() { return this.typing ? this.el : this.target }
+  /** Whether the user scrolls it sideways, or up and down. What is shown larger than it is goes both ways. */
+  goes(across) {
+    const { x, y, byUser } = this.axes ?? {}
+    return !!byUser && ((across ? x : y) || (!!this.zoom && this.zoom.now > 1))
+  }
   /** A part that handles presses and keys by itself. */
   get own() { return !!(this.field || this.control) }
-}
-
-/** What the browser may still do with a finger on a view that hears of it: see BN_OP_TOUCH. A way of a finger (1 left, 2 right,
- * 4 up, 8 down) is named by CSS for where it scrolls to, which is the other side. */
-function touchAction(t) {
-  // One that did not say has its fingers for itself. Otherwise it leaves them all the ways it is not dragged.
-  const free = !t ? 0 : t.own ? t.leaves : 15 & ~t.ways
-  if (free === 15) return ''
-  const x = ['', 'pan-right', 'pan-left', 'pan-x'][free & 3]
-  const y = ['', 'pan-down', 'pan-up', 'pan-y'][free >> 2]
-  return `touch-action:${`${x} ${y}`.trim() || 'none'};`
 }
 
 export class Views {
@@ -87,6 +86,8 @@ export class Views {
     /** Views that others name in ARIA, which takes an `id` on their elements. One that goes may come back, as the rows of long lists do. */
     this.named = new Set()
     this.valued = new Set()
+    /** Views that are held in sight. */
+    this.stuck = new Set()
     /** An overlay came, went, or keeps the rest of the page out now. */
     this.layered = false
   }
@@ -164,30 +165,29 @@ export class Views {
   change(op, r) {
     // The operations up to 19 change views, the ones from 20 are commands.
     if (op === 1) return this.create(r)
-    if (op <= 11 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39) {
+    if (op <= 11 || op === 13 || op === 20 || (op >= 22 && op <= 24) || op === 32 || op === 33 || op === 39 || op === 49 || op === 50 || op === 54) {
       const v = this.find(r.u64())
       switch (op) {
         case 2: if (v) this.remove(v); return
         case 3: { const after = r.u64(); if (v) this.move(v, after); return }
-        case 4: { const f = r.floats(8); if (v) this.setFrame(v, f); return }
+        case 4: { const f = r.floats(8), stick = readStick(r); if (v) this.setFrame(v, f, stick); return }
         case 5: { const l = readLook(r); if (v) this.setLook(v, l); return }
         case 6: { const part = r.part(r.u32()); if (v) this.setContent(v, part); return }
         case 7: { const w = r.u32(); if (v) this.setWants(v, w); return }
         case 8: { const a = readAccess(r); if (v) { v.access = a; this.setAccess(v) } return }
         case 9: { const e = r.floats(2); if (v) this.setExtent(v, e); return }
-        case 10: {
-          r.floats(4)
-          const ways = r.u8(), own = r.flag()
-          if (v) { v.touch = { ways: ways & 15, leaves: ways >> 4, own }; this.style(v) }
-          return
-        }
-        case 11: { const t = readTyping(r); if (v) v.typed = t; return }
+        case 10: { const t = readTouch(r); if (v) this.setTouch(v, t); return }
+        case 11: { const t = readTyping(r); if (v) { v.typed = t; this.setKeyboard(v) } return }
+        case 13: { const n = r.u16(); for (let i = 0; i < n; i++) r.text(); const text = r.text(); if (v) this.setCarry(v, n > 0 || !!text, text); return }
         case 20: if (v) this.focus(v); return
         case 22: if (v) this.reveal(v); return
         case 23: { const x = r.f32(), y = r.f32(), smooth = r.flag(); if (v) this.scrollTo(v, x, y, smooth); return }
         case 32: if (v) this.host.input.paste(v); return
         case 39: if (v) this.readFrom(v); return
         case 33: { const at = r.floats(4); v?.typing?.place(at); return }
+        case 49: { const text = r.text(); if (v) this.host.input.keyboard.insert(v, text); return }
+        case 50: if (v) this.host.input.keyboard.endComposing(v); return
+        case 54: { const z = r.f32(), x = r.f32(), y = r.f32(), smooth = r.flag(); v?.zoom?.to(z, x, y, smooth && !this.host.env.still); return }
         case 24: { const from = Number(r.u64()), to = Number(r.u64()); if (v) this.select(v, from, to); return }
       }
     }
@@ -202,8 +202,12 @@ export class Views {
       case 31: this.host.fullscreen(r.flag()); return
       case 37: this.host.setAppearance(r.u8()); return
       case 38: { const now = r.flag(); this.host.announce(r.text(), now); return }
-      // A node has a finger to itself now, or gives it back.
-      case 47: { r.u32(); if (r.u64()) this.host.input.keptFinger = true; return }
+      case 47: { const finger = r.u32(); this.host.input.fingers.given(finger, r.u64()); return }
+      case 48: this.host.input.drops.may = r.flag(); return
+      case 51: { const what = r.u8(); this.host.input.keyboard.edit(what, this.find(r.u64())); return }
+      case 52: this.host.input.keyboard.takeKeys(r); return
+      case 53: this.host.input.keyboard.into = r.u64(); return
+      case 55: this.host.input.keyboard.passed(r.flag()); return
       // The others are for what a page has not, or for later hosts.
     }
   }
@@ -223,7 +227,7 @@ export class Views {
     this.byId.set(id, v)
     parent?.children.add(v)
     this.insert(v, after)
-    if (kind === Kind.SCROLL) this.host.input.watchScroll(v)
+    if (kind === Kind.SCROLL) this.host.input.scrolls.watch(v)
   }
 
   tagFor(kind, role, parent) {
@@ -258,14 +262,14 @@ export class Views {
     const holder = v.parent ? v.parent.holder : this.stage
     const sibling = after ? this.find(after) : null
     // Bars and controls of the view itself stay where they are, before and after the children.
-    holder.insertBefore(v.el, sibling ? sibling.el.nextSibling : holder.firstChild)
+    holder.insertBefore(v.outer, sibling ? sibling.outer.nextSibling : holder.firstChild)
   }
 
   remove(v) {
     this.forget(v)
     v.parent?.children.delete(v)
     if (!v.parent) this.layered = true
-    v.el.remove()
+    v.outer.remove()
   }
 
   forget(v) {
@@ -273,6 +277,8 @@ export class Views {
     this.byId.delete(v.id)
     this.canvases.delete(v)
     v.bars?.close()
+    v.zoom?.close()
+    this.stuck.delete(v)
     this.host.input.forget(v)
     v.gone = true
   }
@@ -282,14 +288,14 @@ export class Views {
     if (!v.parent) this.layered = true
     const holder = v.parent ? v.parent.holder : this.stage
     const sibling = after ? this.find(after) : null
-    const before = sibling ? sibling.el.nextSibling : holder.firstChild
-    if (before === v.el || v.el.nextSibling === before) return
-    if (holder.moveBefore && v.el.isConnected) { holder.moveBefore(v.el, before); return }
+    const before = sibling ? sibling.outer.nextSibling : holder.firstChild
+    if (before === v.outer || v.outer.nextSibling === before) return
+    if (holder.moveBefore && v.el.isConnected) { holder.moveBefore(v.outer, before); return }
     const held = v.el.contains(this.focused()) ? this.focused() : null
     const range = held?.matches('.bn-field') ? [held.selectionStart, held.selectionEnd, held.selectionDirection] : null
     const scrolled = [...v.el.querySelectorAll('.bn-scroller, textarea')].filter((s) => s.scrollTop || s.scrollLeft).map((s) => [s, s.scrollLeft, s.scrollTop])
     this.host.input.quietly(() => {
-      holder.insertBefore(v.el, before)
+      holder.insertBefore(v.outer, before)
       for (const [s, x, y] of scrolled) { s.scrollLeft = x; s.scrollTop = y }
       if (held) held.focus({ preventScroll: true })
       if (range) held.setSelectionRange(...range)
@@ -298,14 +304,59 @@ export class Views {
 
   // ---- what a view is like ----
 
-  setFrame(v, [x, y, w, h, ...pad]) {
+  setFrame(v, [x, y, w, h, ...pad], stick) {
     const sized = w !== v.frame[2] || h !== v.frame[3] || pad.some((p, i) => p !== v.pad[i])
     v.frame = [x, y, w, h]
     v.pad = pad
+    this.setStick(v, stick)
     this.style(v)
     if (!sized) return
+    this.styleStuck(v)
     this.fit(v)
     if (v.scroller) this.setBars(v)
+  }
+
+  /** Holds `v` in sight at the distances `stick` from what scrolls, or no longer. */
+  setStick(v, stick) {
+    v.stick = v.parent ? stick : null
+    if (!v.stick === !v.track) return
+    const was = v.outer
+    const held = v.el.contains(this.focused()) ? this.focused() : null
+    this.host.input.quietly(() => {
+      if (v.stick) {
+        v.track = div('bn-track')
+        was.before(v.track)
+        v.track.append(v.el)
+        this.stuck.add(v)
+      } else {
+        was.replaceWith(v.el)
+        v.track = null
+        v.held = null
+        v.el.style.translate = ''
+        this.stuck.delete(v)
+      }
+      if (held) held.focus({ preventScroll: true })
+    })
+  }
+
+  /** Finds the room anew of what is held in sight in `v`, whose size or content changed. */
+  styleStuck(v) { for (const c of this.stuck) if (c.parent === v || c.held?.around === v) this.style(c) }
+
+  /** Moves what the browser cannot hold in sight by itself, as `v` that scrolls is zoomed. */
+  stuckIn(v) { if (v.zoom) for (const c of this.stuck) if (c.held?.around === v) moveStuck(c) }
+
+  setTouch(v, t) {
+    v.touch = t
+    const far = t.slop.some((x) => x > 0)
+    v.el.classList.toggle('bn-slop', far)
+    for (const [i, name] of [[1, 'bn-finds-in'], [2, 'bn-finds-self'], [3, 'bn-finds-all']]) v.el.classList.toggle(name, t.finds === i)
+    this.style(v)
+  }
+
+  /** Has `v` take `text` along when it is dragged out of the app. A page cannot give away files by their paths. */
+  setCarry(v, on, text) {
+    v.carry = on ? text : null
+    v.el.draggable = !!v.carry
   }
 
   setLook(v, look) {
@@ -318,15 +369,24 @@ export class Views {
     const [x, y, w, h] = v.frame
     const [top, , , left] = v.parent?.border ?? NONE
     const border = v.line ? this.squeeze(v.line, w, h) : NONE
-    let css = `left:${x - left}px;top:${y - top}px;width:${Math.max(0, w)}px;height:${Math.max(0, h)}px;${v.lookCss}`
+    let place = `left:${x - left}px;top:${y - top}px;`
+    if (v.track) {
+      const { box, own } = stickCss(v)
+      v.track.style.cssText = box
+      place = own
+    }
+    let css = `${place}width:${Math.max(0, w)}px;height:${Math.max(0, h)}px;${v.lookCss}`
     if (v.line && border.some((b, i) => b !== borderUsed(v.line[i]))) css += `border-width:${border.map((b) => `${b}px`).join(' ')};`
-    if (v.wants & Wants.POINTER) css += touchAction(v.touch)
+    if (v.wants & Wants.POINTER) css += touchAction(v, this.host.full)
     if (v.wants & Wants.NO_POINTER) css += 'pointer-events:none;'
+    if (v.touch?.slop.some((d) => d > 0)) css += `--bn-slop:${v.touch.slop.map((d) => `${-Math.max(0, d)}px`).join(' ')};`
     v.el.style.cssText = css
+    if (v.track) moveStuck(v)
     if (border.every((b, i) => b === v.border[i])) return
     v.border = border
     // Children are placed from inside the border, but the layout counts from its outer edge.
     for (const c of v.children) this.style(c)
+    this.styleStuck(v)
     this.fit(v)
     if (v.extent) this.setExtent(v, v.extent)
   }
@@ -379,7 +439,7 @@ export class Views {
       case Kind.IMAGE: this.setImage(v, readImage(r)); break
       case Kind.INPUT: this.setField(v, readField(r)); break
       case Kind.CONTROL: this.setControl(v, readControl(r)); break
-      case Kind.SCROLL: v.axes = { x: r.flag(), y: r.flag(), bars: r.flag() }; this.setBars(v); break
+      case Kind.SCROLL: this.setScroll(v, readScroll(r)); break
       // Read when it is drawn, which happens at most once for each frame.
       case Kind.CANVAS: v.drawing = bytes.slice(); v.fresh = true; if (!v.inside) this.setCanvas(v); this.drawSoon(v); break
     }
@@ -465,23 +525,26 @@ export class Views {
     }
     const el = v.field
     if (!f.multiline) {
-      el.type = ['text', 'password', 'text', 'text', 'tel', 'url', 'search'][f.purpose] ?? 'text'
-      el.enterKeyHint = f.purpose === 6 ? 'search' : ''
+      const type = f.purpose === 1 ? 'password' : 'text'
+      if (el.type !== type) el.type = type
     }
-    el.inputMode = ['', '', 'email', 'decimal', 'tel', 'url', 'search'][f.purpose] ?? ''
-    // A name or an address is no word to correct.
-    const words = f.purpose === 0 || f.purpose === 6
-    el.autocapitalize = words ? '' : 'off'
-    el.spellcheck = words
-    el.autocomplete = ['', 'current-password', 'email', 'off', 'tel', 'url', 'off'][f.purpose] ?? ''
     el.readOnly = f.readOnly
     el.placeholder = f.hint
     // The letters go by what is written, and the side by what is around the field.
     el.dir = 'auto'
-    el.style.cssText = `${textCss(f.style)}${f.hintColor ? `--bn-hint:${f.hintColor};` : ''}${f.style.color ? `caret-color:${f.style.color};` : ''}text-align:${['var(--bn-start)', 'center', 'var(--bn-end)', 'justify'][f.align]};`
+    el.style.cssText = `${textCss(f.style)}${f.hintColor ? `--bn-hint:${f.hintColor};` : ''}text-align:${['var(--bn-start)', 'center', 'var(--bn-end)', 'justify'][f.align]};`
+    el.bnInk = f.style.color
+    this.setKeyboard(v)
     this.fit(v)
     el.bnMax = f.maxLen
     this.setValue(v, f.text)
+  }
+
+  /** What the keyboard on the screen, the return key and the system do for a field or an editor. */
+  setKeyboard(v) {
+    if (v.field) setKeyboard(v.field, v.typed)
+    if (v.typing) v.typing.setKeyboard(v.typed)
+    this.host.input.keyboard.tellCaret(v)
   }
 
   /** Shows the app's text and keeps the cursor in its place. */
@@ -503,7 +566,7 @@ export class Views {
         return text.endsWith(rest) ? text.length - rest.length : Math.min(i, text.length)
       }
       // Some browsers move the focus to a field whose cursor is set.
-      if (active) el.setSelectionRange(place(from), place(to))
+      if (active) setSelection(el, place(from), place(to))
     }
     el.bnKnown = el.value
     limit(el)
@@ -551,6 +614,7 @@ export class Views {
     this.host.input.quietly(() => {
       const was = v.typing
       v.typing = on ? new Typing(this.host, v) : null
+      if (v.typed) v.typing?.setKeyboard(v.typed)
       v.target = on ? v.typing.el : v.el
       if (on) v.el.removeAttribute('tabindex')
       this.setTarget(v)
@@ -582,6 +646,7 @@ export class Views {
     if (!v.access) return
     if (v.role === 11) this.retag(v, `h${Math.min(6, v.access.level || 2)}`)
     setAccess(v, v.access, this)
+    v.typing?.setText(v.access.text)
     if (v.access.value) this.valued.add(v)
     // What is read as one has nothing in it for a reader.
     if (v.one !== v.access.one) {
@@ -592,16 +657,46 @@ export class Views {
 
   // ---- scrolling ----
 
+  setScroll(v, axes) {
+    v.axes = axes
+    if (axes.zooms && !v.zoom) {
+      this.host.input.quietly(() => { v.zoom = new Zoom(this.host, v) })
+      if (v.extent) this.setExtent(v, v.extent)
+    }
+    if (!axes.snap) this.host.input.scrolls.clearPlaces(v)
+    this.setBars(v)
+    this.styleStuck(v)
+  }
+
   setBars(v) {
     if (!v.axes) return
-    const { x, y, bars } = v.axes
-    v.bars.set(x, y, bars && v.frame[2] >= 60 && v.frame[3] >= 60)
+    const { bars, inset } = v.axes
+    v.bars.set(v.goes(true), v.goes(false), bars && v.frame[2] >= 60 && v.frame[3] >= 60, inset)
+    this.setEdges(v)
+  }
+
+  /** Where it scrolls, what it cannot take stays with it and does not go to what is around: along the other way and where all fits it does. */
+  setEdges(v) {
+    const bounce = v.axes?.bounce
+    const [, , w, h] = v.frame
+    const [top, right, bottom, left] = v.border
+    const z = v.zoom?.now ?? 1
+    const [ew, eh] = v.extent ?? [0, 0]
+    const way = (on, more) => (!on || !more || v.zoom ? 'auto' : bounce === 2 ? 'none' : this.host.full ? 'contain' : 'auto')
+    v.scroller.style.overscrollBehavior = `${way(v.goes(true), (ew - left) * z > w - left - right + 1)} ${way(v.goes(false), (eh - top) * z > h - top - bottom + 1)}`
   }
 
   setExtent(v, extent) {
     v.extent = extent
     if (!v.scroller) return
     const [top, , , left] = v.border
+    this.styleStuck(v)
+    this.setEdges(v)
+    if (v.zoom) {
+      v.zoom.size(extent[0] - left, extent[1] - top)
+      v.bars.place()
+      return
+    }
     v.holder.style.width = `max(100%,${v.axes?.x === false ? 0 : extent[0] - left}px)`
     v.holder.style.height = `max(100%,${extent[1] - top}px)`
     v.bars.place()
@@ -609,25 +704,34 @@ export class Views {
 
   scrollTo(v, x, y, smooth) {
     if (!v.scroller) return
-    v.scroller.scrollTo({ left: x, top: y, behavior: smooth && !this.host.env.still ? 'smooth' : 'instant' })
-    if (!smooth) this.host.input.scrolled(v)
+    const { scrolls } = this.host.input
+    const glides = smooth && !this.host.env.still
+    const { scrollLeft, scrollTop } = v.scroller
+    scrolls.clearPlaces(v)
+    v.zoom?.stop()
+    v.scroller.scrollTo({ left: x, top: y, behavior: glides ? 'smooth' : 'instant' })
+    if (!glides) scrolls.scrolled(v)
+    else if (Math.abs(x - scrollLeft) > 1 || Math.abs(y - scrollTop) > 1) scrolls.commanded(v)
   }
 
   /** Scrolls everything around the view as little as shows it. */
   reveal(v) {
     let x = 0
     let y = 0
-    const [, , w, h] = v.frame
+    let [, , w, h] = v.frame
     for (const at of this.up(v)) {
       if (at.scroller && at !== v) {
         const s = at.scroller
+        const z = at.zoom?.now ?? 1
         const [bt, , , bl] = at.border
         const near = (from, size, was, page) => (from < was ? from : from + size > was + page ? Math.min(from, from + size - page) : was)
-        const left = near(x - bl, w, s.scrollLeft, s.clientWidth)
-        const top = near(y - bt, h, s.scrollTop, s.clientHeight)
-        this.scrollTo(at, left, top, false)
-        x -= s.scrollLeft
-        y -= s.scrollTop
+        x = (x - bl) * z
+        y = (y - bt) * z
+        w *= z
+        h *= z
+        this.scrollTo(at, near(x, w, s.scrollLeft, s.clientWidth), near(y, h, s.scrollTop, s.clientHeight), false)
+        x += bl - s.scrollLeft
+        y += bt - s.scrollTop
       }
       x += at.frame[0]
       y += at.frame[1]
@@ -672,7 +776,7 @@ export class Views {
   select(v, from, to) {
     if (!v.field) return
     const text = v.field.value
-    v.field.setSelectionRange(indexOfByte(text, from), indexOfByte(text, to))
+    setSelection(v.field, indexOfByte(text, from), indexOfByte(text, to))
   }
 
   // ---- drawings ----
@@ -696,12 +800,21 @@ export class Views {
     for (const v of this.canvases) if (v.stale) this.draw(v)
   }
 
-  redraw() { for (const v of this.canvases) this.drawSoon(v) }
+  /** Draws all of it again, or what is in the view `inside`. */
+  redraw(inside = null) { for (const v of this.canvases) if (!inside || inside.el.contains(v.el)) this.drawSoon(v) }
+
+  /** How many times its size a view is shown by the scroll views around it. */
+  zoomOf(v) {
+    let z = 1
+    for (let u = v.parent; u; u = u.parent) if (u.zoom) z *= u.zoom.now
+    return z
+  }
 
   draw(v) {
     v.stale = false
     const { w, h } = this.room(v)
-    const scale = window.devicePixelRatio || 1
+    // Browsers have a largest canvas, and a page has not that much memory.
+    const scale = Math.min((window.devicePixelRatio || 1) * this.zoomOf(v), Math.max(window.devicePixelRatio || 1, 4096 / Math.max(1, w, h)))
     const pw = Math.max(1, Math.round(w * scale))
     const ph = Math.max(1, Math.round(h * scale))
     // Setting the size clears it.

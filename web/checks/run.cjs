@@ -124,7 +124,7 @@ function helpers() {
       const v = app.views.find(BigInt(key))
       if (!v) { out.push(`no view ${line}`); continue }
       if (kinds[v.kind] !== kind) out.push(`${line} is a ${kinds[v.kind]}`)
-      if (v.el.parentElement !== (parent === '0' ? app.views.stage : app.views.find(BigInt(parent))?.holder)) out.push(`${line} is in another view`)
+      if (v.outer.parentElement !== (parent === '0' ? app.views.stage : app.views.find(BigInt(parent))?.holder)) out.push(`${line} is in another view`)
       const r = v.el.getBoundingClientRect()
       const got = [r.left - stage.left, r.top - stage.top, r.width, r.height]
       const want = place.map(Number)
@@ -692,7 +692,7 @@ async function checkPointer(browser) {
   await page.mouse.up()
   check('  and presses are counted', (await log(page)).filter((l) => l.includes('down')), ['pad down 5 5 1 0', 'pad down 5 5 2 0'])
   await page.mouse.click(...at(7, 8), { button: 'right' })
-  check('  the other button opens a menu', (await log(page)).filter((l) => !l.includes('hover')), ['pad context 7 8'])
+  check('  the other button opens a menu', (await log(page)).filter((l) => !l.includes('hover')), ['pad down 7 8 1 0', 'pad context 7 8', 'pad up 7 8 1 0'])
   await page.evaluate(() => view('page/pad').el.focus())
   await page.keyboard.press('Shift+F10')
   await page.keyboard.press('ContextMenu')
@@ -1490,7 +1490,7 @@ async function checkRepairs(browser) {
 
   await log(page)
   await click(page, 'page/chat')
-  check('a field that selects on focus does so', await page.evaluate(() => { const f = view('page/chat').field; return [f.selectionStart, f.selectionEnd] }), [0, 5])
+  check('a field that selects on focus does so', await page.evaluate(() => { const f = view('page/chat').field; return [f.selectionStart, f.value.length - f.selectionEnd] }), [0, 0])
   await page.keyboard.press('Enter')
   check('  Enter sends in one of several lines that asks for it', [(await log(page)).includes('sent'), await page.evaluate(() => view('page/chat').field.value)], [true, 'draft'])
   await page.keyboard.press('End')
@@ -1541,9 +1541,9 @@ async function checkRepairs(browser) {
     app.input.send = (e) => sent.push(e.text)
     app.input.wanting = () => ({ id: 1n })
     app.input.local = () => [0, 0]
-    app.input.dropEvent({ type: 'drop', target: document.body, preventDefault() {}, dataTransfer: { types: ['Files'], items, files: items.map((i) => i.getAsFile()) } })
+    app.input.drops.event({ type: 'drop', target: document.body, preventDefault() {}, dataTransfer: { types: ['Files'], items, files: items.map((i) => i.getAsFile()), getData: () => '' } })
     Object.assign(app.input, { send, wanting, local })
-    return sent.map((t) => t.split('\x1f').map((u) => u.split('#')[1]))
+    return sent.map((t) => t.split('\x1e').map((part) => part.slice(1).split('\x1f')[0]))
   })
   check('a folder that is dropped is left out', folder, [['a.png']])
   await page.context().close()
@@ -1626,11 +1626,472 @@ async function checkRepairs(browser) {
   await page.context().close()
 }
 
+/** One of the pages of hands.blood. */
+async function openPage(browser, name, options = {}) {
+  const page = await open(browser, options)
+  await page.evaluate((name) => {
+    const e = app.exports
+    const bytes = new TextEncoder().encode(name)
+    const at = e.blood_alloc(bytes.length, 16) >>> 0
+    new Uint8Array(e.memory.buffer, at, bytes.length).set(bytes)
+    e.check_page(app.handle, at, bytes.length)
+    e.blood_free(at, bytes.length)
+    app.tellEnv()
+  }, name)
+  await wait(page)
+  await log(page)
+  return page
+}
+
+/** Several fingers on the screen, by numbers. Chromium only. */
+async function fingers(page) {
+  const cdp = await page.context().newCDPSession(page)
+  const down = new Map()
+  const send = (type, points = [...down]) => cdp.send('Input.dispatchTouchEvent', { type, touchPoints: points.map(([id, [x, y]]) => ({ x, y, id })) })
+  const hand = {
+    put: async (id, x, y) => { down.set(id, [x, y]); await send('touchStart') },
+    move: async (places) => { for (const [id, x, y] of places) down.set(id, [x, y]); await send('touchMove'); await page.waitForTimeout(16) },
+    // Names the finger that goes, unless it is the last one.
+    lift: async (id) => { const at = down.get(id); down.delete(id); await send('touchEnd', down.size ? [[id, at]] : []) },
+    /** One finger from `x`, `y` by `dx`, `dy`. */
+    swipe: async (x, y, dx, dy, { steps = 8, hold = 0, rest = 500 } = {}) => {
+      await hand.put(1, x, y)
+      for (let i = 1; i <= steps; i++) await hand.move([[1, x + (dx * i) / steps, y + (dy * i) / steps]])
+      if (hold) await page.waitForTimeout(hold)
+      await hand.lift(1)
+      await page.waitForTimeout(rest)
+    },
+  }
+  return hand
+}
+const scrolled = (page, p) => page.evaluate((p) => { const s = view(p).scroller; return [s.scrollLeft, s.scrollTop].map(Math.round) }, p)
+const words = (page, p) => page.evaluate((p) => view(p).el.textContent, p)
+
+/** Every button and finger is heard of. */
+async function checkButtons(browser) {
+  const page = await openPage(browser, 'hands')
+  const b = await box(page, 'page/first/one')
+  const at = [b.x + 10, b.y + 20]
+  const place = `10 20 ${Math.round(at[0])} ${Math.round(at[1])}`
+  await page.mouse.move(...at)
+  await page.mouse.down({ button: 'middle' })
+  await page.mouse.up({ button: 'middle' })
+  await page.mouse.down()
+  await page.mouse.down({ button: 'right' })
+  await page.mouse.up()
+  await page.mouse.up({ button: 'right' })
+  check('every button of the mouse is told, and what is held', await log(page), [
+    `one down 1 mouse 2 false ${place} 1`, `one up 1 mouse 0 false ${place} 1`, `one down 0 mouse 1 false ${place} 1`, `one down 2 mouse 5 false ${place} 1`,
+    `one up 0 mouse 4 false ${place} 1`, `one up 2 mouse 0 false ${place} 1`,
+  ])
+  await click(page, 'page/first/tab', { button: 'middle' })
+  check('a click with the middle button is one of its own', await log(page), ['closed'])
+  await click(page, 'page/first/tab')
+  check('  beside the usual', await log(page), ['tab'])
+  if (isChromium) {
+    const cdp = await page.context().newCDPSession(page)
+    const [x, y] = await center(page, 'page/first/tab')
+    const depth = await page.evaluate(() => { history.pushState(null, '', '#further'); return location.hash })
+    for (const type of ['mousePressed', 'mouseReleased']) await cdp.send('Input.dispatchMouseEvent', { type, x, y, button: 'back', clickCount: 1 })
+    await page.waitForTimeout(300)
+    check('the button at the side goes back in the app, and the page stays', [await log(page), depth, await page.evaluate(() => location.hash)], [['back'], '#further', '#further'])
+  }
+  const pad = await center(page, 'page/first/pinched')
+  await page.mouse.move(...pad)
+  await page.keyboard.down('Control')
+  await page.mouse.wheel(0, -100)
+  await page.waitForTimeout(500)
+  await page.keyboard.up('Control')
+  // How far a step is, each browser says differently.
+  const wheeled = (await log(page)).map((l) => l.split(' '))
+  check('the wheel with Ctrl pinches', [wheeled.map((l) => l[1]), wheeled.at(-1)[2] > 105], [['start', 'move', 'end'], true])
+  // As Safari tells of two fingers on a touchpad.
+  const kept = await page.evaluate(() => {
+    const { el } = view('page/first/pinched')
+    const r = el.getBoundingClientRect()
+    const fire = (type, scale, rotation) => { const e = Object.assign(new MouseEvent(type, { bubbles: true, cancelable: true, clientX: r.x + 5, clientY: r.y + 5 }), { scale, rotation }); el.dispatchEvent(e); return e.defaultPrevented }
+    return [fire('gesturestart', 1, 0), fire('gesturechange', 1.5, 20), fire('gestureend', 1.5, 20)]
+  })
+  check('  and so do two fingers on a touchpad in Safari', [kept, await log(page)], [[true, true, true], ['pinch start 100 0 0', 'pinch move 150 20 0', 'pinch end 150 20 0']])
+  check('fingers that move at once are not taken for one', await page.evaluate(() => {
+    app.held++
+    const { id } = view('page/first/one')
+    for (const d of [1, 2, 2]) app.post({ kind: 7, id, code: 1, d })
+    const n = app.queue.length
+    app.queue.length = 0
+    app.held--
+    return n
+  }), 2)
+  await page.context().close()
+}
+
+/** Several fingers, and who gets one. */
+async function checkFingers(browser) {
+  if (!isChromium) return
+  const page = await openPage(browser, 'hands', { hasTouch: true })
+  const hand = await fingers(page)
+  const [ax, ay] = await center(page, 'page/first/one')
+  const [bx, by] = await center(page, 'page/first/two')
+  await hand.put(1, ax, ay)
+  await hand.put(2, bx, by)
+  await hand.move([[1, ax + 5, ay + 5], [2, bx - 5, by]])
+  await hand.lift(2)
+  await hand.lift(1)
+  const both = (await log(page)).map((l) => l.split(' ').filter((_, i) => i !== 8 && i !== 9).join(' '))
+  // Which one moves first is the browser's business.
+  check('two fingers are told apart', [...both.slice(0, 2), ...both.slice(2, 4).sort(), ...both.slice(4)], [
+    'one down 0 touch 1 true 40 30 1', 'two down 0 touch 1 true 40 30 1', 'one move 0 touch 1 true 45 35 1', 'two move 0 touch 1 true 35 30 1', 'two up 0 touch 0 true 35 30 1', 'one up 0 touch 0 true 45 35 1',
+  ])
+  const [cx, cy] = await center(page, 'page/first/c')
+  const [dx, dy] = await center(page, 'page/first/d')
+  await hand.put(1, cx, cy)
+  await hand.put(2, dx, dy)
+  await hand.lift(2)
+  await hand.lift(1)
+  check('  and both press', await log(page), ['key d', 'key c'])
+  const [px, py] = await center(page, 'page/first/pinched')
+  await hand.put(1, px - 10, py)
+  await hand.put(2, px + 10, py)
+  for (const d of [15, 20]) await hand.move([[1, px - d, py], [2, px + d, py]])
+  await hand.lift(1)
+  await hand.lift(2)
+  check('  or pinch', (await log(page)).filter((l) => !l.includes('move')), ['pinch start 100 0 2', 'pinch end 200 0 2'])
+  await hand.put(1, ...(await center(page, 'page/first/held')))
+  await page.waitForTimeout(650)
+  await hand.lift(1)
+  check('a finger that stays is a long press', await log(page), ['long'])
+  const s = await box(page, 'page/first/small')
+  await page.touchscreen.tap(s.x + 20, s.y + 5)
+  check('a small button takes a tap beside it', await log(page), ['small'])
+
+  const [lx, ly] = await center(page, 'page/lists/across')
+  await hand.swipe(lx, ly, 0, -70)
+  let t = await log(page)
+  check('a list scrolls from a row that is dragged sideways', [(await scrolled(page, 'page/lists/across'))[1] > 30, t.filter((l) => !l.includes('drag') && !l.includes('glide') && !l.includes('rest'))], [true, []])
+  check('  and tells how', [t[0], t.at(-1)], ['across drag', 'across rest'])
+  const was = await scrolled(page, 'page/lists/across')
+  await hand.swipe(lx, ly, 60, 4)
+  check('  which stays as the row goes sideways', [await log(page), await scrolled(page, 'page/lists/across')], [['across start 5 0', 'across end 50 3'], was])
+  await page.touchscreen.tap(lx, ly)
+  check('  and can be pressed', (await log(page)).filter((l) => l.includes('pressed')).length, 1)
+
+  const [ex, ey] = await center(page, 'page/lists/left')
+  await hand.swipe(ex, ey, -40, 0)
+  await hand.swipe(ex, ey, 40, 0)
+  await hand.swipe(ex, ey, 0, -40)
+  t = await log(page)
+  check('one that goes only to the left leaves all other ways', [t.filter((l) => l.includes('start')).length, (await scrolled(page, 'page/lists/left'))[1] > 10], [1, true])
+  const [ux, uy] = await center(page, 'page/lists/up')
+  await page.evaluate(() => { view('page/lists/up').scroller.scrollTop = 100 })
+  await wait(page)
+  await log(page)
+  await hand.swipe(ux, uy, 0, -40)
+  const stays = await scrolled(page, 'page/lists/up')
+  await hand.swipe(ux, uy - 30, 0, 60)
+  t = await log(page)
+  check('  and one that goes up leaves the way down', [t.filter((l) => l.includes('start')).length, stays[1], (await scrolled(page, 'page/lists/up'))[1] < 90], [1, 100, true])
+  const [sx, sy] = await center(page, 'page/lists/still')
+  await hand.swipe(sx, sy, 0, -50)
+  await page.mouse.move(sx, sy)
+  await page.mouse.wheel(0, 50)
+  await page.waitForTimeout(200)
+  check('what only the app scrolls stays', await scrolled(page, 'page/lists/still'), [0, 0])
+
+  // What goes away under a finger is not heard of any more, and nothing is left of it.
+  await hand.put(1, ax, ay)
+  await log(page)
+  await page.evaluate(() => { app.exports.check_show(app.handle, 0n) })
+  await page.evaluate(() => { app.views.remove(view('page')) })
+  await hand.move([[1, ax + 20, ay]])
+  await hand.lift(1)
+  check('a view may go under a finger', await page.evaluate(() => [app.input.fingers.all.size, failures.length]), [0, 0])
+  await page.context().close()
+}
+
+/** Places to rest at, pulling, zooming and what stays in sight. */
+async function checkScrolls(browser) {
+  if (!isChromium) return
+  const page = await openPage(browser, 'hands', { hasTouch: true })
+  const hand = await fingers(page)
+  const [x, y] = await center(page, 'page/more/pager')
+  await hand.swipe(x + 40, y, -90, 0, { rest: 900 })
+  check('a swipe goes to the next page, also over a list in it', await scrolled(page, 'page/more/pager'), [140, 0])
+  let t = await log(page)
+  check('  from a drag to rest', [t[0], t.at(-1)], ['pager drag', 'pager rest'])
+  await hand.swipe(x + 60, y, -120, 0, { steps: 3, rest: 900 })
+  check('  by one, however fast', await scrolled(page, 'page/more/pager'), [280, 0])
+  await hand.swipe(x + 40, y, -30, 0, { hold: 200, rest: 900 })
+  check('  and back from less than half', await scrolled(page, 'page/more/pager'), [280, 0])
+  await hand.swipe(x, y, 0, -60)
+  check('  while the list in it scrolls', [(await scrolled(page, 'page/more/pager/page-2'))[1] > 20, await scrolled(page, 'page/more/pager')], [true, [280, 0]])
+
+  const [px, py] = await center(page, 'page/more/pulled')
+  await log(page)
+  await hand.put(1, px, py - 40)
+  for (let i = 1; i <= 6; i++) await hand.move([[1, px, py - 40 + i * 20]])
+  const pulled = [await words(page, 'page/more/past'), await page.evaluate(() => view('page/more/pulled').scroller.style.transform)]
+  await hand.lift(1)
+  await page.waitForTimeout(400)
+  check('a finger pulls a list past its top', pulled, ['-60', 'translate(0px, 60px)'])
+  check('  which asks for new ones, and goes back', [await log(page), await words(page, 'page/more/past'), await page.evaluate(() => view('page/more/pulled').scroller.style.transform)], [['reload'], '0', ''])
+  await hand.swipe(px, py - 30, 0, 50)
+  check('  but not after a short way', await log(page), [])
+  await hand.swipe(px, py + 30, 0, -60)
+  check('  and it scrolls up as ever', (await scrolled(page, 'page/more/pulled'))[1] > 20, true)
+
+  const z = await box(page, 'page/more/zoomed')
+  const [zx, zy] = [z.x + z.w / 2, z.y + z.h / 2]
+  await hand.put(1, zx - 20, zy)
+  await hand.put(2, zx + 20, zy)
+  for (const d of [25, 30, 40]) await hand.move([[1, zx - d, zy], [2, zx + d, zy]])
+  await hand.lift(1)
+  await hand.lift(2)
+  await page.waitForTimeout(400)
+  check('two fingers zoom', [await words(page, 'page/more/zoom'), await scrolled(page, 'page/more/zoomed')], ['200', [70, 50]])
+  const spot = await box(page, 'page/more/zoomed/in/spot')
+  await page.touchscreen.tap(spot.x + 10, spot.y + 10)
+  check('  and places are those of the content', [spot.w, await log(page)], [40, ['spot 5 5']])
+  // Beside the spot, which has fingers for itself.
+  await hand.swipe(zx + 50, zy + 35, -30, -20)
+  const after = await scrolled(page, 'page/more/zoomed')
+  check('  which one finger moves', after[0] > 75, true)
+  await hand.put(1, zx - 10, zy)
+  await hand.put(2, zx + 10, zy)
+  for (const d of [30, 50, 60]) await hand.move([[1, zx - d, zy], [2, zx + d, zy]])
+  const far = Number(await words(page, 'page/more/zoom'))
+  await hand.lift(1)
+  await hand.lift(2)
+  await page.waitForTimeout(500)
+  check('  a little past the most, and back', [far > 420 && far < 600, await words(page, 'page/more/zoom')], [true, '400'])
+  await page.mouse.move(zx, zy)
+  await page.keyboard.down('Control')
+  for (let i = 0; i < 9; i++) await page.mouse.wheel(0, 100)
+  await page.keyboard.up('Control')
+  await wait(page)
+  check('  and so does the wheel with Ctrl', [await words(page, 'page/more/zoom'), await scrolled(page, 'page/more/zoomed')], ['100', [0, 0]])
+  await page.keyboard.press('z')
+  await wait(page)
+  check('  and the app', [await words(page, 'page/more/zoom'), await scrolled(page, 'page/more/zoomed')], ['300', [140, 100]])
+  // The second finger comes while the browser scrolls with the first.
+  await hand.put(1, z.x + 125, zy)
+  for (let i = 1; i <= 4; i++) await hand.move([[1, z.x + 125, zy + i * 10]])
+  await hand.put(2, z.x + 125, zy - 30)
+  for (const d of [10, 20, 25]) await hand.move([[1, z.x + 125, zy + 40 - d], [2, z.x + 125, zy - 30 + d]])
+  await hand.lift(2)
+  await hand.lift(1)
+  await page.waitForTimeout(500)
+  check('  also with a finger that comes later', Number(await words(page, 'page/more/zoom')) < 200, true)
+
+  const parts = await page.evaluate(async () => {
+    const { scroller } = view('page/parts')
+    const out = []
+    for (const top of [0, 30, 100, 170, 400, 10000]) {
+      scroller.scrollTop = top
+      await new Promise((done) => setTimeout(done, 80))
+      out.push(differences().out.filter((l) => !l.includes('more')))
+    }
+    scroller.scrollTop = 60
+    await new Promise((done) => setTimeout(done, 80))
+    const r = scroller.getBoundingClientRect()
+    return [out, ['head', 'foot'].map((k) => { const h = view(`page/parts/part-0/${k}`).el.getBoundingClientRect(); return [h.top - r.top, r.bottom - h.bottom] })]
+  })
+  check('headers stay in sight where the core says', [parts[0].flat(), parts[1][0][0], parts[1][1][1]], [[], 5, 0])
+  await page.evaluate(() => { app.exports.check_wide(app.handle); app.tellEnv() })
+  await page.evaluate(() => view('page/parts').zoom.to(2, 0, 100, false))
+  await wait(page)
+  const large = await page.evaluate(() => { const r = view('page/parts').scroller.getBoundingClientRect(); const h = view('page/parts/part-0/head').el.getBoundingClientRect(); return [h.top - r.top, h.height] })
+  check('  also zoomed, and it scrolls sideways then, too', [large, await page.evaluate(() => { const s = view('page/parts').scroller; s.scrollLeft = 50; return s.scrollLeft })], [[10, 40], 50])
+  if (pictures) await page.screenshot({ path: path.join(pictures, 'hands.png') })
+  // As `wheel` and `bar_inset` of its axes set them.
+  const own = await page.evaluate(() => {
+    const v = view('page/lists/left')
+    Object.assign(v.axes, { wheel: 40, inset: [10, 3, 20, 0] })
+    v.scroller.scrollTop = 0
+    app.views.setBars(v)
+    const [r, b] = [v.el, v.bars.bars[0].el].map((e) => e.getBoundingClientRect())
+    const top = b.top - r.top
+    v.scroller.scrollTop = 1e6
+    v.bars.place()
+    const low = v.bars.bars[0].el.getBoundingClientRect()
+    v.scroller.scrollTop = 0
+    return [top, r.right - b.right, Math.round(r.bottom - low.bottom)]
+  })
+  await page.mouse.move(...(await center(page, 'page/lists/left')))
+  await page.mouse.wheel(0, 100)
+  await page.waitForTimeout(300)
+  check('bars keep from the edges, and a step of the wheel is as long as the app says', [own, await scrolled(page, 'page/lists/left')], [[10, 3, 20], [0, 40]])
+  await page.context().close()
+}
+
+/** Components that nobody but the browser scrolls. */
+async function checkComponents(browser) {
+  const page = await openPage(browser, 'parts', isChromium ? { hasTouch: true } : {})
+  // A keyboard on the screen covers the lower part of the page.
+  const bottom = () => page.evaluate(() => app.views.stage.getBoundingClientRect().bottom - view('page/bar').el.getBoundingClientRect().bottom)
+  const free = await bottom()
+  await page.evaluate(() => {
+    const r = app.root.getBoundingClientRect()
+    Object.defineProperty(visualViewport, 'height', { configurable: true, get: () => r.bottom - 200 })
+    visualViewport.dispatchEvent(new Event('resize'))
+  })
+  await wait(page)
+  check('a bar stands on the keyboard of the screen', [free, await bottom()], [0, 200])
+  await page.evaluate(() => { delete visualViewport.height; visualViewport.dispatchEvent(new Event('resize')) })
+  await wait(page)
+  if (!isChromium) { await page.context().close(); return }
+  const hand = await fingers(page)
+  const [x, y] = await center(page, 'page/feed')
+  await log(page)
+  await hand.swipe(x, y - 60, 0, 260, { hold: 50, rest: 800 })
+  check('a finger pulls the list of the components for new ones', await log(page), ['reload'])
+  await hand.swipe(x, y + 40, 0, -80, { rest: 800 })
+  check('  and scrolls it up', [(await scrolled(page, 'page/feed/view'))[1] > 30, await log(page)], [true, []])
+  const [px, py] = await center(page, 'page/pages')
+  for (const [by, to] of [[-180, 300], [-200, 600], [180, 300], [-40, 300]]) {
+    await hand.swipe(px, py, by, 0, { hold: Math.abs(by) < 50 ? 250 : 0, rest: 1300 })
+    check(`  its pages rest at ${to}`, await scrolled(page, 'page/pages/view'), [to, 0])
+  }
+  const s = await box(page, 'page/slides')
+  // Between its buttons.
+  await hand.swipe(s.x + 230, s.y + 30, -180, 0, { rest: 1300 })
+  check('a swipe turns a carousel by one slide', await log(page), ['slide 1'])
+  await page.context().close()
+}
+
+/** What fields bring to the keyboard, and what they tell. */
+async function checkFields(browser) {
+  const page = await openPage(browser, 'fields')
+  check('a field can have the focus from the start', await page.evaluate(() => app.views.focused() === view('page/chat').field), true)
+  const said = (p) => page.evaluate((p) => { const f = view(p).field; return [f.type, ...['inputmode', 'autocapitalize', 'autocorrect', 'spellcheck', 'enterkeyhint', 'autocomplete'].map((n) => f.getAttribute(n) ?? '')].join(' ') }, p)
+  check('fields bring the right keyboard', [await said('page/mail'), await said('page/sum'), await said('page/name'), await said('page/secret'), await said('page/keys'), await said('page/chat')], [
+    'text email off off false next email', 'text decimal sentences    off', 'text  words off false  given-name', 'password  off off false  new-password', 'text none characters on true  ', 'textarea  sentences   send ',
+  ])
+  check('  and colors', await page.evaluate(() => {
+    const cs = (p, e) => getComputedStyle(view(p).field, e)
+    return [cs('page/name').caretColor, cs('page/name', '::selection').backgroundColor, cs('page/keys').caretColor]
+  }), ['rgb(255, 0, 0)', 'rgb(0, 255, 0)', 'rgba(0, 0, 0, 0)'])
+
+  await page.keyboard.type('hi')
+  await wait(page)
+  let t = await log(page)
+  check('a field tells each key and where its caret is', [t.filter((l) => l.startsWith('typing')), t.filter((l) => /^caret \d+ \d+ true$/.test(l)).length >= 2], [['typing h', 'typing i'], true])
+  const caret = await page.evaluate(() => { const f = view('page/chat').field; return [f.value, view('page/chat').caret] })
+  const wide = await page.evaluate(() => { const c = document.createElement('canvas').getContext('2d'); const cs = getComputedStyle(view('page/chat').field); c.font = cs.font; return 4 + c.measureText('hi').width })
+  check('  which is behind the letters', Math.abs(caret[1][0] - wide) < 1.5, true)
+  await page.keyboard.press('Shift+Enter')
+  await page.keyboard.type('ho')
+  await page.keyboard.press('Alt+Enter')
+  await page.keyboard.press('Backspace')
+  await log(page)
+  await page.keyboard.press('Enter')
+  t = await log(page)
+  check('Enter sends, and with Shift or Alt it breaks the line', [t.filter((l) => l.startsWith('sent')), await page.evaluate(() => view('page/chat').field.value)], [['sent hi/ho'], 'hi\nho'])
+  // As a keyboard on the screen does it, without a key.
+  await page.evaluate(() => { view('page/chat').field.dispatchEvent(new InputEvent('beforeinput', { inputType: 'insertLineBreak', bubbles: true, cancelable: true })) })
+  check('  also on a screen', await log(page), ['typing Enter', 'sent hi/ho'])
+  await click(page, 'page/does/insert')
+  check('the app types into a field', await page.evaluate(() => view('page/chat').field.value), 'hi\nho[in]')
+  await click(page, 'page/does/undo')
+  // WebKit takes back more at once.
+  check('  so that it can be undone', await page.evaluate((all) => { const { value } = view('page/chat').field; return all ? value : value.includes('[in]') }, name !== 'webkit'), name === 'webkit' ? false : 'hi\nho')
+  await click(page, 'page/does/all')
+  check('  and selects all', await page.evaluate(() => { const f = view('page/chat').field; return [f.selectionStart, f.selectionEnd] }), [0, 5])
+  await log(page)
+  if (isChromium) {
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Input.imeSetComposition', { text: 'ka', selectionStart: 2, selectionEnd: 2 })
+    await cdp.send('Input.insertText', { text: 'ca' })
+    check('what an input method composes is told', (await log(page)).filter((l) => l.startsWith('composing')).map((l) => l.trim()), ['composing ka', 'composing ca', 'composing'])
+  }
+
+  await click(page, 'page/grid/cell')
+  await log(page)
+  await page.keyboard.type('ab')
+  await page.keyboard.press('ArrowUp')
+  await page.keyboard.press('Control+c')
+  await page.keyboard.press('ArrowLeft')
+  await page.keyboard.type('x')
+  await page.keyboard.press('Tab')
+  check('some keys are the app\'s before they are the field\'s', [(await log(page)).filter((l) => l.startsWith('first')), await field(page, 'page/grid/cell'), await page.evaluate(() => app.views.focused() === view('page/grid/cell').field)], [['first ArrowUp', 'first c', 'first Tab'], 'axb|2', true])
+
+  await page.evaluate(() => app.views.blur())
+  await page.keyboard.type('q!')
+  check('typing goes to a field while none has the focus', await page.evaluate(() => [view('page/chat').field.value.slice(-2), app.views.focused() === view('page/chat').field]), ['q!', true])
+
+  // The text of an editor that draws itself, for readers.
+  const text = () => page.evaluate(() => { const { el } = view('page/page-text').typing; return [el.value, el.selectionStart, el.selectionEnd] })
+  await page.evaluate(() => view('page/page-text').target.focus())
+  await page.keyboard.type('ab')
+  check('a reader finds the text of an editor in its field', await text(), ['Gr\u00fc\u00dfe\nab', 8, 8])
+  await page.keyboard.press('Backspace')
+  check('  with every edit', await text(), ['Gr\u00fc\u00dfe\na', 7, 7])
+  await log(page)
+  await page.evaluate(() => view('page/page-text').typing.el.setSelectionRange(3, 5))
+  await wait(page)
+  check('  and moves the caret in it', await log(page), ['reader 4 7'])
+  if (isChromium) {
+    await page.evaluate(() => { const v = view('page/page-text'); v.target.blur(); v.typing.rest(); v.target.focus() })
+    const cdp = await page.context().newCDPSession(page)
+    await cdp.send('Input.imeSetComposition', { text: 'ni', selectionStart: 2, selectionEnd: 2 })
+    await cdp.send('Input.insertText', { text: '\u4f60' })
+    check('  while input methods work as before', [(await log(page)).filter((l) => l.startsWith('compose')).map((l) => l.trim()), await text()], [['compose ni', 'compose \u4f60', 'compose'], ['Gr\u00fc\u00dfe\na\u4f60', 8, 8]])
+  }
+  await page.context().close()
+
+  const small = await openPage(browser, 'fields', { hasTouch: true, isMobile: isChromium })
+  check('  on a phone it stands beside the field, whose keyboard would change it', await small.evaluate(() => { const v = view('page/page-text'); return app.touch ? [v.typing.el.value.length, v.el.querySelector('.bn-said')?.textContent] : [2, 'Gr\u00fc\u00dfe\n'] }), [2, 'Gr\u00fc\u00dfe\n'])
+  if (isChromium) {
+    const does = []
+    for (const [p, dx] of [['hides', 15], ['hides', 60], ['unless', 15], ['unless', 60], ['stays', 60]]) {
+      await small.evaluate(() => view('page/chat').field.focus())
+      await log(small)
+      const b = await box(small, `page/taps/${p}`)
+      await small.touchscreen.tap(b.x + dx, b.y + 15)
+      await wait(small)
+      does.push([p, (await log(small)).some((l) => l.includes('pressed')), await small.evaluate(() => app.views.focused() === view('page/chat').field)].join(' '))
+    }
+    check('a tap beside a field does with the keyboard what the app says', does, ['hides false false', 'hides false false', 'unless true true', 'unless false false', 'stays false true'])
+  }
+  await small.context().close()
+}
+
+/** What is dropped says what it is as it hovers, and what is dragged out takes something along. */
+async function checkGoods(browser) {
+  const page = await openPage(browser, 'fields')
+  const drag = (kind, name, ends) => page.evaluate(([kind, name, ends]) => {
+    const { el } = view('page/inbox')
+    const data = new DataTransfer()
+    if (kind) data.items.add(new File(['x'], name, { type: kind }))
+    else { data.setData('text/uri-list', '# a remark\r\nhttps://example.com/x'); data.setData('text/plain', 'https://example.com/x') }
+    const r = el.getBoundingClientRect()
+    const fire = (type) => { const e = new DragEvent(type, { dataTransfer: data, bubbles: true, cancelable: true, clientX: r.x + 3, clientY: r.y + 3 }); el.dispatchEvent(e); return e.defaultPrevented }
+    const out = [fire('dragenter'), fire('dragover'), app.input.drops.may, app.views.find(id('page/offer'))?.el.textContent ?? '']
+    if (ends) fire(ends)
+    return out
+  }, [kind, name, ends])
+  check('an app says what may be dropped while it hovers', await drag('image/png', 'a.png', 'drop'), [true, true, true, '1 true'])
+  check('  and gets it with an address', await log(page), ['dropped [a.png] [] true'])
+  check('  and refuses the rest', await drag('text/csv', 'a.csv', 'dragleave'), [true, true, false, '1 false'])
+  await page.waitForTimeout(150)
+  check('  until it is gone', [await page.evaluate(() => !!app.views.find(id('page/offer'))), await log(page)], [false, []])
+  await drag('', '', 'drop')
+  check('links are goods, too', await log(page), ['dropped [] [https://example.com/x] true'])
+  const [from, to] = [await center(page, 'page/given'), await center(page, 'page/inbox')]
+  await page.mouse.move(...from)
+  await page.mouse.down()
+  await page.mouse.move(from[0] + 10, from[1])
+  await page.mouse.move(...to, { steps: 4 })
+  await page.mouse.up()
+  await page.waitForTimeout(200)
+  check('what is dragged out takes its text along', await log(page), ['dropped [] [https://example.com/given] true'])
+  await page.context().close()
+}
+
 async function main() {
   await new Promise((done) => server.listen(0, done))
   const browser = await engine.launch(isChromium ? { ignoreDefaultArgs: ['--hide-scrollbars'] } : {})
   console.log(`${name} ${browser.version()}`)
-  const parts = { repairs: checkRepairs, typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, embedded: checkEmbedded, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, escape: checkEscape, asked: checkAsked, two: checkTwo, end: checkEnd }
+  const parts = { buttons: checkButtons, fingers: checkFingers, scrolls: checkScrolls, components: checkComponents, fields: checkFields, goods: checkGoods, repairs: checkRepairs, typing: checkTyping, tabs: checkTabs, keys: checkKeys, selection: checkSelection, parts: checkParts, mirror: checkMirror, around: checkAround, own: checkOwn, whole: checkWhole, trees: checkTrees, controls: checkControls, pointer: checkPointer, overlays: checkOverlays, dialog: checkDialog, page: checkPage, harm: checkHarm, many: checkMany, composing: checkComposing, drops: checkDrops, motion: checkMotion, touch: checkTouch, embedded: checkEmbedded, roles: checkRoles, pictures: checkPictures, bars: checkBars, html: checkHtml, moves: checkMoves, escape: checkEscape, asked: checkAsked, two: checkTwo, end: checkEnd }
   for (const [name, part] of Object.entries(parts)) if (!process.env.ONLY || process.env.ONLY.split(',').includes(name)) await part(browser)
   await browser.close()
   server.close()

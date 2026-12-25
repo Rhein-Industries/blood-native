@@ -19,8 +19,9 @@ import { Notice } from './notice.js'
 /** Only the last of these matters while the app has not looked yet. */
 function replaces(a, b) {
   if (a.kind !== b.kind || a.id !== b.id) return false
-  if (a.kind === Ev.POINTER) return a.code === b.code && (a.code === Phase.MOVE || a.code === Phase.HOVER)
-  return a.kind === Ev.SCROLL || a.kind === Ev.ENV || a.kind === Ev.FRAME || a.kind === Ev.TEXT || a.kind === Ev.NUMBER
+  if (a.kind === Ev.POINTER) return a.code === b.code && a.d === b.d && ((a.code & 0xff) === Phase.MOVE || (a.code & 0xff) === Phase.HOVER)
+  if (a.kind === Ev.SCROLLING) return a.code === b.code
+  return a.kind === Ev.SCROLL || a.kind === Ev.ZOOMED || a.kind === Ev.OFFER || a.kind === Ev.CARET || a.kind === Ev.ENV || a.kind === Ev.FRAME || a.kind === Ev.TEXT || a.kind === Ev.NUMBER
 }
 
 // What Blood calls its traps, from 1 on.
@@ -71,6 +72,8 @@ export class App {
     this.files = new Map()
     /** Goes up when sizes measured before no longer hold. */
     this.changes = 0
+    this.keyboard = 0
+    this.touch = false
     this.env = { still: false, rtl: false }
     this.name = `bn${++apps}`
     this.notice = new Notice(root, options.words)
@@ -371,7 +374,7 @@ export class App {
 
   /** Tells the app what surrounds it besides the window: see BN_EV_FACTS in desktop/host/bn_wire.h. */
   tellFacts(more = {}) {
-    const all = facts(this.root, { background: document.hidden || this.resting ? 1 : 0, device: this.device, can: `announce restart${this.site.on ? ' back' : ''}`, ...more })
+    const all = facts(this.root, { background: document.hidden || this.resting ? 1 : 0, device: this.device, can: `announce restart${this.site.on ? ' back' : ''} stick`, ...more })
     this.post({ kind: Ev.FACTS, text: Object.entries(all).flat().join('\x1f') })
   }
 
@@ -391,7 +394,9 @@ export class App {
     const out = safe.map((x, i) => (x > 0 ? Math.max(0, x - beside[i]) : 0))
     // Bars of the browser that come and go take less than any keyboard, and zooming in is none.
     const keyboard = !!seen && seen.scale === 1 && h - seen.height > 80
-    out.push(keyboard ? Math.max(0, r.bottom - seen.offsetTop - seen.height) : 0)
+    // How much of the app the keyboard on the screen covers.
+    this.keyboard = keyboard ? Math.max(0, r.bottom - seen.offsetTop - seen.height) : 0
+    out.push(this.keyboard)
     return out.some(Boolean) ? out.join('\x1f') : ''
   }
 
@@ -421,6 +426,7 @@ export class App {
     const active = document.hasFocus() && !document.hidden
     const apple = /Mac|iPhone|iPad|iPod/.test(navigator.userAgentData?.platform || navigator.platform)
     this.env = { still, rtl, dark: theme, apple }
+    this.touch = touch
     const mods = Env.CORE_KEYS | (document.fullscreenElement ? Env.FULLSCREEN : 0) | (theme ? Env.DARK : 0) | (still ? Env.LESS_MOTION : 0) | (contrast ? Env.CONTRAST : 0) | (rtl ? Env.RTL : 0)
       | (active ? Env.ACTIVE : 0) | (touch ? Env.TOUCH : 0) | (apple ? Env.APPLE : 0)
     this.post({ kind: Ev.ENV, a: width, b: height, c: window.devicePixelRatio || 1, d: this.changes, mods, code: Env.OS_WEB, text: (this.inset = this.insets()) })

@@ -95,6 +95,25 @@ export default (base) => ({
 for the first picture comes with the page, in `<script type="application/json" id="bn-data">` before the element of the
 app or as `data` in the options, and `web.start_data()` has it at once.
 
+## Fingers, keys and fields
+
+All buttons of the mouse, pens and any number of fingers reach the app, and the wheel with Ctrl or two fingers on a touchpad
+are a pinch. The browser scrolls lists with a finger. Where a row in one can be dragged, the way that the finger goes first decides
+whose it is, and it stays with that: a sheet that a list scrolls in does not come along once the list is at its
+end, but with the next finger.
+
+`v.on_scrolling`, `v.on_pull`, `sticky`, `snap` and zoom in a scroll view work as [Scrolling](../docs/guide/scrolling.md) says.
+Fields bring the keyboard, the return key and the offers of the browser that `native.Field` asks for. A page has no part in
+these: what the browser's own gesture for going back does, the menu over selected text, the keyboard following a finger, and the color
+of the keyboard.
+
+What hovers over the app says how many files of which kinds it are; names, sizes and contents come once it is let go.
+At most 100 files of one drop are taken, and folders are left out. `v.carry` gives a text or an address to other
+programs, but no files.
+
+An editor that draws its text itself and tells it with `Access.text` has that text in the field that it is typed into, so a
+screen reader finds text, selection and caret there. On a phone the text stands beside that field.
+
 ## Your own JavaScript
 
 What the browser can do and `web` does not offer, an app calls itself:
@@ -127,7 +146,7 @@ The oldest are Safari 16.4, Chrome and Edge 111, and Firefox 113. An older one s
 
 `web/checks/check.sh` drives two apps in Chromium with real clicks and keys and compares every place on the page with the
 core's; `BROWSER=firefox` and `BROWSER=webkit` do the same in Playwright's builds of those. In them input methods,
-swipes and notches are left out, as only Chromium lets a script do them. Of the oldest versions only parts of the checks
+fingers and notches are left out, as only Chromium lets a script do them. Of the oldest versions only parts of the checks
 were run, once and with an older Playwright: they passed in Firefox 113, and stopped or failed in places in Chromium 111
 and WebKit 16.4, where the checks themselves use what those lack. Never run so far: Safari itself, keyboards on the
 screens of phones, and screen readers.

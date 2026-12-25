@@ -22,6 +22,7 @@ PangoContext *bn_pango(void) {
         GtkWidget *source = g_object_ref_sink(gtk_label_new(NULL));
         pango = gtk_widget_create_pango_context(source);
         pango_context_set_round_glyph_positions(pango, FALSE);
+        pango_context_set_language(pango, bn_language());
         g_object_unref(source);
     }
     return pango;
@@ -76,15 +77,18 @@ static float size_of(BnTextStyle t) {
 
 static PangoFontDescription *font_of(BnTextStyle t) {
     PangoFontDescription *font = pango_font_description_new();
+    int weight = t.weight;
+    gboolean italic = t.italic;
     if (t.family.len) {
-        char *family = bn_dup(t.family);
-        pango_font_description_set_family(font, family);
+        char *family = bn_dup(t.family), *real = bn_real_families(family, &weight, &italic);
+        pango_font_description_set_family(font, real ? real : family);
+        g_free(real);
         g_free(family);
     }
-    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, BN_MOST_LETTERS)));
+    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(CLAMP(t.size, BN_LEAST_LETTERS, BN_MOST_LETTERS)));
     else if (bn_text_scale() != 1) pango_font_description_set_absolute_size(font, bn_units((double)size_of(t)));
-    if (t.weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(t.weight, 1, 1000));
-    if (t.italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
+    if (weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(weight, 1, 1000));
+    if (italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
     return font;
 }
 
@@ -127,6 +131,7 @@ typedef struct {
     GArray *shades;     /* of Shade; NULL if nothing has a shadow */
     PangoLayout *solid; /* the letters without colors, as a mask; made when it is asked for */
     int most;           /* only so many lines show; 0 for all */
+    gboolean whole;     /* one line whatever the room, cut off where the box ends */
     float at;           /* where the lines are in a higher box */
     uint32_t selection; /* behind what is selected; 0 for the system's color */
     gboolean pretty;
@@ -202,6 +207,11 @@ static double raised(PangoContext *cx, const BnLetters *l, BnTextStyle own, BnTe
 
 /* What Pango can do of the letters. */
 static void add_letters(PangoContext *cx, PangoAttrList *into, const BnLetters *l, BnTextStyle own, BnTextStyle around, guint from, guint to) {
+    if (l->lang.len) {
+        char *tag = bn_dup(l->lang);
+        add(into, pango_attr_language_new(bn_language_of(tag)), from, to);
+        g_free(tag);
+    }
     if (l->n_features) {
         char *f = settings_of(l->features, l->n_features, FALSE, FALSE);
         if (*f) add(into, pango_attr_font_features_new(f), from, to);
@@ -284,6 +294,7 @@ static PangoContext *one_way(uint8_t runs) {
         GtkWidget *source = g_object_ref_sink(gtk_label_new(NULL));
         PangoContext *cx = gtk_widget_create_pango_context(source);
         pango_context_set_round_glyph_positions(cx, FALSE);
+        pango_context_set_language(cx, bn_language());
         pango_context_set_base_dir(cx, runs == 2 ? PANGO_DIRECTION_RTL : PANGO_DIRECTION_LTR);
         g_object_unref(source);
         pango_ways[runs - 1] = cx;
@@ -304,6 +315,7 @@ static void read_more(PangoLayout *l, PangoAttrList *attrs, BnIn *in, const BnTe
             pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_NONE);
             pango_layout_set_height(l, -1);
             need_extras(l)->most = t->wrap ? (int)MIN(t->lines, 1000000) : 1;
+            need_extras(l)->whole = !t->wrap;
         }
     }
     if (m.at != 0) need_extras(l)->at = CLAMP(m.at, 0, 1);
@@ -367,6 +379,7 @@ static int pretty_width(PangoLayout *l, int width) {
 
 static void set_width(PangoLayout *l, int width) {
     Extras *e = extras_of(l);
+    if (e && e->whole) return;
     if (!e) { pango_layout_set_width(l, width); return; }
     if (e->pretty && e->fits != width) {
         int narrow = pretty_width(l, width);
@@ -639,7 +652,8 @@ void bn_measure(uint32_t kind, const uint8_t *bytes, size_t len, double w, doubl
         PangoLayout *l = bn_text_layout(&in, NULL, width, NULL);
         sizes_of(l, &mw, &mh, &baseline);
         double wide = ceil(mw + letter_spacing(l));
-        mw = width >= 0 ? MAX(mw, MIN(wide, width)) : wide;
+        Extras *e = extras_of(l);
+        mw = width < 0 ? wide : e && e->whole ? MIN(wide, width) : MAX(mw, MIN(wide, width));
         g_object_unref(l);
     } else if (kind == BN_KIND_INPUT) {
         BnField f = bn_field(&in);
@@ -740,7 +754,7 @@ static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {
     if (t.color) g_string_append_printf(css, "color: #%08x; ", t.color);
     if (l->caret || t.color) g_string_append_printf(css, "caret-color: #%08x; ", l->caret ? l->caret : t.color | 0xff);
     if (t.family.len) add_families(css, t.family);
-    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", MIN(size_of(t), BN_MOST_LETTERS));
+    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", CLAMP(size_of(t), BN_LEAST_LETTERS, BN_MOST_LETTERS));
     if (t.weight) g_string_append_printf(css, "font-weight: %d; ", CLAMP(t.weight, 1, 1000));
     if (t.italic) g_string_append(css, "font-style: italic; ");
     if (t.line_height > 0) add_px(css, "line-height", MIN(t.line_height, 100000));
@@ -871,24 +885,30 @@ static GdkTexture *read_data(const char *uri) {
     }
     if (!raw) return NULL;
     GBytes *bytes = g_bytes_new_take(raw, len);
-    GdkTexture *t = len ? gdk_texture_new_from_bytes(bytes, NULL) : NULL;
+    GError *e = NULL;
+    GdkTexture *t = len ? gdk_texture_new_from_bytes(bytes, &e) : NULL;
+    if (!t) bn_picture_failed(e, "there is nothing in it");
     g_bytes_unref(bytes);
     return t;
 }
 
 GdkTexture *bn_texture(const char *uri) {
     if (!*uri) return NULL;
+    if (g_str_has_prefix(uri, "kept:")) return bn_kept_picture(uri);
+    bn_picture_failed(NULL, "it is not an address of a picture");
     gboolean data = g_str_has_prefix(uri, "data:");
     char *path = data ? NULL : g_str_has_prefix(uri, "file:") ? g_filename_from_uri(uri, NULL, NULL) : g_strdup(uri);
     GStatBuf at;
-    if (!data && (!path || g_stat(path, &at) != 0)) { g_free(path); return NULL; }
+    if (!data && (!path || g_stat(path, &at) != 0)) { bn_picture_failed(NULL, "there is no such file"); g_free(path); return NULL; }
     char *key = data ? g_strdup(uri) : g_strdup_printf("%s\n%" G_GINT64_FORMAT " %" G_GINT64_FORMAT, path, (gint64)at.st_mtime, (gint64)at.st_size);
     if (!pictures) pictures = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_object_unref);
     GdkTexture *t = g_hash_table_lookup(pictures, key);
     if (t) {
         g_free(key);
     } else {
-        t = data ? read_data(uri) : gdk_texture_new_from_filename(path, NULL);
+        GError *e = NULL;
+        t = data ? read_data(uri) : gdk_texture_new_from_filename(path, &e);
+        if (e) bn_picture_failed(e, "");
         if (t) {
             if (g_hash_table_size(pictures) >= most_pictures) g_hash_table_foreach_remove(pictures, is_idle, NULL);
             g_hash_table_insert(pictures, key, t);

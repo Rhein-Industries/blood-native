@@ -1,0 +1,217 @@
+// Ported in part from nsh crates/nsh-bundler/src/types.rs and crates/nsh-cli/src/build.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// The translations of an app's folder, and the code made from them.
+///
+///     app/
+///       locales/de.yml, locales/en.yml    what a translator writes
+///       app.toml                          time_zones = ["Europe/Berlin"], if the app needs any
+///       texts.blood, zones.blood          what `update` writes
+namespace texts
+
+/// Why the code of an app could not be written.
+@derive(Eq, Show) pub struct Failure { pub message: str }
+
+/// What a folder has for its app.
+pub struct Contents {
+    pub translations: i18n.Translations = i18n.Translations.new()
+    /// The names and packed rules of the zones.
+    pub zones: Vec<(str, str)> = []
+    /// What is wrong, a sentence each. What could not be read is left out.
+    pub problems: Vec<str> = []
+}
+
+pub struct Update {
+    pub contents: Contents
+    /// The files that are new or different now, by path.
+    pub changed: Vec<str> = []
+    /// Whether `changed` is so in its words alone: the app says the same things, only otherwise. One that runs can
+    /// take them from the file of `write_live`.
+    pub only_words: bool = false
+    /// What a developer should know, a sentence each: gaps, wrong placeholders, files that could not be read.
+    pub problems: Vec<str> = []
+}
+
+/// Whether the app in `folder` has translations or lists time zones, so that there is anything to `update`.
+pub fn has_texts(folder: str) -> bool needs { std.sys.Fs } {
+    let problems: Vec<str> = []
+    !locale_files(folder).is_empty() || !zone_names(folder, mut problems).is_empty() || !problems.is_empty()
+}
+
+/// The files with translations in `folder/locales` and the folders in it, by path.
+pub fn locale_files(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let rest: Vec<str> = ["$folder/locales"]
+    while !rest.is_empty() {
+        let at = rest.pop() ?? ""
+        for entry in std.sys.Fs.list(at) ?? [] {
+            if entry.name.starts_with(".") { continue }
+            let path = "$at/${entry.name}"
+            if entry.kind == .Dir { rest.push(move path) } else if is_locale_file(path) { out.push(move path) }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// Reads the translations of the app in `folder`, and the time zones that its `app.toml` lists from the zone
+/// files in `zoneinfo`. On a system that has no such files, as Windows, a zone stays as it was written elsewhere.
+pub fn read_folder(folder: str, zoneinfo: str = dates.ZONEINFO_DIR) -> Contents needs { std.sys.Fs } {
+    let out = Contents {}
+    for path in locale_files(folder) {
+        let short: str = path[folder.len() + 1..].clone()
+        let read: Option<str> = try std.sys.Fs.read_text(path)
+        let .Some(text) = read else {
+            out.problems.push("$short cannot be read as UTF-8 text")
+            continue
+        }
+        let own = i18n.Translations.new()
+        try { add_file(mut own, short, text)? } catch { FileError { file, reason } => { out.problems.push("$file: $reason"); continue } }
+        for tag in own.locales() {
+            // `pt_BR` and `PT-br` are one language.
+            let name = match i18n.Locale.parse(tag) {
+                .Some(l) if l.language().len() <= 3 => l.tag()
+                _ => {
+                    out.problems.push("$short: `$tag` is no language. A file for one language is named by it (`en.yml`), and one for all has `_version: 2` at the top")
+                    continue
+                }
+            }
+            out.translations.add_language(name)
+            for key in own.keys(tag) { out.translations.set(name, key, (own.own(tag, key) ?? "").to_owned()) }
+        }
+    }
+    for name in zone_names(folder, mut out.problems) {
+        let zone: Option<dates.Zone> = try dates.Zone.load_from(zoneinfo, name)
+        match zone {
+            .Some(z) => out.zones.push((z.name.clone(), z.packed()))
+            .None => match written_zone(folder, name) {
+                .Some(z) => out.zones.push(z.clone())
+                .None => out.problems.push("app.toml: time_zones: $zoneinfo has no zone ${std.text.fmt_quoted(name)}")
+            }
+        }
+    }
+    out
+}
+
+/// The name and the packed rules of a zone, as `zones.blood` has them already.
+priv fn written_zone(folder: str, name: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text("$folder/zones.blood")
+    let code = read ?? ""
+    if !code.starts_with(MARK) { return .None }
+    for line in code.lines() {
+        // `    ("Asia/Tokyo", "32400=JST ||JST-9")`, neither of which ever has a quote in it.
+        let parts = line.split("\"")
+        if parts.len() == 5 && parts[0].trim() == "(" && parts[1].lower() == name.lower() { return .Some((parts[1].clone(), parts[3].clone())) }
+    }
+    .None
+}
+
+/// `time_zones` of `app.toml`.
+priv fn zone_names(folder: str, mut problems: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let read: Option<str> = try std.sys.Fs.read_text("$folder/app.toml")
+    let .Some(text) = read else { return out }
+    let .Ok(.Table { entries }) = try toml.parse(text) else { return out }
+    for e in entries {
+        if e.key != "time_zones" { continue }
+        if e.value is .Array { items } {
+            for item in items { if item is .Str { v } { out.push(v.clone()) } else { problems.push("app.toml: time_zones takes names as texts") } }
+        } else {
+            problems.push("app.toml: time_zones is a list of names, such as [\"Europe/Berlin\"]")
+        }
+    }
+    out
+}
+
+/// Reads what the app in `folder` has and writes `texts.blood` and `zones.blood` there, unless they are as they
+/// should be. With `dry` nothing is written: `changed` has what would be. The code goes into the namespace of
+/// the app's `package.blood`. Without a `name` the enum keeps the one it has, and is `Text` at first.
+pub fn update(folder: str, name: str = "", dry: bool = false, zoneinfo: str = dates.ZONEINFO_DIR) -> Update needs { std.sys.Fs } fails { Failure } {
+    let read: Option<str> = try std.sys.Fs.read_text("$folder/package.blood")
+    let .Some(package) = read else { fail Failure { message: "$folder has no package.blood: name the folder of an app" } }
+    let inside = namespace_of(package)
+    if inside.is_empty() { fail Failure { message: "$folder/package.blood has no name" } }
+    let before: Option<str> = try std.sys.Fs.read_text("$folder/texts.blood")
+    let named = if !name.is_empty() { name.clone() } else { enum_in(before ?? "") ?? "Text" }
+    let contents = read_folder(folder, zoneinfo)
+    let problems = contents.problems.clone()
+    let files: Vec<(str, str)> = []
+    let deps: Vec<str> = []
+    if !contents.translations.is_empty() {
+        let w = write(contents.translations, Place { inside: inside.clone(), name: move named })
+        for p in w.problems { problems.push(p.clone()) }
+        if !w.code.is_empty() { files.push(("texts.blood", w.code.clone())); deps.push("i18n") }
+    }
+    if !contents.zones.is_empty() { files.push(("zones.blood", write_zones(contents.zones, inside))); deps.push("dates") }
+    for d in deps { if !package.contains("\"$d\"") { problems.push("package.blood: add `Dep { name: \"$d\" }` to `deps`, which the written code needs") } }
+    if files.is_empty() && problems.is_empty() { fail Failure { message: "$folder has no translations: put them into the folder `locales`, one file for each language, such as `en.yml`" } }
+    let changed: Vec<str> = []
+    let only_words = true
+    for (file, code) in files {
+        let path = "$folder/$file"
+        let old: Option<str> = try std.sys.Fs.read_text(path)
+        if old is .Some(was) {
+            if was == code { continue }
+            if file != "texts.blood" || !is_worded_otherwise(was, code) { only_words = false }
+            if !was.starts_with(MARK) { fail Failure { message: "$path is not a file that was written here: rename it" } }
+        } else { only_words = false }
+        if !dry {
+            let done: Option<()> = try std.sys.Fs.write(path, std.bytes.of_str(code))
+            if done is .None { fail Failure { message: "$path cannot be written" } }
+        }
+        changed.push(move path)
+    }
+    Update { contents: move contents, only_words: only_words && !changed.is_empty(), changed: move changed, problems: move problems }
+}
+
+/// Writes the texts as JSON into the file at `path`, whose name an app gets in `BLOOD_NATIVE_TEXTS` when it is started, and
+/// which it then watches. They are written beside it first, so that who reads it never sees half of them.
+pub fn write_live(path: str, t: i18n.Translations) needs { std.sys.Fs } fails { Failure } {
+    let done: Option<()> = try {
+        std.sys.Fs.write("$path.new", std.bytes.of_str(t.to_json()))?
+        std.sys.Fs.rename("$path.new", path)?
+    }
+    if done is .None { fail Failure { message: "$path cannot be written" } }
+}
+
+/// The name of the enum in a written file.
+priv fn enum_in(code: str) -> Option<str> {
+    if !code.starts_with(MARK) { return .None }
+    for line in code.lines() {
+        if line.starts_with("pub enum ") && line.ends_with(" {") { return .Some(line[9..line.len() - 2].clone()) }
+    }
+    .None
+}
+
+/// Whether two written files have the same keys, values and languages, and differ in the texts for them.
+priv fn is_worded_otherwise(a: str, b: str) -> bool { declared(a) == declared(b) }
+
+/// What a file declares, without the texts: those stand behind `fn written`, and as comments.
+priv fn declared(code: str) -> str {
+    let out = ""
+    for line in code.lines() {
+        if line.trim_start().starts_with("fn written(") { break }
+        if !line.trim_start().starts_with("///") { out.push("$line\n") }
+    }
+    out
+}
+
+/// The namespace of an app: what is before the last dot of its `entry`, or its `name`.
+priv fn namespace_of(package: str) -> str {
+    let name = ""
+    for line in package.lines() {
+        let own = line.trim()
+        if own.starts_with("//") { continue }
+        // The first of each is the package's own, those of its dependencies come after it.
+        if value_in(own, "entry:") is .Some(entry) { return entry[..entry.len() - after_last(entry, ".").len() - 1].clone() }
+        if name.is_empty() && value_in(own, "name:") is .Some(found) { name = found.clone() }
+    }
+    name
+}
+
+/// The string literal after `field` in a line.
+priv fn value_in(line: str, field: str) -> Option<str> {
+    let at = (try line.find(field)).ok() ?? return .None
+    let rest: str = line[at + field.len()..].trim()
+    if !rest.starts_with("\"") { return .None }
+    let parts = rest.split("\"")
+    if parts.len() < 3 { .None } else { .Some(parts[1].clone()) }
+}

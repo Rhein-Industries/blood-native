@@ -1,0 +1,339 @@
+/// Writes the texts of an app as Blood code: an enum with a variant for each key, and the texts of all
+/// languages beside it. nsh makes types for its keys and hands the texts to the app as JSON; here the compiler
+/// has both, so there is nothing to read when an app starts.
+///
+/// - `messages.hello`, `messages.hello_all` and `log-in` become `MessagesHello`, `MessagesHelloAll` and `LogIn`.
+/// - Every `%{name}` becomes a field: `Text.MessagesHello { name: "Ada" }`.
+/// - A key whose parts are forms for counting (`files.one`, `files.other`) becomes one variant with
+///   `count: i64`, and so does any text with `%{count}`. With `%{place}` in the forms they are those of an
+///   order (`1st`, `2nd`), and the field is `place: i64`.
+namespace texts
+
+/// Where the code goes.
+pub struct Place {
+    /// The namespace of the app.
+    pub inside: str
+    /// What the enum is called.
+    pub name: str = "Text"
+}
+
+/// Code, and what a developer should know of the texts in it, a sentence each.
+pub struct Written {
+    pub code: str
+    pub problems: Vec<str> = []
+}
+
+/// What the first line of a written file begins with. A file without it is not touched.
+pub const MARK: str = "/// Written by the package `texts` from "
+
+/// One variant.
+priv struct Entry {
+    key: str
+    variant: str
+    /// The placeholders and the names of their fields.
+    fields: Vec<(str, str)> = []
+    amount: Counting = .None
+    /// The text in the language that all others are held to.
+    sample: str
+}
+
+@derive(Copy, Eq) priv enum Counting { None, Count, Place }
+
+/// The code for the texts of `t`. A key that cannot be written as a name, or only as one that another has, is
+/// left out and reported. Texts without a language or without a single key give no code.
+pub fn write(t: i18n.Translations, o: Place) -> Written {
+    let tags = t.locales()
+    let base = i18n.best_language(["en"], tags) ?? tags.get(0) ?? ""
+    let keys = all_keys(t)
+    if keys.is_empty() { return Written { code: "", problems: ["there are no texts yet"] } }
+    let languages: Vec<str> = [base.clone()]
+    for tag in tags { if tag != base { languages.push(tag.clone()) } }
+    let problems: Vec<str> = []
+    let entries = entries_of(t, languages, keys, mut problems)
+    let name = o.name.clone()
+    let prefix = std.text.ascii_upper_str(snake(name))
+    let out = "$MARK`locales`. Change the texts there, not here.\nnamespace ${o.inside}\n\n"
+    out.push("/// What the app says. `v.say` and `cx.say` put it into words.\npub enum $name {\n")
+    for e in entries {
+        out.push("    /// ${comment(e.sample)}\n    ${e.variant}")
+        let fields: Vec<str> = match e.amount { .None => [], .Count => ["count: i64"], .Place => ["place: i64"] }
+        for f in e.fields { fields.push("${f.1}: str") }
+        if !fields.is_empty() { out.push(" { ${std.text.join(fields, ", ")} }") }
+        out.push("\n")
+    }
+    // A `@derive` gives up on an enum of two thousand variants.
+    out.push("}\n\nimpl Eq for $name { fn eq(a: Self, b: Self) -> bool { i18n.same_phrase(a, b) } }\nimpl Show for $name { fn show(p: Self, mut s: str) { i18n.show_phrase(p, mut s) } }\n")
+    out.push("\nimpl i18n.Phrase for $name {\n    fn key(p: Self) -> str {\n        match p {\n")
+    for e in entries { out.push("            .${e.variant}${if e.fields.is_empty() && e.amount is .None { "" } else { " { .. }" }} => \"${e.key}\"\n") }
+    out.push("        }\n    }\n    fn values(p: Self) -> Vec<(str, str)> {\n        match p {\n")
+    let rest = false
+    for e in entries {
+        if e.fields.is_empty() { rest = true; continue }
+        let bound: Vec<str> = []
+        let given: Vec<str> = []
+        for i in 0..e.fields.len() {
+            bound.push("${e.fields[i].1}: v$i")
+            given.push("(\"${e.fields[i].0}\", v$i.clone())")
+        }
+        out.push("            .${e.variant} { ${std.text.join(bound, ", ")}${if e.amount is .None { "" } else { ", .." }} } => [${std.text.join(given, ", ")}]\n")
+    }
+    if rest { out.push("            _ => []\n") }
+    out.push("        }\n    }\n    fn amount(p: Self) -> i18n.Amount {\n        match p {\n")
+    rest = false
+    for e in entries {
+        match e.amount {
+            .None => rest = true
+            .Count => out.push("            .${e.variant} { count, .. } => .Count(count)\n")
+            .Place => out.push("            .${e.variant} { place, .. } => .Place(place)\n")
+        }
+    }
+    if rest { out.push("            _ => .None\n") }
+    out.push("        }\n    }\n    fn languages() -> Vec<str> { [${std.text.join([quoted(l) for l in languages], ", ")}] }\n")
+    out.push("    fn written(language: str, key: str) -> Option<str> {\n        match language {\n")
+    let tables: Vec<str> = []
+    for l in languages {
+        let table = "${prefix}_${std.text.ascii_upper_str(l.replace("-", "_"))}"
+        out.push("            ${quoted(l)} => i18n.text_of_key(${prefix}_KEYS, $table, key)\n")
+        tables.push(move table)
+    }
+    out.push("            _ => .None\n        }\n    }\n}\n\n/// The keys, in order. Each list below has a text for every one of them.\npriv const ${prefix}_KEYS: [str; ${keys.len()}] = [\n")
+    for key in keys { out.push("    ${quoted(key)}\n") }
+    out.push("]\n")
+    for i in 0..languages.len() {
+        out.push("\npriv const ${tables[i]}: [str; ${keys.len()}] = [\n")
+        for key in keys { out.push("    ${match t.own(languages[i], key) { .Some(text) => quoted(text), .None => "\"\\u{0}\"" }}\n") }
+        out.push("]\n")
+    }
+    for p in i18n.check(t) { problems.push(p.message()) }
+    for p in missing_forms(t, entries) { problems.push(p.clone()) }
+    Written { code: move out, problems: move problems }
+}
+
+/// The code for time zones: names, and what `dates.Zone.packed` made of each.
+pub fn write_zones(zones: Vec<(str, str)>, inside: str) -> str {
+    let out = "$MARK`time_zones` in `app.toml`. Change them there, not here.\nnamespace $inside\n\n"
+    out.push("/// The time zones that the app brings, with their rules as `dates.Zone.unpack` reads them.\npub const ZONES: [(str, str); ${zones.len()}] = [\n")
+    for (name, packed) in zones { out.push("    (${quoted(name)}, ${quoted(packed)})\n") }
+    out.push("]\n\n/// The zone `name`, in any case, of those the app brings.\npub fn app_zone(name: str) -> Option<dates.Zone> { dates.Zone.packed_in(ZONES, name) }\n")
+    out
+}
+
+/// The keys of all languages, in order, each once.
+priv fn all_keys(t: i18n.Translations) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for tag in t.locales() {
+        for key in t.keys(tag) { let _ = seen.insert(key.clone()) }
+    }
+    let out = seen.items()
+    out.sort()
+    out
+}
+
+/// The variants for `keys`, in their order. `languages` starts with the one that is the measure.
+priv fn entries_of(t: i18n.Translations, languages: Vec<str>, keys: Vec<str>, mut problems: Vec<str>) -> Vec<Entry> {
+    let counted = counted_stems(keys)
+    let out: Vec<Entry> = []
+    let done: Set<str> = Set.new()
+    // By variant, its key.
+    let owners: Map<str, str> = Map.new()
+    for key in keys {
+        let (stem, form) = split_form(key)
+        let stem_key = if form.is_some() && counted.contains(stem) { stem } else { key.clone() }
+        if !done.insert(stem_key.clone()) { continue }
+        let forms = counted.contains(stem_key)
+        let variant = match variant_of(stem_key) {
+            .Some(v) => v.clone()
+            .None => {
+                problems.push("the key ${std.text.fmt_quoted(stem_key)} cannot be a name in code: write it with letters from a to z, digits, `_`, `-` and `.`")
+                continue
+            }
+        }
+        if owners.lookup(variant) is .Some(other) {
+            problems.push("the keys ${std.text.fmt_quoted(other)} and ${std.text.fmt_quoted(stem_key)} would both be `$variant`: rename one")
+            continue
+        }
+        owners.insert(variant.clone(), stem_key.clone())
+        let texts = sample_texts(t, languages, stem_key, forms)
+        let sample = texts.get(0) ?? ""
+        let names: Vec<str> = []
+        for text in texts {
+            for name in i18n.placeholders(text) { if !names.contains(name) { names.push(name.clone()) } }
+        }
+        names.sort()
+        let amount: Counting = if names.contains("count") { .Count } else if forms && names.contains("place") { .Place } else if forms { .Count } else { .None }
+        let e = Entry { key: stem_key.clone(), variant, amount, sample }
+        for name in names {
+            if amount is .Count && name == "count" || amount is .Place && name == "place" { continue }
+            let field = field_of(name)
+            if e.fields.any({ f => f.1 == field }) || amount is .Count && field == "count" || amount is .Place && field == "place" {
+                problems.push("two placeholders of ${std.text.fmt_quoted(stem_key)} would both be the field `$field`: rename one")
+                continue
+            }
+            e.fields.push((name.clone(), move field))
+        }
+        out.push(move e)
+    }
+    out
+}
+
+/// The texts of `key` in the first language that has it, the one for `other` first.
+priv fn sample_texts(t: i18n.Translations, languages: Vec<str>, key: str, forms: bool) -> Vec<str> {
+    for tag in languages {
+        let out: Vec<str> = []
+        if forms {
+            for form in ["other", "many", "few", "two", "one", "zero"] {
+                if t.own(tag, "$key.$form") is .Some(text) { out.push(text.to_owned()) }
+            }
+        }
+        if t.own(tag, key) is .Some(text) { out.push(text.to_owned()) }
+        if !out.is_empty() { return out }
+    }
+    []
+}
+
+/// The keys that stand for forms: `files`, where all that is in `files` are forms, with `files.other` among
+/// them. A key with other parts beside those is a choice of the app's, each part a text of its own.
+priv fn counted_stems(keys: Vec<str>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for key in keys {
+        let (stem, form) = split_form(key)
+        if form == .Some("other") { let _ = out.insert(stem) }
+    }
+    for key in keys {
+        // Every key takes the stems away that it is another part of.
+        let at = key.clone()
+        while (try at.rfind(".")).ok() is .Some(dot) {
+            let above: str = at[..dot].clone()
+            let part: str = key[dot + 1..].clone()
+            if out.contains(above) && i18n.Plural.parse(part).is_none() { let _ = out.remove(above) }
+            at = move above
+        }
+    }
+    out
+}
+
+/// `files.one` as `files` and `one`, for the names that forms have.
+priv fn split_form(key: str) -> (str, Option<str>) {
+    let last = after_last(key, ".")
+    if last.len() == key.len() || i18n.Plural.parse(last).is_none() { return (key.clone(), .None) }
+    (key[..key.len() - last.len() - 1].clone(), .Some(last))
+}
+
+/// `MessagesHello` for `messages.hello`, or `.None` for a key with letters that names cannot have, or none.
+priv fn variant_of(key: str) -> Option<str> {
+    let out = ""
+    let start = true
+    for i in 0..key.len() {
+        let c = key.byte(i)
+        if c >= 128 { return .None }
+        if !std.text.is_ascii_alnum(c) { start = true; continue }
+        if out.is_empty() && std.text.is_ascii_digit(c) { out.push("N") }
+        out.push_byte(if start && c >= 'a' && c <= 'z' { c - 32 } else { c })
+        start = false
+    }
+    if out.is_empty() { .None } else if out == "Self" { .Some("SelfText") } else { .Some(out) }
+}
+
+/// `first_name` for the placeholder `firstName`.
+priv fn field_of(name: str) -> str {
+    let out = snake(name)
+    if out.is_empty() { return "value" }
+    if std.text.is_ascii_digit(out.byte(0)) { return "n$out" }
+    if RESERVED.split(" ").contains(out) { "r#$out" } else { out }
+}
+
+/// What cannot be the name of a field as it is.
+priv const RESERVED: str = "break const continue else enum false fn for if let loop match move mut namespace priv recur region return self struct test true view while requires ensures"
+
+priv fn snake(name: str) -> str {
+    let out = ""
+    let last: u8 = '_'
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        let is_big = c >= 'A' && c <= 'Z'
+        if is_big && last != '_' && !(last >= 'A' && last <= 'Z') { out.push("_") }
+        if std.text.is_ascii_alnum(c) { out.push_scalar((if is_big { c + 32 } else { c }).to_u32()) }
+        else if last != '_' && i + 1 < name.len() { out.push("_") }
+        last = if std.text.is_ascii_alnum(c) { c } else { '_' }
+    }
+    out
+}
+
+priv fn scalars(text: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c in text.chars() {
+        let n: u32 = c
+        out.push(n)
+    }
+    out
+}
+
+/// A string literal.
+priv fn quoted(text: str) -> str {
+    let out = "\""
+    for c in scalars(text) {
+        match c {
+            '"' => out.push("\\\"")
+            '\\' => out.push("\\\\")
+            '$' => out.push("$$$$")
+            '\n' => out.push("\\n")
+            '\t' => out.push("\\t")
+            '\r' => out.push("\\r")
+            _ => if c < 32 || is_hidden(c) { out.push("\\u{${hex_digits(c)}}") } else { out.push_scalar(c) }
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn hex_digits(code: u32) -> str {
+    let out = ""
+    let rest = code
+    while rest > 0 || out.is_empty() {
+        let digit = (rest % 16).to_u8()
+        let sign = ""
+        sign.push_byte(if digit < 10 { '0' + digit } else { 'a' + digit - 10 })
+        out = "$sign$out"
+        rest = rest / 16
+    }
+    out
+}
+
+/// Characters that nobody sees in a source file: spaces of other widths, and marks of direction.
+priv fn is_hidden(c: u32) -> bool {
+    c >= 0x7f && c <= 0xa0 || c == 0xad || c == 0x61c || c >= 0x2000 && c <= 0x200f || c >= 0x2028 && c <= 0x202f || c >= 0x205f && c <= 0x206f || c == 0xfeff
+}
+
+/// A text on one line of a comment.
+priv fn comment(text: str) -> str {
+    let line = ""
+    for word in text.split_whitespace() {
+        if !line.is_empty() { line.push(" ") }
+        line.push(word)
+    }
+    if line.is_empty() { return "Empty." }
+    let all = scalars(line)
+    if all.len() <= 100 { return line }
+    let cut = ""
+    for i in 0..97u64 { cut.push_scalar(all[i]) }
+    "$cut..."
+}
+
+/// The forms that a language counts with and lacks. The rare ones, for a million or a part of one, are not
+/// reported.
+priv fn missing_forms(t: i18n.Translations, entries: Vec<Entry>) -> Vec<str> {
+    let out: Vec<str> = []
+    for tag in t.locales() {
+        let forms: Vec<str> = []
+        for n in 1i64..200i64 {
+            let form = i18n.cardinal(tag, i18n.Operands.of_int(n)).name()
+            if form != "other" && !forms.contains(form) { forms.push(move form) }
+        }
+        for e in entries {
+            if !(e.amount is .Count) || t.own(tag, "${e.key}.other").is_none() { continue }
+            let lacking = [f.clone() for f in forms if t.own(tag, "${e.key}.$f").is_none()]
+            if !lacking.is_empty() { out.push("`$tag` has no ${std.text.join(["`${e.key}.$f`" for f in lacking], " and no ")}: it shows `${e.key}.other`") }
+        }
+    }
+    out
+}

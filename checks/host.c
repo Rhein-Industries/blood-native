@@ -161,7 +161,9 @@ static void change(void) {
     case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(9)) {
+        switch (roll(10)) {
+        /* Each measures every text anew. */
+        case 9: if (one_in(9)) { static const char *const tags[] = {"", "ja", "zh-Hant-HK", "fa", "x", "\xff-"}; uint32_t n = roll(6); tell(BN_OP_LANGUAGE); u8(n == 3); str(tags[n]); } break;
         case 7: tell(BN_OP_CARRY); u64(id); { uint32_t n = roll(3); u16((uint16_t)n); while (n--) str("/tmp/x"); str(words()); } break;
         case 8: if (one_in(9)) { tell(BN_OP_WINDOW); u8((uint8_t)roll(9)); f32((float)roll(400)); f32((float)roll(400)); } break;
         case 0: tell(BN_OP_FOCUS); u64(id); break;
@@ -837,6 +839,19 @@ static void giant_letters(void) {
     drain(0);
 }
 
+/* An app that lets a field grow out of nothing starts with letters of next to no size. */
+static void tiny_letters(void) {
+    int before = complaints;
+    begin();
+    for (uint64_t i = 0; i < 4; i++) { create(1 + i, 0, i, BN_KIND_INPUT, 0); place(1 + i, 0, 40 * (float)i, 100, 30); field_of(1 + i, i % 2, "Hg\xf0\x9f\x98\x80", i < 2 ? 1e-30f : 0.001f); }
+    create(5, 0, 4, BN_KIND_TEXT, 0); place(5, 0, 160, 100, 30); letters_of(5, 0, TRUE, "Hg\xf0\x9f\x98\x80", 1e-30f);
+    end();
+    drain(100);
+    check(complaints == before, "letters of next to no size have a font, too");
+    begin(); for (uint64_t i = 1; i < 6; i++) remove_it(i); end();
+    drain(0);
+}
+
 /* ---- memory ---- */
 
 static long resident(void) {
@@ -1439,6 +1454,7 @@ int main(int argc, char **argv) {
         slow_to_draw();
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
         cut_short();
         broken_bytes(100 * seeds);
@@ -1474,6 +1490,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "extremes")) {
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
     } else if (!strcmp(mode, "broken")) {
         broken_bytes(100 * seeds);

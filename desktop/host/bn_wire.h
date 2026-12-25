@@ -58,6 +58,7 @@ enum {
     BN_OP_PASS_KEY,     /* u8: the first key that still waits (c: 4 in BN_EV_KEY) goes on to its field, or the app used it */
     BN_OP_WINDOW,         /* u8 BN_WINDOW_*, f32 the least width and height, 0 for none */
     BN_OP_FONT,           /* the path of a file with a font that texts may have from now on */
+    BN_OP_LANGUAGE,       /* u8: written from right to left, and the language that the app is in: de, zh-Hant. Empty: the system's */
     BN_OP_TELL = 59,      /* u64 node of BN_KIND_NATIVE, the name of a command, then bn_fields: it does that now */
     BN_OP_FOCUS_INTO,     /* u64 node of BN_KIND_NATIVE, u8: Tab came, or came back, right after BN_OP_FOCUS for the same node */
     BN_OP_KEEP_PICTURE,   /* a name, then bn_picture: a picture to have for nodes and drawings with the address kept:NAME */
@@ -1049,16 +1050,21 @@ enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
  *   version        of the system: 15.2.1
  *   width_class    compact, regular or nothing, where the system says so itself; the same for height_class
  *   can            what the platform can do, with spaces: hide restart haptics app-settings announce
- *                  windows tray back stick
+ *                  windows tray back stick language
  *   clock          milliseconds since 1970 in UTC, a space, and how many minutes the user is ahead of UTC.
  *                  At the start, after sleep, and when the user changes the clock or travels
  *   languages      what the user reads, the best first: de-AT,en
+ *   formats        whose dates and numbers the user wants, if that is not the first language: de-CH
+ *   separators     the mark before the decimals and the one between thousands, if they are not those of the
+ *                  above: ".'", or "," for none between thousands. Nothing if the user set none
  *   time_zone      Europe/Vienna
  *   hours          12 or 24, if the user set it; nothing if the language says
  *   first_weekday  mon, tue ... in the same way
  *   units          metric, us, uk
  *   temperature    celsius, fahrenheit
  *   short_date     how the user writes one, where the system has a setting for it: dd.MM.yy
+ *   texts          texts of the app that are newer than its own, as {"de":{"hello":"Hallo"}}: during development, the
+ *                  content of the file that the variable BLOOD_NATIVE_TEXTS names, at the start and when it changes
  *   reserved       areas inside the window that the device keeps, with ; between them: "fold 0 400 800 20"
  *                  or "covered" with x, y, width and height in points */
 /* BN_EV_KEY: `text` is the key as the web names it, what it types, its place on the keyboard
@@ -1234,6 +1240,10 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   there already.
  * - BN_OP_SNAPSHOT: a PNG of the node and what is in it, with nothing behind it, as it looks when the whole buffer has been
  *   applied and laid out. Always answer.
+ * - BN_OP_LANGUAGE for hosts that say `can language`: texts start on that side from then on, and so do fields and
+ *   whatever else goes by the direction of the window. Letters take the forms that they have in this language, and all texts
+ *   are measured anew if that may change anything (`d` of BN_EV_ENV goes up). Screen readers and the
+ *   system's own menus go by it, too. BN_ENV_RTL stays that of the system.
  *
  * And what came with version 3:
  *
@@ -1260,7 +1270,7 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - A press of the main button on an empty place takes the focus out of a field, see leave_field in
  *   gtk_input.c. For Escape desktop/run.blood sees to it.
  * - A link that is dropped comes as BN_EV_DROP_TEXT with its address.
- * - Start and end of a text go by the system's language (BN_ENV_RTL). The core has turned them round
+ * - Start and end of a text go by the system's language (BN_ENV_RTL), or by BN_OP_LANGUAGE. The core has turned them round
  *   already where a part of the window is written the other way. */
 
 #endif

@@ -15,6 +15,8 @@ pub enum Effect {
     Nothing
     /// The program may be another one now.
     Code
+    /// It is a translation. An app that runs can take other words as they are.
+    Words
     /// The app reads it when it starts.
     Asset
 }
@@ -23,6 +25,8 @@ pub enum Effect {
 pub struct Sources {
     /// The folder that is watched: the workspace's, or the app's own.
     pub root: str
+    /// The folder with the app's translations.
+    pub locales: str = ""
     /// Files and folders to leave out, absolute.
     pub ignored: Vec<str>
 }
@@ -40,6 +44,12 @@ priv struct Session {
     child: Option<std.sys.IoChild>
     /// `package.lock` after the last build, which may have written it.
     lock: str
+    /// The file through which the app gets words that changed.
+    live: str
+    /// What was wrong with the texts so far.
+    texts_said: Vec<str>
+    /// The code made from the texts, as this tool wrote it last.
+    texts_code: str
     /// The last build failed.
     broken: bool
     /// The app ran at least once.
@@ -56,7 +66,7 @@ pub fn dev_app(v: Voice, o: DevOptions, args: Vec<str>) -> u8 needs { Shell, std
     let signals = watch_signals()?
     let s = Session {
         speed: if o.release { .Release } else { .Dev }, args: args.clone(), sources: move sources,
-        program: "$folder/$file", next: "$folder/next/$file", child: .None, lock: "", broken: false, ran: false, p: move p,
+        program: "$folder/$file", next: "$folder/next/$file", child: .None, lock: "", live: "$folder/texts.json", texts_said: [], texts_code: "", broken: false, ran: false, p: move p,
     }
     let done = try {
         let w = open_watch(s.p.root)?
@@ -76,7 +86,7 @@ priv fn sources_of(p: Project, ignore: Vec<str>) -> Sources needs { std.sys.Fs }
     // The system names what changed without the links on the way there.
     for i in p.ignore { ignored.push(absolute(std.path.join(p.folder, i))?) }
     for i in ignore { ignored.push(absolute(i)?) }
-    Sources { root: p.root.clone(), ignored }
+    Sources { root: p.root.clone(), locales: "${p.folder}/locales", ignored }
 }
 
 priv fn open_watch(root: str) -> watch.Watch needs { std.sys.Fs } fails { Problem } {
@@ -122,7 +132,7 @@ pub fn Session.serve(mut s: Session, v: Voice, mut w: watch.Watch, signals: std.
         }
         for e in batch {
             let one = s.effect(e.path)
-            if one == .Nothing || effect == .Asset { continue }
+            if one == .Nothing || effect == .Asset || one == .Words && effect == .Code { continue }
             effect = one
             changed = e.path.clone()
         }
@@ -133,9 +143,10 @@ pub fn Session.serve(mut s: Session, v: Voice, mut w: watch.Watch, signals: std.
     }
 }
 
-/// Whether a change of the file matters. `package.lock` only does with another text.
+/// Whether a change of the file matters. What this tool writes itself only does with another text.
 pub fn Session.effect(s: Session, path: str) -> Effect needs { std.sys.Fs } {
     if path == "${s.sources.root}/package.lock" && (std.sys.Fs.read_text(path) ?? "") == s.lock { return .Nothing }
+    if s.p.is_written_text(path) && s.p.written_texts() == s.texts_code { return .Nothing }
     s.sources.effect(path)
 }
 
@@ -149,6 +160,10 @@ pub fn Session.renew(mut s: Session, v: Voice, changed: str, effect: Effect) nee
     for w in p.warnings { if !s.p.warnings.any({ o => o.text == w.text }) { v.warn(warning_text(w)) } }
     p.check_version()?
     s.p = move p
+    if effect == .Words && !was_broken && s.child is .Some(_) && s.take_words(v, changed)? { s.broken = false; return }
+    let made = s.p.renew_texts(v, s.texts_said)?
+    s.texts_said = if made is .Some(u) { u.problems.clone() } else { [] }
+    s.texts_code = s.p.written_texts()
     let built = try {
         s.p.build(v, s.speed, Target { os: host_os() }, "", s.next)?
         s.p.write_settings(std.path.parent(s.program) ?? s.p.output())?
@@ -160,7 +175,7 @@ pub fn Session.renew(mut s: Session, v: Voice, changed: str, effect: Effect) nee
     let took = v.dim(" (${time_text((std.sys.Clock.now() - began) / 1_000_000)})")
     let same = same_bytes(s.program, s.next)
     let name = if changed.is_empty() { "" } else { std.path.relative(s.p.folder, changed) }
-    if same && effect == .Code && s.child is .Some(_) {
+    if same && effect != .Asset && s.child is .Some(_) {
         if was_broken {
             v.done("${s.p.app.name} builds again, and is the one that runs$took")
         } else { v.debug("$name changed nothing in the program") }
@@ -172,12 +187,35 @@ pub fn Session.renew(mut s: Session, v: Voice, changed: str, effect: Effect) nee
             std.sys.IoError { kind, .. } => fail Problem { message: "cannot write ${s.program}: $kind" },
         }
     }
+    // The program has the newest itself.
+    std.sys.Fs.remove(s.live) ?? ()
     let c = call(s.program, s.args)
+    with_variable(mut c, "BLOOD_NATIVE_TEXTS", s.live)
     v.debug(command_line(c))
     s.keep(start(c)?)
     let app = s.p.app.name.clone()
     let first = !std.mem.replace(mut s.ran, true)
     v.done(if first { "$app runs$took" } else if name.is_empty() { "$app runs again$took" } else { "$app runs again after a change in $name$took" })
+}
+
+/// Hands words that changed to the app that runs. Returns whether that is all it needs: a new key, a new value or a new
+/// language is code. A file that cannot be read, as someone is still writing, changes nothing.
+fn Session.take_words(mut s: Session, v: Voice, changed: str) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { Problem } {
+    let done = try {
+        let u = texts.update(s.p.folder, "", true)?
+        if !u.contents.problems.is_empty() { s.broken = false; fail texts.Failure { message: std.text.join(u.contents.problems, "\n") } }
+        // Only the host for Linux looks at the file so far.
+        if !u.changed.is_empty() && (!u.only_words || host_os() != .Linux) { return false }
+        for w in u.problems { if !s.texts_said.contains(w) { v.warn(w) } }
+        s.texts_said = u.problems.clone()
+        if u.changed.is_empty() { return true }
+        let _ = texts.update(s.p.folder)?
+        s.texts_code = s.p.written_texts()
+        texts.write_live(s.live, u.contents.translations)?
+    }
+    if done is .Err(texts.Failure { message }) { fail Problem { message } }
+    v.done("${s.p.app.name} has the new words of ${std.path.relative(s.p.folder, changed)}")
+    true
 }
 
 /// How the app ended, once, if it did since the last look.
@@ -235,6 +273,8 @@ pub fn Sources.effect(s: Sources, path: str) -> Effect needs { std.sys.Fs } {
     if name.ends_with("~") || name.starts_with("#") || name == "4913" || name.ends_with(".swp") || name.ends_with(".tmp") { return .Nothing }
     if name.ends_with("_tests.blood") || name.ends_with("_spec.blood") || name == "tests.blood" { return .Nothing }
     let words = name.lower().split(".")
+    // What else is among the translations is notes, or a file that an editor puts in the place of one a moment later.
+    if !s.locales.is_empty() && path.starts_with("${s.locales}/") && !name.ends_with(".blood") { return if texts.is_locale_file(name) { .Words } else { .Nothing } }
     for e in ASSET_ENDINGS { if words.len() > 1 && words[words.len() - 1] == e { return .Asset } }
     .Code
 }

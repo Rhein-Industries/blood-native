@@ -120,8 +120,23 @@ static void customs(void) {
     fact("units", !custom(LOCALE_IMEASURE, s, ARRAYSIZE(s)) ? "" : *s == L'1' ? "us" : *s == L'0' && !uk ? "metric" : "");
 }
 
+/* Marks in numbers that the user set by hand: the ones of the region the app knows by itself. */
+static void separators(void) {
+    static const LCTYPE marks[] = {LOCALE_SDECIMAL, LOCALE_STHOUSAND};
+    WCHAR all[20] = L"";
+    BOOL own = FALSE;
+    for (int i = 0; i < 2; i++) {
+        WCHAR now[8] = L"", usual[8] = L"";
+        GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, marks[i], now, ARRAYSIZE(now));
+        GetLocaleInfoEx(LOCALE_NAME_USER_DEFAULT, marks[i] | LOCALE_NOUSEROVERRIDE, usual, ARRAYSIZE(usual));
+        if (wcscmp(now, usual) != 0) own = TRUE;
+        wcscat(all, now);
+    }
+    fact_wide("separators", own ? all : L"");
+}
+
 /* The user's language as Windows names it, such as "de-AT". It is the one that Windows speaks to the
- * user, with the region of dates and numbers if that has the same language. */
+ * user, with the region of dates and numbers if that has the same language. Otherwise those are told apart. */
 static void language(WCHAR *out, const WCHAR *spoken) {
     WCHAR formats[LOCALE_NAME_MAX_LENGTH] = L"";
     if (!GetUserDefaultLocaleName(formats, ARRAYSIZE(formats))) formats[0] = 0;
@@ -131,6 +146,7 @@ static void language(WCHAR *out, const WCHAR *spoken) {
     wcsncpy(out, same ? formats : spoken, LOCALE_NAME_MAX_LENGTH - 1);
     out[LOCALE_NAME_MAX_LENGTH - 1] = 0;
     if (!*out) wcscpy(out, L"en");
+    fact_wide("formats", same ? L"" : formats);
 }
 
 static void languages(BOOL always) {
@@ -465,6 +481,7 @@ void bn_facts_settings(BOOL always) {
     text_scale();
     accent();
     customs();
+    separators();
     languages(always);
     tell();
 }
@@ -472,8 +489,8 @@ void bn_facts_settings(BOOL always) {
 void bn_facts_start(HWND w) {
     static BOOL asked;
     for (int i = 0; i < MOST_FACTS; i++) { free(known[i].value); known[i].name = NULL; known[i].value = NULL; }
-    char can[60];
-    snprintf(can, sizeof can, "hide tray stick%s%s", bn_access_can_announce() ? " announce" : "", is_package() ? " app-settings" : "");
+    char can[80];
+    snprintf(can, sizeof can, "hide tray stick language%s%s", bn_access_can_announce() ? " announce" : "", is_package() ? " app-settings" : "");
     fact("can", can);
     fact("device", "desktop");
     version();

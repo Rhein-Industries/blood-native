@@ -154,6 +154,16 @@ void bn_session_active(void);
 /* Whether things may move, by all that the user can set. */
 gboolean bn_moves(void);
 
+/* gtk_language.c */
+gboolean bn_system_rtl(void); /* the system's language is written from the right; GTK's direction is that of the app's */
+PangoLanguage *bn_language_of(const char *tag);
+PangoLanguage *bn_language(void); /* the app's, for the forms of letters */
+/* Whether that changes anything. An empty tag is for the system's. */
+gboolean bn_set_language(const char *tag, gboolean rtl);
+/* Sends the texts in the file that BLOOD_NATIVE_TEXTS names, now and whenever they change. */
+void bn_watch_texts(void);
+void bn_forget_texts(void);
+
 /* gtk_input.c */
 void bn_view_wants(BnView *v, uint32_t wants);
 /* `v` is about to go: nothing that GTK has still under way reaches it from here on. */
@@ -328,6 +338,8 @@ int bn_units(double points);
 /* Larger letters, as they come out on the screen, are more than the font library can make, and Cairo then draws
  * nothing of the window from there on. */
 #define BN_MOST_LETTERS 2000.f
+/* Smaller ones make it fail, too. Nobody sees them, but an app that lets a text grow out of nothing asks for them. */
+#define BN_LEAST_LETTERS 0.1f
 /* So are letters this many times wider than high, or the other way. */
 #define BN_MOST_FLAT 40.f
 /* The size of the largest letters in the content of a text, a field or a control; 0 for others. */

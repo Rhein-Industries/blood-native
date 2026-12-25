@@ -426,6 +426,8 @@ static void theme_menus(BOOL dark) {
     flush();
 }
 
+static uint8_t own_side; /* 1 if the app has a language of its own that starts at the left, 2 at the right */
+
 static void read_settings(void) {
     HIGHCONTRASTW c;
     memset(&c, 0, sizeof c);
@@ -441,7 +443,8 @@ static void read_settings(void) {
     /* With high contrast the colors are the user's, whatever the app wants. */
     bn_host.dark = bn_host.appearance && !bn_host.contrast ? bn_host.appearance == 2 : bn_host.system_dark;
     bn_host.still = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &moves, 0) && !moves;
-    bn_host.rtl = GetLocaleInfoW(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), LOCALE_IREADINGLAYOUT | LOCALE_RETURN_NUMBER, (WCHAR *)&layout, sizeof layout / sizeof(WCHAR)) && layout == 1;
+    bn_host.system_rtl = GetLocaleInfoW(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), LOCALE_IREADINGLAYOUT | LOCALE_RETURN_NUMBER, (WCHAR *)&layout, sizeof layout / sizeof(WCHAR)) && layout == 1;
+    bn_host.rtl = own_side ? own_side == 2 : bn_host.system_rtl;
     if (bn_host.window) {
         BOOL dark = bn_host.dark;
         theme_menus(dark);
@@ -462,7 +465,7 @@ static void push_env(void) {
     static uint32_t state; /* how it lies when it is not put away */
     if (!bn_host.window) return;
     BnEvent e = {.kind = BN_EV_ENV, .a = bn_host.width / (double)bn_host.scale, .b = bn_host.height / (double)bn_host.scale, .c = bn_host.scale, .d = font_changes, .code = BN_OS_WINDOWS};
-    e.mods = (bn_host.system_dark ? BN_ENV_DARK : 0u) | (bn_host.still ? BN_ENV_LESS_MOTION : 0u) | (bn_host.contrast ? BN_ENV_CONTRAST : 0u) | (bn_host.rtl ? BN_ENV_RTL : 0u) |
+    e.mods = (bn_host.system_dark ? BN_ENV_DARK : 0u) | (bn_host.still ? BN_ENV_LESS_MOTION : 0u) | (bn_host.contrast ? BN_ENV_CONTRAST : 0u) | (bn_host.system_rtl ? BN_ENV_RTL : 0u) |
         (bn_host.active ? BN_ENV_ACTIVE : 0u) | (by_touch() ? BN_ENV_TOUCH : 0u) | BN_ENV_CORE_KEYS;
     BOOL small = IsIconic(bn_host.window);
     if (!small) state = bn_is_fullscreen() ? BN_ENV_FULLSCREEN : IsZoomed(bn_host.window) ? BN_ENV_MAXIMIZED : 0u;
@@ -1133,6 +1136,18 @@ static void carry_out(uint8_t op, BnIn *in) {
         if (in->bad || want == bn_host.appearance) break;
         bn_host.appearance = want;
         settings_changed(FALSE);
+        break;
+    }
+    case BN_OP_LANGUAGE: {
+        uint8_t rtl = bn_u8(in);
+        BnStr tag = bn_str(in);
+        if (in->bad) break;
+        BOOL was = bn_host.rtl;
+        own_side = !tag.len ? 0 : rtl ? 2 : 1;
+        bn_text_language(tag);
+        read_settings();
+        /* English says nothing new to a computer in English, and spares it to measure all texts again. */
+        if (bn_text_settings(FALSE) || was != bn_host.rtl) { font_changes++; settings_changed(FALSE); }
         break;
     }
     case BN_OP_ANNOUNCE: { BOOL at_once = bn_u8(in) != 0; BnStr s = bn_str(in); if (!in->bad) bn_access_announce(s, at_once); break; }

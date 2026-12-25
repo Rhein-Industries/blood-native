@@ -122,6 +122,9 @@ pub const CAN_BACK: u32 = 128
 /// Boxes stay in sight at their offsets while what is around them scrolls: see `style.Style.sticky`. Where they
 /// cannot, they scroll along.
 pub const CAN_STICK: u32 = 256
+/// The platform's own widgets go by the language that the app is in: the side on which texts start, the forms of
+/// letters, and what it says itself. Elsewhere those go by the system's.
+pub const CAN_LANGUAGE: u32 = 4096
 
 /// The surroundings an app may adapt to.
 @derive(Copy, Eq) pub struct Env {
@@ -132,6 +135,8 @@ pub const CAN_STICK: u32 = 256
     pub dark: bool = false
     pub reduced_motion: bool = false
     pub high_contrast: bool = false
+    /// The app is written from right to left: in its own language, if `View.use_languages` or `Cx.language` told of
+    /// one, otherwise in the system's.
     pub rtl: bool = false
     /// The window is in front.
     pub active: bool = true
@@ -217,8 +222,13 @@ pub fn Env.local_time(e: Env) -> f64 { e.unix + e.utc_offset.to_f64() * 60000.0 
 
 /// What the user set for language and country.
 @derive(Eq) pub struct Regional {
-    /// What they read, the best first: `["de-AT", "en"]`. Give them to `i18n` to choose a translation.
+    /// What they read, the best first: `["de-AT", "en"]`. `v.say` goes by them.
     pub languages: Vec<str> = []
+    /// Whose dates and numbers they want, such as `de-CH`; empty if the host knows of no other than their first
+    /// language's.
+    pub formats: str = ""
+    /// The marks in their numbers, if they set them by hand.
+    pub separators: Option<Separators> = .None
     /// Such as `Europe/Vienna`; empty if the host does not say.
     pub time_zone: str = ""
     pub hours: Hours = .Usual
@@ -227,10 +237,15 @@ pub fn Env.local_time(e: Env) -> f64 { e.unix + e.utc_offset.to_f64() * 60000.0 
     pub temperature: Temperature = .Usual
     /// How they write a short date, as a pattern of the CLDR such as `dd.MM.yy`; empty if the host does not say.
     pub short_date: str = ""
+    /// What the app says to them: see `speech.blood`.
+    pub messages: i18n.Messages = i18n.Messages {}
 }
 
+/// The mark before the decimals, and the one between thousands, which can be empty: `12'345.5`.
+@derive(Eq, Show) pub struct Separators { pub decimal: str, pub group: str }
+
 /// `language` with what the user set apart from its customs, in the way of BCP 47:
-/// `en-US-u-fw-mon-hc-h23`. The packages `i18n` and `dates` go by it.
+/// `en-US-u-fw-mon-hc-h23`. The packages `i18n`, `dates` and `numbers` go by it.
 pub fn Regional.tag(r: Regional, language: str) -> str {
     let more = ""
     if r.first_weekday is .Some(day) {
@@ -241,7 +256,8 @@ pub fn Regional.tag(r: Regional, language: str) -> str {
     match r.units { .Usual => {}, .Metric => more.push("-ms-metric"), .Us => more.push("-ms-ussystem"), .Uk => more.push("-ms-uksystem") }
     match r.temperature { .Usual => {}, .Celsius => more.push("-mu-celsius"), .Fahrenheit => more.push("-mu-fahrenhe") }
     // A language that comes with such settings has its own.
-    if more.is_empty() || language.contains("-u-") { language.clone() } else { "$language-u$more" }
+    let out = if more.is_empty() || language.contains("-u-") { language.clone() } else { "$language-u$more" }
+    if r.separators is .Some(s) { i18n.with_marks(out, s.decimal, s.group) } else { out }
 }
 
 /// Why an area of the window is not free.
@@ -280,6 +296,12 @@ pub fn Regional.tag(r: Regional, language: str) -> str {
     Clock { unix: f64, utc_offset: i32 }
     /// The best first.
     Languages(Vec<str>)
+    /// Whose dates and numbers the user wants, if the system has a setting for it apart from the languages.
+    Formats(str)
+    /// If the user set them by hand.
+    Separators(Option<Separators>)
+    /// Texts for the app that are newer than its own: those that its author has just saved.
+    Texts(i18n.Translations)
     TimeZone(str)
     Hours(Hours)
     FirstWeekday(Option<std.time.Weekday>)
@@ -307,6 +329,7 @@ priv struct Surroundings {
     epoch: Option<f64> = .None
     utc_offset: i32 = 0
     regional: Regional = Regional {}
+    speech: Speech = Speech {}
     reserved: Vec<Reserved> = []
     /// Goes up with every change that `View.on_env_change` tells of.
     changes: u64 = 0
@@ -357,6 +380,7 @@ priv fn Surroundings.env(a: Surroundings, now: f64) -> Env {
     }
     e.text_scale = a.text_scale ?? e.system_text_scale
     if a.appearance != .System { e.dark = a.appearance == .Dark }
+    if a.speech.has_own() { e.rtl = writes_rtl(a.speech.shown) }
     if a.wakes > 0 { e.wakes = a.wakes }
     if a.last_input != .None { e.last_input = a.last_input }
     e.now = now
@@ -392,12 +416,16 @@ priv fn Surroundings.learn(mut a: Surroundings, move facts: Vec<Fact>, now: f64)
     let was = a.env(now)
     let regional = a.regional.clone()
     let kept = a.reserved.clone()
+    let new_texts = facts.any { f => f is .Texts(_) }
     for f in move facts {
         match f {
             .Woke => a.wakes = std.num.max(a.wakes, a.given.wakes) + 1
             .LastInput(i) => { a.last_input = i; if i is .Pointer | .Touch { a.tells_hand = true } }
             .Clock { unix, utc_offset } => { a.epoch = if unix > 0.0 { .Some(unix - now) } else { .None }; a.utc_offset = utc_offset }
             .Languages(all) => a.regional.languages = all.clone()
+            .Formats(tag) => a.regional.formats = tag.clone()
+            .Separators(own) => a.regional.separators = own.clone()
+            .Texts(all) => a.speech.messages.translations.merge(all.clone())
             .TimeZone(name) => a.regional.time_zone = name.clone()
             .Hours(h) => a.regional.hours = h
             .FirstWeekday(d) => a.regional.first_weekday = d
@@ -411,7 +439,7 @@ priv fn Surroundings.learn(mut a: Surroundings, move facts: Vec<Fact>, now: f64)
             }
         }
     }
-    a.env(now) != was || a.regional != regional || a.reserved != kept
+    a.env(now) != was || a.regional != regional || a.reserved != kept || new_texts
 }
 
 /// What the app hears of when it asks for changes of the surroundings: not that time passes, nor what the
@@ -447,6 +475,7 @@ fn Memory.tell(mut m: Memory, move facts: Vec<Fact>, now: f64) -> bool {
     if m.around.regional != regional || m.around.reserved != reserved { m.around.changes += 1 }
     if m.around.regional.languages != regional.languages && m.around.regional.languages.get_view(0) is .Some(first) { m.locale = first.to_owned() }
     m.look_around(now)
+    if different { m.choose_language() }
     different
 }
 
@@ -459,6 +488,7 @@ fn Memory.tell_locale(mut m: Memory, move tag: str) -> bool {
     }
     m.locale = move tag
     m.around.changes += 1
+    m.choose_language()
     true
 }
 
@@ -466,7 +496,7 @@ fn Memory.tell_locale(mut m: Memory, move tag: str) -> bool {
 /// other surroundings.
 fn Memory.take_own(mut m: Memory, mut commands: Vec<Command>) -> bool {
     let was = m.env
-    let (any, kept) = (false, false)
+    let (any, kept, said) = (false, false, false)
     for c in commands {
         match c {
             .TextScale(x) => { m.around.text_scale = match x { .Some(s) if s.is_finite() && s > 0.0 => .Some(usable_scale(s)), _ => .None }; any = true }
@@ -475,14 +505,17 @@ fn Memory.take_own(mut m: Memory, mut commands: Vec<Command>) -> bool {
             .KeepPicture { name, picture } => { m.keep_picture(name, picture); kept = true }
             .DropPicture(name) => { let _ = m.pictures.remove(name) }
             .KeepFont(f) => { m.keep_font(f); kept = true }
+            .Speak(tag) => { m.around.speech.messages.set_locale(match tag { .Some(t) => i18n.Locale.parse(t), .None => .None }); said = true }
+            .AddTexts(texts) => { m.around.speech.messages.translations.merge(texts.clone()); said = true }
             _ => {}
         }
     }
-    if !any { return kept }
-    // The platform has a part only in the appearance.
-    commands.retain { c => !(c is .TextScale(_) | .Zoom(_)) }
+    if !any && !said { return kept }
+    // The platform has a part only in the appearance, and hears of the language by itself.
+    commands.retain { c => !(c is .TextScale(_) | .Zoom(_) | .Speak(_) | .AddTexts(_)) }
     m.look_around(m.env.now)
-    kept || m.env != was
+    if said { m.choose_language() }
+    kept || said || m.env != was
 }
 
 /// `take_own` for what components asked for.
@@ -500,6 +533,7 @@ pub fn View.regional<Msg>(v: View<Msg>) -> Regional { v.mem.regional() }
 fn Memory.regional(m: Memory) -> Regional {
     let r = m.around.regional.clone()
     if r.languages.is_empty() && !m.locale.is_empty() { r.languages.push(m.locale.clone()) }
+    r.messages = m.around.speech.messages.clone()
     move r
 }
 
@@ -550,7 +584,8 @@ priv fn abilities_of(value: str) -> u32 {
     for w in words(value) {
         all |= match w {
             "hide" => CAN_HIDE, "restart" => CAN_RESTART, "haptics" => CAN_HAPTICS, "app-settings" => CAN_APP_SETTINGS,
-            "announce" => CAN_ANNOUNCE, "windows" => CAN_WINDOWS, "tray" => CAN_TRAY, "back" => CAN_BACK, "stick" => CAN_STICK, _ => 0
+            "announce" => CAN_ANNOUNCE, "windows" => CAN_WINDOWS, "tray" => CAN_TRAY, "back" => CAN_BACK, "stick" => CAN_STICK,
+            "language" => CAN_LANGUAGE, _ => 0
         }
     }
     all
@@ -587,6 +622,14 @@ priv fn reserved_of(value: str) -> Vec<Reserved> {
     move out
 }
 
+/// The mark for decimals and what is after it, the one for thousands: `.'` or `,`.
+priv fn separators_of(value: str) -> Option<Separators> {
+    if value.is_empty() { return .None }
+    let first: u64 = 1
+    while first < value.len() && value.byte(first) & 0xc0 == 0x80 { first += 1 }
+    .Some(Separators { decimal: value[..first].clone(), group: value[first..].clone() })
+}
+
 /// The fact that a host calls `name`, or `.None` for one from a later version than this.
 priv fn fact_of(name: str, value: str) -> Option<Fact> {
     .Some(match name {
@@ -607,6 +650,9 @@ priv fn fact_of(name: str, value: str) -> Option<Fact> {
             .Clock { unix: number(w.get(0) ?? ""), utc_offset: number(w.get(1) ?? "").to_i32() }
         }
         "languages" => .Languages([l.clone() for l in value.split(",") if !l.is_empty()])
+        "formats" => .Formats(value.clone())
+        "separators" => .Separators(separators_of(value))
+        "texts" => .Texts((try i18n.Translations.from_json(value)).ok() ?? return .None)
         "time_zone" => .TimeZone(value.clone())
         "hours" => .Hours(match value { "12" => .Twelve, "24" => .TwentyFour, _ => .Usual })
         "first_weekday" => .FirstWeekday(match value {

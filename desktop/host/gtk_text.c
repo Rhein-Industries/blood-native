@@ -22,6 +22,7 @@ PangoContext *bn_pango(void) {
         GtkWidget *source = g_object_ref_sink(gtk_label_new(NULL));
         pango = gtk_widget_create_pango_context(source);
         pango_context_set_round_glyph_positions(pango, FALSE);
+        pango_context_set_language(pango, bn_language());
         g_object_unref(source);
     }
     return pango;
@@ -84,7 +85,7 @@ static PangoFontDescription *font_of(BnTextStyle t) {
         g_free(real);
         g_free(family);
     }
-    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(MIN(t.size, BN_MOST_LETTERS)));
+    if (t.size > 0) pango_font_description_set_absolute_size(font, bn_units(CLAMP(t.size, BN_LEAST_LETTERS, BN_MOST_LETTERS)));
     else if (bn_text_scale() != 1) pango_font_description_set_absolute_size(font, bn_units((double)size_of(t)));
     if (weight) pango_font_description_set_weight(font, (PangoWeight)CLAMP(weight, 1, 1000));
     if (italic) pango_font_description_set_style(font, PANGO_STYLE_ITALIC);
@@ -206,6 +207,11 @@ static double raised(PangoContext *cx, const BnLetters *l, BnTextStyle own, BnTe
 
 /* What Pango can do of the letters. */
 static void add_letters(PangoContext *cx, PangoAttrList *into, const BnLetters *l, BnTextStyle own, BnTextStyle around, guint from, guint to) {
+    if (l->lang.len) {
+        char *tag = bn_dup(l->lang);
+        add(into, pango_attr_language_new(bn_language_of(tag)), from, to);
+        g_free(tag);
+    }
     if (l->n_features) {
         char *f = settings_of(l->features, l->n_features, FALSE, FALSE);
         if (*f) add(into, pango_attr_font_features_new(f), from, to);
@@ -288,6 +294,7 @@ static PangoContext *one_way(uint8_t runs) {
         GtkWidget *source = g_object_ref_sink(gtk_label_new(NULL));
         PangoContext *cx = gtk_widget_create_pango_context(source);
         pango_context_set_round_glyph_positions(cx, FALSE);
+        pango_context_set_language(cx, bn_language());
         pango_context_set_base_dir(cx, runs == 2 ? PANGO_DIRECTION_RTL : PANGO_DIRECTION_LTR);
         g_object_unref(source);
         pango_ways[runs - 1] = cx;
@@ -747,7 +754,7 @@ static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {
     if (t.color) g_string_append_printf(css, "color: #%08x; ", t.color);
     if (l->caret || t.color) g_string_append_printf(css, "caret-color: #%08x; ", l->caret ? l->caret : t.color | 0xff);
     if (t.family.len) add_families(css, t.family);
-    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", MIN(size_of(t), BN_MOST_LETTERS));
+    if (t.size > 0 || bn_text_scale() != 1) add_px(css, "font-size", CLAMP(size_of(t), BN_LEAST_LETTERS, BN_MOST_LETTERS));
     if (t.weight) g_string_append_printf(css, "font-weight: %d; ", CLAMP(t.weight, 1, 1000));
     if (t.italic) g_string_append(css, "font-style: italic; ");
     if (t.line_height > 0) add_px(css, "line-height", MIN(t.line_height, 100000));

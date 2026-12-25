@@ -52,6 +52,7 @@ The library draws again and changes only the native views that differ.
 9. [Networking](networking.md): requests, streams, WebSockets, tests without a network
 10. [Pictures and fonts](pictures-and-fonts.md): from files and from memory, how loading stands, a PNG of what shows
 11. [Views of the platform's own](native-elements.md): a map, a camera or a widget that you have as part of an app
+12. [Languages](languages.md): translations, formats, a language chosen in the app, time zones
 
 Then:
 

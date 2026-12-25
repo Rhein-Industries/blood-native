@@ -81,6 +81,7 @@ static void tell_displays(void) {
 typedef struct {
     uint8_t mode;
     NSRect normal; /* its frame when it does not fill the screen */
+    NSSize size;   /* of its content then */
     BOOL minimized, visible, focused;
     NSRect frame;
     double scale;
@@ -107,18 +108,26 @@ static State state_now(void) {
     /* One that is away keeps its mode: what fills the screen has to leave it before it can go. */
     if (s.visible) s.mode = w.styleMask & NSWindowStyleMaskFullScreen ? BN_MODE_FULL : w.isZoomed ? BN_MODE_ZOOMED : BN_MODE_NORMAL;
     if (s.mode == BN_MODE_NORMAL && !s.minimized) s.normal = s.frame;
+    s.size = content_size(s.normal);
     return s;
+}
+
+static BOOL is_normal(NSWindow *w) { return !(w.styleMask & NSWindowStyleMaskFullScreen) && !bn_is_turning() && !w.isZoomed; }
+
+/* Its place becomes the one that it comes back to, before it has rested there. */
+static void keep_normal(NSWindow *w) {
+    told.normal = w.frame;
+    told.size = [w contentRectForFrameRect:w.frame].size;
 }
 
 static void tell_window(State s) {
     told = s;
     has_told = YES;
     told_display = id_of(bn_window.screen);
-    NSSize size = content_size(s.normal);
     NSRect at = sys_from_top(s.normal);
     NSMutableData *o = sys_event(BN_TELL_WINDOW, @"");
     sys_put_u8(o, s.mode);
-    sys_put_f64(o, size.width), sys_put_f64(o, size.height);
+    sys_put_f64(o, s.size.width), sys_put_f64(o, s.size.height);
     sys_put_maybe(o, at.origin.x), sys_put_maybe(o, at.origin.y);
     sys_put_u8(o, s.minimized), sys_put_u8(o, s.visible), sys_put_u8(o, s.focused);
     sys_put_u8(o, s.visible);
@@ -128,12 +137,15 @@ static void tell_window(State s) {
     sys_tell(o);
 }
 
-@interface BNWatch : NSObject
+@interface BNWatch : NSObject {
+    BOOL moves; /* and has not rested yet */
+}
 @end
 @implementation BNWatch
 /* AppKit animates from one size to another. What it goes through on the way is no place of the window. */
 - (void)moved:(NSNotification *)n {
     (void)n;
+    moves = YES;
     [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(rested) object:nil];
     [self performSelector:@selector(rested) withObject:nil afterDelay:REST inModes:@[NSRunLoopCommonModes, NSModalPanelRunLoopMode]];
 }
@@ -142,6 +154,7 @@ static void tell_window(State s) {
 #ifndef GNUSTEP
     if (bn_window.inLiveResize) { [self moved:nil]; return; }
 #endif
+    moves = NO;
     State s = state_now();
     if (has_told && NSEqualRects(s.frame, told.frame) && NSEqualRects(s.normal, told.normal) && s.mode == told.mode) return;
     tell_window(s);
@@ -155,6 +168,7 @@ static void tell_window(State s) {
     /* A mode that is still on its way is told once it has come to rest. */
     s.mode = told.mode;
     s.normal = told.normal;
+    s.size = told.size;
     tell_window(s);
     [self moved:nil];
 }
@@ -163,6 +177,12 @@ static void tell_window(State s) {
     when_normal = nil;
     if (then) sys_soon(then);
     [self moved:n];
+}
+/* Moved a moment ago, and the app ends. */
+- (void)closes:(NSNotification *)n {
+    NSWindow *w = n.object;
+    if (moves && told.mode == BN_MODE_NORMAL && is_normal(w)) keep_normal(w);
+    moves = NO;
 }
 - (void)screens:(NSNotification *)n { tell_displays(); [self changed:n]; [self moved:n]; }
 @end
@@ -178,7 +198,7 @@ void bn_sys_opened(const double *place, size_t len) {
             r.origin = NSMakePoint(place[1], main_height() - place[2] - r.size.height);
             [w setFrame:r display:NO];
         }
-        told = (State){.normal = w.frame, .frame = w.frame, .scale = 1};
+        told = (State){.normal = w.frame, .size = content_size(w.frame), .frame = w.frame, .scale = 1};
         has_told = NO;
         uint8_t mode = len > 0 && place[0] >= 0 && place[0] <= BN_MODE_FULL ? (uint8_t)place[0] : BN_MODE_NORMAL;
         told.mode = mode;
@@ -189,6 +209,7 @@ void bn_sys_opened(const double *place, size_t len) {
         for (NSString *n in @[NSWindowDidMiniaturizeNotification, NSWindowDidDeminiaturizeNotification, NSWindowDidBecomeKeyNotification, NSWindowDidResignKeyNotification, NSWindowDidChangeScreenNotification]) {
             [c addObserver:watch selector:@selector(changed:) name:n object:w];
         }
+        [c addObserver:watch selector:@selector(closes:) name:NSWindowWillCloseNotification object:w];
         for (NSString *n in @[NSApplicationDidHideNotification, NSApplicationDidUnhideNotification]) [c addObserver:watch selector:@selector(changed:) name:n object:nil];
 #ifndef GNUSTEP
         [c addObserver:watch selector:@selector(changed:) name:NSWindowDidChangeOcclusionStateNotification object:w];
@@ -204,13 +225,10 @@ void bn_sys_opened(const double *place, size_t len) {
 
 void bn_sys_window(double *place, size_t len) {
     @autoreleasepool {
+        /* The window may be closed by now. */
         State s = bn_window ? state_now() : told;
-        static NSSize size;
-        if (bn_window) size = content_size(s.normal);
-        /* The window is closed by now, and its title bar was as high as this. */
-        else size = [NSWindow contentRectForFrameRect:s.normal styleMask:NSWindowStyleMaskTitled].size;
         NSRect at = sys_from_top(s.normal);
-        double all[5] = {size.width, size.height, s.mode, at.origin.x, at.origin.y};
+        double all[5] = {s.size.width, s.size.height, s.mode, at.origin.x, at.origin.y};
         for (size_t i = 0; i < len; i++) place[i] = i < 5 ? all[i] : 0;
     }
 }
@@ -228,7 +246,7 @@ void sys_window_stop(void) {
 /* Does `what` with the window in the normal mode. */
 static void in_normal(void (^what)(void)) {
     NSWindow *w = bn_window;
-    if (w.styleMask & NSWindowStyleMaskFullScreen) {
+    if (w.styleMask & NSWindowStyleMaskFullScreen || bn_is_turning()) {
         when_normal = what;
         bn_set_mode(BN_MODE_NORMAL);
         return;
@@ -265,8 +283,14 @@ static void change(NSString *tag, In *in) {
     enum { MODE, MINIMIZE, RESTORE, BOUNDS, PLACEMENT, CENTER };
     NSWindow *w = bn_window;
     switch (sys_u8(in)) {
-    case MODE: bn_set_mode(sys_u8(in)); break;
-    case MINIMIZE: [w miniaturize:nil]; break;
+    case MODE:
+        if (is_normal(w)) keep_normal(w);
+        bn_set_mode(sys_u8(in));
+        break;
+    case MINIMIZE:
+        if (is_normal(w)) keep_normal(w);
+        [w miniaturize:nil];
+        break;
     case RESTORE: bn_show_window(YES); break;
     case BOUNDS: {
         double x = sys_maybe(in), y = sys_maybe(in), width = sys_maybe(in), height = sys_maybe(in);
@@ -280,7 +304,7 @@ static void change(NSString *tag, In *in) {
         in_normal(^{
             [w setFrame:frame_for(x, y, width, height) display:YES];
             /* Known now, for a mode that covers it at once. */
-            told.normal = w.frame;
+            keep_normal(w);
             if (mode != BN_MODE_NORMAL) bn_set_mode(mode);
         });
         break;

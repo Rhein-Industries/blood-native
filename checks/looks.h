@@ -194,6 +194,7 @@ static void rare_texts(void) {
     rare_words(2, 0, 0, BN_CUT_CLIP, 0, 0);
     rare_words(3, 100, 0, BN_CUT_END, 1, 0);
     rare_words(4, 200, 0, BN_CUT_CLIP, 0, 2);
+    create(9, 1, 0, BN_KIND_TEXT, 0); place(9, 300, 0, 60, 40); letters(9, 0, FALSE, "HH HHHHHHHHHHHH"); u8(BN_CUT_CLIP); f32(0); u16(0); seal();
     rare_words(5, 0, 60, BN_CUT_CLIP, 0, 256);
     /* Red and blue behind letters that are clear, through which they show. */
     create(6, 1, 0, BN_KIND_TEXT, 0); place(6, 100, 60, 60, 40); letters(6, 0, FALSE, "HHHH");
@@ -214,6 +215,8 @@ static void rare_texts(void) {
     int l, r;
     ink(0, 100, 0, 40, &l, &r);
     check(r > 57 && r <= 60, "a text can be cut without a sign");
+    ink(300, 360, 0, 40, &l, &r);
+    check(r > 357 && r <= 360, "in the middle of a word that comes after others, too");
     check(count_of(0xffffff, 100, 0, 60, 20) == 60 * 20 && count_of(0xffffff, 100, 20, 60, 20) < 60 * 20, "a text can stand at the bottom of its box");
     check(count_of(0xff0000, 200, 18, 60, 22) == 0 && count_of(0xff0000, 200, 0, 60, 40) == 0, "what is cut off has no shadow either");
     check(count_of(0xffffff, 0, 60, 60, 40) == 60 * 40, "letters can be clear");
@@ -303,6 +306,30 @@ static void rare_aim(void) {
     end();
     drain(50);
     check(found_at(250, 130) == 9 && found_at(320, 130) == 1 && found_at(180, 130) == 1, "what a card with a shadow cuts off is not pressed beside it");
+    begin(); remove_it(1); end();
+    drain(0);
+    if (!has_input()) return;
+    /* A link may look different while it is held, which the core sees by the pointer. */
+    begin();
+    create(1, 0, 0, BN_KIND_TEXT, 0); place(1, 0, 0, 200, 30); wants(1, BN_WANTS_PRESS | BN_WANTS_HOVER | BN_WANTS_POINTER);
+    const char *t = "HHHHHH", *to = "app:/1";
+    tell(BN_OP_CONTENT); u64(1); u32(11 + 8 + (uint32_t)strlen(t) + (uint32_t)strlen(to) + 29);
+    u8(0); u32(0); u8(0); u8(0); u32(1); str(t); str(to); u32(0xff); f32(14); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    end();
+    drain(100);
+    point_at(1, 10, 10);
+    rest();
+    click(1);
+    gboolean down = FALSE, up = FALSE, link = FALSE, more = FALSE;
+    double from = bn_now();
+    while (!link && bn_now() - from < 3000) {
+        Got g = next(100);
+        if (g.kind == BN_EV_LINK) link = !strcmp(g.text, to);
+        if (g.kind != BN_EV_POINTER || (g.code & 0xff) > 3) continue;
+        if ((g.code & 0xff) == 0) { more |= down; down = TRUE; }
+        if ((g.code & 0xff) == 2) { more |= up || !down; up = TRUE; }
+    }
+    check(down && up && link && !more, "a link tells when it is held, and then that it was followed");
     begin(); remove_it(1); end();
     drain(0);
 }

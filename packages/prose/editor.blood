@@ -1,17 +1,49 @@
-// Ported from nsh crates/nsh-base/src/rich_editor/{editor,view/controller,extensions/kit}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+// Ported from nsh crates/nsh-base/src/rich_editor/{view/controller,extensions/kit}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /// A document that is being written: a `richtext.Editor` with what its view and its buttons do.
 namespace prose
 
-/// What was done in the view of a document.
+/// A file or picture that was pasted or dropped, with what the system told of it.
+@derive(Eq, Show) pub struct PastedFile {
+    pub name: str = ""
+    /// Where it is, or empty where the system gives no path, as in a browser.
+    pub path: str = ""
+    /// Its MIME type, such as `image/png`, as far as it is known.
+    pub kind: str = ""
+    /// In bytes. None if nobody said.
+    pub size: Option<f64> = .None
+    /// Where to read it if it has no path.
+    pub url: str = ""
+    /// The system made it for this, for instance from a picture on the clipboard. Keep a copy: it may go.
+    pub temporary: bool = false
+    /// Larger than the app takes, so it was not read: there is no path.
+    pub too_large: bool = false
+}
+
+/// What was done in the view of a document. [[prose.Editor.apply]] does those that change the document or what is
+/// selected. From `Focus` on they only tell the app something.
 @derive(Eq) pub enum Deed {
     /// Text that was typed or composed.
     Type { text: str }
-    /// Text from the clipboard.
-    Paste { text: str }
+    /// What was pasted, or dropped at `at`. The HTML of other programs is cleaned when it goes in: only what the
+    /// schema has stays. `as_text` leaves its look out, as for pasting with Shift. Files are for the app: nothing is
+    /// made of them here, and text or HTML may have come along with them.
+    Paste { text: str, html: str = "", files: Vec<PastedFile> = [], at: Option<u64> = .None, as_text: bool = false }
     /// A key that is no text: Enter, Backspace, a shortcut.
     Key { chord: Chord }
     Run { command: Command }
     Select { selection: richtext.Selection }
+    /// Something was taken from the menu that shows while a trigger is typed, see
+    /// [[prose.EditorOptions.triggers]]. It takes the place of what was typed: a mention with `value` as its `id`, or
+    /// nothing but what `command` does.
+    Choose { trigger: str, value: str, label: str, command: Option<Command> = .None }
+    /// The text has the keyboard now, or has it no more.
+    Focus { on: bool }
+    /// An input method began to compose a text, or ended. What it made comes as `Type`.
+    Compose { on: bool }
+    /// Somebody tried to type, paste or delete in a text that can only be read.
+    Refuse
+    /// The page was scrolled to `y`, or it is as high as `height` now, of which `room` can be seen. Points from its top.
+    Scroll { y: f64, height: f64, room: f64 }
 }
 
 /// Something that was done in the view of a document, for [[prose.Editor.apply]].
@@ -34,6 +66,11 @@ pub struct EditorOptions {
     pub starter: richtext.StarterOptions = richtext.StarterOptions {}
     /// New tables are as wide as the page. Without `is_full_width` they are as wide as what is in them.
     pub tables: richtext.TableOptions = richtext.TableOptions { is_full_width: true }
+    /// Characters that start a search for something to put there, such as `@` for people and `/` for commands, at the
+    /// start of a word. [[prose.Editor.suggesting]] tells what is typed after one. With any of these the document can
+    /// have mentions. For a trigger that goes over spaces or starts elsewhere add a `richtext.Extension` with a
+    /// `Suggest` of the app's own to [[prose.EditorOptions.extensions]].
+    pub triggers: Vec<str> = []
 }
 
 /// The parts that an editor with these options is made of, to add an app's own and give all to
@@ -53,6 +90,13 @@ pub fn EditorOptions.extensions(o: EditorOptions) -> Vec<richtext.Extension> {
         keys: [richtext.KeyBinding { keys: "Mod-\\", command: clear_formatting() }]
         behaviors: if o.limit is .Some(limit) { [.Limit { limit: richtext.CharacterLimit { limit: .Some(limit) } }] } else { [] }
     })
+    if !o.triggers.is_empty() {
+        all.push(richtext.Extension.of_node(richtext.mention_spec("mention", o.triggers[0])))
+        all.push(richtext.Extension {
+            name: "triggers"
+            behaviors: [.Suggest { options: richtext.SuggestionOptions { key: t.clone(), trigger: richtext.SuggestionTrigger { char: t.clone() }, not_in_code: true } } for t in o.triggers]
+        })
+    }
     all
 }
 
@@ -123,10 +167,15 @@ pub fn Editor.apply(mut e: Editor, action: Action) -> bool {
     e.core.now = .Some(action.at)
     let done = match action.deed {
         .Type { text } => e.core.type_text(text)
-        .Paste { text } => e.core.paste_text(std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n"))
+        .Paste { text, html, at, as_text, .. } => {
+            if at is .Some(pos) { let _ = e.select(richtext.Selection.near(e.doc(), std.num.min<u64>(pos, e.doc().content().size()))) }
+            e.core.paste_copied(richtext.Copied { text: std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n"), html: html.clone() }, as_text)
+        }
         .Key { chord } => press_key(mut e, chord)
         .Run { command } => run_command(mut e, command)
         .Select { selection } => e.select(selection)
+        .Choose { trigger, value, label, command } => e.choose(trigger, value, label, command)
+        .Focus { .. } | .Compose { .. } | .Refuse | .Scroll { .. } => false
     }
     e.core.now = .None
     done
@@ -149,6 +198,42 @@ priv fn Editor.select(mut e: Editor, selection: richtext.Selection) -> bool {
     // A click where the cursor is already leaves the styles that were chosen for what comes next.
     if next.cursor() is .Some(at) && now.cursor() == Option.Some(at) { tr.set_stored_marks(e.state().stored_marks()) }
     e.put(tr)
+}
+
+// ---- suggestions ----
+
+/// What somebody types after a trigger, for the app to look for what fits.
+@derive(Eq, Show) pub struct Suggesting {
+    /// The character it began with, such as `@`.
+    pub trigger: str
+    /// What is typed after it so far.
+    pub query: str
+    /// Where both are in the document.
+    pub range: richtext.Range
+}
+
+/// What is typed after a trigger now. None when nothing is, or its menu was closed with Escape.
+pub fn Editor.suggesting(e: Editor) -> Option<Suggesting> {
+    let i = e.core.suggestions.find_index({ g => g.is_active && g.is_open }) ?? return .None
+    let g = e.core.suggestions[i].clone()
+    .Some(Suggesting { trigger: g.options.key, query: g.query ?? "", range: g.range })
+}
+
+/// Puts what was chosen in the place of what was typed.
+priv fn Editor.choose(mut e: Editor, trigger: str, value: str, label: str, command: Option<Command>) -> bool {
+    let g = e.core.suggestion(trigger) ?? return false
+    if !g.is_active { return false }
+    // It is undone on its own, however fast it followed what was typed.
+    let tr = e.core.tr()
+    tr.closes_history = true
+    let _ = (try e.core.apply(move tr)).ok()
+    let clear: richtext.Command = .DeleteRange { from: g.range.from, to: g.range.to }
+    let .Some(then) = command else {
+        return e.core.mention(no_attrs().with_str("id", value).with_str("label", label).with_str("mentionSuggestionChar", trigger), "mention", trigger)
+    }
+    // One step to undo, where the command is one of the core's.
+    if e.way(then) is .Core { command: core } { return e.core.run(.Chain { commands: [clear, core] }) }
+    e.core.run(clear) && run_command(mut e, then)
 }
 
 // ---- keys ----

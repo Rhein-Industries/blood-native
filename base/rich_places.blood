@@ -1,0 +1,98 @@
+// Ported from nsh crates/nsh-base/src/rich_editor/view/session.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Where the positions of a document are drawn, what is under a point, and scrolling to a position.
+namespace base
+
+/// The boxes that the text from `from` to `to` takes on the page of an editor, in points from the upper left corner of what
+/// scrolls.
+priv fn rich_boxes_on<Msg>(mut v: native.View<Msg>, page: prose.Page, from: u64, to: u64) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    if to > from {
+        out = page.selected(from, to, -std.f64.INFINITY, std.f64.INFINITY) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) }
+        if out.is_empty() && page.bounds(from, to) is .Some(r) { out.push(r) }
+    } else {
+        let at = page.caret(from, .Downstream) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) }
+        if at.is_none() { at = page.gap(from) }
+        if at is .Some(r) { out.push(r) }
+    }
+    [layout.Rect { x: r.x + page.pad, y: r.y + page.pad, ..r } for r in out]
+}
+
+/// The boxes that the text from `from` to `to` takes in the window: one for each line, one for an image, and the place of the
+/// cursor where the two are the same. `id` is that of the editor: `v.id_of("doc")` after `rich_editor(mut v, "doc", ..)` in
+/// the same container. What is scrolled out of view lies outside of the editor. Empty before the editor was shown.
+pub fn rich_boxes<Msg>(mut v: native.View<Msg>, id: u64, from: u64, to: u64) -> Vec<layout.Rect> {
+    let Some(on) = v.bounds_of(rich_page_id(id)) else { return [] }
+    let place = v.beside(native.child_id(id, "text", 0), "document")
+    let .Some(.Prose(m)) = v.model(place) else { return [] }
+    let out = rich_boxes_on(mut v, m.page, from, to)
+    v.keep(place, .Model(.Prose(move m)))
+    [layout.Rect { x: r.x + on.x, y: r.y + on.y, ..r } for r in out]
+}
+
+/// What of the document is at a point of the window, or next to it, in the editor with the id `id`: a position in a text, or
+/// an image or a rule. None beside the editor.
+pub fn rich_target<Msg>(mut v: native.View<Msg>, id: u64, at: layout.Point) -> Option<prose.Target> {
+    let area = native.child_id(id, "text", 0)
+    let seen = v.bounds_of(area) ?? return .None
+    if at.x < seen.x || at.y < seen.y || at.x >= seen.x + seen.w || at.y >= seen.y + seen.h { return .None }
+    let on = v.bounds_of(rich_page_id(id)) ?? return .None
+    let place = v.beside(area, "document")
+    let .Some(.Prose(m)) = v.model(place) else { return .None }
+    let (x, y) = (at.x - on.x - m.page.pad, at.y - on.y - m.page.pad)
+    let hit = m.page.hit(x, y) { text, look => v.width_of(text, look) ?? m.page.widths.about(text, look) }
+    v.keep(place, .Model(.Prose(move m)))
+    hit
+}
+
+priv fn rich_page_id(id: u64) -> u64 { native.child_id(native.child_id(native.child_id(id, "text", 0), "scroll", 0), "page", 0) }
+
+/// Scrolls the editor at `path` so that a position of its document shows, for an outline beside it or what somebody
+/// linked to: `rich_go_to(mut cx, ["doc"], heading.pos, native.RevealOptions { down: .Start })`. The cursor stays where it is.
+pub fn rich_go_to<Msg>(mut cx: native.Cx<Msg>, path: [str], pos: u64, how: native.RevealOptions = native.RevealOptions {}) {
+    let inner = path.to_vec()
+    inner.push("text")
+    let place = match how.down { .Start => "start", .Center => "center", .End => "end", .Nearest => "nearest" }
+    cx.call(inner.view_of(), "go", "$pos $place ${how.margin} ${if how.smooth { "smooth" } else { "now" }}")
+}
+
+/// Does what [[rich_go_to]] asked for.
+priv fn rich_go<Msg>(mut v: native.View<Msg>, page: prose.Page, asked: str, scroll: u64, scrolled: f64, high: f64) {
+    let words = asked.split(" ")
+    if words.len() != 4 { return }
+    let pos = (try std.text.parse_u64(words[0])).ok() ?? return
+    let margin = (try std.num.parse_f64(words[2])).ok() ?? 0.0
+    // The line that it is in. Before a block, its first text is a few positions further. Past the end it is the end.
+    let r = layout.Rect { y: page.height + page.pad }
+    for i in pos..pos.saturating_add(8) {
+        let boxes = rich_boxes_on(mut v, page, i, i + 1)
+        if !boxes.is_empty() {
+            r = boxes[0]
+            break
+        }
+    }
+    let end = r.y + r.h + margin - high
+    let to = match words[1] {
+        "start" => r.y - margin
+        "center" => r.y + (r.h - high) / 2.0
+        "end" => end
+        _ => if r.y - margin < scrolled { r.y - margin } else if end > scrolled { end } else { return }
+    }
+    let last = std.num.max<f64>(page.height + 2.0 * page.pad - high, 0.0)
+    v.ask(.ScrollTo { id: scroll, to: layout.Point { y: std.num.clamp<f64>(to, 0.0, last) }, smooth: words[3] == "smooth" })
+}
+
+/// The part of the selected text that is between two heights of the page, as one box. None without any.
+priv fn rich_chosen<Msg>(mut v: native.View<Msg>, doc: prose.Editor, page: prose.Page, top: f64, bottom: f64) -> Option<layout.Rect> {
+    let selection = doc.selection()
+    if selection.is_empty() || !(selection is .Text { .. } | .All { .. }) { return .None }
+    let boxes = page.selected(selection.from(), selection.to(), top, bottom) { text, look => v.width_of(text, look) ?? page.widths.about(text, look) }
+    let (left, right, first, last) = (std.f64.INFINITY, -std.f64.INFINITY, std.f64.INFINITY, -std.f64.INFINITY)
+    for r in boxes {
+        if r.y >= bottom || r.y + r.h <= top { continue }
+        left = std.num.min<f64>(left, r.x)
+        right = std.num.max<f64>(right, r.x + r.w)
+        first = std.num.min<f64>(first, std.num.max<f64>(r.y, top))
+        last = std.num.max<f64>(last, std.num.min<f64>(r.y + r.h, bottom))
+    }
+    if left > right { .None } else { .Some(layout.Rect { x: left, y: first, w: right - left, h: last - first }) }
+}

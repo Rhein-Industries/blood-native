@@ -1,6 +1,7 @@
 // Ported in part from nsh crates/nsh-platform-linux/src/text_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* Fields: GTK's own widgets for a line and for several, what the app says of typing into them, and what they tell. */
 #include "gtk_host.h"
+#include <math.h>
 #include <string.h>
 
 /* ---- the text ---- */
@@ -218,6 +219,34 @@ void bn_field_select(BnView *v, uint64_t from, uint64_t to) {
     gtk_text_buffer_get_iter_at_offset(buffer_of(v), &end, z);
     gtk_text_buffer_select_range(buffer_of(v), &end, &start);
     gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(v->edit), gtk_text_buffer_get_insert(buffer_of(v)));
+}
+
+/* GTK's widget is as large as the text may be, without the room around it. */
+void bn_field_press(BnView *v, double x, double y, gboolean on) {
+    graphene_point_t p;
+    if (!gtk_widget_compute_point(GTK_WIDGET(v), v->edit, &GRAPHENE_POINT_INIT((float)x, (float)y), &p)) return;
+    if (is_line(v)) {
+        GtkEditable *e = GTK_EDITABLE(v->edit);
+        int len = gtk_text_get_text_length(GTK_TEXT(v->edit)), best = 0;
+        double least = G_MAXDOUBLE;
+        /* Letters that run the other way stand in no order. A line as long as that is no line to look at. */
+        for (int i = 0; i <= MIN(len, 5000); i++) {
+            graphene_rect_t r;
+            gtk_text_compute_cursor_extents(GTK_TEXT(v->edit), (gsize)i, &r, NULL);
+            double far = fabs((double)(r.origin.x + r.size.width / 2 - p.x));
+            if (far < least) { least = far; best = i; }
+        }
+        int from = 0, to = 0, at = gtk_editable_get_position(e);
+        if (on) gtk_editable_select_region(e, gtk_editable_get_selection_bounds(e, &from, &to) && at == from ? to : from == to ? at : from, best);
+        else gtk_editable_set_position(e, best);
+        return;
+    }
+    GtkTextIter at;
+    int bx, by;
+    gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(v->edit), GTK_TEXT_WINDOW_WIDGET, (int)p.x, (int)p.y, &bx, &by);
+    gtk_text_view_get_iter_at_location(GTK_TEXT_VIEW(v->edit), &at, MAX(bx, 0), MAX(by, 0));
+    if (on) gtk_text_buffer_move_mark(buffer_of(v), gtk_text_buffer_get_insert(buffer_of(v)), &at);
+    else gtk_text_buffer_place_cursor(buffer_of(v), &at);
 }
 
 /* GTK keeps the input method of its widgets to itself, but hands it to the controller of their keys. */

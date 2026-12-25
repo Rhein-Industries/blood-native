@@ -289,6 +289,7 @@ void bn_field_scroll_to(BnView *v, double y);
 gboolean bn_field_sends(BnView *v, uint32_t mods);
 void bn_field_submit(BnView *v);
 void bn_field_typed(BnView *v, const char *key);
+void bn_field_press(BnView *v, double x, double y, gboolean on); /* beside its text, inside of its border; `on`: the selection goes on to there */
 void bn_field_caret(BnView *v); /* it may have moved */
 void bn_field_caret_anew(BnView *v); /* and is told in any case */
 void bn_field_select(BnView *v, uint64_t from, uint64_t to);

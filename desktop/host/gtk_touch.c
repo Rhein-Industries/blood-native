@@ -483,7 +483,13 @@ static void taps(Finger *f) {
     if (!hit || held(f->caught)) return;
     graphene_point_t p = press ? inside(press, f->x, f->y) : GRAPHENE_POINT_INIT(0, 0);
     if (press ? !gtk_widget_contains(GTK_WIDGET(press), (double)p.x, (double)p.y) : way_from_start(f) >= SLOP) return;
-    GtkWidget *w = GTK_WIDGET(hit);
+    GtkWidget *w = GTK_WIDGET(hit), *on;
+    if (hit->edit && view_at(f->x, f->y, &on) == hit && on == w) {
+        graphene_point_t at = inside(hit, f->x, f->y);
+        bn_grab(hit, FALSE);
+        bn_field_press(hit, (double)at.x, (double)at.y, FALSE);
+        return;
+    }
     if (is_native(hit) && !f->link) return;
     bn_leave_field(w, hit);
     for (BnView *v = hit; v; v = around(v)) {

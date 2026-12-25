@@ -388,6 +388,25 @@ static void places(void) {
     clear();
 }
 
+/* What is around the text of a field, inside of its border, belongs to it. */
+static void beside(gboolean many) {
+    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); tell(BN_OP_FRAME); u64(1); f32(10); f32(10); f32(200); f32(70); for (int i = 0; i < 4; i++) f32(20); field(1, many, "first words"); wants(1, BN_FOCUSABLE); end();
+    drain(80);
+    int at[3];
+    float xs[] = {5, 195, 50};
+    for (int i = 0; i < 3; i++) {
+        rest(); point_at(1, xs[i], 8); if (i < 2) click(1); else { touch(1, 0, 60, 18); touch(1, 2, 60, 18); }
+        drain(50);
+        at[i] = atoi(strrchr(views(), '|') + 1);
+    }
+    check(at[0] == 0 && at[1] == 11 && at[2] > 1 && at[2] < 9, "a press beside the text of a field sets the caret next to it");
+    x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 1, 0); point_at(1, 195, 8); click(1); x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 0, 0); XSync(screen, False); drain(50);
+    edit(BN_EDIT_CUT); drain(50);
+    char left[32]; g_snprintf(left, sizeof left, " %.*s|", at[2], "first words");
+    check(shows(left), "or selects up to there with Shift");
+    clear();
+}
+
 /* Typed letters outlive a change of fonts. */
 static void refont(void) {
     one_field(FALSE, "ab", (Ways){0});
@@ -601,7 +620,7 @@ int main(int argc, char **argv) {
     if (!has_input()) { fprintf(stderr, "libXtst.so.6 and an X server are needed for a real mouse and keyboard\n"); return 2; }
     if (all || !strcmp(part, "fingers")) { taps(); shared(); for_itself(); found(); buttons(); }
     if (all || !strcmp(part, "scrolling")) { pulled(); zooms(); }
-    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); refont(); menus(); }
+    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); beside(FALSE); beside(TRUE); refont(); menus(); }
     if (all || !strcmp(part, "keys")) { first(); nowhere(); held_down(); }
     if (all || !strcmp(part, "paste")) { pastes(FALSE); pastes(TRUE); }
     bn_close();

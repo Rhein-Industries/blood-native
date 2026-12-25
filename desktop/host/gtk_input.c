@@ -286,7 +286,11 @@ static void on_pressed(GtkGestureClick *g, int n, double x, double y, gpointer d
     }
     if (button != GDK_BUTTON_PRIMARY || v->kind == BN_KIND_CONTROL || bn_is_shielded(v)) return;
     /* A press between a field and its border is meant for the field. */
-    if (v->edit) { if (focus_view() != v) bn_grab(v, FALSE); return; }
+    if (v->edit) {
+        if (focus_view() != v) bn_grab(v, FALSE);
+        bn_field_press(v, x, y, (mods_of(GTK_EVENT_CONTROLLER(g)) & BN_SHIFT) != 0);
+        return;
+    }
     if (v->wants & BN_FOCUSABLE) bn_grab(v, FALSE);
     if (!(v->wants & BN_WANTS_PRESS)) return;
     bn_set_active(v, TRUE);

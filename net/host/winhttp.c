@@ -141,7 +141,8 @@ static void fail_with(struct call *c, DWORD error) {
         why = BN_NET_WHY_TLS;
         if (c->host->unsafe) snprintf(words, sizeof words, "%s", c->host->unsafe);
         break;
-    case ERROR_WINHTTP_CONNECTION_ERROR: case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: case WSAECONNRESET: case WSAECONNABORTED:
+    case ERROR_WINHTTP_INVALID_SERVER_RESPONSE: why = BN_NET_WHY_PROTOCOL; break;
+    case ERROR_WINHTTP_CONNECTION_ERROR: case WSAECONNRESET: case WSAECONNABORTED:
         why = BN_NET_WHY_DROPPED; break;
     case ERROR_WINHTTP_INVALID_URL: case ERROR_WINHTTP_UNRECOGNIZED_SCHEME: why = BN_NET_WHY_ASKED; break;
     default: break;
@@ -567,6 +568,9 @@ static void start(struct call *c) {
         if (c->kind == A_REQUEST && !c->no_unpack && !names_header(c, "Accept-Encoding"))
             WinHttpSetOption(request, WINHTTP_OPTION_DECOMPRESSION, &unpack, sizeof unpack);
         if (!set_proxy(c, request)) words = "Windows cannot use this kind of proxy";
+        // It begins with HTTP/1.1.
+        DWORD old = 0;
+        if (c->kind == A_WEBSOCKET) WinHttpSetOption(request, WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL, &old, sizeof old);
         if (c->kind == A_WEBSOCKET && !WinHttpSetOption(request, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, NULL, 0)) error = GetLastError();
         if (!names_header(c, "Accept")) add_header(request, "Accept: */*");
         for (struct line *l = c->headers; l; l = l->next) add_header(request, l->text);

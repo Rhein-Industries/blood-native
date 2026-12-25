@@ -441,6 +441,11 @@ static void pasting_more(void) {
     [b declareTypes:@[NSPasteboardTypeString] owner:nil]; [b setString:@"x" forType:NSPasteboardTypeString];
     [NSApp sendAction:@selector(paste:) to:nil from:nil]; run(1);
     CHECK(said(BN_EV_PASTED, 3, "tx")); CHECK(said(BN_EV_PASTE, 3, "x"));
+    /* What the app copies with its look comes back with it, and one that holds it back hears only of that. */
+    begin(); typing(3, 0, BN_TELLS_PASTE | BN_HOLDS_PASTE, 0, 0, 0); order(BN_OP_COPY); str("Hi"); str("<b>Hi</b>"); order(BN_OP_PASTE); u64(3); apply(); run(1);
+    CHECK(said(BN_EV_PASTED, 3, "tHi\x1eh<meta charset=\"utf-8\"><b>Hi</b>")); CHECK(!got(BN_EV_PASTE, 3));
+    begin(); order(BN_OP_COPY); str("plain"); order(BN_OP_PASTE); u64(3); apply(); run(1);
+    CHECK(said(BN_EV_PASTED, 3, "tplain"));
     for (NSString *p in @[small, large]) [NSFileManager.defaultManager removeItemAtPath:p error:NULL];
 }
 

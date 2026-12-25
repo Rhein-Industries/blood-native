@@ -90,12 +90,12 @@ static void create(uint64_t id, uint64_t parent, uint64_t after, uint32_t kind, 
 }
 static void wants(uint64_t id, uint32_t w) { tell(BN_OP_WANTS); u64(id); u32(w); }
 static void remove_it(uint64_t id) { tell(BN_OP_REMOVE); u64(id); }
-static void field(uint64_t id, gboolean many, const char *text) {
+static void field_of(uint64_t id, gboolean many, const char *text, float size) {
     tell(BN_OP_CONTENT); u64(id);
     GByteArray *whole = out;
     out = g_byte_array_new();
     u8(0); u8(0); u8((uint8_t)many); u8(0); u32(0); u32(0x888888ff);
-    u32(0); f32(0); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
+    u32(0); f32(size); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str("");
     str("hint"); str(text);
     GByteArray *part = out;
     out = whole;
@@ -103,6 +103,7 @@ static void field(uint64_t id, gboolean many, const char *text) {
     raw(part->data, part->len);
     g_byte_array_unref(part);
 }
+static void field(uint64_t id, gboolean many, const char *text) { field_of(id, many, text, 0); }
 
 typedef struct { uint8_t kind; uint64_t id; double a, b, c, d; uint32_t mods, code; char text[24000]; } Got;
 /* The event of `n` bytes that the host returned last, or one of kind 0. */

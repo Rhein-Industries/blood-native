@@ -328,6 +328,8 @@ int bn_units(double points);
 /* Larger letters, as they come out on the screen, are more than the font library can make, and Cairo then draws
  * nothing of the window from there on. */
 #define BN_MOST_LETTERS 2000.f
+/* Smaller ones make it fail, too. Nobody sees them, but an app that lets a text grow out of nothing asks for them. */
+#define BN_LEAST_LETTERS 0.1f
 /* So are letters this many times wider than high, or the other way. */
 #define BN_MOST_FLAT 40.f
 /* The size of the largest letters in the content of a text, a field or a control; 0 for others. */

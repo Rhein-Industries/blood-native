@@ -305,6 +305,7 @@ void bn_take_keys(BnIn *in) {
     if (!in->bad) taken = all;
 }
 
+void bn_take_no_keys(void) { taken = nil; }
 void bn_pass_key(BOOL on) { if (late > 0) late--; else answer = on ? PASSED : USED; }
 
 /* The names are those of BN_EV_KEY; Shift says nothing about a sign that is typed with it, such as "?". */
@@ -328,11 +329,16 @@ static BOOL edits_with(BNKey *k) {
 /* Whether the app has a use for it. It answers in the update that the key brings. In the middle of another one it cannot,
  * and the key goes on. */
 static BOOL uses(BNView *v, BNKey *k) {
+    /* An app that failed over one owes no answer any more. */
+    if (!bn_is_waiting(v, BN_EV_KEY)) late = 0;
     answer = NONE;
     push_key(v, k, YES, NO, WAITS);
     bn_run();
     if (answer == NONE) late++;
-    return answer == USED;
+    if (answer == USED) return YES;
+    /* It comes up in the field. */
+    if (k->code.length) [down_keys removeObjectForKey:k->code];
+    return NO;
 }
 
 /* What the field that has the focus does with the key itself: everything but what means nothing in it. */

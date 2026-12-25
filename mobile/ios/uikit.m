@@ -420,6 +420,7 @@ void bn_begin(UIView *in, NSData *saved) {
         bn_forget_facts();
         bn_nothing_asked();
         bn_want_back(NO);
+        bn_take_no_keys();
     }
     views = [NSMutableDictionary dictionary];
     [events removeAllObjects];

@@ -312,6 +312,7 @@ BNView *bn_focused(void);
 BNView *bn_owner(UIResponder *r);
 void bn_take_keys(BnIn *in);          /* the app has these before a field does */
 void bn_pass_key(BOOL on);            /* what it says about one that waits */
+void bn_take_no_keys(void);           /* the app is another one */
 void bn_apply_focus(BNView *v);       /* the app gives it */
 BOOL bn_focus(BNView *v);
 BOOL bn_has_focus(BNView *v);         /* itself or something inside it */

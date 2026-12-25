@@ -18,6 +18,8 @@ final class Scrolling {
     private boolean across, down;
     /** The size of the content from the outer corner of the node on, in points. */
     private float extentW, extentH;
+    /** What a finger went beyond whole pixels. A slow one goes less than a pixel at a time. */
+    private float restX, restY;
 
     Scrolling(NodeView node) {
         this.node = node;
@@ -72,6 +74,7 @@ final class Scrolling {
     }
 
     void stop() {
+        restX = restY = 0;
         fling.abortAnimation();
         glide.abortAnimation();
     }
@@ -124,9 +127,11 @@ final class Scrolling {
 
     /** Follows a finger. Beyond the end the edge gives way, as everywhere on Android. */
     void drag(float dx, float dy, float atX, float atY) {
-        float x = node.getScrollX() + dx, y = node.getScrollY() + dy;
+        float x = node.getScrollX() + restX + dx, y = node.getScrollY() + restY + dy;
         int w = Math.max(node.getWidth(), 1), h = Math.max(node.getHeight(), 1), mx = maxX(), my = maxY();
         to(x, y);
+        restX = x > 0 && x < mx ? x - node.getScrollX() : 0;
+        restY = y > 0 && y < my ? y - node.getScrollY() : 0;
         if (mx > 0 && x < 0) left.onPull(-x / w, 1 - atY / h);
         if (mx > 0 && x > mx) right.onPull((x - mx) / w, atY / h);
         if (my > 0 && y < 0) top.onPull(-y / h, atX / w);
@@ -137,6 +142,7 @@ final class Scrolling {
 
     /** The finger is gone and had this speed, in pixels a second. */
     void release(float vx, float vy) {
+        restX = restY = 0;
         left.onRelease();
         top.onRelease();
         right.onRelease();

@@ -301,7 +301,7 @@ void bn_net_read(uint64_t id, uint8_t *out, size_t size) {
 }
 
 uint64_t bn_net_write(uint64_t id, const uint8_t *bytes, size_t size, uint32_t kind) {
-    uint64_t waiting = 0;
+    uint64_t waiting = UINT64_MAX;
     LOCK();
     struct call *c = call_of(id);
     bool wake = false;
@@ -317,7 +317,7 @@ uint64_t bn_net_write(uint64_t id, const uint8_t *bytes, size_t size, uint32_t k
         c->out_waiting += size;
         wake = c->kicked = true;
     }
-    if (c) waiting = c->out_waiting;
+    if (c && !c->over) waiting = c->out_waiting;
     UNLOCK();
     if (wake) wake_host();
     return waiting;

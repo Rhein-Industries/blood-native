@@ -1,0 +1,366 @@
+// Ported in part from nsh crates/nsh-testing/src/headless/keyboard.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+namespace testing
+
+fn chord(s: str) -> str {
+    let c = chord_of(s, native.SUPER) catch { f => return f.message }
+    "${shown_mods(c.mods)}${c.key}"
+}
+
+test "chords" {
+    assert chord("a") == "a" && chord("A") == "shift+A" && chord("shift+a") == "shift+A"
+    assert chord("mod+K") == "shift+super+K" && chord("mod+k") == "super+k" && chord("Ctrl+Alt+delete") == "ctrl+alt+Delete"
+    assert chord("esc") == "Escape" && chord("Return") == "Enter" && chord("down") == "ArrowDown" && chord("f12") == "F12"
+    assert chord("+") == "shift++" && chord("ctrl++") == "ctrl+shift++" && chord("shift+/") == "shift+?" && chord("ctrl+/") == "ctrl+/" && chord("space") == " " && chord("é") == "é"
+    assert chord("hyper+a") == "`hyper+a`: `hyper` is not a modifier: ctrl, shift, alt, super or mod"
+    assert chord("f25").starts_with("`f25`: there is no key `f25`.")
+    assert chord("entre").starts_with("`entre`: there is no key `entre`.")
+}
+
+test "typing goes in one character at a time" {
+    let d = bench("fields")
+    d.type_text("id:field", "héy")
+    assert log_of(d) == "text h; text hé; text héy"
+    d.expect_focused("id:field")
+    // What is typed next goes on where the cursor is.
+    d.key("Home")
+    d.key("ArrowRight")
+    d.type_text("id:field", "-")
+    d.expect_text("id:field", "h-éy")
+    d.submit("id:field")
+    assert log_of(d).ends_with("text h-éy; submit")
+}
+
+test "an app can turn an edit down or change it" {
+    let d = bench("fields")
+    d.type_text("id:strict", "a1b")
+    assert log_of(d) == "text A; turned down A1; text AB"
+    assert d.text("id:strict") == "AB"
+    // The cursor keeps its distance from the start, as in a real field: past the refused character.
+    d.key("ArrowLeft")
+    d.type_text("id:strict", "2x")
+    assert d.text("id:strict") == "ABX"
+}
+
+test "a line break is enter" {
+    let d = bench("fields")
+    d.type_text("id:field", "a\n")
+    assert log_of(d) == "text a; submit"
+    // The cursor goes where the field ends, and stays there.
+    d.type_text("id:notes", "\nb\n")
+    assert d.state().text == "a\nb\n"
+    let f = d.refusal(.Submit("id:notes"))
+    assert f.reason == .Unsupported && f.message == "Enter in `id:notes` starts a new line: it has several"
+}
+
+test "a field takes no more than its limit" {
+    let d = bench("fields")
+    d.type_text("id:code", "123456")
+    assert log_of(d) == "text 1; text 12; text 123; text 1234"
+    d.clear("id:code")
+    d.paste("id:code", "987654")
+    assert log_of(d).ends_with("text 1234; text ; text 9876")
+}
+
+test "fields that take nothing refuse typing" {
+    let d = bench("fields")
+    let f = d.refusal(.Type { into: "id:fixed", text: "x" })
+    assert f.reason == .ReadOnly && f.message == "the field `id:fixed` cannot be edited: it is read-only"
+    assert d.refusal(.Clear("id:fixed")).reason == .ReadOnly
+    assert d.refusal(.Type { into: "id:pen", text: "x" }).message == "`id:pen` is no field, nor is there one in it"
+    assert log_of(d) == ""
+}
+
+test "selecting, copying and pasting" {
+    let d = bench("fields")
+    d.type_text("id:field", "one two")
+    d.select("id:field", 0, 3)
+    assert d.selected_text() == "one"
+    d.key("mod+c")
+    assert d.clipboard() == "one"
+    d.type_text("id:field", "1")
+    d.expect_text("id:field", "1 two")
+    d.key("End")
+    d.key("mod+v")
+    d.expect_text("id:field", "1 twoone")
+    d.key("mod+a")
+    d.key("mod+x")
+    d.expect_text("id:field", "")
+    assert d.clipboard() == "1 twoone"
+    d.paste("id:field", "a\nb")
+    d.expect_text("id:field", "a b")
+    d.key("ctrl+Backspace")
+    d.key("Backspace")
+    d.expect_text("id:field", "a")
+    let f = d.refusal(.Select { within: "id:field", from: 0, to: 9 })
+    assert f.message == "`id:field` holds 1 character, so 0 to 9 cannot be selected"
+    assert d.refusal(.Key { name: "mod+z" }).reason == .Unsupported
+}
+
+test "a text copied in another app" {
+    let d = bench("fields")
+    d.set_clipboard("from outside")
+    d.focus("id:field")
+    d.key("mod+v")
+    assert d.state().text == "from outside"
+}
+
+test "a password does not leave its field" {
+    let d = bench("fields")
+    d.type_text("id:secret", "abc")
+    d.key("mod+a")
+    d.key("mod+c")
+    assert d.clipboard() == ""
+    assert d.tree().contains("secret: textfield \"Password\" holds 3 hidden characters [focused]")
+    assert d.text("id:secret") == "abc"
+}
+
+test "a field keeps the keys it uses and passes on the rest" {
+    let d = bench("fields")
+    d.focus("id:field")
+    for k in ["x", "ArrowLeft", "Home", "Backspace", "Delete"] { d.key(k) }
+    assert log_of(d) == "text x; text "
+    for k in ["ArrowUp", "Escape", "F5", "ctrl+k"] { d.key(k) }
+    assert log_of(d) == "text x; text ; key ArrowUp; key Escape; key F5; key ctrl+k"
+    // Letters that a read-only field cannot take are the app's, too.
+    d.focus("id:fixed")
+    d.key("x")
+    assert log_of(d).ends_with("key ctrl+k; key x")
+}
+
+test "an app moves the focus" {
+    let d = bench("fields")
+    d.press("id:pen")
+    d.expect_focused("id:field")
+    d.press("id:lost")
+    assert d.trace().contains("which is not there")
+}
+
+test "tab goes through what takes the focus" {
+    let d = bench("stops")
+    let seen: Vec<str> = []
+    for _ in 0..6 {
+        d.key("Tab")
+        seen.push(match d.focused() { .Some(e) => e.path.clone(), .None => "none" })
+    }
+    assert std.text.join(seen, " ") == "page/a page/b page/check page/slide page/list/c page/a"
+    d.key("shift+Tab")
+    d.expect_focused("id:c")
+    d.expect_in_view("id:c")
+    assert log_of(d).starts_with("key Tab; a focus ring; key Tab; a blur; b focus ring; key Tab; b blur; key Tab; ")
+}
+
+test "a press gives the focus without a ring" {
+    let d = bench("stops")
+    d.press("id:a")
+    assert log_of(d) == "a focus; a press"
+    d.press("id:skipped")
+    d.key("Tab")
+    // Tab goes on from there, though it would not have stopped there.
+    d.expect_focused("id:check")
+}
+
+test "keys press what has the focus" {
+    let d = bench("stops")
+    d.focus("id:a")
+    d.key("Enter")
+    d.key("space")
+    d.key("x")
+    assert log_of(d) == "a focus ring; a press; a press; key x"
+    d.focus("id:check")
+    d.key("space")
+    d.expect_checked("id:check")
+    d.focus("id:slide")
+    d.key("ArrowRight")
+    assert d.state().value == 3.1
+    d.key("PageDown")
+    d.expect_number("id:slide", 2.1)
+    d.key("End")
+    d.expect_number("id:slide", 10.0)
+}
+
+test "a view that is disabled loses the focus" {
+    let d = bench("stops")
+    d.focus("id:b")
+    d.key("d")
+    assert d.focused().is_none()
+    assert log_of(d) == "b focus ring; b blur"
+    let f = d.refusal(.Focus("id:b"))
+    assert f.reason == .Disabled && f.message == "`id:b` is disabled"
+}
+
+test "tab goes through an overlay in the order of the page" {
+    let d = bench("stops")
+    d.focus("id:a")
+    d.key("o")
+    d.focus("id:c")
+    d.key("Tab")
+    d.expect_focused("id:x")
+    d.key("Tab", 2)
+    d.expect_focused("id:a")
+    d.key("shift+Tab")
+    d.expect_focused("id:y")
+    d.key("Escape")
+    d.expect_gone("id:box")
+    assert d.focused().is_none()
+}
+
+test "a disabled view takes no focus" {
+    let d = bench("press")
+    assert d.refusal(.Focus("id:off")).reason == .Disabled
+    let l = bench("list")
+    assert l.refusal(.Focus("id:one")).message == "`id:one` takes no focus, nor does anything in it"
+}
+
+test "the space bar holds a view down until it comes up" {
+    let d = bench("mixed")
+    d.focus("id:both")
+    d.hold_key("space", 3)
+    d.hold_key("shift+Enter", 3)
+    assert log_of(d) == "both focus ring; both down; both up; both press; both press"
+    d.hold_key("x", 2)
+    assert log_of(d).ends_with("both press; key x; key x again; key x again")
+}
+
+test "a view that wants keys gets enter and the space bar as keys" {
+    let d = bench("mixed")
+    d.focus("id:knob")
+    d.key("Enter")
+    d.key("space")
+    assert log_of(d) == "knob focus ring; key Enter; key  "
+    d.press("id:knob")
+    assert log_of(d).ends_with("key  ; knob press")
+}
+
+test "the menu key opens the menu of the nearest view that has one" {
+    let d = bench("mixed")
+    d.focus("id:name")
+    d.key("ContextMenu")
+    d.key("shift+F10")
+    assert log_of(d) == "name focus ring; file context 0, 40; file context 0, 40"
+    d.set_env(native.Env { rtl: true, ..d.env() })
+    d.key("ContextMenu")
+    assert log_of(d).ends_with("file context 100, 40")
+    // A field has a menu of its own.
+    d.focus("id:rename")
+    d.key("ContextMenu")
+    assert log_of(d).ends_with("file context 100, 40; name blur")
+}
+
+test "tab selects what is in a field and other ways into it do not" {
+    let d = bench("fields")
+    d.type_text("id:field", "abc")
+    d.key("Tab")
+    d.expect_focused("id:strict")
+    assert d.selected_text() == "abc"
+    d.key("shift+Tab")
+    assert d.selected_text() == "abc"
+    d.press("id:pen")
+    d.expect_focused("id:field")
+    assert d.selected_text() == "abc"
+    d.press("id:strict")
+    assert d.selected_text() == ""
+    d.focus("id:notes")
+    assert d.selected_text() == ""
+    // Tab leaves a field of several lines, too.
+    d.type_text("id:notes", "d\te")
+    assert d.state().text == "e"
+    d.expect_focused("id:secret")
+}
+
+test "tab stays in a modal overlay but not in one that only takes the focus" {
+    let d = bench("layers")
+    d.focus("id:opener")
+    d.key("m")
+    d.key("Tab")
+    d.expect_focused("id:modal/no")
+    d.key("Tab")
+    d.expect_focused("id:modal/yes")
+    d.key("shift+Tab")
+    d.expect_focused("id:modal/no")
+    d.key("Escape")
+    d.expect_focused("id:opener")
+    d.key("k")
+    d.expect_focused("id:keeper/yes")
+    d.key("Tab", 2)
+    d.expect_focused("id:opener")
+    d.key("shift+Tab")
+    d.expect_focused("id:keeper/no")
+    d.key("Escape")
+    d.expect_focused("id:opener")
+    assert log_of(d) == "key Tab; key Tab; key Tab; modal dismiss; key Tab; key Tab; key Tab; keeper dismiss"
+}
+
+test "an apple keyboard" {
+    let d = open(Bench { page: "fields" }, bench_draw, bench_on, apple: true)
+    d.type_text("id:field", "one two")
+    d.key("mod+ArrowLeft")
+    d.key("alt+shift+ArrowRight")
+    assert d.selected_text() == "one"
+    d.key("mod+x")
+    assert d.clipboard() == "one" && d.text("id:field") == " two"
+    d.key("super+ArrowRight")
+    d.key("cmd+v")
+    assert d.text("id:field") == " twoone"
+    // Ctrl is no shortcut of the field there.
+    d.key("ctrl+a")
+    assert d.selected_text() == "" && log_of(d).ends_with("key ctrl+a")
+}
+
+// ---- what a field tells of its cursor, and composing in one ----
+
+struct Ruled { text: str = "", log: Vec<str> = [] }
+enum Noted { Text(str), Place(str) }
+
+fn line_draw(s: Ruled, mut v: native.View<Noted>) {
+    v.view("page", style.new().fill()) { mut v =>
+        let id = v.add("line", .Input, style.new().size(200.0, 20.0), .Field(native.Field { text: s.text.clone() }), native.WANTS_SELECT)
+        match v.take(id) {
+            .Some(.Text(t)) => v.send(.Text(t.clone()))
+            .Some(.Select { from, to }) => v.send(.Place("$from-$to"))
+            _ => {}
+        }
+        v.pressable("away", style.new().size(100.0, 20.0), .Place("away")) { mut v => v.text("label", "Away") }
+    }
+}
+
+fn line_on(mut s: Ruled, move msg: Noted, mut _cx: native.Cx<Noted>) {
+    match move msg { .Text(t) => { s.log.push("text $t"); s.text = move t }, .Place(t) => s.log.push(move t) }
+}
+
+fn line() -> Driver<Ruled, Noted> needs { std.r#test.Asserts } { open(Ruled {}, line_draw, line_on) }
+
+test "a field that is asked tells where its cursor goes" {
+    let d = line()
+    d.type_text("id:line", "ab")
+    d.key("ArrowLeft")
+    d.key("mod+a")
+    d.key("mod+a")
+    d.select("id:line", 1, 2)
+    d.key("Backspace")
+    assert d.state().log == ["0-0", "text a", "1-1", "text ab", "2-2", "1-1", "0-2", "1-2", "text a", "1-1"]
+}
+
+test "composing in a field of the platform" {
+    let d = line()
+    d.type_text("id:line", "a")
+    d.compose("id:line", "ni")
+    // Nobody hears of it before it is done.
+    assert d.composed() == "ni" && d.text("id:line") == "a"
+    d.commit("你好")
+    assert d.composed() == "" && d.text("id:line") == "a你好"
+    let before = d.state().log.len()
+    assert d.state().log[before - 2] == "text a你好"
+    d.compose("id:line", "x")
+    d.press("id:away")
+    assert d.composed() == "" && d.text("id:line") == "a你好"
+    assert d.refusal(.Commit("y")).message == "nothing is being composed: `compose` it first"
+    d.compose("id:line", "x")
+    d.compose("id:line", "")
+    assert d.composed() == ""
+}
+
+test "a text dropped on a view comes with its place" {
+    let d = bench("pointer")
+    d.drop_text("id:tray", "hello")
+    assert d.trace().contains("drop \"hello\" at 50, 20 on page/tray")
+}

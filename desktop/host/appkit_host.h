@@ -274,7 +274,8 @@ BnPen bn_pen(NSEvent *e);
 /* appkit_keys.m: keys that the app has first. */
 void bn_take_keys(NSArray<NSArray *> *keys); /* each its modifiers and its name */
 void bn_type_goes_to(uint64_t id);
-BOOL bn_key_first(NSEvent *e);        /* it waits for the app now */
+BOOL bn_key_first(NSEvent *e);        /* it waits for the app now, or for those that do */
+BOOL bn_is_composing(BNView *v);      /* an input method is at work in it */
 void bn_key_passed(BOOL on);          /* the app's answer to the first that waits */
 BOOL bn_is_passed(NSEvent *e);        /* the app has seen it and has no use for it */
 BOOL bn_types_elsewhere(NSEvent *e);  /* an input method began with it, in the field that typing goes to */
@@ -323,6 +324,7 @@ NSString *bn_key_name(NSEvent *e);    /* as on the web, or nil if it has none */
 uint32_t bn_mods(NSEventModifierFlags f);
 void bn_send_waiting_key(NSEvent *e); /* to the app, which has to answer */
 BNView *bn_focused(void);
+BNView *bn_focused_before(void);      /* when the last press began */
 BOOL bn_types(BNView *v);             /* an editor that the app draws */
 void bn_take_finger(uint32_t finger, BNView *node); /* what else the pointer did is over */
 void bn_let_go(NSPoint in_window);    /* the release went elsewhere */

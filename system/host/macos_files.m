@@ -116,14 +116,19 @@ void sys_files(uint8_t kind, NSString *tag, In *in) {
 #endif
         sys_done(tag);
         break;
-    default:
+    default: {
+        BOOL where = sys_u8(in) != 0;
 #ifndef GNUSTEP
-        if ([NSFileManager.defaultManager trashItemAtURL:u resultingItemURL:NULL error:&e]) sys_done(tag); else sys_failed_with(tag, e);
+        NSURL *went = nil;
+        if (![NSFileManager.defaultManager trashItemAtURL:u resultingItemURL:&went error:&e]) sys_failed_with(tag, e);
+        else if (where && went.path) tell_files(tag, @[went]);
+        else sys_done(tag);
 #else
-        (void)e;
+        (void)e, (void)where;
         sys_none(tag, @"trash");
 #endif
         break;
+    }
     }
 }
 

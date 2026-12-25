@@ -1084,7 +1084,25 @@ static const char quotes_key, dashes_key, replacement_key;
     NSUInteger g = [self.layoutManager glyphIndexForPoint:NSMakePoint(p.x - from.x, p.y - from.y) inTextContainer:self.textContainer fractionOfDistanceThroughGlyph:&part];
     return MIN([self.layoutManager characterIndexForGlyphAtIndex:g] + (part > 0.5), self.string.length);
 }
-- (void)insertText:(id)s replacementRange:(NSRange)r { if (r.location != NSNotFound) self.selectedRange = r; [self insertText:s]; }
+- (void)insertText:(id)s replacementRange:(NSRange)r {
+    if (self.hasMarkedText) { r = self.markedRange; [self forgetMarked]; }
+    if (r.location != NSNotFound) self.selectedRange = r;
+    [self insertText:s];
+}
+/* It has these only as names. Like AppKit's they tell nobody of what they change. */
+static const char marked_key;
+- (void)forgetMarked { objc_setAssociatedObject(self, &marked_key, nil, OBJC_ASSOCIATION_RETAIN); }
+- (NSRange)markedRange { NSValue *r = objc_getAssociatedObject(self, &marked_key); return r ? r.rangeValue : NSMakeRange(NSNotFound, 0); }
+- (BOOL)hasMarkedText { return objc_getAssociatedObject(self, &marked_key) != nil; }
+- (void)unmarkText { [self forgetMarked]; }
+- (void)setMarkedText:(id)s selectedRange:(NSRange)part {
+    NSString *t = [s isKindOfClass:[NSAttributedString class]] ? [(NSAttributedString *)s string] : s;
+    NSRange at = self.hasMarkedText ? self.markedRange : self.selectedRange;
+    if (![self shouldChangeTextInRange:at replacementString:t]) return;
+    [self.textStorage replaceCharactersInRange:at withString:t];
+    objc_setAssociatedObject(self, &marked_key, t.length ? [NSValue valueWithRange:NSMakeRange(at.location, t.length)] : nil, OBJC_ASSOCIATION_RETAIN);
+    self.selectedRange = NSMakeRange(at.location + part.location, part.length);
+}
 @end
 
 @implementation NSTextContainer (BnGNUstep)

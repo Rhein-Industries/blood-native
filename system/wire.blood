@@ -216,7 +216,12 @@ priv fn reason_of(n: u8) -> Refusal {
 
 priv fn encode_ask(a: Ask) -> Vec<u8> {
     match a {
-        .Files { tag, request } => encode_files(tag, request)
+        .Files { tag, request, tell_where } => {
+            let bytes = encode_files(tag, request)
+            // Last, so that a host that knows nothing of it reads the path as before.
+            if request is .MoveToTrash { .. } { bytes.push(if tell_where { 1 } else { 0 }) }
+            bytes
+        }
         .OpenUrl { tag, url } => { let o = begin(ASK_OPEN_URL, tag); o.text(url); finish(move o) }
         .Alert { tag, alert } => {
             let o = begin(ASK_ALERT, tag)
@@ -433,11 +438,76 @@ priv fn decode_ask(bytes: Vec<u8>) -> Option<Ask> {
         ASK_SAVE => .Some(.Files { tag, request: .Save { dialog: i.dialog() } })
         ASK_OPEN_PATH => .Some(.Files { tag, request: .OpenPath { path: i.text() } })
         ASK_REVEAL => .Some(.Files { tag, request: .RevealPath { path: i.text() } })
-        ASK_TRASH => .Some(.Files { tag, request: .MoveToTrash { path: i.text() } })
+        ASK_TRASH => .Some(.Files { tag, request: .MoveToTrash { path: i.text() }, tell_where: i.flag() })
         ASK_OPEN_URL => .Some(.OpenUrl { tag, url: i.text() })
         ASK_SHARE => .Some(.Share { tag, share: Share { title: i.text(), text: i.text(), url: i.text(), files: i.texts(), at: i.maybe_rect() } })
+        ASK_ALERT => .Some(.Alert { tag, alert: Alert { title: i.text(), text: i.text(), buttons: i.texts(), cancel: i.place(), preferred: i.place() } })
+        ASK_COPY => .Some(.Clipboard { tag, request: .Write { item: appdata.ClipboardItem { text: i.text(), html: i.maybe() } } })
+        ASK_COPY_IMAGE => try { Option.Some(Ask.Clipboard { tag, request: .WriteImage { image: appdata.ClipboardImage.of(i.bytes())? } }) } catch { appdata.Refused { .. } => .None }
+        ASK_COPY_FILES => .Some(.CopyFiles { tag, paths: i.texts() })
+        ASK_PASTE => .Some(.Clipboard { tag, request: .Read })
+        ASK_PASTE_IMAGE => .Some(.Clipboard { tag, request: .ReadImage })
+        ASK_PASTE_FILES => .Some(.Clipboard { tag, request: .ReadFiles })
+        ASK_HAS_TEXT => .Some(.Clipboard { tag, request: .HasText })
+        ASK_HAS_IMAGE => .Some(.Clipboard { tag, request: .HasImage })
+        ASK_NOTIFY => {
+            let (title, body, is_silent, sound) = (i.text(), i.text(), i.flag(), i.text())
+            let buttons: Vec<NoticeButton> = []
+            let left = i.u32()
+            while left > 0 && i.at < i.b.len() { buttons.push(NoticeButton { id: i.text(), label: i.text() }); left -= 1 }
+            .Some(.Notify { note: appdata.Notification { id: tag, title, body, is_silent, sound: if sound.is_empty() { .None } else { .Some(sound) } }, buttons, picture: i.text() })
+        }
+        ASK_MAY_NOTIFY => .Some(.MayNotify { tag, ask: i.flag() })
+        ASK_WITHDRAW => .Some(.Withdraw { tag })
+        ASK_WITHDRAW_ALL => .Some(.WithdrawAll { tag })
+        ASK_BADGE => .Some(.Badge { tag, count: i.u32().to_u64() })
+        ASK_PROGRESS => {
+            let (state, known, part) = (i.u8(), i.flag(), i.f64())
+            let how: ProgressState = match state { 2 => .Paused, 3 => .Failed, _ => .Running }
+            .Some(.Progress { tag, progress: if state == 0 { .None } else { .Some(Progress { share: if known { .Some(part) } else { .None }, state: how }) } })
+        }
+        ASK_ATTENTION => .Some(.Attention { tag, on: i.flag(), critical: i.flag() })
+        ASK_NO_TRAY => .Some(.RemoveTray { tag })
+        ASK_SHORTCUT => {
+            let mods = i.u8()
+            let key = i.text()
+            let names: [(u8, str); 4] = [(1, "ctrl"), (2, "alt"), (4, "shift"), (8, "meta")]
+            let written = ""
+            for (bit, name) in names { if mods & bit != 0 { written.push("$name+") } }
+            written.push(key)
+            try { Option.Some(Ask.Shortcut { tag, keys: keymap.Shortcut.parse(written)?, what: i.text() }) } catch { keymap.Error { .. } => .None }
+        }
+        ASK_NO_SHORTCUT => .Some(.RemoveShortcut { tag })
+        ASK_KEEP_AWAKE => .Some(.KeepAwake { tag, why: i.text(), computer: i.flag(), screen: i.flag() })
+        ASK_LET_SLEEP => .Some(.LetSleep { tag })
+        ASK_AUTOSTART => .Some(.Autostart { tag, set: decode_autostart(bytes).1 })
+        ASK_RECENT => .Some(.Recent { tag, change: match i.u8() { 1 => .Add(i.text()), 2 => .Forget(i.text()), 3 => .Clear, _ => .Nothing } })
+        ASK_WINDOW => .Some(.ShowWindow { tag, show: i.flag() })
+        ASK_WINDOW_CHANGE => .Some(.Window { tag, change: decode_change(bytes).1 })
+        ASK_MEDIA => {
+            let metadata: Option<appdata.MediaMetadata> = if i.flag() { .Some(appdata.MediaMetadata { title: i.text(), artist: i.maybe(), album: i.maybe() }) } else { .None }
+            let playback: appdata.Playback = match i.u8() { 1 => .Playing, 2 => .Paused, _ => .Stopped }
+            let bits = i.u8()
+            .Some(.Media { tag, metadata, playback, actions: appdata.MediaActions { play: bits & 1 != 0, pause: bits & 2 != 0, stop: bits & 4 != 0 } })
+        }
+        ASK_COPY_DATA => {
+            let data: Vec<ClipboardData> = []
+            let left = i.u32()
+            while left > 0 && i.at < i.b.len() { data.push(ClipboardData { kind: i.text(), bytes: i.bytes() }); left -= 1 }
+            .Some(.CopyData { tag, data })
+        }
+        ASK_PASTE_DATA => .Some(.PasteData { tag, kind: i.text() })
+        ASK_PERFORM => match menus.Role.from_name(i.text()) { .Some(role) => .Some(.Perform { tag, role }), .None => .None }
+        ASK_COLOR => .Some(.PickColor { tag })
+        ASK_HANDOFF => .Some(.Handoff { tag, url: i.maybe() })
         _ => .None
     }
+}
+
+/// A button by its place, as `place` writes it.
+priv fn In.place(mut i: In) -> Option<u64> {
+    let at = i.u32()
+    if at == NONE { .None } else { .Some(at.to_u64()) }
 }
 
 /// What `add_dialog` wrote. A text that was not given and an empty one are the same there.
@@ -594,7 +664,7 @@ priv fn encode_event(e: Event) -> Vec<u8> {
         .StartedBy(why) => { let o = begin(EVENT_STARTED_BY, ""); o.text(why); finish(move o) }
         .Has { tag, has } => { let o = begin(EVENT_HAS, tag); o.flag(has); finish(move o) }
         .MayNotify { tag, permission } => { let o = begin(EVENT_MAY_NOTIFY, tag); o.text(permission.name()); finish(move o) }
-        .Autostart { tag, on } => { let o = begin(EVENT_AUTOSTART, tag); o.flag(on); finish(move o) }
+        .Autostart { tag, on, needs_approval } => { let o = begin(EVENT_AUTOSTART, tag); o.flag(on); o.flag(needs_approval); finish(move o) }
         .Recent { tag, files } => {
             let o = begin(EVENT_RECENT, tag)
             o.u32(files.len().to_u32())
@@ -691,7 +761,8 @@ priv fn decode_event(bytes: Vec<u8>) -> Option<Event> {
         EVENT_STARTED_BY => .StartedBy(i.text())
         EVENT_HAS => .Has { tag, has: i.flag() }
         EVENT_MAY_NOTIFY => .MayNotify { tag, permission: appdata.NotificationPermission.of(i.text()) }
-        EVENT_AUTOSTART => .Autostart { tag, on: i.flag() }
+        // A host that writes no more than the first flag says no to the second.
+        EVENT_AUTOSTART => .Autostart { tag, on: i.flag(), needs_approval: i.flag() }
         EVENT_RECENT => {
             let files: Vec<RecentFile> = []
             let left = i.u32()
@@ -782,7 +853,7 @@ test "every event comes back as it was" {
     let png: [u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x03"
     let image = appdata.ClipboardImage.of(std.slice.to_vec(png))?
     let all: Vec<Event> = [
-        .Done { tag: "a" }, .Failed { tag: "a", why: "no \"dad\"" }, .Files { tag: "", paths: ["/a b", "/ü"] }, .Files { tag: "a", paths: [] }
+        .Done { tag: "a" }, .Autostart { tag: "a", on: false, needs_approval: true }, .Failed { tag: "a", why: "no \"dad\"" }, .Files { tag: "", paths: ["/a b", "/ü"] }, .Files { tag: "a", paths: [] }
         .Chosen { tag: "a", button: .Some(0) }, .Chosen { tag: "a", button: .None }, .Chosen { tag: "a", button: .Some(1), text: "Ann" }
         .Pictures { tag: "a", pictures: [] }, .Pictures { tag: "a", pictures: [Picture { path: "/a.jpg", name: "a.jpg", mime_type: "image/jpeg", width: 40, height: 30 }, Picture { path: "/b" }] }
         .Data { tag: "a", kind: "application/x-cards", bytes: .Some([0, 255, 7]) }, .Data { tag: "a", kind: "x/y", bytes: .None }, .Data { tag: "a", kind: "x/y", bytes: .Some([]) }
@@ -825,12 +896,68 @@ test "an event that is cut off or unknown harms nobody" {
     for n in 0..all.len() { let _ = decode_event(std.slice.to_vec(all[..n])) }
 }
 
+test "a login item that says no more than whether it is on waits for nothing" {
+    let o = begin(EVENT_AUTOSTART, "a")
+    o.flag(true)
+    assert decode_event(finish(move o)) == .Some(.Autostart { tag: "a", on: true })
+}
+
+test "moving to the trash says whether the app wants to know where to" {
+    for tell_where in [false, true] {
+        let ask = Ask.Files { tag: "t", request: .MoveToTrash { path: "/a" }, tell_where }
+        let i = In { b: encode_ask(ask) }
+        assert i.u8() == ASK_TRASH && i.text() == "t" && i.text() == "/a" && i.flag() == tell_where && i.at == i.b.len()
+        assert Ask.of(ask.post()) is .Some(.Files { tell_where: said, .. }) && said == tell_where
+    }
+}
+
 test "an image that is none becomes a failure" {
     let o = begin(EVENT_IMAGE, "p")
     o.u8(1)
     o.bytes(b"hello")
     let got = decode_event(finish(move o))
     assert got is .Some(.Failed { tag, .. }) && tag == "p"
+}
+
+test "every request but a menu comes back as it was" {
+    let png: [u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x02\x00\x00\x00\x03"
+    let image = appdata.ClipboardImage.of(std.slice.to_vec(png))?
+    let dialog = appdata.FileDialog { title: .Some("Import"), folder: .Some("/ü"), filters: [appdata.FileFilter.new("Text", ["txt", "md"]), appdata.FileFilter.new("All", [])] }
+    let all: Vec<Ask> = [
+        .Files { tag: "a", request: dialog.open(.Files, true) }, .Files { tag: "a", request: appdata.FileDialog {}.open(.Folders, false) }
+        .Files { tag: "a", request: .Save { dialog: appdata.FileDialog { button: .Some("Keep"), file_name: .Some("a.txt") } } }
+        .Files { tag: "a", request: .OpenPath { path: "/a" } }, .Files { tag: "a", request: .RevealPath { path: "/a" } }, .Files { tag: "a", request: .MoveToTrash { path: "/a" } }
+        .OpenUrl { tag: "a", url: "https://example.com" }
+        .Alert { tag: "", alert: Alert { title: "Delete?", text: "For ever", buttons: ["Cancel", "Delete"], cancel: .Some(0), preferred: .Some(1) } }, .Alert { tag: "a", alert: Alert { title: "Done" } }
+        .Clipboard { tag: "a", request: .Read }, .Clipboard { tag: "a", request: .HasText }, .Clipboard { tag: "a", request: .ReadImage }
+        .Clipboard { tag: "a", request: .HasImage }, .Clipboard { tag: "a", request: .ReadFiles }
+        .Clipboard { tag: "a", request: .Write { item: appdata.ClipboardItem { text: "x", html: .Some("<b>x</b>") } } }
+        .Clipboard { tag: "a", request: .Write { item: appdata.ClipboardItem { text: "" } } }, .Clipboard { tag: "a", request: .WriteImage { image } }
+        .CopyFiles { tag: "a", paths: ["/a", "/b"] }
+        .Notify { note: appdata.Notification { id: "n", title: "T", body: "b", sound: .Some("/s.ogg") }, buttons: [NoticeButton { id: "ok", label: "OK" }], picture: "/p.png" }
+        .Notify { note: appdata.Notification { id: "n", title: "T", is_silent: true } }, .MayNotify { tag: "a", ask: true }
+        .Withdraw { tag: "a" }, .WithdrawAll { tag: "a" }, .Badge { tag: "a", count: 7 }, .Progress { tag: "a", progress: .None }
+        .Progress { tag: "a", progress: .Some(Progress { share: .Some(0.5), state: .Paused }) }, .Progress { tag: "a", progress: .Some(Progress { state: .Failed }) }
+        .Attention { tag: "a", on: false }, .RemoveTray { tag: "a" }, .Shortcut { tag: "a", keys: keymap.primary('k').with_shift(), what: "Find" }
+        .Shortcut { tag: "a", keys: keymap.plain(.PrintScreen).with_cmd(), what: "" }, .Shortcut { tag: "a", keys: keymap.plain(.F { n: 12 }), what: "" }
+        .RemoveShortcut { tag: "a" }, .KeepAwake { tag: "a", why: "Film", computer: false }, .LetSleep { tag: "a" }
+        .Autostart { tag: "a" }, .Autostart { tag: "a", set: .Some(false) }, .Autostart { tag: "a", set: .Some(true) }
+        .Recent { tag: "a" }, .Recent { tag: "a", change: .Add("/a.txt") }, .Recent { tag: "a", change: .Forget("/a") }, .Recent { tag: "a", change: .Clear }
+        .ShowWindow { tag: "a", show: false }, .Window { tag: "a", change: .Center {} }, .PickColor { tag: "a" }
+        .CopyData { tag: "a", data: [ClipboardData { kind: "x/y", bytes: [0, 1] }] }, .PasteData { tag: "a", kind: "x/y" }, .Perform { tag: "a", role: .SelectAll }
+        .Media { tag: "a", metadata: .Some(appdata.MediaMetadata { title: "Song", artist: .Some("Ann") }), playback: .Playing, actions: appdata.MediaActions { pause: true } }
+        .Media { tag: "a" }, .Handoff { tag: "a", url: .Some("https://example.com") }, .Handoff { tag: "a", url: .None }
+    ]
+    for a in all {
+        let p = a.post()
+        assert Ask.of(p) is .Some(back) && back.post() == p
+        // What is cut off harms nobody.
+        for n in 0..p.bytes.len() { let _ = decode_ask(std.slice.to_vec(p.bytes[..n])) }
+    }
+    assert Ask.of(all[7].post()) is .Some(.Alert { alert, .. }) && alert == Alert { title: "Delete?", text: "For ever", buttons: ["Cancel", "Delete"], cancel: .Some(0), preferred: .Some(1) }
+    assert Ask.of(all[0].post()) is .Some(.Files { request, .. }) && request == dialog.open(.Files, true)
+    assert Ask.of(Ask.Tray { tag: "t", tray: menus.Tray {} }.post()).is_none()
+    assert Ask.of(native.Post { of: "others", bytes: all[6].post().bytes }).is_none() && decode_ask([]).is_none()
 }
 
 /// The entries of a menu as the host reads them: number, parent, label, id.

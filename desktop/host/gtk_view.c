@@ -621,6 +621,8 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
     }
     gsk_transform_unref(moved);
     if (v == bn_stage) bn_root_resized(width, height);
+    /* A line stands in the middle of its field, so its caret may be elsewhere now. */
+    if (v->edit) bn_field_caret(v);
 }
 
 /* ---- keyboard focus ---- */
@@ -896,7 +898,6 @@ void bn_view_set_frame(BnView *v, BnRect frame, BnSides pad, BnStick stick) {
     v->stick = stick;
     if (v->stuck) bn_view_hold(v);
     if (v->inner) bn_update_bars(v);
-    if (moved) bn_field_caret(v);
     if (ease) ease_from(v, look, at);
     gtk_widget_queue_allocate(GTK_WIDGET(v));
     redraw(v);

@@ -415,10 +415,15 @@ static void tells(gboolean many) {
     choose(0, 0);
     while ((g = next(80)).kind) if (g.kind == BN_EV_CARET) then = g;
     check(at.a > then.a + 5 && at.d > 8 && at.b >= 0 && then.a >= 0 && then.a < 5, "a field tells where its caret stands");
-    begin(); place(1, 10, 10, 260, 90); end();
+    Got now = {0};
     int again = 0;
-    while ((g = next(80)).kind) again += g.kind == BN_EV_CARET;
-    check(!again, "but not again while it stands there, so that an app can make room for it");
+    begin(); place(1, 10, 10, 260, 90); end();
+    while ((g = next(150)).kind) if (g.kind == BN_EV_CARET) { again++; now = g; }
+    check(many ? !again : again == 1 && about(now.b, then.b + 15, 1), many ? "and not again while it stands there, so that an app can make room for it" : "and once more where it is in a field that has grown");
+    again = 0;
+    begin(); place(1, 30, 30, 260, 90); end();
+    while ((g = next(150)).kind) again += g.kind == BN_EV_CARET;
+    check(!again, "a field that only moves takes it along");
     type(GDK_KEY_x, 0);
     expect("1 types x, 1 text xab", "each key that goes to it, before its text");
     type(GDK_KEY_BackSpace, 0); type(GDK_KEY_BackSpace, 0);

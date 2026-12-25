@@ -88,6 +88,8 @@ provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, conso
 
 Its `package.blood` lists what a terminal needs. An app that wants to look different there asks `v.env().is_terminal()`.
 
+[Apps in a terminal](terminal.md) has the keys, the mouse, the clipboard and what a user can set.
+
 ## Pictures and other files
 
 `v.image` takes the path of a file or a `data:` address. A relative path counts from the folder the app is started

@@ -39,7 +39,7 @@ fn Out.text(mut o: Out, s: str) {
 }
 
 priv fn kind_code(k: Kind) -> u8 {
-    match k { .View => 0, .Text => 1, .Image => 2, .Scroll => 3, .Input => 4, .Canvas => 5, .Control => 6 }
+    match k { .View => 0, .Text => 1, .Image => 2, .Scroll => 3, .Input => 4, .Canvas => 5, .Control => 6, .Native => 7 }
 }
 priv fn border_code(b: style.BorderStyle) -> u8 { match b { .Solid => 0, .Dashed => 1, .Dotted => 2, .None => 3 } }
 /// The view has turned the last three into a start or an end.
@@ -461,6 +461,7 @@ priv fn Out.content(mut o: Out, c: Content) {
             o.u8(match a.tap_keyboard { .Auto => 0, .Hides => 1, .HidesUnlessPressed => 2, .Stays => 3 })
         }
         .Canvas { drawing, .. } => o.drawing(drawing)
+        .Native(e) => o.text(e.name)
     }
 }
 
@@ -480,10 +481,24 @@ fn Out.paint(mut o: Out, p: draw.Paint) {
 
 priv fn rule(r: draw.FillRule) -> u8 { match r { .NonZero => 0, .EvenOdd => 1 } }
 
+/// A width or an alpha that a canvas passes over, and leaves as it was. Hosts would take it for one.
+priv fn says_nothing(op: draw.Op) -> bool {
+    match op {
+        .LineWidth(x) => !(x > 0.0 && x.is_finite())
+        .Alpha(x) => !(x >= 0.0 && x <= 1.0)
+        _ => false
+    }
+}
+
 /// Operations are numbered from 1 in the order of `draw.Op`, with those on paths from 40.
 fn Out.drawing(mut o: Out, d: draw.Drawing) {
-    o.u32(d.ops.len().to_u32())
+    // A round rectangle with large corners goes out as several operations, so they are counted as they go.
+    let count = o.b.len()
+    o.u32(0)
+    let n: u64 = 0
     for op in d.ops {
+        if says_nothing(op) { continue }
+        n += 1
         match op {
             .Save => o.u8(1)
             .Restore => o.u8(2)
@@ -492,6 +507,7 @@ fn Out.drawing(mut o: Out, d: draw.Drawing) {
             .Rotate(a) => { o.u8(5); o.f32(a) }
             .Transform(m) => { o.u8(6); o.f32(m.a); o.f32(m.b); o.f32(m.c); o.f32(m.d); o.f32(m.e); o.f32(m.f) }
             .Begin => o.u8(7)
+            .Path(.RoundRect { x, y, w, h, radius }) => n += o.round_rect(x, y, w, h, radius) - 1
             .Path(p) => o.path(p)
             .Fill(r) => { o.u8(8); o.u8(rule(r)) }
             .Stroke => o.u8(9)
@@ -512,7 +528,8 @@ fn Out.drawing(mut o: Out, d: draw.Drawing) {
             }
             .Alpha(x) => { o.u8(21); o.f32(x) }
             .BlendWith(b) => { o.u8(22); o.u8(blend_code(b)) }
-            .Shadow { x, y, blur, color } => { o.u8(23); o.f32(x); o.f32(y); o.f32(blur); o.color(color) }
+            // As on a canvas, one that is neither moved nor blurred is none.
+            .Shadow { x, y, blur, color } => { o.u8(23); o.f32(x); o.f32(y); o.f32(blur); o.color(if blur > 0.0 || x != 0.0 || y != 0.0 { color } else { style.Color.clear() }) }
             // The hosts would take a color of the font over the paint that the text is filled with.
             .Font(t) => { o.u8(24); o.text_style(style.TextStyle { color: style.Color {}, ..t.clone() }) }
             .Align { x, y } => {
@@ -524,6 +541,35 @@ fn Out.drawing(mut o: Out, d: draw.Drawing) {
             .Image { uri, src, dst } => { o.u8(27); o.rect(src); o.rect(dst); o.text(uri) }
         }
     }
+    o.b.put_u32_le(count, n.to_u32())
+}
+
+priv fn radius_of(r: f64) -> f64 { if r > 0.0 && r.is_finite() { r } else { 0.0 } }
+
+/// `roundRect` as a canvas draws it: radii that are too large for a side shrink all corners alike, and a box
+/// of less than no width or height is mirrored. Hosts only cut a radius to half the shorter side, so one with
+/// larger corners goes out as a path. Returns how many operations it wrote.
+fn Out.round_rect(mut o: Out, x: f64, y: f64, w: f64, h: f64, radius: style.Corners) -> u64 {
+    let (x, y, w, h) = (x, y, w, h)
+    let (tl, tr, br, bl) = (radius_of(radius.tl), radius_of(radius.tr), radius_of(radius.br), radius_of(radius.bl))
+    if w < 0.0 { x += w; w = -w; let c = (tr, tl, bl, br); tl = c.0; tr = c.1; br = c.2; bl = c.3 }
+    if h < 0.0 { y += h; h = -h; let c = (bl, br, tr, tl); tl = c.0; tr = c.1; br = c.2; bl = c.3 }
+    let scale: f64 = 1.0
+    for (along, side) in [(tl + tr, w), (bl + br, w), (tl + bl, h), (tr + br, h)] { if along > side { scale = scale.min(side / along) } }
+    tl *= scale; tr *= scale; br *= scale; bl *= scale
+    let half = w.min(h) / 2.0
+    if tl <= half && tr <= half && br <= half && bl <= half {
+        o.path(.RoundRect { x, y, w, h, radius: style.Corners { tl, tr, br, bl } })
+        return 1
+    }
+    let quarter = std.f64.PI / 2.0
+    o.path(.Move { x: x + tl, y })
+    let corners: Vec<(f64, f64, f64, f64)> = [(x + w - tr, y + tr, tr, 3.0), (x + w - br, y + h - br, br, 0.0), (x + bl, y + h - bl, bl, 1.0), (x + tl, y + tl, tl, 2.0)]
+    for (cx, cy, r, from) in corners {
+        o.path(.Arc { x: cx, y: cy, radius: r, start: from * quarter, end: (from + 1.0) * quarter, ccw: false })
+    }
+    o.path(.Close)
+    6
 }
 
 fn Out.path(mut o: Out, p: draw.PathOp) {
@@ -571,6 +617,8 @@ priv const ACCESS_DESCRIPTION: u32 = 0x20000
 priv const ACCESS_ACTIONS: u32 = 0x40000
 priv const ACCESS_TEST_ID: u32 = 0x80000
 priv const ACCESS_TEXT: u32 = 0x100000
+priv const ACCESS_HREF: u32 = 0x200000
+priv const ACCESS_HTML: u32 = 0x400000
 
 fn Out.access(mut o: Out, a: Access) {
     let f: u32 = 0
@@ -595,6 +643,8 @@ fn Out.access(mut o: Out, a: Access) {
     if !a.actions.is_empty() { f |= ACCESS_ACTIONS }
     if !a.test_id.is_empty() { f |= ACCESS_TEST_ID }
     if a.text.is_some() { f |= ACCESS_TEXT }
+    if !a.href.is_empty() { f |= ACCESS_HREF }
+    if a.html != .Auto { f |= ACCESS_HTML }
     o.u8(role_code(a.role)); o.u32(f)
     o.u8(tri(a.checked)); o.u8(tri(a.selected)); o.u8(tri(a.expanded)); o.u8(tri(a.pressed))
     o.text(a.label); o.text(a.hint); o.text(a.value)
@@ -618,6 +668,8 @@ fn Out.access(mut o: Out, a: Access) {
         o.u32(t.lines.len().to_u32())
         for l in t.lines { let (start, end) = part_of(t.text, l.from, l.to); o.u64(start); o.u64(end); o.box(l.box) }
     }
+    if f & ACCESS_HREF != 0 { o.text(a.href) }
+    if f & ACCESS_HTML != 0 { o.text(a.html.tag()) }
 }
 
 priv fn choice(x: Option<bool>) -> u8 { match x { .None => 0, .Some(false) => 1, .Some(true) => 2 } }
@@ -663,8 +715,10 @@ priv fn encode_content_to(mut out: std.bytes.Bytes, c: Content) {
 pub fn encode(ops: Vec<Op>, nodes: Vec<Node>, commands: Vec<Command>, zoom: f64 = 1.0) -> std.bytes.Bytes {
     let o = Out { b: std.bytes.Bytes.new(), zoom }
     o.u32(WIRE_VERSION)
+    // What nodes may show or be written in comes before them.
+    for c in commands { if c.comes_first() { o.command(c) } }
     for op in ops { o.op(op, nodes) }
-    for c in commands { o.command(c) }
+    for c in commands { if !c.comes_first() { o.command(c) } }
     o.u8(0)
     let Out { b, .. } = move o
     move b
@@ -673,7 +727,7 @@ pub fn encode(ops: Vec<Op>, nodes: Vec<Node>, commands: Vec<Command>, zoom: f64 
 fn Out.op(mut o: Out, op: Op, nodes: Vec<Node>) {
     let from = o.begin(match op {
         .Create { .. } => 1, .Remove { .. } => 2, .Move { .. } => 3, .Frame { .. } => 4, .Look { .. } => 5, .Content { .. } => 6, .Wants { .. } => 7,
-        .Access { .. } => 8, .Extent { .. } => 9, .Touch { .. } => 10, .Typing { .. } => 11, .Menu { .. } => 12, .Carry { .. } => 13
+        .Access { .. } => 8, .Extent { .. } => 9, .Touch { .. } => 10, .Typing { .. } => 11, .Menu { .. } => 12, .Carry { .. } => 13, .Attrs { .. } => 14
     })
     match op {
         .Create { at, after } => {
@@ -730,6 +784,11 @@ fn Out.op(mut o: Out, op: Op, nodes: Vec<Node>) {
             for i in 0..n { o.text(c.files[i]) }
             o.text(c.text)
         }
+        .Attrs { at, set } => {
+            o.u64(nodes[at].id)
+            let n = o.few(set.len())
+            for i in 0..n { o.text(set[i].name); o.value(set[i].value) }
+        }
     }
     o.done(from)
 }
@@ -743,17 +802,26 @@ priv fn command_code(c: Command) -> u8 {
         .Answer(_) => 35, .Back(_) => 36, .Appearance(_) => 37, .Announce { .. } => 38, .ReaderFocus(_) => 39, .Haptic(_) => 40, .StatusBar(_) => 41,
         .Orientations(_) => 42, .AppSettings => 43, .CopySelected(_) => 44, .PasteSelected(_) => 45, .Restore => 46,
         .Finger { .. } => 47, .TakeDrop(_) => 48, .Insert { .. } => 49, .EndComposing(_) => 50,
-        .Edit { .. } => 51, .TakeKeys(_) => 52, .TypeInto(_) => 53, .ZoomTo { .. } => 54, .PassKey(_) => 55, .Window(_) => 56, .Font(_) => 57
+        .Edit { .. } => 51, .TakeKeys(_) => 52, .TypeInto(_) => 53, .ZoomTo { .. } => 54, .PassKey(_) => 55, .Window(_) => 56, .Font(_) => 57, .Language { .. } => 58
+        .Tell { .. } => 59, .FocusInto { .. } => 60, .KeepPicture { .. } => 61, .DropPicture(_) => 62, .KeepFont(_) => 63, .Snapshot { .. } => 64
         .Quit | .Restart | .Exit(_) | .CloseWindow | .Stay | .Linger(_) | .TextScale(_) | .Zoom(_) | .Post(_) | .RevealAt { .. }
-        | .ZoomAt { .. } => 0
+        | .ZoomAt { .. } | .Speak(_) | .AddTexts(_) => 0
     }
 }
+
+priv fn Command.comes_first(c: Command) -> bool { c is .KeepPicture { .. } | .KeepFont(_) | .Font(_) }
 
 fn Out.command(mut o: Out, c: Command) {
     let code = command_code(c)
     if code == 0 { return }
     let from = o.begin(code)
     match c {
+        .FocusInto { id, back } => { o.u64(id); o.flag(back) }
+        .Tell { id, name, data } => { o.u64(id); o.text(name); o.data(data) }
+        .KeepPicture { name, picture } => { o.text(name); o.picture(picture) }
+        .DropPicture(name) => o.text(name)
+        .KeepFont(f) => o.font(f)
+        .Snapshot { id, scale } => { o.u64(id); o.f32(scale) }
         .Focus(id) | .Reveal(id) | .Paste(id) | .ReaderFocus(id) | .PasteSelected(id) => o.u64(id)
         .ScrollTo { id, to, smooth } => { o.u64(id); o.points(to.x); o.points(to.y); o.flag(smooth) }
         .Select { id, from: a, to } => { o.u64(id); o.u64(a); o.u64(to) }
@@ -765,6 +833,7 @@ fn Out.command(mut o: Out, c: Command) {
         .Answer(a) => o.u8(match a { .Wait => 0, .No => 1 })
         .Appearance(a) => o.u8(match a { .System => 0, .Light => 1, .Dark => 2 })
         .Announce { text, assertive } => { o.flag(assertive); o.text(text) }
+        .Language { tag, rtl } => { o.flag(rtl); o.text(tag) }
         .Haptic(h) => o.u8(match h { .Selection => 0, .Light => 1, .Medium => 2, .Heavy => 3, .Soft => 4, .Rigid => 5, .Success => 6, .Warning => 7, .Error => 8 })
         .StatusBar(b) => { o.u8(match b.text { .Auto => 0, .Light => 1, .Dark => 2 }); o.flag(b.hidden); o.flag(b.animated) }
         .Orientations(ways) => o.u32(ways)

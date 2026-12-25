@@ -4,6 +4,7 @@
 
 #define BN_KNOWS_RARE
 #include "native_host.h"
+#include "bn_element.h"
 #include <gtk/gtk.h>
 
 #define BN_TYPE_VIEW (bn_view_get_type())
@@ -69,9 +70,10 @@ struct _BnView {
     float letters;      /* the size of the largest in a text, a field or a control */
     gboolean drawn_over; /* the view draws the letters itself over a widget that lets them be selected */
     GArray *links;      /* of BnLink; NULL if there are none */
-    char *uri;
+    char *uri, *why_not; /* and why it cannot be shown */
     GdkPaintable *image;
 
+    BnElement *element; /* of a view that the app or a library made, which is `inner` */
     GtkWidget *inner;
     GtkWidget *edit;    /* the text widget inside `inner` */
     BnRule *rule;       /* the style sheet's rule for `edit`, or for `inner` if there is none */
@@ -177,6 +179,16 @@ void bn_session_active(void);
 /* Whether things may move, by all that the user can set. */
 gboolean bn_moves(void);
 
+/* gtk_language.c */
+gboolean bn_system_rtl(void); /* the system's language is written from the right; GTK's direction is that of the app's */
+PangoLanguage *bn_language_of(const char *tag);
+PangoLanguage *bn_language(void); /* the app's, for the forms of letters */
+/* Whether that changes anything. An empty tag is for the system's. */
+gboolean bn_set_language(const char *tag, gboolean rtl);
+/* Sends the texts in the file that BLOOD_NATIVE_TEXTS names, now and whenever they change. */
+void bn_watch_texts(void);
+void bn_forget_texts(void);
+
 /* gtk_input.c */
 void bn_view_wants(BnView *v, uint32_t wants);
 /* `v` is about to go: nothing that GTK has still under way reaches it from here on. */
@@ -205,6 +217,8 @@ void bn_focus_moved(void);
 /* Takes the focus away if it is on `w` or inside it. */
 void bn_drop_focus(GtkWidget *w);
 gboolean bn_grab(BnView *v, gboolean select);
+/* `how` is BN_FOCUS_*. Returns whether what is in the element took the focus. */
+gboolean bn_focus_element(BnView *v, int how);
 void bn_command_focus(BnView *v);
 /* While a modal overlay is open, nothing below it can be reached. */
 void bn_update_reach(void);
@@ -414,6 +428,12 @@ void bn_view_set_inner(BnView *v, GtkWidget *inner);
 /* Builds texts anew after the system's fonts changed. */
 void bn_view_refont(BnView *v);
 void bn_view_drop_content(BnView *v);
+/* Ends the element of a view that goes, once. */
+void bn_view_end_element(BnView *v);
+/* Tells how the picture of an image stands, if the app wants to know. */
+void bn_tell_picture(BnView *v);
+/* Has elements hear where they are while there are any. */
+void bn_watch_elements(void);
 void bn_update_bars(BnView *v);
 void bn_measure_control(BnControl c, double *w, double *h, double *baseline);
 const char *bn_link_at(BnView *v, double x, double y);
@@ -453,6 +473,8 @@ int bn_units(double points);
 /* Larger letters, as they come out on the screen, are more than the font library can make, and Cairo then draws
  * nothing of the window from there on. */
 #define BN_MOST_LETTERS 2000.f
+/* Smaller ones make it fail, too. Nobody sees them, but an app that lets a text grow out of nothing asks for them. */
+#define BN_LEAST_LETTERS 0.1f
 /* So are letters this many times wider than high, or the other way. */
 #define BN_MOST_FLAT 40.f
 /* The size of the largest letters in the content of a text, a field or a control; 0 for others. */
@@ -490,10 +512,25 @@ BnRule *bn_selection_rule(uint32_t color);
 BnRule *bn_accent_rule(uint32_t color);
 void bn_rule_apply(BnRule *rule, GtkWidget *to);
 void bn_rule_drop(BnRule *rule, GtkWidget *from);
-/* The picture in a file or a `data:` address, or NULL. End it with g_object_unref. */
+/* The picture in a file, at a `data:` address or at that of a kept one, or NULL, and bn_picture_error says why. End it with
+ * g_object_unref. */
 GdkTexture *bn_texture(const char *uri);
 /* Lets go of those that no view shows. */
 void bn_forget_pictures(void);
+
+/* gtk_keep.c */
+void bn_keep_picture(BnStr name, BnPicture p);
+void bn_drop_picture(BnStr name);
+GdkTexture *bn_kept_picture(const char *address);
+const char *bn_picture_error(void);
+/* Takes `e`, or without one the words. */
+void bn_picture_failed(GError *e, const char *otherwise);
+/* Returns whether texts have to be laid out anew, and tells the app. */
+gboolean bn_keep_font(BnFont f);
+char *bn_real_families(const char *list, int *weight, gboolean *italic);
+/* Tells the app when the picture is there. */
+void bn_snapshot(BnView *v, float scale);
+void bn_keep_end(void);
 
 /* gtk_canvas.c */
 void bn_canvas_paint(cairo_t *cr, BnIn *in, PangoContext *text, GdkRGBA ink);

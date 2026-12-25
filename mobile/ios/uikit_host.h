@@ -130,12 +130,15 @@ void bn_asked_as_noted(void); /* ... and goes back to that */
 void bn_set_title(NSString *s);
 void bn_set_fullscreen(BOOL on);
 void bn_set_appearance(uint8_t look);        /* 0 the system's, 1 light, 2 dark */
+UIUserInterfaceStyle bn_appearance(void);
 void bn_set_status_bar(uint8_t text, BOOL hidden, BOOL animated);
 void bn_set_orientations(uint32_t which);    /* BN_PORTRAIT and so on, 0 for all that the app allows */
 
 /* uikit_system.m: what surrounds the app besides its window, and what it asks of the system */
 void bn_push_facts(void);    /* those that are news to the app */
 void bn_push_clock(void);
+void bn_watch_fold(UIView *stage);
+UIEdgeInsets bn_safe_area(void); /* of the stage */
 void bn_push_woke(void);
 void bn_forget_facts(void);  /* the app is another one, which knows none of them */
 void bn_set_background(BOOL on);

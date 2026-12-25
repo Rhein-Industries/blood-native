@@ -35,6 +35,8 @@ pub fn Session.handle<S: Storable, Msg: Storable>(
     a.scene.mem.look_around(now)
     let ripe = a.ready && a.scene.mem.ripen()
     if !(signal is .Frame) { a.scene.unsettled = 0 }
+    let drawn = a.scene.mem.shown
+    if a.ready { a.scene.step_motions(signal is .Frame, mut a.later) }
     match move signal {
         .Input(event) => if a.ready {
             let waits = event.input is .Key(k) && k.waits
@@ -68,7 +70,12 @@ pub fn Session.handle<S: Storable, Msg: Storable>(
         }
         .Frame => {
             a.framed = false
-            if a.ready { u = a.scene.tick(mut a.state, draw, on, mut a.later) }
+            // While nothing but values move, the app has a rest.
+            let rests = !a.scene.mem.wants_frame && !a.scene.mem.motion.redraw && a.scene.mem.motion.values.animating()
+            if a.ready && !rests {
+                a.scene.mem.motion.frame_due = true
+                u = a.scene.tick(mut a.state, draw, on, mut a.later)
+            }
         }
         .Close => u = a.leave(.Window, draw, on)
         .Quit(why) => {
@@ -99,7 +106,7 @@ pub fn Session.handle<S: Storable, Msg: Storable>(
         .Idle => if a.ready {
             if a.scene.keys_wait() is .Some(t) && t <= now {
                 u = a.scene.expire_keys(mut a.state, draw, on, mut a.later)
-            } else if ripe || (a.scene.mem.wake_at is .Some(t) && t <= now) {
+            } else if ripe || a.scene.mem.motion.redraw || (a.scene.mem.wake_at is .Some(t) && t <= now) {
                 u = a.scene.tick(mut a.state, draw, on, mut a.later)
             }
         }
@@ -113,6 +120,14 @@ pub fn Session.handle<S: Storable, Msg: Storable>(
             if more.quit { u.quit = true }
         } else { a.scene.mem.wants_frame = true }
     }
+    // What moved in this moment, and what it was drawn from.
+    if a.ready && a.scene.mem.motion.redraw && a.scene.mem.shown == drawn {
+        let more = a.scene.tick(mut a.state, draw, on, mut a.later)
+        u.ops.append_move(std.mem.take(mut more.ops))
+        u.commands.append_move(std.mem.take(mut more.commands))
+        if more.quit { u.quit = true }
+    }
+    if a.ready { u.ops.append_move(a.scene.restage()) }
     a.scene.add_asked(mut u)
     a.conclude(mut u, now)
     a.hold(mut u)
@@ -131,10 +146,11 @@ priv fn Session.hear<S: Storable, Msg: Storable>(
     if before.is_none() && msgs.is_empty() { return [] }
     let all = move before ?? []
     all.append_move(move msgs)
-    let cx = match move std.mem.replace(mut a.heard, .None) { .Some(cx) => move cx, .None => Cx.new<Msg>(a.scene.mem.env, a.scene.mem.regional()) }
+    let cx = match move std.mem.replace(mut a.heard, .None) { .Some(cx) => move cx, .None => a.scene.mem.cx<Msg>() }
     cx.env = a.scene.mem.env
     for msg in move all { on(mut a.state, move msg, mut cx) }
     // Before what else may happen until then starts or stops one.
+    cx.hand_over(mut a.scene.mem.motion)
     let started = std.mem.take(mut cx.later)
     let stopped = std.mem.take(mut cx.stopped)
     start_timers(mut a.later, stopped, move started)
@@ -180,7 +196,7 @@ pub fn Session.catch_up<S: Storable, Msg: Storable>(
     let ripe: Option<Vec<Msg>> = if heard.is_none() { a.overdue(now, draw) } else { .Some(due(mut a.later, now)) }
     if move ripe is .Some(sent) {
         a.scene.unsettled = 0
-        let cx = match move heard { .Some(cx) => move cx, .None => Cx.new<Msg>(a.scene.mem.env, a.scene.mem.regional()) }
+        let cx = match move heard { .Some(cx) => move cx, .None => a.scene.mem.cx<Msg>() }
         cx.env = a.scene.mem.env
         u = a.scene.deliver_with(move cx, move sent, mut a.state, draw, on, mut a.later)
         a.scene.add_asked(mut u)
@@ -197,7 +213,7 @@ priv const LONGEST_WAIT: f64 = 86400000.0
 pub fn Session.patience<S, Msg>(a: Session<S, Msg>, now: f64) -> f64 {
     if !a.ready { return -1.0 }
     if a.heard.is_some() || !a.scene.mem.early.is_empty() { return 0.0 }
-    let until = sooner(sooner(a.scene.mem.wake_at, a.scene.keys_wait()), sooner(a.scene.mem.next_ending(), sooner(a.scene.mem.touch_due(), a.end.due(now))))
+    let until = sooner(sooner(a.scene.mem.wake_at, a.scene.keys_wait()), sooner(sooner(a.scene.mem.next_ending(), a.scene.mem.motion.deadline(now)), sooner(a.scene.mem.touch_due(), a.end.due(now))))
     for l in a.later { if l.is_timed() { until = sooner(until, .Some(l.at)) } }
     match until { .Some(t) if t < std.f64.INFINITY => std.num.clamp(t - now, 0.0, LONGEST_WAIT), _ => -1.0 }
 }
@@ -206,9 +222,12 @@ fn sooner(a: Option<f64>, b: Option<f64>) -> Option<f64> {
     match (a, b) { (.Some(x), .Some(y)) => .Some(x.min(y)), (.Some(_), .None) => a, _ => b }
 }
 
+/// Whether something is to be shown with the next frame: the app has more to draw, or something moves that can be seen.
+pub fn Session.wants_frame<S, Msg>(a: Session<S, Msg>) -> bool { a.scene.mem.wants_frame || a.scene.mem.needs_motion_frame() }
+
 /// Whether the host has to be asked for a frame. Says so once for each frame.
 pub fn Session.needs_frame<S, Msg>(mut a: Session<S, Msg>) -> bool {
-    if !a.scene.mem.wants_frame || a.framed { return false }
+    if a.framed || !a.wants_frame() { return false }
     a.framed = true
     true
 }

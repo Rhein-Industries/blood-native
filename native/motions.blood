@@ -1,0 +1,272 @@
+// Ported in part from nsh crates/nsh-core/src/element/{animated,builder,ambient}.rs and animation/motion.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Motions of nodes: how one comes in and how it leaves, what draws the eye to it, and what goes on for as long as it is
+/// there. There are ready ones, `animate.Preset`, and motions of one's own from keyframes.
+///
+///     v.view("card", look) { mut v => … }
+///     v.enter("card", .FadeInUp)
+///     v.exit("card", .FadeOutLeft)
+///     v.attract("card", s.mistakes, .Shake)
+///
+/// A motion moves opacity, place, turn and scale, on top of what the style has. Rows of a list come one after the other
+/// with `stagger`. A user who wants less motion sees where each of them ends, at once.
+namespace native
+
+/// What few nodes have: how they move.
+struct Moves {
+    binds: Vec<Tied> = []
+    enter: Option<Play> = .None
+    exit: Option<Play> = .None
+    repeat: Option<Play> = .None
+    stagger: Option<Stagger> = .None
+    shared: Option<Shared> = .None
+    /// Names of shared nodes count for those in here alone.
+    scope: Option<str> = .None
+    /// Names of shared nodes in here count for nothing any more.
+    gives_up: bool = false
+    follows: Option<Follows> = .None
+    /// Somebody hears when its motion ends.
+    hears_end: bool = false
+    pan: Option<Grips> = .None
+    pinch: Option<Grips> = .None
+}
+
+/// A property that follows a value of `Motions.values`.
+struct Tied { prop: Prop, source: u64, name: str = "" }
+
+/// The values that a hand moves with a node: across and down, or by size and by turn. `0` for none.
+@derive(Copy) struct Grips { a: u64, b: u64 }
+
+/// A motion and what tells it from another one.
+struct Play { motion: animate.Motion, key: u64, always: bool }
+
+@derive(Copy) struct Stagger { gap: f64, from: animate.StaggerFrom, most: u64 }
+
+/// How a motion plays, where it is to be another way than it is by itself.
+@derive(Copy) pub struct MotionOptions {
+    /// Waits so many milliseconds. What comes in is not seen until then.
+    pub delay: f64 = 0.0
+    /// How long one time through takes, in milliseconds. `0.0` for the motion's own.
+    pub ms: f64 = 0.0
+    /// Moves it on a spring to where it ends, from where it is and as fast as it goes.
+    pub spring: Option<style.Spring> = .None
+    /// Plays also for a user who wants less motion, because it says something: a sign that work goes on.
+    pub always: bool = false
+}
+
+priv fn play_of(move m: animate.Motion, o: MotionOptions) -> Play {
+    let motion = move m
+    if o.delay != 0.0 { motion.timing.delay += o.delay }
+    if o.ms > 0.0 { motion.timing.ms = o.ms }
+    if o.spring.is_some() { motion.spring = o.spring }
+    let key = motion_key(motion)
+    Play { motion: move motion, key, always: o.always }
+}
+
+priv fn motion_key(m: animate.Motion) -> u64 {
+    let h = mix(mix(m.timing.ms.to_bits(), m.timing.delay.to_bits()), match m.timing.iterations { .Some(n) => n + 1, .None => 0 })
+    h = mix(h, match m.timing.direction { .Normal => 0, .Reverse => 1, .Alternate => 2, .AlternateReverse => 3 })
+    h = easing_key(h, m.timing.easing)
+    if m.spring is .Some(s) { h = mix(mix(mix(h, s.stiffness.to_bits()), s.damping.to_bits()), s.mass.to_bits()) }
+    for t in m.tracks {
+        h = mix(h, t.channel.index() + 100)
+        for f in t.frames {
+            h = mix(mix(h, f.value.to_bits()), (f.at ?? -1.0).to_bits())
+            if f.easing is .Some(e) { h = easing_key(h, e) }
+        }
+    }
+    h
+}
+
+/// Changes what the node `id` has of `Moves`.
+fn View.move_of<Msg>(mut v: View<Msg>, id: u64, change: (mut Moves) -> ()) {
+    let .Some(i) = v.index.lookup(id) else { return }
+    let m = if std.mem.replace(mut v.nodes[i].moves, .None) is .Some(b) { b.take() } else { Moves {} }
+    change(mut m)
+    v.nodes[i].moves = .Some(Box.new(move m))
+    v.mem.motion.declared = true
+}
+
+// ---- coming and going ----
+
+/// Lets the node called `key`, declared before in this container, come in with a motion when it appears:
+/// `v.enter("card", .FadeInUp)`. It does so once, and again when it was gone in between.
+pub fn View.enter<Msg>(mut v: View<Msg>, key: str, motion: animate.Preset, move options: MotionOptions = MotionOptions {}) { v.enter_with(key, motion.motion(), move options) }
+
+/// `enter` with a motion of one's own.
+pub fn View.enter_with<Msg>(mut v: View<Msg>, key: str, move motion: animate.Motion, move options: MotionOptions = MotionOptions {}) {
+    let .Some(id) = v.meant(key) else { return }
+    let play = play_of(move motion, options)
+    v.move_of(id) { mut m => m.enter = .Some(play.clone()) }
+}
+
+/// Lets the node called `key` leave with a motion once it is no longer declared. Until that is over it stays where it was,
+/// among its neighbors, while what comes to its place is there already, and nobody can press, focus or hear it.
+/// `cx.animate_layout` lets the others close the gap at the same time. One inside of a container that goes as well leaves with that. If it is declared again on its way out it
+/// comes back from where it is, with all that it had.
+///
+/// `on_gone` tells right away that it is no longer declared. For a node that is to keep its place until it is out of sight,
+/// play the motion with `Cx.play_motion` and stop declaring it with `on_motion_end`.
+pub fn View.exit<Msg>(mut v: View<Msg>, key: str, motion: animate.Preset, move options: MotionOptions = MotionOptions {}) { v.exit_with(key, motion.motion(), move options) }
+
+/// `exit` with a motion of one's own.
+pub fn View.exit_with<Msg>(mut v: View<Msg>, key: str, move motion: animate.Motion, move options: MotionOptions = MotionOptions {}) {
+    let .Some(id) = v.meant(key) else { return }
+    let play = play_of(move motion, options)
+    v.move_of(id) { mut m => m.exit = .Some(play.clone()) }
+}
+
+/// How the children of a container come and go one after the other.
+@derive(Copy) pub struct StaggerOptions {
+    /// Where it begins.
+    pub from: animate.StaggerFrom = .First
+    /// No child waits longer than so many of the others, so that one far down in a long list does not.
+    pub most: u64 = 10
+}
+
+/// Lets the children of the container being filled that appear or leave together do so one after the other, `ms` milliseconds
+/// apart. Each needs an `enter` or an `exit`.
+///
+///     v.view("list", look) { mut v =>
+///         v.stagger(60.0)
+///         for item in s.items { row(mut v, item); v.enter("row-${item.id}", .FadeInUp) }
+///     }
+pub fn View.stagger<Msg>(mut v: View<Msg>, ms: f64, options: StaggerOptions = StaggerOptions {}) {
+    let id = v.here()
+    let s = Stagger { gap: if ms > 0.0 && ms.is_finite() { ms } else { 0.0 }, from: options.from, most: options.most }
+    v.move_of(id) { mut m => m.stagger = .Some(s) }
+}
+
+// ---- drawing the eye ----
+
+/// Plays a motion on the node called `key` when `value` is another one than when this was last drawn:
+/// `v.attract("password", s.mistakes, .Shake)`. The first time nothing moves. One node does it for one value.
+pub fn View.attract<T: std.Hash, Msg>(mut v: View<Msg>, key: str, value: T, motion: animate.Preset, move options: MotionOptions = MotionOptions {}) {
+    v.attract_with(key, value, motion.motion(), move options)
+}
+
+/// `attract` with a motion of one's own.
+pub fn View.attract_with<T: std.Hash, Msg>(mut v: View<Msg>, key: str, value: T, move motion: animate.Motion, move options: MotionOptions = MotionOptions {}) {
+    if !v.is_picture { return }
+    let .Some(id) = v.meant(key) else { return }
+    if v.has_changed("attract $key", value) { v.mem.motion.asks.push(.Motion { id, play: play_of(move motion, options) }) }
+}
+
+/// Moves the node called `key` for as long as this is declared: `v.repeat("bell", .Sway)`. It stands still for a user who
+/// wants less motion, and where nobody can see it nothing is drawn for it. For what CSS calls `animate-spin` and the like see
+/// `style.Style.animation`.
+pub fn View.repeat<Msg>(mut v: View<Msg>, key: str, motion: animate.Preset, move options: MotionOptions = MotionOptions {}) { v.repeat_with(key, motion.motion(), move options) }
+
+/// `repeat` with a motion of one's own. It goes on for as many times as its timing says: for ever with `iterations: .None`.
+pub fn View.repeat_with<Msg>(mut v: View<Msg>, key: str, move motion: animate.Motion, move options: MotionOptions = MotionOptions {}) {
+    let .Some(id) = v.meant(key) else { return }
+    let play = play_of(move motion, options)
+    v.move_of(id) { mut m => m.repeat = .Some(play.clone()) }
+}
+
+/// Makes a message of the end of a motion on the node called `key`: of `enter`, `attract` and `Cx.play_motion`. It is
+/// `false` if something else took its place or stopped it. For less motion it comes at once.
+pub fn View.on_motion_end<Msg>(mut v: View<Msg>, key: str, send: (bool) -> Msg) {
+    let .Some(id) = v.meant(key) else { return }
+    v.move_of(id) { mut m => m.hears_end = true }
+    if v.event is .Some(e) && e.id == id && e.input is .MotionEnded(finished) {
+        v.stop()
+        v.send(send(finished))
+    }
+}
+
+/// Plays a motion on the node at a path of keys: `cx.play_motion(["form", "password"], .Shake)`. It stays where the motion
+/// ends, so one that fades out is not seen after it until another one plays or `reset_motion` puts it back. A
+/// motion on it that has not ended gives way.
+pub fn Cx.play_motion<Msg>(mut cx: Cx<Msg>, path: [str], motion: animate.Preset, move options: MotionOptions = MotionOptions {}) { cx.play_motion_with(path, motion.motion(), move options) }
+
+/// `play_motion` with a motion of one's own.
+pub fn Cx.play_motion_with<Msg>(mut cx: Cx<Msg>, path: [str], move motion: animate.Motion, move options: MotionOptions = MotionOptions {}) {
+    cx.asks.push(.Motion { id: id_in(cx.at, path), play: play_of(move motion, options) })
+}
+
+/// Stops the motion of the node at a path of keys where it is.
+pub fn Cx.stop_motion<Msg>(mut cx: Cx<Msg>, path: [str]) { cx.asks.push(.StopMotion { id: id_in(cx.at, path) }) }
+
+/// Ends the motion of the node at a path of keys, and shows it as its style has it.
+pub fn Cx.reset_motion<Msg>(mut cx: Cx<Msg>, path: [str]) { cx.asks.push(.ResetMotion { id: id_in(cx.at, path) }) }
+
+/// The motion of the node at a path of keys as a step of a timeline for `play`, so that several nodes move as one:
+///
+///     cx.play("cards", animate.stagger([cx.step_motion(["card-$i"], .FadeInUp) for i in 0..5], 60.0, .Center))
+pub fn Cx.step_motion<Msg>(cx: Cx<Msg>, path: [str], motion: animate.Preset, move options: MotionOptions = MotionOptions {}) -> animate.Timeline {
+    cx.step_motion_with(path, motion.motion(), move options)
+}
+
+/// `step_motion` with a motion of one's own.
+pub fn Cx.step_motion_with<Msg>(cx: Cx<Msg>, path: [str], move motion: animate.Motion, move options: MotionOptions = MotionOptions {}) -> animate.Timeline {
+    let play = play_of(move motion, options)
+    play.motion.timeline(channels_of(id_in(cx.at, path), OWN), cx.env.reduced_motion && !play.always)
+}
+
+// ---- layouts ----
+
+/// Lets what the layout changes in this update glide there: views that move or get another size go to their new place, new
+/// ones come in and those that are gone leave. Call it along with the change:
+///
+///     .Remove(id) => { cx.animate_layout(animate.layout_ease()); s.items.retain { i => i.id != id } }
+///
+/// There are `animate.layout_ease`, `layout_linear` and `layout_spring`; `animate.LayoutAnimation` says it part by part. A
+/// change of the window's size is there at once, and so is everything for a user who wants less motion.
+pub fn Cx.animate_layout<Msg>(mut cx: Cx<Msg>, move animation: animate.LayoutAnimation) { cx.asks.push(.Layout { of: 0, animation: move animation }) }
+
+/// `animate_layout` with a message for when the last of it is over.
+pub fn Cx.animate_layout_then<Msg>(mut cx: Cx<Msg>, move animation: animate.LayoutAnimation, move msg: Msg) {
+    let longest: f64 = 0.0
+    if animation.create is .Some(t) { longest = longest.max(t.pace.total_ms()) }
+    if animation.update is .Some(p) { longest = longest.max(p.total_ms()) }
+    if animation.delete is .Some(t) { longest = longest.max(t.pace.total_ms()) }
+    cx.after(if cx.env.reduced_motion { 0.0 } else { longest }, move msg)
+    cx.animate_layout(move animation)
+}
+
+/// Lets only that glide which a change of the node at a path of keys moves: the node and what is in it, and what its size
+/// pushes along. The rest is there at once, as a list that got new rows in the same update. Nothing fades. An
+/// `animate_layout` in the same update goes first.
+pub fn Cx.animate_layout_of<Msg>(mut cx: Cx<Msg>, path: [str], pace: animate.Pace) {
+    cx.asks.push(.Layout { of: id_in(cx.at, path), animation: animate.LayoutAnimation { update: .Some(pace.clone()) } })
+}
+
+// ---- values that a hand moves ----
+
+/// Lets a drag of the node called `key` move values: across the one called `x`, down the one called `y`, each `""` for none.
+/// A drag stops what moves them, takes them along from where they are, and leaves them with its speed: an animation with a
+/// `.Spring` or a `.Decay` in answer to its end goes on from there. Tell the end of it with `on_pan`.
+///
+///     v.pan_values("card", "x", "")
+///     v.bind("card", .X, native.animated("x"))
+///     v.on_pan("card") { p => .Panned(p) }
+///     .Panned(p) => if p.phase == .End { cx.animate("x", .Spring { to: 0.0 }) }
+///
+/// Without an `on_pan` the app is not drawn while the finger moves. The options of the first of both count.
+pub fn View.pan_values<Msg>(mut v: View<Msg>, key: str, x: str, y: str, options: PanOptions = PanOptions {}) {
+    let .Some(id) = v.meant(key) else { return }
+    let at = v.at
+    let grips = Grips { a: if x.is_empty() { 0 } else { v.mem.value_key(animated(x), at) }, b: if y.is_empty() { 0 } else { v.mem.value_key(animated(y), at) } }
+    v.want_pan(id, options)
+    v.move_of(id) { mut m => m.pan = .Some(grips) }
+}
+
+/// Lets a pinch of the node called `key` move values: the one called `scale` grows as many times as the fingers go apart, and
+/// the one called `turn` by the degrees that they turn. See `pan_values`. Give the scale a start of its own:
+/// `native.animated("zoom", 1.0)`.
+pub fn View.pinch_values<Msg>(mut v: View<Msg>, key: str, scale: str, turn: str) {
+    let .Some(id) = v.meant(key) else { return }
+    let at = v.at
+    let grips = Grips { a: if scale.is_empty() { 0 } else { v.mem.value_key(animated(scale, 1.0), at) }, b: if turn.is_empty() { 0 } else { v.mem.value_key(animated(turn), at) } }
+    v.want_pinch(id)
+    v.move_of(id) { mut m => m.pinch = .Some(grips) }
+}
+
+/// Makes a message of the time at each frame for as long as this is declared, for a simulation or a game that keeps where
+/// things are itself. It comes at the pace of the screen, and not while nothing is shown. Whatever moves from one place to
+/// another needs none of this: see `Cx.animate`.
+pub fn View.on_frame<Msg>(mut v: View<Msg>, send: (f64) -> Msg) {
+    if !v.is_picture { return }
+    v.mem.wants_frame = true
+    if v.mem.motion.frame_due { v.send(send(v.mem.env.now)) }
+}

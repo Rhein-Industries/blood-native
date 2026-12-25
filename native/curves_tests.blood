@@ -1,0 +1,393 @@
+/// What a host that plays curves shows is what the core shows on the others.
+namespace native
+
+/// A host that has the views of an app as it was told of them, and plays the tracks that it gets.
+priv struct Player { views: Map<u64, Node>, tracks: Vec<Played>, scrolled: Map<u64, layout.Point>, pulled: Map<u64, f64>, ops: u64 = 0, curves: u64 = 0 }
+priv struct Played { id: u64, slot: u32, prop: u8, name: str, curve: Option<Curve>, drive: Option<Drive>, since: f64, last: Option<f64> = .None, held: f64 = 0.0 }
+
+priv fn Player.new() -> Player { Player { views: Map.new(), tracks: [], scrolled: Map.new(), pulled: Map.new() } }
+
+priv fn Player.take(mut h: Player, u: Update, nodes: Vec<Node>, now: f64) {
+    h.ops += u.ops.len()
+    for op in u.ops {
+        match op {
+            .Create { at, .. } => h.views.insert(nodes[at].id, Node { id: nodes[at].id, parent: nodes[at].parent, owner: 0, kind: nodes[at].kind })
+            .Remove { id } => h.drop(id)
+            .Frame { at } | .Look { at } | .Content { at } => {
+                let n = h.views.remove(nodes[at].id) ?? Node { id: 0, parent: 0, owner: 0, kind: .View }
+                if op is .Frame { .. } { n.frame = nodes[at].frame; n.stick = nodes[at].stick }
+                if op is .Look { .. } { n.look = nodes[at].look.clone() }
+                if op is .Content { .. } { n.content = nodes[at].content.clone() }
+                h.views.insert(nodes[at].id, move n)
+            }
+            .Animate { id, track } => {
+                assert h.views.contains(id)
+                h.curves += 1
+                h.tracks.retain { t => !(t.id == id && t.slot == track.slot && t.prop == track.prop && t.name == track.name) }
+                if track.stops.is_empty() && track.colors.is_empty() { continue }
+                h.tracks.push(Played { id, slot: track.slot, prop: track.prop, name: track.name.clone(), curve: .Some(track.clone()), drive: .None, since: now })
+            }
+            .Drive { id, track } => {
+                assert h.views.contains(id) && h.views.contains(track.of)
+                h.tracks.retain { t => !(t.id == id && t.slot == track.slot && t.prop == track.prop && t.name == track.name) }
+                let held = match track.within { .Some(w) => w.2, .None => 0.0 }
+                h.tracks.push(Played { id, slot: track.slot, prop: track.prop, name: track.name.clone(), curve: .None, drive: .Some(track.clone()), since: now, held, last: .Some(h.input(track)) })
+            }
+            _ => {}
+        }
+    }
+}
+
+/// With a view goes all that is in it.
+priv fn Player.drop(mut h: Player, id: u64) {
+    let _ = h.views.remove(id)
+    h.tracks.retain { t => t.id != id }
+    for x in [k for k in h.views.keys_view() if h.views.lookup(k) is .Some(n) && n.parent == id] { h.drop(x) }
+}
+
+priv fn Player.input(h: Player, d: Drive) -> f64 {
+    let at = h.scrolled.lookup(d.of) ?? layout.Point {}
+    match d.what { 0 => at.x, 1 => at.y, 3 => h.pulled.lookup(d.of) ?? 0.0, _ => 0.0 }
+}
+
+/// Between two stops there is a line.
+priv fn part_way(stops: Vec<(f64, f64)>, x: f64) -> f64 {
+    let out = stops[0].1
+    for i in 1..stops.len() {
+        let (a, b) = (stops[i - 1], stops[i])
+        if x >= b.0 { out = b.1 } else if x > a.0 { return a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0) }
+    }
+    out
+}
+
+/// Where a track is at the time `now`: a number, or the red of a color.
+priv fn Player.at(mut h: Player, i: u64, now: f64) -> f64 {
+    if h.tracks[i].drive is .Some(d) {
+        let x = h.input(d)
+        if d.within is .Some(w) {
+            let held = (h.tracks[i].held + x - (h.tracks[i].last ?? x)).max(w.0).min(w.1)
+            h.tracks[i].held = held
+            h.tracks[i].last = .Some(x)
+            x = held
+        }
+        let n = d.points.len()
+        let y = if x < d.points[0].0 { d.points[0].1 + (x - d.points[0].0) * d.before } else if x > d.points[n - 1].0 { d.points[n - 1].1 + (x - d.points[n - 1].0) * d.behind } else { part_way(d.points, x) }
+        return if d.colors.is_empty() { y } else { part_way([(c.0, (c.1.rgba >> 24).to_f64()) for c in d.colors], y) }
+    }
+    let .Some(c) = h.tracks[i].curve else { return 0.0 }
+    let stops: Vec<(f64, f64)> = if c.colors.is_empty() { c.stops.clone() } else { [(x.0, (x.1.rgba >> 24).to_f64()) for x in c.colors] }
+    let t = now - h.tracks[i].since
+    let last = stops[stops.len() - 1].0
+    if c.again is .Some(back) && t > last { t = back + (t - last) % (last - back) }
+    part_way(stops, t)
+}
+
+/// What a view shows: opacity, place, turn, scales, the red of its background, a corner, and its box.
+priv fn Player.shows(mut h: Player, id: u64, now: f64) -> Vec<f64> {
+    let n = h.views.lookup(id) ?? Node { id: 0, parent: 0, owner: 0, kind: .View }
+    let out = seen_of(n)
+    let (across, along) = (0.0f64, 0.0f64)
+    for i in 0..h.tracks.len() {
+        if h.tracks[i].id != id { continue }
+        let v = h.at(i, now)
+        match h.tracks[i].prop {
+            0 => out[0] *= v
+            1 => out[1] += v
+            2 => out[2] += v
+            3 => out[3] += v
+            4 => across += v
+            5 => along += v
+            6 => { out[4] *= v; out[5] *= v }
+            7 => out[4] *= v
+            8 => out[5] *= v
+            9 => out[6] = v
+            12 => out[7] = v
+            16 => out[8] = v
+            17 => out[9] = v
+            18 => out[10] = v
+            19 => out[11] = v
+            _ => {}
+        }
+    }
+    out[4] *= (along * std.f64.PI / 180.0).cos()
+    out[5] *= (across * std.f64.PI / 180.0).cos()
+    move out
+}
+
+priv fn seen_of(n: Node) -> Vec<f64> {
+    let t = n.look.transform
+    [n.look.opacity, t.x, t.y, t.rotate, t.scale_x, t.scale_y, (n.look.bg.rgba >> 24).to_f64(), n.look.radius.tl, n.frame.x, n.frame.y, n.frame.w, n.frame.h]
+}
+
+// ---- the app ----
+
+priv struct Moving { kind: u64, step: u64 = 0, items: Vec<u64> = [1, 2, 3], ended: Vec<bool> = [] }
+@derive(Copy) priv enum Deed { Next, Ended(bool) }
+
+priv fn draw_show(s: Moving, mut v: View<Deed>) {
+    v.on_key("n", .Next)
+    match s.kind {
+        // A value with everything that can follow one.
+        0 => {
+            v.view("a", style.new().size(50.0, 50.0).bg(style.rgb(0x204060)).rounded(3.0)) { mut _v => () }
+            let x = animated("x")
+            v.bind("a", .Opacity, x.clone().to([0.0, 1.0], [1.0, 0.2]))
+            v.bind("a", .Rotate, x.clone().times(90.0))
+            v.bind("a", .Scale, x.clone().through(animate.numbers([0.0, 1.0], [1.0, 2.0]).extended().eased(.EaseIn)))
+            v.bind("a", .Background, x.clone().to_colors([0.0, 0.5, 1.0], [style.rgb(0), style.rgb(0xff0000), style.rgb(0x800000)]))
+            v.bind("a", .Radius, x.clone().add(animated("y")).times(8.0))
+            v.bind("a", .X, animated("y").rem(fixed(0.4)).times(50.0))
+        }
+        // Rows that come, go, close up, and one that goes on for ever.
+        1 => {
+            v.view("list", style.new()) { mut v =>
+                v.stagger(40.0)
+                for i in s.items {
+                    v.view("row-$i", style.new().h(20.0)) { mut _v => () }
+                    v.enter("row-$i", .BounceIn)
+                    v.exit("row-$i", .FadeOutRight)
+                }
+            }
+            v.view("bell", style.new().size(20.0, 20.0)) { mut _v => () }
+            v.repeat("bell", .Sway)
+            v.view("dot", style.new().size(20.0, 20.0)) { mut _v => () }
+            v.repeat("dot", .Bob, delay: 100.0)
+        }
+        // Whatever a number says, in two containers.
+        3 => {
+            let look = s.step
+            for c in 0..2u64 {
+                v.view("box-$c", style.new().wrap()) { mut v =>
+                    if look % 3 == 0 { v.stagger(25.0) }
+                    for i in s.items {
+                        if (i + c) % 3 == look % 2 { continue }
+                        let key = "n-$i"
+                        v.view(key, style.new().size(20.0 + (i * 7 % 30).to_f64(), 20.0 + (look * i % 25).to_f64()).bg(style.rgb((i * 1000).to_u32()))) { mut v =>
+                            if i % 2 == 0 { v.view("in", style.new().size(8.0, 8.0)) { mut _v => () }; v.exit("in", .ZoomOut) }
+                        }
+                        if i % 4 != 0 { v.enter(key, [animate.Preset.FadeInUp, .BounceIn, .FlipInX][i % 3]) }
+                        if i % 4 != 1 { v.exit(key, [animate.Preset.FadeOutLeft, .ZoomOut, .PopOut][(i + look) % 3]) }
+                        if i % 5 == 2 { v.shared(key, "s-$i", SharedOptions { resize: if i % 2 == 0 { .Scale } else { .Clip }, bounds: i % 3 == 0 }) }
+                        if i % 5 == 3 { v.bind(key, .Opacity, animated("x")); v.bind(key, .Y, animated_in(ROOT, "y").times(5.0)) }
+                        if i % 5 == 4 { v.attract(key, look, .Tada) }
+                    }
+                }
+            }
+        }
+        // What is scrolled.
+        _ => {
+            v.scroll("page", style.new().h(100.0)) { mut v => v.view("long", style.new().h(2000.0)) { mut _v => () } }
+            let page = v.id_of("page")
+            v.view("bar", style.new().h(40.0).bg(style.rgb(0))) { mut _v => () }
+            v.bind("bar", .Y, scrolled(page).within(0.0, 40.0).snapping().times(-1.0))
+            v.bind("bar", .Opacity, scrolled(page).to([0.0, 50.0, 100.0], [1.0, 0.9, 0.1]))
+            v.bind("bar", .Background, scrolled(page).times(0.01).plus(-0.5).to_colors([0.0, 1.0], [style.rgb(0), style.rgb(0xff0000)]))
+            v.bind("bar", .ScaleX, fixed(3.0).sub(pulled(page).div(fixed(50.0))).through(animate.numbers([0.0, 3.0], [0.0, 1.0]).eased(.EaseOut)))
+            // No host can work this one out.
+            v.bind("bar", .Radius, scrolled(page).rem(fixed(30.0)))
+        }
+    }
+}
+
+priv fn on_show(mut s: Moving, move m: Deed, mut cx: Cx<Deed>) {
+    match m {
+        .Ended(ok) => { s.ended.push(ok); return }
+        .Next => {}
+    }
+    s.step += 1
+    match (s.kind, s.step) {
+        (0, 1) => cx.animate_then("x", .Spring { to: 1.0, spring: style.Spring { stiffness: 200.0, damping: 12.0 } }) { ok => .Ended(ok) }
+        (0, 2) => cx.play("all", animate.sequence([cx.step("x", .Timing { to: 0.0, ms: 150.0 }), animate.delay(100.0), animate.parallel([cx.step("y", .Decay { velocity: .Some(3.0), bounds: .Some((0.0, 0.7)), bounce: 0.5 }), cx.step("x", .Timing { to: 1.0, ms: 200.0, easing: .Steps { count: 4 } })])]))
+        (0, 3) => { cx.set_value("x", 0.0); cx.play("round", animate.sequence([cx.step("x", .Timing { to: 0.5, ms: 70.0 }), animate.sequence([cx.step("x", .Timing { to: 1.0, ms: 130.0 }), cx.step("x", .Timing { to: 0.5, ms: 90.0 })]).forever()])) }
+        (0, 4) => cx.play("round", animate.parallel([cx.step("x", .Spring { to: 1.0 }).forever(), cx.step("y", .Timing { to: 1.0, ms: 333.0 }).forever()]))
+        (0, 5) => { cx.stop_play("round"); cx.offset_value("x", 0.3) }
+        (1, 1) => { s.items = [2, 3, 4]; cx.animate_layout(animate.LayoutAnimation { update: .Some(animate.spring_pace(style.spring(300.0).with_ratio(0.6))) }) }
+        (1, 2) => { s.items = [1, 2, 3, 4]; cx.animate_layout(animate.layout_ease()) }
+        (3, _) => {
+            let k = s.items.fold(s.step, { a, b => mix(a, b) })
+            s.items = [(i + k % 5) for i in 1..=(3 + k % 6)]
+            match k % 4 {
+                0 => cx.animate_layout(animate.layout_ease())
+                1 => cx.animate("x", .Spring { to: (k % 7).to_f64() / 7.0 })
+                2 => cx.play("y", animate.sequence([cx.step("y", .Timing { to: (k % 3).to_f64(), ms: 90.0 }), cx.step("x", .Timing { to: 1.0, ms: 60.0 })]))
+                _ => cx.stop_play("y")
+            }
+        }
+        _ => {}
+    }
+}
+
+priv struct Pair { slow: Session<Moving, Deed>, fast: Session<Moving, Deed>, host: Player, now: f64 = 0.0, frames: u64 = 0, apart: u64 = 0 }
+
+priv fn Pair.both(mut p: Pair, signal: Signal) needs { Gauge } {
+    let _ = p.slow.handle(signal.clone(), p.now, draw_show, on_show)
+    let u = p.fast.handle(signal.clone(), p.now, draw_show, on_show)
+    p.host.take(u, p.fast.scene.nodes, p.now)
+    p.settle()
+}
+priv fn Pair.settle(mut p: Pair) needs { Gauge } {
+    for _ in 0..4u64 {
+        let _ = p.slow.catch_up(p.now, draw_show, on_show)
+        let u = p.fast.catch_up(p.now, draw_show, on_show)
+        p.host.take(u, p.fast.scene.nodes, p.now)
+    }
+}
+
+/// Lets the time go on: the one session gets a frame each time, the other only what it waits for.
+priv fn Pair.go(mut p: Pair, ms: f64, slack: f64) needs { Gauge } {
+    let end = p.now + ms
+    while p.now < end {
+        p.now += 5.0
+        let _ = p.slow.handle(.Frame, p.now, draw_show, on_show)
+        // One is only asked for where something has to be drawn from what moved.
+        if p.fast.needs_frame() {
+            p.frames += 1
+            let u = p.fast.handle(.Frame, p.now, draw_show, on_show)
+            p.host.take(u, p.fast.scene.nodes, p.now)
+        }
+        let left = p.fast.patience(p.now)
+        if left >= 0.0 && left <= 5.0 {
+            let u = p.fast.handle(.Idle, p.now, draw_show, on_show)
+            p.host.take(u, p.fast.scene.nodes, p.now)
+        }
+        p.settle()
+        p.alike(slack)
+    }
+}
+
+/// Every view shows the same in both.
+priv fn Pair.alike(mut p: Pair, slack: f64) {
+    // One may be gone in the one a frame before it is in the other.
+    if p.slow.scene.nodes.len() != p.host.views.len() {
+        p.apart += 1
+        assert p.apart <= 2
+        return
+    }
+    p.apart = 0
+    // A curve that turns between two looks at it has its corner cut: that is most for a color that is at its brightest there.
+    let room: [f64; 12] = [0.02, 1.5, 0.6, 1.0, 0.02, 0.02, 18.0, 0.3, 0.6, 0.6, 0.6, 0.6]
+    for n in p.slow.scene.nodes {
+        let want = seen_of(n)
+        // The one counts from its first frame, the other from when it was told, and looks at it every 8 ms.
+        let around: Vec<Vec<f64>> = [p.host.shows(n.id, p.now + t.to_f64() * 2.5) for t in -4..=4i64]
+        for i in 0..want.len() {
+            let low = around[4][i]
+            let high = low
+            for x in around { low = low.min(x[i]); high = high.max(x[i]) }
+            let ok = want[i] >= low - room[i] * slack && want[i] <= high + room[i] * slack
+            if !ok { dbg("${n.key} $i at ${p.now}: want ${want[i]}, got $low to $high") }
+            assert ok
+        }
+    }
+}
+
+priv fn pair_of(kind: u64) -> Pair needs { Gauge } {
+    let p = Pair { slow: Session.new<Moving, Deed>(Moving { kind }, Env {}), fast: Session.new<Moving, Deed>(Moving { kind }, Env {}), host: Player.new() }
+    // The abilities come with the facts of the host.
+    p.now = 1.0
+    let _ = p.fast.handle(.Told([.Can(CAN_MOTION)]), p.now, draw_show, on_show)
+    p.both(.Env(Env { width: 400.0, height: 300.0 }))
+    move p
+}
+priv fn key_next() -> Signal { .Input(Event { id: ROOT, input: .Key(Key { key: "n", text: "n" }) }) }
+
+test "curves show what the core shows: springs, steps, decays and formulas" {
+    provide { Gauge.Estimate } {
+        let p = pair_of(0)
+        p.both(key_next())
+        let told = p.host.curves
+        let drawn = p.fast.scene.mem.draws
+        p.go(700.0, 1.0)
+        // The app and the core had a rest meanwhile.
+        assert p.host.curves == told && p.fast.scene.mem.draws == drawn
+        p.go(1500.0, 1.0)
+        assert p.fast.state.ended == [true] && p.slow.state.ended == [true]
+        p.both(key_next())
+        p.go(300.0, 1.0)
+        // Interrupted in the middle.
+        p.both(key_next())
+        p.go(900.0, 1.5)
+        p.both(key_next())
+        p.go(1200.0, 2.5)
+        p.both(key_next())
+        p.go(100.0, 1.0)
+    }
+}
+
+test "curves show what the core shows: rows that come, go and close up, and what goes on" {
+    provide { Gauge.Estimate } {
+        let p = pair_of(1)
+        p.go(300.0, 1.5)
+        p.both(key_next())
+        p.go(200.0, 1.5)
+        p.both(key_next())
+        p.go(2500.0, 1.5)
+        assert p.host.views.len() == p.fast.scene.nodes.len() && p.frames < 5
+    }
+}
+
+test "what follows the scrolling does so on the host" {
+    provide { Gauge.Estimate } {
+        let p = pair_of(2)
+        let page = id(["page"])
+        let turn: Vec<(ScrollPhase, f64, f64)> = [(.Drag, 0.0, -20.0), (.Drag, 15.0, 0.0), (.Drag, 60.0, 0.0), (.Drag, 130.0, 0.0), (.Drag, 105.0, 0.0), (.Rest, 105.0, 0.0), (.Drag, 90.0, 0.0), (.Rest, 90.0, 0.0), (.Drag, 180.0, 0.0)]
+        for (phase, y, past) in turn {
+            p.now += 16.0
+            // The host has it before the core.
+            p.host.scrolled.insert(page, layout.Point { y })
+            p.host.pulled.insert(page, -past)
+            p.both(.Input(Event { id: page, input: .Scroll(layout.Point { y }) }))
+            p.both(.Input(Event { id: page, input: .Scrolling(ScrollState { phase, past: layout.Point { y: past } }) }))
+            p.alike(1.0)
+            if phase == .Rest { p.go(if y == 105.0 { 300.0 } else { 60.0 }, 1.5) }
+        }
+        assert p.host.tracks.any({ t => t.drive is .Some(d) && d.within.is_some() })
+    }
+}
+
+test "straight lines stand for a curve, and turn where that does" {
+    let at: Vec<f64> = [i.to_f64() for i in 0..=100u64]
+    let bent = straight(at, [[if x <= 40.0 { x } else { 40.0 }] for x in at], 0.01)
+    assert bent == [0, 40, 100]
+    let round = straight(at, [[(x / 100.0 * std.f64.PI).sin()] for x in at], 0.002)
+    assert round.len() > 6 && round.len() < 40
+    // A jump needs both of its ends.
+    assert straight([0.0, 1.0, 1.0, 2.0], [[0.0], [0.0], [5.0], [5.0]], 0.01) == [0, 1, 2, 3]
+}
+
+priv fn nothing_left(s: Scene) {
+    assert !s.nodes.any({ n => n.leaves })
+    let m = s.mem.motion
+    assert m.flights.is_empty() && m.ghosts.is_empty() && m.morphs.is_empty() && m.veiled.is_empty() && m.flown.is_empty()
+}
+
+/// Goes on until nothing moves any more, and looks whether anything was left behind.
+priv fn Pair.rest(mut p: Pair) needs { Gauge } {
+    p.go(4000.0, 3.0)
+    assert !p.slow.wants_frame() && !p.fast.wants_frame() && p.slow.patience(p.now) < 0.0 && p.fast.patience(p.now) < 0.0
+    nothing_left(p.slow.scene)
+    nothing_left(p.fast.scene)
+    // Drawn anew it is the same.
+    let anew = Session.new<Moving, Deed>(p.slow.state.clone(), Env {})
+    let _ = anew.handle(.Env(Env { width: 400.0, height: 300.0, reduced_motion: true }), 1.0, draw_show, on_show)
+    assert anew.scene.nodes.len() == p.slow.scene.nodes.len()
+    for i in 0..anew.scene.nodes.len() {
+        assert anew.scene.nodes[i].id == p.slow.scene.nodes[i].id
+        let (a, b) = (seen_of(anew.scene.nodes[i]), seen_of(p.slow.scene.nodes[i]))
+        // What follows a value of the app is where that is by now.
+        for k in 3..12u64 { assert (a[k] - b[k]).abs() < 0.01 }
+    }
+}
+
+test "however views come, go and change places in the middle of it, both show the same and nothing stays behind" {
+    provide { Gauge.Estimate } {
+        for wait in [5.0f64, 60.0f64, 170.0f64, 400.0f64] {
+            let p = pair_of(3)
+            for _ in 0..25u64 {
+                p.both(key_next())
+                p.go(wait, 3.0)
+            }
+            p.rest()
+        }
+    }
+}

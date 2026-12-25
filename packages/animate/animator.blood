@@ -180,6 +180,9 @@ pub fn Animator.value(a: Animator, key: u64) -> Option<Value> { if a.index.looku
 
 pub fn Animator.get(a: Animator, key: u64) -> Option<f64> { if a.value(key) is .Some(v) { .Some(v.number()) } else { .None } }
 
+/// The number of a value without its offset, 0 without one.
+pub fn Animator.bare(a: Animator, key: u64) -> f64 { if value_index(a, key) is .Some(i) { a.nodes[i].value } else { a.number(key) } }
+
 /// The number of `key`, 0 without one.
 pub fn Animator.number(a: Animator, key: u64) -> f64 { a.get(key) ?? 0.0 }
 
@@ -196,10 +199,70 @@ pub fn Animator.depends(a: Animator, key: u64, source: u64) -> bool { follows_an
 /// Whether the value itself is in motion, by its own animation or by a timeline.
 pub fn Animator.is_moving(a: Animator, key: u64) -> bool { if a.index.lookup(key) is .Some(i) { a.nodes[i].animation.is_some() } else { false } }
 
+/// Whether a timeline that plays moves `key` now, did, or still has to.
+pub fn Animator.is_awaited(a: Animator, key: u64) -> bool { a.users.contains(key) }
+
+/// What a value is worked out from.
+pub enum Source {
+    /// Nothing: it is set and animated itself.
+    Own
+    Mapped { input: u64, range: Range }
+    Clamp { input: u64, min: Operand, max: Operand }
+    Math { op: MathOp, a: Operand, b: Operand }
+}
+
+/// What `key` is worked out from, for whoever has to work it out elsewhere. `.None` if it is not there.
+pub fn Animator.source(a: Animator, key: u64) -> Option<Source> {
+    let .Some(i) = a.index.lookup(key) else { return .None }
+    .Some(match a.nodes[i].kind {
+        .Value => .Own
+        .Mapped { input, range, .. } => .Mapped { input, range: range.clone() }
+        .Clamp { input, min, max, .. } => .Clamp { input, min, max }
+        .Math { op, a: x, b: y } => .Math { op, a: x, b: y }
+    })
+}
+
+/// The values that `key` is worked out from, directly or through others, with itself.
+pub fn Animator.roots(a: Animator, key: u64) -> Vec<u64> {
+    let seen: Set<u64> = Set.new()
+    let open: Vec<u64> = [key]
+    let out: Vec<u64> = []
+    while open.try_pop() is .Some(k) {
+        if !seen.insert(k) { continue }
+        out.push(k)
+        if a.index.lookup(k) is .Some(i) { for input in inputs(a.nodes[i]) { open.push(input) } }
+    }
+    move out
+}
+
+/// Whether `key` changes by itself at this moment, or something that it reads does. What waits for its turn in a
+/// timeline does not.
+pub fn Animator.in_motion(a: Animator, key: u64) -> bool {
+    if a.running == 0 && a.snaps.is_empty() { return false }
+    let seen: Set<u64> = Set.new()
+    let open: Vec<u64> = [key]
+    while open.try_pop() is .Some(k) {
+        if !seen.insert(k) { continue }
+        let .Some(i) = a.index.lookup(k) else { continue }
+        if a.nodes[i].animation.is_some() || a.nodes[i].snap.is_some() { return true }
+        for input in inputs(a.nodes[i]) { open.push(input) }
+    }
+    false
+}
+
 /// Puts a value at `value` and stops what moves it, as a finger that takes hold does.
 pub fn Animator.set(mut a: Animator, key: u64, value: f64) {
     put_value(mut a, key, value)
     refresh(mut a)
+}
+
+/// Gives a value that a hand moved the speed that it had, per second, when it was let go: what moves it next goes on
+/// from there. It is for a spring or a decay that starts before the next tick.
+pub fn Animator.let_go(mut a: Animator, key: u64, velocity: f64) {
+    a.stop(key)
+    let .Some(i) = value_index(a, key) else { return }
+    a.nodes[i].velocity = finite_or(velocity, 0.0)
+    a.handed.push(key)
 }
 
 /// Adds to a value while it is read, without touching what moves it: a drag on top of an
@@ -354,12 +417,19 @@ pub fn Animator.frame_rate(a: Animator) -> Option<f64> {
 }
 
 /// When something ends next: the time to `tick` at while nothing is drawn, as in a hidden window.
-/// `.None` if nothing moves or only what repeats until it is stopped.
-pub fn Animator.deadline(a: Animator, now: f64) -> Option<f64> {
+/// `.None` if nothing moves or only what goes on until it is stopped.
+pub fn Animator.deadline(a: Animator, now: f64) -> Option<f64> { if a.next_end(now, false) is .Some(t) { .Some(t + PAST_MS) } else { .None } }
+
+/// When one of the steps ends next that make up what moves, also of what repeats for ever: there the way of a value turns.
+/// For whoever samples it. `now` for what has not started.
+pub fn Animator.next_corner(a: Animator, now: f64) -> Option<f64> { a.next_end(now, true) }
+
+/// `endless` counts the steps of what repeats, too.
+priv fn Animator.next_end(a: Animator, now: f64, endless: bool) -> Option<f64> {
     let next: Option<f64> = if a.ended.len() > 0 { .Some(now) } else { .None }
     for key in a.moving { if own_animation(a, key) is .Some(r) { next = earlier(next, .Some(r.deadline(now))) } }
     for p in a.programs {
-        if p.over || endless_step(p.root) { continue }
+        if p.over || !endless && endless_step(p.root) { continue }
         next = earlier(next, if p.at.is_none() { .Some(now) } else { step_deadline(p.root, a, now) })
     }
     for key in a.snaps {
@@ -367,7 +437,7 @@ pub fn Animator.deadline(a: Animator, now: f64) -> Option<f64> {
             next = earlier(next, .Some(if s.start is .Some(start) { start + SNAP_MS } else { now }))
         }
     }
-    if next is .Some(t) { .Some(t + PAST_MS) } else { .None }
+    if next is .Some(t) && t < std.f64.INFINITY { next } else { .None }
 }
 
 /// Moves everything to `now` ms, on any clock that only goes forward. Use this while nothing is

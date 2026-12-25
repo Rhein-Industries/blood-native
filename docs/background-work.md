@@ -9,7 +9,7 @@ hundredth of a second is fine, a second is not. This page shows what to do with 
 | read a file, run a program, compute for long | [`work.start`](#slow-work) |
 | show whether something is loading, there or failed | [`work.Load`](#loading-a-value) |
 | do long work without threads | [slices](#long-work-in-slices) |
-| move something on screen | `style.Transition`, or [`v.animate`](#motion) in a component |
+| move something on screen | `style.Transition`, a [motion or a value](guide/animation.md), or [`v.animate`](#motion) in a component |
 
 For requests and WebSockets, which run in jobs as well, see [Networking](networking.md).
 

@@ -29,6 +29,8 @@ enum {
     BN_OP_CARRY,        /* u64 node, u16 how many files, their paths, a text: what goes along when it is dragged. Nothing
                          * at all takes that back */
     BN_OP_ATTRS,        /* u64 node of BN_KIND_NATIVE, u16 count, then for each its name and bn_value: only what is another now */
+    BN_OP_ANIMATE,      /* u64 node, then bn_track: something of it moves over time. Only for hosts that say `can motion` */
+    BN_OP_DRIVE,        /* u64 node, then bn_track: something of it follows how far a view is scrolled. For the same */
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
     BN_OP_COPY,         /* the text, and if there is more in the operation, the same as HTML */
     BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
@@ -133,6 +135,7 @@ enum { BN_ALIGN_START, BN_ALIGN_CENTER, BN_ALIGN_END, BN_ALIGN_JUSTIFY };
 enum { BN_LINE_SOLID, BN_LINE_DASHED, BN_LINE_DOTTED, BN_LINE_NONE };
 enum { BN_FIT_CONTAIN, BN_FIT_COVER, BN_FIT_FILL, BN_FIT_NONE, BN_FIT_SCALE_DOWN };
 enum { BN_ANIMATE_COLORS = 1, BN_ANIMATE_OPACITY = 2, BN_ANIMATE_TRANSFORM = 4, BN_ANIMATE_FRAME = 8, BN_ANIMATE_SHADOW = 16,
+    BN_ANIMATE_CORNERS = 32, /* the corners, and how wide the lines around the box are */
     BN_ANIMATE_FILTER = 64, BN_ANIMATE_SHAPE = 128, BN_ANIMATE_MASK = 512 };
 
 static inline const uint8_t *bn_take(BnIn *in, size_t n) {
@@ -1163,6 +1166,227 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * which one that is. On hosts with BN_ENV_CORE_KEYS it can have the focus, and the core has Tab and Enter. The press on
  * a link is BN_EV_LINK as ever. */
 
+/* ---- what moves, for hosts that define BN_KNOWS_MOTION before they include this file ---- */
+
+/* What of a view a track moves. Lengths are in points of the window, angles in degrees. */
+enum {
+    BN_PROP_OPACITY, BN_PROP_X, BN_PROP_Y, BN_PROP_ROTATE, BN_PROP_ROTATE_X, BN_PROP_ROTATE_Y, BN_PROP_SCALE,
+    BN_PROP_SCALE_X, BN_PROP_SCALE_Y, BN_PROP_BACKGROUND, BN_PROP_BORDER_COLOR, BN_PROP_COLOR, BN_PROP_RADIUS_TL,
+    BN_PROP_RADIUS_TR, BN_PROP_RADIUS_BR, BN_PROP_RADIUS_BL, BN_PROP_LEFT, BN_PROP_TOP, BN_PROP_WIDTH,
+    BN_PROP_HEIGHT, BN_PROP_STICKY_TOP, BN_PROP_STICKY_LEFT,
+    BN_PROP_ATTR /* the attribute `name` of a node of BN_KIND_NATIVE */
+};
+enum { BN_SCROLLED_X, BN_SCROLLED_Y, BN_PULLED_X, BN_PULLED_Y };
+
+#ifdef BN_KNOWS_MOTION
+#include <math.h>
+
+/* One stop of a curve: where it is at a time, or for so many points scrolled. A color has `color`. */
+typedef struct { float at, value; uint32_t color; } BnMoveStop;
+/* One property of a node over time (BN_OP_ANIMATE), or as a view is scrolled (BN_OP_DRIVE). */
+typedef struct {
+    uint8_t slot, prop;     /* with the name they tell tracks of a node apart: a new one takes the place of the same */
+    char *name;             /* of an attribute, or "" */
+    uint8_t follows;        /* it goes by the scrolling, not by the time */
+    float fps;              /* it needs no more pictures a second than this. 0: as many as there are */
+    uint8_t repeats;        /* after the last stop it goes on at the time `again` */
+    float again;
+    uint8_t colored;
+    int n;                  /* without stops the track is taken away */
+    BnMoveStop *stops;      /* by time in milliseconds, or by points. Straight lines lead from one to the next */
+    /* Of one that follows: */
+    uint64_t of;            /* the scrolling node */
+    uint8_t what;           /* BN_SCROLLED_X and so on */
+    uint8_t within;         /* `held` follows the changes of what is scrolled, but stays between lo and hi, and stands for it */
+    float lo, hi, held;
+    float before, behind;   /* past the first and the last stop it goes on by so much for each point */
+    int n_colors;           /* if there are any, what came out is looked up in these, by `at` */
+    BnMoveStop *colors;
+    /* For whoever plays it: */
+    double since;           /* when it was first shown, below 0 if it was not yet */
+    double last;            /* what was scrolled then, for `within` */
+    uint8_t met;
+} BnTrack;
+
+static inline BnMoveStop *bn_move_stops(BnIn *in, int n, int colored) {
+    size_t left = (size_t)(in->end - in->p) / 8;
+    if ((size_t)n > left) { in->bad = 1; return NULL; }
+    BnMoveStop *s = n ? calloc((size_t)n, sizeof *s) : NULL;
+    if (n && !s) { in->bad = 1; return NULL; }
+    for (int i = 0; i < n; i++) {
+        s[i].at = bn_f32(in);
+        if (colored) s[i].color = bn_u32(in);
+        else s[i].value = bn_f32(in);
+    }
+    return s;
+}
+static inline void bn_track_free(BnTrack *t) {
+    free(t->name); free(t->stops); free(t->colors);
+    memset(t, 0, sizeof *t);
+}
+/* Reads what follows the node in BN_OP_ANIMATE and BN_OP_DRIVE. Free it with bn_track_free, unless it goes to bn_tracks_put. */
+static inline BnTrack bn_track(BnIn *in, uint8_t code) {
+    BnTrack t = {0};
+    t.since = -1;
+    t.slot = bn_u8(in); t.prop = bn_u8(in);
+    BnStr name = t.prop == BN_PROP_ATTR ? bn_str(in) : (BnStr){"", 0};
+    t.name = calloc(1, (size_t)name.len + 1);
+    if (t.name) memcpy(t.name, name.p, name.len);
+    if (code == BN_OP_ANIMATE) {
+        t.fps = bn_f32(in); t.repeats = bn_u8(in); t.again = bn_f32(in);
+        t.colored = bn_u8(in); t.n = bn_u16(in);
+        t.stops = bn_move_stops(in, t.n, t.colored);
+    } else {
+        t.follows = 1;
+        t.of = bn_u64(in); t.what = bn_u8(in);
+        t.within = bn_u8(in); t.lo = bn_f32(in); t.hi = bn_f32(in); t.held = bn_f32(in);
+        t.n = bn_u16(in);
+        t.stops = bn_move_stops(in, t.n, 0);
+        t.before = bn_f32(in); t.behind = bn_f32(in);
+        t.n_colors = bn_u16(in);
+        t.colored = t.n_colors > 0;
+        t.colors = bn_move_stops(in, t.n_colors, 1);
+    }
+    if (in->bad || !t.name) { in->bad = 1; bn_track_free(&t); }
+    return t;
+}
+
+/* Where stops are at `x`. Of two at one place the later counts from there on. */
+static inline double bn_stops_at(const BnMoveStop *s, int n, double x, uint32_t *color) {
+    int lo = 0, hi = n; /* how many stops are not behind x */
+    while (lo < hi) { int mid = (lo + hi) / 2; if (s[mid].at <= x) lo = mid + 1; else hi = mid; }
+    const BnMoveStop *a = &s[lo > 0 ? lo - 1 : 0], *b = &s[lo < n ? lo : n - 1];
+    double p = b->at > a->at && x > a->at ? (x - a->at) / (b->at - a->at) : 0;
+    if (color) *color = bn_mix_color(a->color, b->color, (float)p);
+    return a->value + (b->value - a->value) * p;
+}
+
+/* How far the node `of` is scrolled: `what` is BN_SCROLLED_X and so on, pulled counts from 0 up. */
+typedef double (*BnScrolledBy)(void *data, uint64_t of, uint8_t what);
+
+/* What a track shows at `now` in milliseconds, on a clock of the host's that only goes forward. A color comes in `color`.
+ * `moving` gets 1 if it will show something else later without anybody scrolling. */
+static inline double bn_track_at(BnTrack *t, double now, BnScrolledBy by, void *data, uint32_t *color, int *moving) {
+    if (!t->n) return 0;
+    if (t->follows) {
+        double x = by ? by(data, t->of, t->what) : 0;
+        if (t->within) {
+            if (t->met) {
+                double next = t->held + (x - t->last);
+                t->held = (float)(next < t->lo ? t->lo : next > t->hi ? t->hi : next);
+            }
+            t->met = 1;
+            t->last = x;
+            x = t->held;
+        }
+        const BnMoveStop *first = t->stops, *last = &t->stops[t->n - 1];
+        double y = x < first->at ? first->value + (x - first->at) * t->before
+            : x > last->at ? last->value + (x - last->at) * t->behind : bn_stops_at(t->stops, t->n, x, NULL);
+        if (t->n_colors) bn_stops_at(t->colors, t->n_colors, y, color);
+        return y;
+    }
+    if (t->since < 0) t->since = now;
+    double ms = now - t->since, end = t->stops[t->n - 1].at;
+    if (t->repeats && end > t->again) {
+        if (ms > end) ms = t->again + fmod(ms - end, end - t->again);
+        *moving = 1;
+    } else if (ms < end) *moving = 1;
+    return bn_stops_at(t->stops, t->n, ms, t->colored ? color : NULL);
+}
+
+/* The tracks of one node. Begin with zeros. */
+typedef struct { BnTrack *all; int n, room; } BnTracks;
+
+static inline void bn_tracks_clear(BnTracks *s) {
+    for (int i = 0; i < s->n; i++) bn_track_free(&s->all[i]);
+    free(s->all);
+    memset(s, 0, sizeof *s);
+}
+/* Takes a track in, in place of the one for the same, and gives it a time when it is first shown. One without stops only takes the
+ * other away. For one that follows, ask bn_tracks_at right after, so that it knows where what it follows is. */
+static inline void bn_tracks_put(BnTracks *s, BnTrack t) {
+    int i = 0;
+    while (i < s->n && !(s->all[i].slot == t.slot && s->all[i].prop == t.prop && strcmp(s->all[i].name, t.name ? t.name : "") == 0)) i++;
+    if (i < s->n) {
+        bn_track_free(&s->all[i]);
+        s->all[i] = s->all[--s->n];
+    }
+    if (!t.n) { bn_track_free(&t); return; }
+    if (s->n == s->room) {
+        int room = s->room ? s->room * 2 : 4;
+        BnTrack *all = realloc(s->all, (size_t)room * sizeof *all);
+        if (!all) { bn_track_free(&t); return; }
+        s->all = all;
+        s->room = room;
+    }
+    s->all[s->n++] = t;
+}
+
+/* What the tracks of a node say together. `has` has a bit (1 << BN_PROP_*) for what they say anything about: all else stays as the
+ * node has it. Opacity and scales multiply with those of the look, x, y and the angles are added to its transform, and the rest
+ * takes the place of what the look, the frame, bn_stick and the texts have. */
+typedef struct {
+    uint32_t has;
+    float opacity, x, y, rotate, rotate_x, rotate_y, scale_x, scale_y;
+    uint32_t background, border, color;
+    float radius[4];
+    float left, top, width, height, sticky_top, sticky_left;
+    float fps;    /* the most pictures a second that what moves needs, 0 for as many as there are */
+} BnMoved;
+
+/* Works out all tracks but those of attributes, for which there is bn_track_at. Returns whether another frame is needed. */
+static inline int bn_tracks_at(BnTracks *s, double now, BnScrolledBy by, void *data, BnMoved *m) {
+    int moving = 0, all = 0;
+    float fps = 0;
+    uint8_t slot[BN_PROP_ATTR] = {0};
+    memset(m, 0, sizeof *m);
+    m->opacity = m->scale_x = m->scale_y = 1;
+    for (int i = 0; i < s->n; i++) {
+        BnTrack *t = &s->all[i];
+        uint32_t c = 0;
+        int goes = 0;
+        double exact = bn_track_at(t, now, by, data, &c, &goes);
+        float v = (float)exact;
+        if (goes) {
+            moving = 1;
+            if (t->fps <= 0) all = 1;
+            else if (t->fps > fps) fps = t->fps;
+        }
+        if (t->prop >= BN_PROP_ATTR) continue;
+        /* Where one stands in for another, the higher slot wins. */
+        int first = !(m->has >> t->prop & 1);
+        int wins = first || t->slot >= slot[t->prop];
+        m->has |= 1u << t->prop;
+        if (wins) slot[t->prop] = t->slot;
+        switch (t->prop) {
+        case BN_PROP_OPACITY: m->opacity *= v < 0 ? 0 : v > 1 ? 1 : v; break;
+        case BN_PROP_X: m->x += v; break;
+        case BN_PROP_Y: m->y += v; break;
+        case BN_PROP_ROTATE: m->rotate += v; break;
+        case BN_PROP_ROTATE_X: m->rotate_x += v; break;
+        case BN_PROP_ROTATE_Y: m->rotate_y += v; break;
+        case BN_PROP_SCALE: m->scale_x *= v; m->scale_y *= v; break;
+        case BN_PROP_SCALE_X: m->scale_x *= v; break;
+        case BN_PROP_SCALE_Y: m->scale_y *= v; break;
+        case BN_PROP_BACKGROUND: if (wins) m->background = c; break;
+        case BN_PROP_BORDER_COLOR: if (wins) m->border = c; break;
+        case BN_PROP_COLOR: if (wins) m->color = c; break;
+        case BN_PROP_RADIUS_TL: case BN_PROP_RADIUS_TR: case BN_PROP_RADIUS_BR: case BN_PROP_RADIUS_BL:
+            if (wins) m->radius[t->prop - BN_PROP_RADIUS_TL] = v < 0 ? 0 : v;
+            break;
+        case BN_PROP_LEFT: if (wins) m->left = v; break;
+        case BN_PROP_TOP: if (wins) m->top = v; break;
+        case BN_PROP_WIDTH: if (wins) m->width = v < 0 ? 0 : v; break;
+        case BN_PROP_HEIGHT: if (wins) m->height = v < 0 ? 0 : v; break;
+        case BN_PROP_STICKY_TOP: if (wins) m->sticky_top = v; break;
+        case BN_PROP_STICKY_LEFT: if (wins) m->sticky_left = v; break;
+        }
+    }
+    m->fps = all ? 0 : fps;
+    return moving;
+}
+#endif
+
 /* What a host has to do about fingers, fields and drops. Everything here is new in version 4 and can be left out: what is missing
  * then does nothing, and says nothing wrong.
  *
@@ -1253,6 +1477,25 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   whatever else goes by the direction of the window. Letters take the forms that they have in this language, and all texts
  *   are measured anew if that may change anything (`d` of BN_EV_ENV goes up). Screen readers and the
  *   system's own menus go by it, too. BN_ENV_RTL stays that of the system.
+ *
+ * - BN_OP_ANIMATE and BN_OP_DRIVE, for hosts that say `can motion` (no host does yet). Without it the core works out every frame
+ *   itself and sends looks, frames and texts, so a host shows all of it anyway, but the app has to run for each. With it:
+ *   - The look, the frame and the rest say how a node is without its tracks. Keep that, and put on top of it what BnMoved
+ *     says, in each frame that is drawn. A new look or frame changes what is below and leaves the tracks alone. They go only when
+ *     their node goes or one without stops comes.
+ *   - What a track moves does not go by the times of the look as well: BN_ANIMATE_* never names it while there is one.
+ *   - Time counts from the first frame that shows a track, not from when it came. After its last stop it holds.
+ *   - Frames are needed while bn_tracks_at says so and the node can be seen. Behind another window, out of the page or while the
+ *     window is hidden leave them out: the time goes on, so the next one shows the right place. BnMoved has how
+ *     many a second are enough.
+ *   - BN_OP_DRIVE in the same frame in which the scrolling is drawn, also while a list is swung by the system. The core hears of
+ *     BN_EV_SCROLL as ever.
+ *   - LEFT, TOP, WIDTH and HEIGHT are the box within its parent, as in BN_OP_FRAME: what is in it keeps its own place. With a
+ *     size, a node with BnRare or a picture is drawn anew.
+ *   - ROTATE_X and ROTATE_Y are turns behind those of BnRare, or, for a node without steps of its own, as if
+ *     seen from far away: it only gets lower or narrower.
+ *   - The host has nothing to do for less motion: the core sends no tracks then but those that an app wants anyway.
+ *   - The host finds the node under a finger where it is drawn. The core counts a node as being where it is without its tracks.
  *
  * And what came with version 3:
  *

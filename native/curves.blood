@@ -1,0 +1,445 @@
+// Ported in part from nsh crates/nsh-core/src/animation/{animator,graph,ops}.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// What moves, for a host that plays it (`CAN_MOTION`): curves over time, cut into straight lines, and properties that
+/// follow how far something is scrolled. The core works out springs, easings, timelines and formulas; a host has nothing to
+/// do but to find its place between two stops in each frame. So all of them move alike, and the app and the core rest
+/// meanwhile. The core goes by the same values to know what is over, and where something was when it is stopped.
+///
+/// The bytes are described at the end of `desktop/host/bn_wire.h`.
+namespace native
+
+/// One property of a view over time. `slot` tells tracks of the same property apart: see `TIED` and the others.
+@derive(Eq) pub struct Curve {
+    pub slot: u32
+    /// What moves, by its number in `BN_PROP_*`.
+    pub prop: u8
+    /// The attribute of an element, if it is one.
+    pub name: str = ""
+    /// The time of each stop in milliseconds from now, and the value there: a line leads from each to the next. Two at one
+    /// time are a jump. After the last it stays there. Without any the track is taken away.
+    pub stops: Vec<(f64, f64)> = []
+    /// The same for colors, whose channels change one by one.
+    pub colors: Vec<(f64, style.Color)> = []
+    /// Goes back to this time when it is through, over and over.
+    pub again: Option<f64> = .None
+    /// The most pictures a second that it needs, `0.0` for as many as the screen has.
+    pub fps: f64 = 0.0
+}
+
+/// One property of a view that follows how far the scrolling view `of` is scrolled or pulled, in points.
+@derive(Eq) pub struct Drive {
+    pub slot: u32
+    pub prop: u8
+    pub name: str = ""
+    pub of: u64
+    /// `0` across, `1` down, `2` pulled across, `3` pulled down.
+    pub what: u8
+    /// First it is held between the first two while it follows the changes alone, from the third on: see `Animated.within`.
+    pub within: Option<(f64, f64, f64)> = .None
+    /// Then it goes through these points, with straight lines between, and past them by so much for each point.
+    pub points: Vec<(f64, f64)>
+    pub before: f64 = 0.0
+    pub behind: f64 = 0.0
+    /// And then through these, if it is a color.
+    pub colors: Vec<(f64, style.Color)> = []
+}
+
+/// What the host was told of a track: `sign` changes with whatever the track depends on. `until` is when its curve ends
+/// although what it shows goes on.
+struct SentTrack { slot: u32, prop: Prop, name: str, sign: u64, until: Option<f64> = .None }
+
+fn Prop.code(p: Prop) -> u8 {
+    match p {
+        .Opacity => 0, .X => 1, .Y => 2, .Rotate => 3, .RotateX => 4, .RotateY => 5, .Scale => 6, .ScaleX => 7, .ScaleY => 8
+        .Background => 9, .BorderColor => 10, .Color => 11, .RadiusTl | .Radius => 12, .RadiusTr => 13, .RadiusBr => 14, .RadiusBl => 15
+        .Left => 16, .Top => 17, .Width => 18, .Height => 19, .StickyTop => 20, .StickyLeft => 21, .Attr => 22
+    }
+}
+
+/// Whether a property is counted in points, which are larger while the interface is zoomed.
+priv fn is_length(prop: u8) -> bool { prop == 1 || prop == 2 || prop >= 12 && prop <= 21 }
+
+/// How far a line may be from the curve that it stands for: less than anybody sees.
+priv fn Prop.slack(p: Prop) -> f64 {
+    match p { .Opacity => 0.002, .Rotate | .RotateX | .RotateY => 0.05, .Scale | .ScaleX | .ScaleY => 0.0005, _ => 0.05 }
+}
+
+/// The steps in which curves are looked at, in milliseconds, up to `FINE` and after that.
+priv const STEP: f64 = 8.0
+priv const LONG_STEP: f64 = 16.0
+priv const FINE: f64 = 2000.0
+/// Longer curves are sent piece by piece.
+priv const LONGEST: f64 = 20000.0
+/// So long before its end the next piece is sent.
+priv const AHEAD: f64 = 1000.0
+/// Just before a jump.
+priv const HAIR: f64 = 0.001
+
+/// Sends the tracks that are not as the host knows them.
+fn Motions.send_tracks(mut m: Motions, nodes: Vec<Node>, now: f64, mut ops: Vec<Op>) {
+    let sent = std.mem.replace(mut m.sent, Map.new())
+    let due: Vec<WantedTrack> = []
+    let after: Option<f64> = .None
+    let firsts: Vec<Op> = []
+    for a in m.actors {
+        let was = sent.remove(a.id) ?? []
+        // A view that was made anew knows of nothing.
+        if ops.any({ x => x is .Create { at, .. } && at == a.at }) { was = [] }
+        let list: Vec<SentTrack> = []
+        for t in a.tracks {
+            let sign = m.sign(t.source)
+            let known: Option<SentTrack> = .None
+            for x in was { if x.slot == t.slot && x.prop == t.prop && x.name == t.name { known = .Some(x.clone()) } }
+            let good = known is .Some(x) && x.sign == sign && (x.until ?? std.f64.INFINITY) > now + AHEAD
+            if good && known is .Some(x) {
+                after = sooner(after, x.until)
+                list.push(x.clone())
+                continue
+            }
+            due.push(WantedTrack { id: a.id, slot: t.slot, prop: t.prop, name: t.name.clone(), source: t.source })
+            list.push(SentTrack { slot: t.slot, prop: t.prop, name: t.name.clone(), sign })
+        }
+        for x in was {
+            if !list.any({ y => y.slot == x.slot && y.prop == x.prop && y.name == x.name }) { firsts.push(.Animate { id: a.id, track: Curve { slot: x.slot, prop: x.prop.code(), name: x.name.clone() } }) }
+        }
+        m.sent.insert(a.id, move list)
+    }
+    // Views that are still there and that nothing moves any more.
+    for i in 0..nodes.len() {
+        if sent.is_empty() { break }
+        let .Some(was) = sent.remove(nodes[i].id) else { continue }
+        if m.sent.contains(nodes[i].id) || ops.any({ x => x is .Create { at, .. } && at == i }) { continue }
+        for x in was { firsts.push(.Animate { id: nodes[i].id, track: Curve { slot: x.slot, prop: x.prop.code(), name: x.name.clone() } }) }
+    }
+    ops.append_move(move firsts)
+    if !due.is_empty() { after = sooner(after, m.draw_curves(due, now, mut ops)) }
+    m.renew_at = match after { .Some(t) => .Some(t - AHEAD), .None => .None }
+}
+
+/// A track to send.
+priv struct WantedTrack { id: u64, slot: u32, prop: Prop, name: str, source: u64 }
+
+/// Stands for the way of `source` from its last change on.
+priv fn Motions.sign(m: Motions, source: u64) -> u64 {
+    let h = mix(source, m.zoom.to_bits())
+    let scrolls = false
+    for key in m.values.roots(source) {
+        h = mix(h, m.epochs.lookup(key) ?? 0)
+        if m.scrolls.contains(key) { scrolls = true }
+    }
+    // One that no host can work out from the scrolling is sent anew with each step.
+    if scrolls {
+        // On its way to an end by itself it is a curve, and after that it follows the scrolling again.
+        if m.values.in_motion(source) { h = mix(h, 1) } else if m.chain(source).is_none() { h = mix(h, bits_of(m.values.value(source))) }
+    }
+    h
+}
+
+priv fn bits_of(v: Option<animate.Value>) -> u64 { match v { .Some(.Number(x)) => x.to_bits(), .Some(.Color(c)) => c.rgba.to_u64(), .None => 0 } }
+
+/// Adds the operations for `due`, all from one run of the values into the future. Returns when the first of the curves ends that
+/// should not.
+priv fn Motions.draw_curves(mut m: Motions, due: Vec<WantedTrack>, now: f64, mut ops: Vec<Op>) -> Option<f64> {
+    let curves: Vec<Curve> = [Curve { slot: w.slot, prop: w.prop.code(), name: w.name.clone() } for w in due]
+    let rounds: Vec<Option<(f64, f64)>> = [.None for _ in due]
+    let moving: Vec<u64> = []
+    let fps = m.values.frame_rate() ?? 0.0
+    for i in 0..due.len() {
+        if !m.will_move(due[i].source) {
+            if m.chain(due[i].source) is .Some(c) {
+                ops.push(.Drive { id: due[i].id, track: Drive { slot: due[i].slot, prop: due[i].prop.code(), name: due[i].name.clone(), ..c } })
+                continue
+            }
+            curves[i].put(0.0, m.values.value(due[i].source))
+            ops.push(.Animate { id: due[i].id, track: curves[i].clone() })
+            continue
+        }
+        moving.push(i)
+        curves[i].fps = fps
+        if m.round_of(due[i].source) is .Some((from, ms)) {
+            // The first time that a round begins from now on.
+            let first = if from >= now { from } else { from + ((now - from) / ms).ceil() * ms }
+            rounds[i] = .Some((first - now, ms))
+        }
+    }
+    if moving.is_empty() { return .None }
+    // Every time to look at: the steps, and both sides of where a round begins and ends.
+    let end = LONGEST
+    let edges: Vec<f64> = []
+    for i in moving { if rounds[i] is .Some((from, ms)) { edges.push(from); edges.push(from + ms) } }
+    edges.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let run = m.values.clone()
+    let t = 0.0
+    let e: u64 = 0
+    let left = moving.len()
+    let over: Vec<bool> = [false for _ in due]
+    let cut: Option<f64> = .None
+    while left > 0 {
+        let _ = run.tick(now + t)
+        for i in moving {
+            if over[i] { continue }
+            let last = if rounds[i] is .Some((from, ms)) { from + ms } else { end }
+            curves[i].put(t.min(last), run.value(due[i].source))
+            let done = if rounds[i] is .Some(_) { t >= last - HAIR * 1.5 } else { !will_move_in(run, due[i].source) || t >= end }
+            if !done { continue }
+            over[i] = true
+            left -= 1
+            if rounds[i] is .Some((from, _)) { curves[i].again = .Some(from); curves[i].put(last, run.value(due[i].source)) }
+            else if t >= end && will_move_in(run, due[i].source) {
+                cut = .Some(now + t)
+                m.set_until(due[i], now + t)
+            }
+        }
+        // On to the next step, or to what ends before.
+        let next = t + if t < FINE { STEP } else { LONG_STEP }
+        // A corner of what moves is a corner of its curve.
+        if run.next_corner(now + t) is .Some(d) && d - now > t + HAIR && d - now < next { next = d - now }
+        while e < edges.len() && edges[e] <= t { e += 1 }
+        if e < edges.len() {
+            if edges[e] - HAIR > t && edges[e] - HAIR < next { next = edges[e] - HAIR } else if edges[e] < next { next = edges[e] }
+        }
+        t = next
+    }
+    for i in moving {
+        curves[i].thin(due[i].prop.slack())
+        ops.push(.Animate { id: due[i].id, track: curves[i].clone() })
+    }
+    cut
+}
+
+priv fn Motions.set_until(mut m: Motions, w: WantedTrack, at: f64) {
+    let list = m.sent.remove(w.id) ?? []
+    for x in mut list { if x.slot == w.slot && x.prop == w.prop && x.name == w.name { x.until = .Some(at) } }
+    m.sent.insert(w.id, move list)
+}
+
+/// Whether `source` moves or is about to: something that it is worked out from waits in a timeline.
+priv fn Motions.will_move(m: Motions, source: u64) -> bool { will_move_in(m.values, source) }
+priv fn will_move_in(a: animate.Animator, source: u64) -> bool { a.in_motion(source) || a.roots(source).any({ key => a.is_awaited(key) }) }
+
+/// When the rounds of what moves `source` began, and how long each is, if all that moves it goes round in the same time.
+priv fn Motions.round_of(m: Motions, source: u64) -> Option<(f64, f64)> {
+    let out: Option<(f64, f64)> = .None
+    for key in m.values.roots(source) {
+        if !m.values.in_motion(key) && !m.values.is_awaited(key) || !(m.values.source(key) is .Some(.Own)) { continue }
+        let r = m.rounds.lookup(m.players.lookup(key) ?? return .None) ?? return .None
+        if out is .Some(o) && (o.1 != r.1) { return .None }
+        out = .Some((r.0.max((out ?? r).0), r.1))
+    }
+    out
+}
+
+/// Adds where it is at the time `t`.
+priv fn Curve.put(mut c: Curve, t: f64, v: Option<animate.Value>) {
+    match v {
+        .Some(.Number(x)) => if x.is_finite() { c.stops.push((t, x)) }
+        .Some(.Color(x)) => c.colors.push((t, x))
+        .None => {}
+    }
+}
+
+/// Leaves out the stops that a line between others stands for.
+priv fn Curve.thin(mut c: Curve, slack: f64) {
+    if c.stops.len() > 2 {
+        let kept = straight([t.0 for t in c.stops], [[t.1] for t in c.stops], slack)
+        c.stops = [c.stops[i] for i in kept]
+    }
+    if c.colors.len() > 2 {
+        let kept = straight([t.0 for t in c.colors], [channels(t.1) for t in c.colors], 0.75)
+        c.colors = [c.colors[i] for i in kept]
+    }
+}
+
+priv fn channels(c: style.Color) -> Vec<f64> { [((c.rgba >> (i * 8).to_u32()) & 0xff).to_f64() for i in 0..4u64] }
+
+/// Which of the points at the times `at` have to stay for the lines between them to pass all others within `slack`.
+priv fn straight(at: Vec<f64>, xs: Vec<Vec<f64>>, slack: f64) -> Vec<u64> {
+    let out: Vec<u64> = [0]
+    let from: u64 = 0
+    let dims = xs[0].len()
+    let lo: Vec<f64> = Vec.filled(dims, std.f64.NEG_INFINITY)
+    let hi: Vec<f64> = Vec.filled(dims, std.f64.INFINITY)
+    let i: u64 = 1
+    while i < at.len() {
+        let dt = at[i] - at[from]
+        let fits = dt > HAIR * 2.0
+        if fits { for d in 0..dims { let slope = (xs[i][d] - xs[from][d]) / dt; if slope < lo[d] || slope > hi[d] { fits = false } } }
+        if !fits {
+            // The one before is where the line has to turn. Two at one time are both needed.
+            let turn = if i - 1 > from { i - 1 } else { i }
+            out.push(turn)
+            from = turn
+            for d in 0..dims { lo[d] = std.f64.NEG_INFINITY; hi[d] = std.f64.INFINITY }
+            if turn == i { i += 1 }
+            continue
+        }
+        for d in 0..dims {
+            lo[d] = lo[d].max((xs[i][d] - slack - xs[from][d]) / dt)
+            hi[d] = hi[d].min((xs[i][d] + slack - xs[from][d]) / dt)
+        }
+        i += 1
+    }
+    if out[out.len() - 1] != at.len() - 1 { out.push(at.len() - 1) }
+    move out
+}
+
+// ---- what follows scrolling ----
+
+/// Straight lines from one number to another.
+priv struct Slope { points: Vec<(f64, f64)>, before: f64, behind: f64 }
+
+priv fn Slope.at(l: Slope, x: f64) -> f64 {
+    let n = l.points.len()
+    if x <= l.points[0].0 { return l.points[0].1 + (x - l.points[0].0) * l.before }
+    if x >= l.points[n - 1].0 { return l.points[n - 1].1 + (x - l.points[n - 1].0) * l.behind }
+    let i: u64 = 1
+    while l.points[i].0 < x { i += 1 }
+    let a = l.points[i - 1]
+    let b = l.points[i]
+    if b.0 == a.0 { b.1 } else { a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0) }
+}
+
+/// This line and then `next`.
+priv fn Slope.then(l: Slope, next: Slope) -> Slope {
+    // Where either of them turns.
+    let xs: Vec<f64> = [p.0 for p in l.points]
+    let ends = l.points.len()
+    for q in next.points {
+        let u = q.0
+        if l.before != 0.0 { let x = l.points[0].0 + (u - l.points[0].1) / l.before; if x < l.points[0].0 { xs.push(x) } }
+        if l.behind != 0.0 { let x = l.points[ends - 1].0 + (u - l.points[ends - 1].1) / l.behind; if x > l.points[ends - 1].0 { xs.push(x) } }
+        for i in 1..ends {
+            let a = l.points[i - 1]
+            let b = l.points[i]
+            if a.1 != b.1 && (u - a.1) * (u - b.1) < 0.0 { xs.push(a.0 + (b.0 - a.0) * (u - a.1) / (b.1 - a.1)) }
+        }
+    }
+    xs.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let points: Vec<(f64, f64)> = []
+    for x in xs { if points.is_empty() || points[points.len() - 1].0 != x { points.push((x, next.at(l.at(x)))) } }
+    let first = points[0].0
+    let last = points[points.len() - 1].0
+    Slope { before: next.at(l.at(first)) - next.at(l.at(first - 1.0)), behind: next.at(l.at(last + 1.0)) - next.at(l.at(last)), points: move points }
+}
+
+priv fn straight_line(k: f64, by: f64) -> Slope { Slope { points: [(0.0, by)], before: k, behind: k } }
+
+/// A range as lines. One with an easing is cut into pieces.
+priv fn line_through(r: animate.Range) -> Option<Slope> {
+    let .Numbers(out) = r.output else { return .None }
+    let n = std.num.min(r.input.len(), out.len())
+    if n == 0 || r.left is .Identity || r.right is .Identity { return .None }
+    let points: Vec<(f64, f64)> = []
+    for i in 0..n {
+        if i > 0 && r.input[i] < r.input[i - 1] { return .None }
+        if i > 0 && !(r.easing is .Linear) && r.input[i] > r.input[i - 1] {
+            for k in 1..EASED_LINES { let x = r.input[i - 1] + (r.input[i] - r.input[i - 1]) * k.to_f64() / EASED_LINES.to_f64(); points.push((x, r.at(x).number())) }
+        }
+        points.push((r.input[i], out[i]))
+    }
+    let before = if n > 1 && r.left is .Extend && r.input[1] > r.input[0] { (out[1] - out[0]) / (r.input[1] - r.input[0]) } else { 0.0 }
+    let behind = if n > 1 && r.right is .Extend && r.input[n - 1] > r.input[n - 2] { (out[n - 1] - out[n - 2]) / (r.input[n - 1] - r.input[n - 2]) } else { 0.0 }
+    .Some(Slope { points: move points, before, behind })
+}
+priv const EASED_LINES: u64 = 16
+
+/// The formula of `source` as one that a host can follow, if it is one of a single scrolling node.
+priv fn Motions.chain(m: Motions, source: u64) -> Option<Drive> {
+    if m.scrolls.is_empty() { return .None }
+    let .Some(c) = m.link(source) else { return .None }
+    let Link { of, what, within, line, colors } = move c
+    let Slope { points, before, behind } = move line
+    .Some(Drive { slot: 0, prop: 0, of, what, within, points: move points, before, behind, colors: move colors })
+}
+
+priv struct Link { of: u64, what: u8, within: Option<(f64, f64, f64)> = .None, line: Slope, colors: Vec<(f64, style.Color)> = [] }
+
+priv fn Motions.link(m: Motions, key: u64) -> Option<Link> {
+    if m.scrolls.lookup(key) is .Some((of, what)) { return .Some(Link { of, what, line: straight_line(1.0, 0.0) }) }
+    match m.values.source(key)? {
+        .Own => .None
+        .Mapped { input, range } => {
+            let c = m.link(input)?
+            if !c.colors.is_empty() { return .None }
+            if range.output is .Colors(all) {
+                if !(range.easing is .Linear) { return .None }
+                for i in 0..std.num.min(range.input.len(), all.len()) {
+                    // A host mixes channel by channel, which is not the same where one is more opaque than the other.
+                    if i > 0 && all[i].rgba & 0xff != all[i - 1].rgba & 0xff && range.input[i] > range.input[i - 1] {
+                        for k in 1..EASED_LINES {
+                            let x = range.input[i - 1] + (range.input[i] - range.input[i - 1]) * k.to_f64() / EASED_LINES.to_f64()
+                            if range.at(x) is .Color(between) { c.colors.push((x, between)) }
+                        }
+                    }
+                    c.colors.push((range.input[i], all[i]))
+                }
+                return .Some(move c)
+            }
+            c.line = c.line.then(line_through(range)?)
+            .Some(move c)
+        }
+        .Clamp { input, min, max } => {
+            let c = m.link(input)?
+            let bare = c.line.points.len() == 1 && c.line.points[0] == (0.0, 0.0) && c.line.before == 1.0 && c.line.behind == 1.0
+            if c.within.is_some() || !bare { return .None }
+            c.within = .Some((m.still(min)?, m.still(max)?, m.values.number(key)))
+            .Some(move c)
+        }
+        .Math { op, a, b } => {
+            let (moving, still, first) = match (a, b) {
+                (.Of(x), _) if m.link(x).is_some() => (x, m.still(b)?, true)
+                (_, .Of(y)) if m.link(y).is_some() => (y, m.still(a)?, false)
+                _ => return .None
+            }
+            let c = m.link(moving)?
+            if !c.colors.is_empty() { return .None }
+            let next = match op {
+                .Add => straight_line(1.0, still)
+                .Sub => if first { straight_line(1.0, -still) } else { straight_line(-1.0, still) }
+                .Mul => straight_line(still, 0.0)
+                .Div => if first && still != 0.0 { straight_line(1.0 / still, 0.0) } else { return .None }
+                .Mod => return .None
+            }
+            c.line = c.line.then(next)
+            .Some(move c)
+        }
+    }
+}
+
+/// A number that does not move with the scrolling, as it is now.
+priv fn Motions.still(m: Motions, o: animate.Operand) -> Option<f64> {
+    match o {
+        .Const(x) => .Some(x)
+        .Of(key) => if m.values.roots(key).any({ k => m.scrolls.contains(k) || m.values.in_motion(k) }) { .None } else { .Some(m.values.number(key)) }
+    }
+}
+
+// ---- on the wire ----
+
+priv fn Out.track(mut o: Out, id: u64, slot: u32, prop: u8, name: str) {
+    o.u64(id); o.u8(slot.to_u8()); o.u8(prop)
+    if prop == 22 { o.text(name) }
+}
+
+fn Out.curve(mut o: Out, id: u64, c: Curve) {
+    o.track(id, c.slot, c.prop, c.name)
+    o.f32(c.fps); o.flag(c.again.is_some()); o.f32(c.again ?? 0.0)
+    let colored = !c.colors.is_empty()
+    o.flag(colored)
+    let n = o.few(if colored { c.colors.len() } else { c.stops.len() })
+    let by = if is_length(c.prop) { o.zoom } else { 1.0 }
+    for i in 0..n { if colored { o.f32(c.colors[i].0); o.color(c.colors[i].1) } else { o.f32(c.stops[i].0); o.f32(c.stops[i].1 * by) } }
+}
+
+fn Out.drive(mut o: Out, id: u64, d: Drive) {
+    o.track(id, d.slot, d.prop, d.name)
+    o.u64(d.of); o.u8(d.what)
+    let w = d.within ?? (0.0, 0.0, 0.0)
+    o.flag(d.within.is_some()); o.points(w.0); o.points(w.1); o.points(w.2)
+    // What comes in are points of the window. What goes out are such only if the property is a length.
+    let by = if is_length(d.prop) { o.zoom } else { 1.0 }
+    let n = o.few(d.points.len())
+    for i in 0..n { o.points(d.points[i].0); o.f32(d.points[i].1 * by) }
+    o.f32(d.before * by / o.zoom); o.f32(d.behind * by / o.zoom)
+    let k = o.few(d.colors.len())
+    for i in 0..k { o.f32(d.colors[i].0 * by); o.color(d.colors[i].1) }
+}

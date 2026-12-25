@@ -48,7 +48,7 @@ screen readers hear it.
 | Field | Default | What it does |
 |---|---|---|
 | `animated` | `true` | The height springs open and shut. Where the user asks for less motion it comes and goes at once |
-| `spring` | none | A `structure.Spring` of your own |
+| `spring` | none | A `style.Spring` of your own |
 | `keep` | `false` | What is inside stays unseen while closed, and keeps its scroll position and half typed text |
 
 Without `keep` the closed content is not declared.

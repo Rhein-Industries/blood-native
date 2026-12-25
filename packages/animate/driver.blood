@@ -28,8 +28,6 @@ pub enum Driver {
 priv const REST: f64 = 0.001
 /// A decay stops when it moves less than this per millisecond.
 priv const REST_SPEED: f64 = 0.0005
-/// How often a motion whose end cannot be foretold is looked at while nothing is drawn.
-priv const CHECK_MS: f64 = 100.0
 /// The first frame after the one that started an animation is late from here on.
 priv const STALL_MS: f64 = 50.0
 priv const FRAME_MS: f64 = 1000.0 / 60.0
@@ -49,6 +47,8 @@ pub struct Running {
     /// When it started; set by the first step.
     priv start: Option<f64> = .None
     priv last: Option<f64> = .None
+    /// When it ends, once that was worked out.
+    priv end: Option<f64> = .None
     /// Its start came from its own first step, and no frame has followed yet.
     priv first_frame: bool = false
 }
@@ -76,6 +76,7 @@ pub fn Running.frame_rate(r: Running) -> Option<f64> { r.driver.frame_rate() }
 priv fn shift(mut r: Running, by: f64) {
     if r.start is .Some(t) { r.start = .Some(t + by) }
     if r.last is .Some(t) { r.last = .Some(t + by) }
+    if r.end is .Some(t) { r.end = .Some(t + by) }
 }
 
 /// How much later an animation has to start when its first step was at `first` and the next
@@ -96,32 +97,74 @@ pub fn Running.frame(mut r: Running, now: f64) {
     let .Some(start) = r.start else { return }
     if r.last != r.start { return }
     if stall(start, now, r.frame_rate()) is .Some(by) {
-        r.start = .Some(start + by)
-        r.last = r.start
+        shift(mut r, by)
     }
 }
 
-/// When an animation that ended in the step at `now` really ended.
-priv fn end_time(r: Running, now: f64) -> f64 {
-    let .Some(start) = r.start else { return now }
-    match r.driver {
-        .Timing { ms, delay, .. } => std.f64.min(start + std.f64.max(delay, 0.0) + std.f64.max(ms, 0.0), now)
-        _ => now
-    }
-}
-
-/// When it ends, as far as it can tell: exact for a timing and a free decay, and a check a tenth
-/// of a second on for what swings. `now` if it has not started.
+/// When it ends: the time of the first step that finds it at rest. `now` if it has not started, and
+/// infinite for a spring that nothing damps.
 pub fn Running.deadline(r: Running, now: f64) -> f64 {
     let .Some(start) = r.start else { return now }
+    if r.end is .Some(t) { return t }
     match r.driver {
         .Timing { ms, delay, .. } => start + std.f64.max(delay, 0.0) + std.f64.max(ms, 0.0)
-        .Decay { deceleration, bounds: .None, .. } => {
-            let speed = std.f64.abs(r.velocity / 1000.0)
-            if speed < REST_SPEED { start } else { start + std.f64.ln(speed / REST_SPEED) / decay_rate(deceleration) }
+        .Decay { deceleration, bounds: .Some(b), bounce, .. } => {
+            start + bounded_time(r.from, r.velocity, decay_rate(deceleration), std.f64.min(b.0, b.1), std.f64.max(b.0, b.1), hold(bounce, 0.0, 1.0))
         }
-        _ => now + CHECK_MS
+        .Decay { deceleration, .. } => start + free_time(std.f64.abs(r.velocity / 1000.0), decay_rate(deceleration))
+        .Spring { to, spring, .. } => start + rest_time(spring, r.from - to, r.velocity)
     }
+}
+
+/// How long a decay takes from `speed` per millisecond.
+priv fn free_time(speed: f64, k: f64) -> f64 { if speed < REST_SPEED { 0.0 } else { std.f64.ln(speed / REST_SPEED) / k } }
+
+/// The same between two bounds, as `Running.bounded` goes.
+priv fn bounded_time(from: f64, velocity: f64, k: f64, lo: f64, hi: f64, bounce: f64) -> f64 {
+    let at = from
+    let v = velocity / 1000.0
+    let t = 0.0
+    if at < lo || at > hi { return t }
+    for _ in 0..1000 {
+        let free = free_time(std.f64.abs(v), k)
+        if v == 0.0 { return t }
+        let bound = if v > 0.0 { hi } else { lo }
+        let reach = (bound - at) * k / v
+        if reach >= 1.0 { return t + free }
+        let hit = -std.f64.ln(1.0 - std.f64.max(reach, 0.0)) / k
+        if hit >= free { return t + free }
+        t += hit
+        at = bound
+        v = -v * std.f64.exp(-k * hit) * bounce
+        if std.f64.abs(v) < REST_SPEED { return t }
+    }
+    t
+}
+
+priv fn rests(s: style.Spring, from: f64, velocity: f64, t: f64) -> bool {
+    let at = s.swing(from, velocity, t)
+    std.f64.abs(at.0) < REST && std.f64.abs(at.1) < REST
+}
+
+/// How long a spring takes to its rest from `from` away of its target.
+priv fn rest_time(s: style.Spring, from: f64, velocity: f64) -> f64 {
+    if from == 0.0 && velocity == 0.0 { return 0.0 }
+    if s.damping <= 0.0 { return std.f64.INFINITY }
+    // By this much time its swings shrink to a third.
+    let omega = std.f64.sqrt(s.stiffness / s.mass)
+    let fall = s.damping / (2.0 * s.mass)
+    let rate = if fall <= omega { fall } else { s.stiffness / s.mass / (fall + std.f64.sqrt(fall * fall - omega * omega)) }
+    let step = 1000.0 / rate
+    if !finite(step) { return std.f64.INFINITY }
+    // No further than its swings get, all of which are within this.
+    let most = std.f64.ln(std.f64.max((std.f64.abs(from) + std.f64.abs(velocity) / rate) * std.f64.max(1.0, omega) / REST, 1.0)) + 8.0
+    let end = most * step
+    // Back from there to the last time that it was not yet at rest.
+    while end > 0.0 && rests(s, from, velocity, end) { end -= step / 16.0 }
+    let lo = std.f64.max(end, 0.0)
+    let hi = lo + step / 16.0
+    for _ in 0..20 { let mid = (lo + hi) / 2.0; if rests(s, from, velocity, mid) { hi = mid } else { lo = mid } }
+    hi
 }
 
 /// Where the value is at `now` ms. The first step starts the animation.
@@ -139,6 +182,7 @@ priv fn Running.advance(mut r: Running, now: f64) -> Moment {
     let start = r.start ?? now
     r.start = .Some(start)
     r.last = .Some(now)
+    if r.end.is_none() { r.end = .Some(r.deadline(now)) }
     if r.driver is .Decay { deceleration, bounds: .Some(bounds), bounce, .. } {
         let k = decay_rate(deceleration)
         let lo = std.f64.min(bounds.0, bounds.1)

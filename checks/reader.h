@@ -79,6 +79,9 @@ static int reader_views(void) {
     for (size_t i = 0; i < G_N_ELEMENTS(steps); i++) { char n[2] = {(char)('0' + i), 0}; str(n); str(steps[i]); }
     /* And tells what the app heard. */
     shown(31, 0, 30, BN_KIND_TEXT, 0); letters(31, 0, FALSE, "nothing");
+    /* A field with a list that is open. */
+    shown(32, 0, 31, BN_KIND_INPUT, BN_ROLE_COMBOBOX); field(32, FALSE, "Blue"); wants(32, BN_FOCUSABLE);
+    tell(BN_OP_ACCESS); u64(32); u8(BN_ROLE_COMBOBOX); u32(0); u8(0); u8(0); u8(2); u8(0); str("Color"); str(""); str("");
     end();
     for (Got g = next(-1); g.kind != BN_EV_CLOSE; g = next(-1)) {
         char *heard_it = NULL;

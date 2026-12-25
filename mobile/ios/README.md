@@ -6,8 +6,9 @@ and the Objective-C in this folder is the app around it.
 > **This has never run on iOS.** It was written without a Mac. The Objective-C has been compiled
 > against declarations made from Apple's documentation, and has run on Linux against a small imitation
 > of UIKit written for that purpose. Nothing here has met the real UIKit, and the project and the
-> scripts have never been used. The library side runs in tests on Linux (see [Tests](#tests)). Expect
-> to fix something on the first day, and please report what you find.
+> scripts have never been used. The library side runs in tests on Linux (see [Tests](#tests)), and
+> Blood compiles the example for `ios-arm64` there, but nobody has linked the two. Expect to fix
+> something on the first day, and please report what you find.
 
 You need a Mac with Apple's chip, Xcode with the iOS 17 SDK or newer, and Blood 0.0.20.
 
@@ -52,6 +53,9 @@ the `native.Outside` that you provide around `mobile.step_in`, which takes the p
 in the example. Blood code on another thread sends a message with `mobile.tell`. There is no `run_working`
 yet as on the desktop: long work has to run in threads of your own, or in short steps.
 
+Objective-C or Swift that has to hear what iOS tells the app's delegate, such as the SDK of a service, makes a
+class from `BNApp` or `BNPushApp` (`uikit_app.h`), calls `super`, and names it in `Info.plist` as `BNAppDelegate`.
+
 An exported function can ask for no service of Blood's own, such as files. One that asks for nothing can provide
 them itself, so an app whose `on` needs `std.sys.Fs` has this in place of the `step` in the example:
 
@@ -65,7 +69,63 @@ pub fn step(app: u64, event: [u8], now: f64) -> f64 {
 ```
 
 To show the app inside another one, leave `uikit_main.m` out and present `BNController`
-(`uikit_controller.h`) where you want it. There is one app in a library, so show one at a time.
+(`uikit_controller.h`) where you want it. Your own delegates then call `bn_opened`, `bn_continues` and
+`sys_notices_begin` as those in `uikit_main.m` and `uikit_app.m` do. There is one app in a library, so show one at a time.
+
+## Asking the system for things
+
+The package `system` works here as on a desktop: `system.ask` in `on`, `system.listen` in `draw`. The app
+has it around its step, and its package depends on `system` with `allow_ffi: true`:
+
+```blood
+@export("bn_app_step")
+pub fn step(app: u64, event: [u8], now: f64) -> f64 needs { mobile.Host, system.Backend } {
+    provide { mobile.Alone } {
+        provide { system.Phone } { mobile.step_in<State, Msg>(app, event, now, draw, on) }
+    }
+}
+```
+
+`services/` is an app with a button for each of these. Build it like the example.
+
+| `system.Ask` | On iOS |
+|---|---|
+| `Alert` | A message box, with a line of text to fill in if it has an `input`. With `sheet` a list of actions from below, which on an iPad is a bubble that points at `at`. |
+| `Pictures` | The photo picker, which needs no permission. Upright, scaled and as JPEG unless you keep the format. |
+| `Files`, `.Open` | The document picker. You get copies in a temporary folder. A folder is no copy: the app may look into it until it ends. |
+| `Files`, all else | Refused. Write a file and `Share` it: “Save to Files” is among what iOS offers then. |
+| `Share` | The share sheet. `ShareEnded.with` is iOS's name for the choice, such as `com.apple.UIKit.activity.Mail`. |
+| `OpenUrl` | `Failed` as `.Missing` if no app takes it. |
+| `Clipboard`, `CopyFiles`, `CopyData`, `PasteData` | Text with HTML, pictures, files and data. iOS may ask the user before the app reads what another one copied, and a no is `Failed` as `.Denied`. Asking what is there never asks. |
+| `Notify`, `Withdraw`, `WithdrawAll`, `MayNotify`, `Badge` | Notifications, also for later with `at`. Ask for the permission first. A `sound` is the name of a file in the app's package. |
+| `Push`, `PushDone`, `InFront`, `WithdrawThread` | What your server sends through Apple: see below. |
+| `Media` | The player on the lock screen. iOS shows it only while the app itself plays sound. |
+| `Handoff` | An address the user can go on with on another device. |
+| `KeepAwake`, `LetSleep` | The screen stays on. |
+| `Perform` | `Cut`, `Copy`, `Paste` and `SelectAll`, for whatever has the focus. |
+
+Everything else is for desktops and is answered with `Failed` as `.Unavailable`.
+
+What `Info.plist` has to say (`services/Info.plist` has all but the last):
+
+- **Links of your own** (`notes://today`): `CFBundleURLTypes`. They come as `Event.Link`.
+- **Links to your web site**: the capability *Associated Domains* with `applinks:example.com`, and the file
+  `apple-app-site-association` on the site. They come as `Event.Link`, too. So does what the user goes on with from
+  another device. For addresses that are not web pages add `$(PRODUCT_BUNDLE_IDENTIFIER).url` to `NSUserActivityTypes`.
+- **Files your app opens**: `CFBundleDocumentTypes`. The app gets a copy as `Event.Open`.
+- **The languages of your texts**: `CFBundleLocalizations`. VoiceOver's words for states (checked, expanded) and
+  the buttons that iOS adds follow the one iOS picks. It has English, Chinese, Japanese and Korean words, and says the
+  English ones in any other language.
+- **Remote notifications**: the capability *Push Notifications*, and `remote-notification` among `UIBackgroundModes`
+  if the server wakes the app to fetch something, or else `BNRemoteNotifications` set to true. Without either the
+  app has no delegate methods for them, and `Push` is refused.
+
+Remote notifications, and those that other code in the app shows, come as `Event.Pushed`: when they arrive while the
+app is in front, when they are pressed, also if that started the app, and when they ask the app to do work, which it ends
+with `PushDone` within half a minute. Those of `Notify` come as `NoticePressed` as everywhere. If other code has
+made itself the delegate of the notification center before the app has started, it keeps that, and the app hears of none.
+
+There is no camera, location or speech here yet: use posts and code of your own for them.
 
 ## What your app should do on a phone
 
@@ -100,7 +160,7 @@ the user comes back to it.
 
 | File | |
 |---|---|
-| `uikit_main.m` | `main`, the app and scene delegates, and the state that iOS keeps |
+| `uikit_main.m` | `main`, the scene's delegate, and the state that iOS keeps |
 | `uikit_controller.m` | the notch, the keyboard, dark mode, language, the status bar, turning |
 | `uikit_system.m` | the user's settings, the network and the clock as the app hears of them, taps for the hand |
 | `uikit.m` | the queue of events, the clock, and the changes from the app |
@@ -108,6 +168,9 @@ the user comes back to it.
 | `uikit_field.m`, `uikit_control.m` | text fields, buttons, switches, sliders, progress |
 | `uikit_touch.m`, `uikit_keys.m` | fingers, going back, mice, trackpads, keyboards, focus |
 | `uikit_access.m` | VoiceOver |
+| `uikit_app.m` | the app's delegate: why it started, links, files, remote notifications |
+| `uikit_ask.m`, `uikit_alert.m`, `uikit_pick.m`, `uikit_clipboard.m` | what the package `system` asks for |
+| `uikit_shared.m` | notifications, the player, Handoff and scaled pictures: `system/host/apple*.m`, which macOS has as well |
 | `uikit_look.m`, `uikit_text.m`, `uikit_canvas.m` | borders, text and drawing: `desktop/host/appkit_*.m` compiled for UIKit, with the names in `uikit_names.h` and the declarations in `desktop/host/appkit_shared.h` |
 | `uikit_post.m` | posts: `desktop/host/post.c` |
 | `library.sh`, `app.sh` | build the library, and an app without Xcode's projects |

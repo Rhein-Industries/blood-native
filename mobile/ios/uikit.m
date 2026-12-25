@@ -338,7 +338,7 @@ void bn_push_env(void) {
     if (t.accessibilityContrast == UIAccessibilityContrastHigh) flags |= BN_ENV_CONTRAST;
     if (bn_is_rtl()) flags |= BN_ENV_RTL;
     if (in_front) flags |= BN_ENV_ACTIVE;
-    UIEdgeInsets e = bn_stage.safeAreaInsets;
+    UIEdgeInsets e = bn_safe_area();
     NSString *edges = [NSString stringWithFormat:@"%g\x1f%g\x1f%g\x1f%g\x1f%g", e.top, e.right, e.bottom, e.left, keyboard];
     BnEvent now = {.kind = BN_EV_ENV, .id = first, .a = s.width, .b = s.height, .c = bn_scale(), .d = fonts, .mods = flags, .code = BN_OS_IOS, .text = edges.UTF8String};
     if (!first && !env_due && now.a == last.a && now.b == last.b && now.c == last.c && now.d == last.d && now.mods == last.mods && [edges isEqual:last_edges]) return;
@@ -412,6 +412,7 @@ void bn_begin(UIView *in, NSData *saved) {
     stage.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     bn_attach_touch(stage);
     bn_stage = stage;
+    bn_watch_fold(stage);
     bn_keyboard_covers(0);
     if (!started) start(saved);
     /* Before the first size, with which the app lays out its first page. */

@@ -1066,7 +1066,7 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - BN_ENV_MAXIMIZED and the like, where there are windows.
  * - Of what BN_OP_ACCESS says, whatever the system has a word for. An empty `value` takes back the one
  *   before. When assistive technology asks a node with `ranged` for more or less, send ArrowUp or
- *   ArrowDown to it as a key that goes down.
+ *   ArrowDown to it as a key that goes down and comes up.
  * - Where there are windows: BN_WINDOW_DRAG is a title bar, with all that the system does there on a double
  *   click or the secondary button, but what can be pressed in it is pressed. BN_RESIZE_* sizes the
  *   window, under the system's cursor for that edge. BN_OP_RESTORE undoes minimized, maximized and full

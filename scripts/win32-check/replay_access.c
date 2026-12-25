@@ -625,9 +625,9 @@ void said_more(void) {
 
     IRangeValueProvider *r = pattern(numbered(11), UIA_RangeValuePatternId);
     r->lpVtbl->SetValue(r, 4);
-    same("asked for more it gets a key", said(MAIN), "key #11=ArrowUp|");
+    same("asked for more it gets a key, down and up", said(MAIN), "key #11=ArrowUp|; key #11=ArrowUp| up");
     r->lpVtbl->SetValue(r, 1);
-    same("and for less", said(MAIN), "key #11=ArrowDown|");
+    same("and for less", said(MAIN), "key #11=ArrowDown|; key #11=ArrowDown| up");
     r = pattern(numbered(13), UIA_RangeValuePatternId);
     BOOL fixed = FALSE;
     r->lpVtbl->get_IsReadOnly(r, &fixed);

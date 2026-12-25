@@ -1285,8 +1285,11 @@ void bn_type_key(const char *name, uint32_t mods) {
 }
 
 void bn_step(BnView *v, BOOL up) {
-    BnEvent e = {.kind = BN_EV_KEY, .id = v->id, .a = 1, .text = up ? "ArrowUp\x1f" : "ArrowDown\x1f"};
-    bn_push(e);
+    /* It also comes up: a slider says only then that the change is over. */
+    for (int down = 1; down >= 0; down--) {
+        BnEvent e = {.kind = BN_EV_KEY, .id = v->id, .a = down, .text = up ? "ArrowUp\x1f" : "ArrowDown\x1f"};
+        bn_push(e);
+    }
 }
 
 /* The characters that Windows made of a key which was used for something else. */

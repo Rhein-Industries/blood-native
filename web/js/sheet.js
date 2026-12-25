@@ -68,7 +68,8 @@ export const SHEET = `
 /* Pulled past its edge it moves, and shows no more than it did. */
 .bn-pulled { overflow: clip; }
 .bn-places { position: absolute; left: 0; top: 0; width: 0; height: 0; pointer-events: none; }
-.bn-places > i { position: absolute; left: 0; top: 0; width: 1px; height: 1px; scroll-snap-align: start; scroll-snap-stop: always; }
+.bn-places > i { position: absolute; left: 0; top: 0; width: 1px; height: 1px; scroll-snap-align: start; }
+.bn-pages > i { scroll-snap-stop: always; }
 /* The way that a view may go that stays in sight. */
 .bn-track { position: absolute; display: flex; flex-direction: column; pointer-events: none; }
 .bn-track > .bn { flex: none; pointer-events: auto; }

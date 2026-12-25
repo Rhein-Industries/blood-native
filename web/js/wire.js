@@ -213,9 +213,10 @@ export function readTouch(r) {
 export function readScroll(r) {
   const s = {
     x: r.flag(), y: r.flag(), bars: r.flag(), byUser: r.flag(), bounce: r.u8(), smooth: r.flag(), wheel: r.f32(), fling: r.f32(), inset: r.floats(4),
-    least: r.f32(), most: r.f32(), dragKeyboard: r.u8(), tapKeyboard: r.u8(), snap: 0, snapFrom: 0,
+    least: r.f32(), most: r.f32(), dragKeyboard: r.u8(), tapKeyboard: r.u8(), snap: 0, snapBy: 0, snapFrom: 0,
   }
-  if (r.left >= 8) { s.snap = r.f32(); s.snapFrom = r.f32() }
+  // Where a finger leaves it: 0 anywhere, 1 at multiples of its size, 2 at multiples of a length, so much farther.
+  if (r.left >= 9) { s.snap = r.u8(); s.snapBy = r.f32(); s.snapFrom = r.f32() }
   s.zooms = s.least !== 1 || s.most !== 1
   return s
 }

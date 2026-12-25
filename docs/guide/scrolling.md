@@ -43,7 +43,7 @@ that is left.
 | `fling` | `0.0` | how much speed a fling keeps each millisecond; `0.0` for the platform's |
 | `bar_inset` | none | keeps the bars away from the edges |
 | `zoom_min`, `zoom_max` | `1.0` | see [Zoom](#zoom) |
-| `snap`, `snap_from` | `0.0` | a finger lets it rest only at multiples of so many points, one by one. Only in browsers; `base.scroll_area` does it everywhere |
+| `snap` | `.None` | where a finger leaves it: at `.Pages`, or at `.Every` length. Only on iOS and in browsers; `base.scroll_area` does it everywhere |
 | `drag_keyboard` | `.Stays` | what a finger that scrolls does with the keyboard on the screen: `.Hides`, `.Follows` |
 | `tap_keyboard` | `.Auto` | what a tap beside the focused field does: `.Hides`, `.HidesUnlessPressed`, `.Stays` |
 
@@ -54,8 +54,8 @@ The hosts read different parts of this. What a host does not read, it does as th
 | Linux, GTK | `by_user`, `bar_inset`, the zoom |
 | Windows | `by_user`, the zoom |
 | macOS | `by_user`, `bounce`, `wheel`, `smooth_wheel`, `fling`, `bar_inset`, the zoom |
-| iOS | `by_user`, `bounce`, `fling`, `bar_inset`, `drag_keyboard` |
-| Web | all but `fling`; only it reads `snap` and `tap_keyboard` |
+| iOS | `by_user`, `bounce`, `fling`, `bar_inset`, `drag_keyboard`, `tap_keyboard`, `snap` |
+| Web | all but `fling` |
 | Android | nothing |
 
 So `by_user: false` does not stop the user from scrolling on Android. Of these hosts only the GTK one was run on its own

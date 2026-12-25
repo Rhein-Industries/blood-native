@@ -211,7 +211,7 @@ size_t bn_say_changes(const uint8_t *bytes, size_t len, uint8_t *out, size_t cap
         /* These are about no node. */
         if (code == BN_OP_KEEP_PICTURE || code == BN_OP_DROP_PICTURE || code == BN_OP_KEEP_FONT) {
             say(&o, code == BN_OP_KEEP_PICTURE ? "keep" : code == BN_OP_DROP_PICTURE ? "drop" : "font");
-            if (code == BN_OP_KEEP_FONT) say_font(&o, bn_font(&op)); else say_str(&o, "name", bn_str(&op));
+            if (code == BN_OP_KEEP_FONT) say_font(&o, bn_kept_font(&op)); else say_str(&o, "name", bn_str(&op));
             if (code == BN_OP_KEEP_PICTURE) say_picture(&o, bn_picture(&op));
             say(&o, op.bad ? " BAD\n" : bn_more(&op) ? " MORE\n" : "\n");
             continue;

@@ -895,7 +895,7 @@ public final class AppView extends ViewGroup implements Screen {
                 break;
             }
             case Wire.TITLE: Actions.title(getContext(), in.str()); break;
-            case Wire.COPY: Actions.copy(getContext(), in.str()); break;
+            case Wire.COPY: Actions.copy(getContext(), in.str(), in.more() ? in.str() : null); break;
             case Wire.PASTE: {
                 NodeView v = nodes.get(in.u64());
                 if (v != null) paste(v);

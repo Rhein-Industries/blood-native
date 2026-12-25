@@ -13,6 +13,7 @@ static struct {
     UIStatusBarStyle bar;
     UIUserInterfaceStyle style;
     UIInterfaceOrientationMask turns;    /* 0: all that the app allows */
+    NSString *language;                  /* that the app is in, or nil for the user's */
     BOOL back;                           /* only in `noted`: uikit_touch.m keeps this one */
 } asked, noted;
 
@@ -125,7 +126,7 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
     }
     void (^follow)(void) = ^{
         bn_following = YES;
-        bn_set_keyboard(height);
+        bn_set_keyboard(height, MAX(seconds.doubleValue, 0) * 1000, curve.integerValue);
         bn_run();
         bn_keyboard_covers(height);
         bn_following = NO;
@@ -168,12 +169,24 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
 
 - (UIInterfaceOrientationMask)supportedInterfaceOrientations { return asked.turns ?: [super supportedInterfaceOrientations]; }
 
+/* How the interface stands when the device is held this way: it turns against the device. One that lies flat says nothing. */
+static UIInterfaceOrientation as_held(UIDevice *device) {
+    switch (device.orientation) {
+    case UIDeviceOrientationPortrait: return UIInterfaceOrientationPortrait;
+    case UIDeviceOrientationPortraitUpsideDown: return UIInterfaceOrientationPortraitUpsideDown;
+    case UIDeviceOrientationLandscapeLeft: return UIInterfaceOrientationLandscapeRight;
+    case UIDeviceOrientationLandscapeRight: return UIInterfaceOrientationLandscapeLeft;
+    default: return UIInterfaceOrientationUnknown;
+    }
+}
+
 /* iOS turns the screen when it stands in a way that is no longer allowed, and leaves it as it is when more is
  * allowed again: that is up to this. */
 - (void)turn:(UIInterfaceOrientationMask)which {
     if (which == asked.turns) return;
     UIDevice *device = UIDevice.currentDevice;
-    UIWindowScene *scene = self.viewIfLoaded.window.windowScene;
+    UIWindow *window = self.viewIfLoaded.window;
+    UIWindowScene *scene = window.windowScene;
     if (which && !_watches) {
         _watches = YES;
         _usual = scene ? scene.effectiveGeometry.interfaceOrientation : UIInterfaceOrientationUnknown;
@@ -181,21 +194,16 @@ static double covered(CGRect window, CGRect view, CGRect frame) {
     }
     asked.turns = which;
     [self setNeedsUpdateOfSupportedInterfaceOrientations];
-    if (which || !_watches) return;
-    _watches = NO;
-    /* As the device is held, which it says only while it is asked to. One that lies flat says nothing. */
-    UIInterfaceOrientation to = _usual;
-    switch (device.orientation) {
-    case UIDeviceOrientationPortrait: to = UIInterfaceOrientationPortrait; break;
-    case UIDeviceOrientationPortraitUpsideDown: to = UIInterfaceOrientationPortraitUpsideDown; break;
-    /* The interface turns against the device. */
-    case UIDeviceOrientationLandscapeLeft: to = UIInterfaceOrientationLandscapeRight; break;
-    case UIDeviceOrientationLandscapeRight: to = UIInterfaceOrientationLandscapeLeft; break;
-    default: break;
+    /* The device says it only while it is asked to. */
+    UIInterfaceOrientation to = as_held(device);
+    if (!which) {
+        if (to == UIInterfaceOrientationUnknown) to = _usual;
+        if (_watches) [device endGeneratingDeviceOrientationNotifications];
+        _watches = NO;
     }
-    [device endGeneratingDeviceOrientationNotifications];
     UIInterfaceOrientationMask one = (UIInterfaceOrientationMask)1 << to;
-    if (to == UIInterfaceOrientationUnknown || !scene || !(self.supportedInterfaceOrientations & one) || scene.effectiveGeometry.interfaceOrientation == to) return;
+    /* The screen of an app around this one turns as that says. */
+    if (to == UIInterfaceOrientationUnknown || !scene || window.rootViewController != self || !(self.supportedInterfaceOrientations & one) || scene.effectiveGeometry.interfaceOrientation == to) return;
     UIWindowSceneGeometryPreferencesIOS *want = [[UIWindowSceneGeometryPreferencesIOS alloc] initWithInterfaceOrientations:one];
     [scene requestGeometryUpdateWithPreferences:want errorHandler:^(NSError *e) { (void)e; /* it stays as it is */ }];
 }
@@ -206,6 +214,7 @@ void bn_nothing_asked(void) {
     bn_set_status_bar(0, NO, NO);
     bn_set_appearance(0);
     bn_set_orientations(0);
+    bn_set_language(nil);
 }
 
 void bn_note_asked(void) {
@@ -219,7 +228,14 @@ void bn_asked_as_noted(void) {
     if (asked.style != noted.style) [shown dress:noted.style];
     [shown turn:noted.turns];
     if (bn_wants_back() != noted.back) bn_want_back(noted.back);
+    bn_set_language(noted.language);
 }
+
+void bn_set_language(NSString *tag) {
+    asked.language = tag.length ? tag : nil;
+    bn_words_changed();
+}
+NSString *bn_language(void) { return asked.language ?: NSBundle.mainBundle.preferredLocalizations.firstObject; }
 
 void bn_set_title(NSString *s) { bn_stage.window.windowScene.title = s; }
 void bn_set_fullscreen(BOOL on) { [shown fill:on]; }

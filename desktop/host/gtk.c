@@ -627,7 +627,7 @@ static void apply(BnIn *in, uint8_t op) {
     }
     case BN_OP_WINDOW: { uint8_t flags = bn_u8(in); float w = bn_f32(in), h = bn_f32(in); if (in->bad) break; bn_window_options(flags, w, h); bn_push_env(); break; }
     case BN_OP_FONT: { char *path = bn_dup(bn_str(in)); if (!in->bad && bn_add_font(path)) fonts_added = TRUE; g_free(path); break; }
-    case BN_OP_KEEP_FONT: { BnFont f = bn_font(in); if (!in->bad && bn_keep_font(f)) fonts_added = TRUE; break; }
+    case BN_OP_KEEP_FONT: { BnFont f = bn_kept_font(in); if (!in->bad && bn_keep_font(f)) fonts_added = TRUE; break; }
     case BN_OP_KEEP_PICTURE: { BnStr name = bn_str(in); BnPicture p = bn_picture(in); if (!in->bad) bn_keep_picture(name, p); break; }
     case BN_OP_DROP_PICTURE: { BnStr name = bn_str(in); if (!in->bad) bn_drop_picture(name); break; }
     case BN_OP_SNAPSHOT: { float scale = bn_f32(in); if (v && !in->bad) bn_snapshot(v, scale); break; }

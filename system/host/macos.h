@@ -53,6 +53,7 @@ void sys_recent(NSString *tag, In *in);
 void sys_files_stop(void);
 /* macos_alert.m */
 void sys_alert(NSString *tag, In *in);
+void sys_alert_close(NSString *tag);
 void sys_alert_stop(void);
 /* macos_clipboard.m */
 void sys_clipboard(uint8_t kind, NSString *tag, In *in);

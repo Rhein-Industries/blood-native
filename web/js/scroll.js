@@ -284,10 +284,11 @@ export class Scrolls {
 
   /** Has the browser let `v` rest only where it snaps to, as long as a finger scrolls it. A wheel and the app go anywhere. */
   layPlaces(v) {
-    const { snap, snapFrom, x, y, byUser } = v.axes ?? {}
-    if (!(snap > 0) || !byUser) return
+    const { snap: kind, snapBy, snapFrom, x, y, byUser } = v.axes ?? {}
     const across = x && !y
     const s = v.scroller
+    const snap = kind === 1 ? (across ? s.clientWidth : s.clientHeight) : kind === 2 ? snapBy : 0
+    if (!(snap >= 1) || !byUser) return
     const most = across ? s.scrollWidth - s.clientWidth : s.scrollHeight - s.clientHeight
     const at = across ? s.scrollLeft : s.scrollTop
     if (most < 1) return
@@ -303,6 +304,8 @@ export class Scrolls {
       all.add(Math.min(most, Math.max(0, place)))
       if (place >= most) break
     }
+    // A fling goes by one page only, but over as many rows as it is fast.
+    v.places.classList.toggle('bn-pages', kind === 1)
     v.places.replaceChildren(...Array.from(all, (place) => {
       const el = document.createElement('i')
       el.style[across ? 'left' : 'top'] = `${place}px`

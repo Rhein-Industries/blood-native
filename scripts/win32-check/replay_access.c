@@ -570,7 +570,7 @@ static void said_whole(void) {
     same("what a press opens, and which one is meant", text_of(numbered(31), UIA_AriaPropertiesPropertyId), "busy=true;current=page;haspopup=menu");
     IRangeValueProvider *r = pattern(numbered(33), UIA_RangeValuePatternId);
     r->lpVtbl->SetValue(r, 6);
-    same("a range without an end can be stepped through", said(MAIN), "key #33=ArrowUp|");
+    same("a range without an end can be stepped through", said(MAIN), "key #33=ArrowUp|; key #33=ArrowUp| up");
     remove_all();
 }
 

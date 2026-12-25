@@ -60,8 +60,9 @@ The known languages are listed in `packages/editing/languages.blood`.
 | `font_size`, `line_height` | `13.0`, `20.0` |
 | `min_rows`, `max_rows` | `0`: take the room given |
 | `framed` | `true` |
-| `autofocus` | `false`. It does nothing on a touch screen. |
+| `autofocus` | `false` |
 | `bar_inset` | none |
+| `mark_width` | `3.0`, how wide the marks of `decorate` beside the numbers are |
 | `style`, `parts`, `syntax` | your look, the look of single parts, syntax colors |
 | `words` | `base.EditorWords`, what it says, for other languages |
 
@@ -69,6 +70,7 @@ The known languages are listed in `packages/editing/languages.blood`.
 
 The state has functions to read the text (`text`, `position`, `selection`, `line_count`), to change it (`insert`,
 `replace`, `set_text`, `open`, `select`, `go_to`, `run`), to search (`find`, `replace_all`, `open_search`) and to fold.
+`go_to` and `reveal` put a line in the middle, unless it shows already.
 
 Problems are marked with `diagnose`. `decorate` adds marks of the app's own, and `show_blocks` makes room between lines,
 which `base.editor_with` lets you draw in.
@@ -88,6 +90,8 @@ Some events ask the app for an answer, now or later:
 | `Propose { id, offset }` | `propose(text, id)` |
 | `Hover(range)` | `explain(range, base.EditorCard { .. })` |
 | `Link(range)` | `link(range)`, when the name leads somewhere |
+
+`HoverEnd` says that the pointer has left what the last `Hover` was about, for an app that shows something of its own.
 
 The app also hears `Changed`, `Moved`, `Scrolled`, `Folded`, `Focus`, `LineNumber`, `Accepted`, `Pasted`, `Define`, `Act`,
 `Related`, `Pressed` and `Menu`. The editor draws no context menu: on `Menu` the app shows its own.

@@ -481,10 +481,24 @@ fn Out.paint(mut o: Out, p: draw.Paint) {
 
 priv fn rule(r: draw.FillRule) -> u8 { match r { .NonZero => 0, .EvenOdd => 1 } }
 
+/// A width or an alpha that a canvas passes over, and leaves as it was. Hosts would take it for one.
+priv fn says_nothing(op: draw.Op) -> bool {
+    match op {
+        .LineWidth(x) => !(x > 0.0 && x.is_finite())
+        .Alpha(x) => !(x >= 0.0 && x <= 1.0)
+        _ => false
+    }
+}
+
 /// Operations are numbered from 1 in the order of `draw.Op`, with those on paths from 40.
 fn Out.drawing(mut o: Out, d: draw.Drawing) {
-    o.u32(d.ops.len().to_u32())
+    // A round rectangle with large corners goes out as several operations, so they are counted as they go.
+    let count = o.b.len()
+    o.u32(0)
+    let n: u64 = 0
     for op in d.ops {
+        if says_nothing(op) { continue }
+        n += 1
         match op {
             .Save => o.u8(1)
             .Restore => o.u8(2)
@@ -493,6 +507,7 @@ fn Out.drawing(mut o: Out, d: draw.Drawing) {
             .Rotate(a) => { o.u8(5); o.f32(a) }
             .Transform(m) => { o.u8(6); o.f32(m.a); o.f32(m.b); o.f32(m.c); o.f32(m.d); o.f32(m.e); o.f32(m.f) }
             .Begin => o.u8(7)
+            .Path(.RoundRect { x, y, w, h, radius }) => n += o.round_rect(x, y, w, h, radius) - 1
             .Path(p) => o.path(p)
             .Fill(r) => { o.u8(8); o.u8(rule(r)) }
             .Stroke => o.u8(9)
@@ -513,7 +528,8 @@ fn Out.drawing(mut o: Out, d: draw.Drawing) {
             }
             .Alpha(x) => { o.u8(21); o.f32(x) }
             .BlendWith(b) => { o.u8(22); o.u8(blend_code(b)) }
-            .Shadow { x, y, blur, color } => { o.u8(23); o.f32(x); o.f32(y); o.f32(blur); o.color(color) }
+            // As on a canvas, one that is neither moved nor blurred is none.
+            .Shadow { x, y, blur, color } => { o.u8(23); o.f32(x); o.f32(y); o.f32(blur); o.color(if blur > 0.0 || x != 0.0 || y != 0.0 { color } else { style.Color.clear() }) }
             // The hosts would take a color of the font over the paint that the text is filled with.
             .Font(t) => { o.u8(24); o.text_style(style.TextStyle { color: style.Color {}, ..t.clone() }) }
             .Align { x, y } => {
@@ -525,6 +541,35 @@ fn Out.drawing(mut o: Out, d: draw.Drawing) {
             .Image { uri, src, dst } => { o.u8(27); o.rect(src); o.rect(dst); o.text(uri) }
         }
     }
+    o.b.put_u32_le(count, n.to_u32())
+}
+
+priv fn radius_of(r: f64) -> f64 { if r > 0.0 && r.is_finite() { r } else { 0.0 } }
+
+/// `roundRect` as a canvas draws it: radii that are too large for a side shrink all corners alike, and a box
+/// of less than no width or height is mirrored. Hosts only cut a radius to half the shorter side, so one with
+/// larger corners goes out as a path. Returns how many operations it wrote.
+fn Out.round_rect(mut o: Out, x: f64, y: f64, w: f64, h: f64, radius: style.Corners) -> u64 {
+    let (x, y, w, h) = (x, y, w, h)
+    let (tl, tr, br, bl) = (radius_of(radius.tl), radius_of(radius.tr), radius_of(radius.br), radius_of(radius.bl))
+    if w < 0.0 { x += w; w = -w; let c = (tr, tl, bl, br); tl = c.0; tr = c.1; br = c.2; bl = c.3 }
+    if h < 0.0 { y += h; h = -h; let c = (bl, br, tr, tl); tl = c.0; tr = c.1; br = c.2; bl = c.3 }
+    let scale: f64 = 1.0
+    for (along, side) in [(tl + tr, w), (bl + br, w), (tl + bl, h), (tr + br, h)] { if along > side { scale = scale.min(side / along) } }
+    tl *= scale; tr *= scale; br *= scale; bl *= scale
+    let half = w.min(h) / 2.0
+    if tl <= half && tr <= half && br <= half && bl <= half {
+        o.path(.RoundRect { x, y, w, h, radius: style.Corners { tl, tr, br, bl } })
+        return 1
+    }
+    let quarter = std.f64.PI / 2.0
+    o.path(.Move { x: x + tl, y })
+    let corners: Vec<(f64, f64, f64, f64)> = [(x + w - tr, y + tr, tr, 3.0), (x + w - br, y + h - br, br, 0.0), (x + bl, y + h - bl, bl, 1.0), (x + tl, y + tl, tl, 2.0)]
+    for (cx, cy, r, from) in corners {
+        o.path(.Arc { x: cx, y: cy, radius: r, start: from * quarter, end: (from + 1.0) * quarter, ccw: false })
+    }
+    o.path(.Close)
+    6
 }
 
 fn Out.path(mut o: Out, p: draw.PathOp) {

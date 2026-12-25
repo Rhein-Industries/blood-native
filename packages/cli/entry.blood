@@ -11,8 +11,9 @@
 /// - `do_job(move job: Job, mut t: work.Task<Msg>) -> Msg`: does what takes long on other threads, once `on` has asked
 ///   for it with `work.start`. Only a desktop does it yet, and only for apps in blood-native's own workspace.
 ///
-/// `draw` and `on` may need `app.About`. On a desktop and in the terminal they may need the services of `std`
-/// too, such as `std.sys.Fs`, and with `on needs { web.Page }` the app is for the web only.
+/// `start`, `draw` and `on` may need `app.About`, `app.Storage` and `std.Log`, which are there on every platform, and `do_job`
+/// the same. On a desktop and in the terminal they may need the services of `std` too, such as `std.sys.Fs`, and with
+/// `on needs { web.Page }` the app is for the web only.
 namespace blood_native
 
 /// The folder of the programs, in the app's own.
@@ -174,16 +175,16 @@ fn Project.entry_package(p: Project, parts: Parts, platform: Platform) -> str {
     let caps = p.manifest.caps.clone()
     for d in p.manifest.deps { if !d.for_tests { for x in d.caps { if !caps.contains(x) { caps.push(x.clone()) } } } }
     let allowed = if caps.is_empty() { "" } else { ", caps: [${std.text.join(caps.map { x => ".$x" }, ", ")}]" }
-    let lines: Vec<str> = ["Dep { name: ${quote_blood(p.manifest.name)}$allowed$c }", dependency_line("app", origin), dependency_line("native", origin), dependency_line(host_of(platform), origin)]
+    let lines: Vec<str> = ["Dep { name: ${quote_blood(p.manifest.name)}$allowed$c }", dependency_line("app", origin), dependency_line("appdata", origin), dependency_line("native", origin), dependency_line(host_of(platform), origin)]
     // Work beside the window takes threads and the time. What the work itself may do, the app has said.
     if parts.job {
-        lines[3] = lines[3].replace(", allow_ffi: true", ", caps: [.Clock, .Env, .Scheduler], allow_ffi: true")
+        lines[4] = lines[4].replace(", allow_ffi: true", ", caps: [.Clock, .Env, .Scheduler], allow_ffi: true")
         lines.push(p.allowed_line("work", origin))
     }
     let ffi = match platform {
-        .Desktop => ""
+        .Desktop => { lines.push(dependency_line("system", origin)); "" }
         .Terminal => { lines.push("Dep { name: \"terminal\", source: .Blood, caps: [.Env], allow_ffi: true }"); "    ffi: Ffi {}\n" }
-        .Web => "    ffi: Ffi { symbols: [\"bn_start\", \"bn_step\"] }\n"
+        .Web => { lines.push(dependency_line("web_app", origin)); "    ffi: Ffi { symbols: [\"bn_start\", \"bn_step\"] }\n" }
         .Android => "    ffi: Ffi { symbols: [\"bn_*\", \"JNI_OnLoad\"] }\n"
         .Ios => "    ffi: Ffi { symbols: [\"bn_*\"] }\n"
     }
@@ -220,44 +221,82 @@ fn Project.entry_code(p: Project, parts: Parts, platform: Platform) -> str needs
     let again = if parts.restore { "if saved.is_empty() { $start } else { ${ns}.restore(std.text.from_utf8_lossy(saved)) }" } else { start.clone() }
     let shown = "app.Running<${ns}.State>"
     let kinds = "<$shown, ${ns}.Msg>"
-    let draw = "{ s, mut v => provide { app.Known(s.about) } { s.about.draw(mut v) { mut v => ${ns}.draw(s.state, mut v) } } }"
-    let on = "{ mut s, move m, mut cx => provide { app.Known(s.about) } { ${ns}.on(mut s.state, move m, mut cx) } }"
-    let (run, more, job) = if parts.job {
-        ("run_working<$shown, ${ns}.Msg, ${ns}.Job>", ", desktop.Bell, std.tasks.PoolTasks", ",\n            { move j, mut t => ${ns}.do_job(move j, mut t) }")
-    } else { ("run$kinds", "", "") }
+    // Around the app stand its settings, its storage and its log, which its `start`, its `draw` and its `on` may use.
+    let (kept, logged) = match platform { .Web => ("web_app.Kept", "web_app.Logged"), .Android | .Ios => ("app.KeptBy(s.run)", "app.LoggedBy(s.run)"), _ => ("app.Kept(run.share())", "app.Logged(run.share())") }
+    let around = if platform is .Android | .Ios { "app.Known(s.about), $kept, $logged" } else { "app.Known(s.about)" }
+    let draw = "{ s, mut v => provide { $around } { s.about.draw(mut v) { mut v => ${ns}.draw(s.state, mut v) } } }"
+    let on = "{ mut s, move m, mut cx => provide { $around } { ${ns}.on(mut s.state, move m, mut cx) } }"
+    let (run, job) = if parts.job {
+        ("run_working_in<$shown, ${ns}.Msg, ${ns}.Job>", ",\n                        { move j, mut t => ${ns}.do_job(move j, mut t) }")
+    } else { ("run_in$kinds", "") }
     let code = match platform {
         .Desktop => """
 
             pub fn main() -> u8 {
-                provide { std.sys.Host, desktop.Host$more } {
+                provide { std.sys.Host, std.tasks.PoolTasks, desktop.Host, desktop.Bell, system.Backend, app.Machine, app.SystemLog } {
                     let about = settings()
-                    desktop.$run(about.title(), about.window.width, about.window.height, $shown { state: $start, about },
-                        $draw,
-                        $on$job)
+                    let run = app.Run.start(mut about)
+                    let whole = system.App {
+                        id: about.id.clone(), name: about.name.clone(), title: about.title(), width: about.window.width, height: about.window.height, single: about.single_instance
+                        schemes: about.links.schemes().to_vec(), web_links: about.links.web().to_vec(), opens: about.file_types.clone()
+                    }
+                    let code = scope {
+                        let keeper = fork { run.keep_up({ => desktop.Bell.post(app.NEWS, []) }) }
+                        let reader = fork { run.read_files({ answer => desktop.Bell.post(appdata.FILES, answer) }) }
+                        let code = provide { app.Known(about), $kept, $logged, desktop.Alone, app.Beside(run), system.NoProvider } {
+                            system.$run(whole, $shown { state: $start, about: about.clone() },
+                                $draw,
+                                $on$job)
+                        }
+                        run.finish()
+                        std.tasks.Task.join_ok(move keeper)
+                        std.tasks.Task.join_ok(move reader)
+                        code
+                    }
+                    run.close()
+                    code
                 }
             }
             """
         .Terminal => """
 
             pub fn main() -> u8 {
-                provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, console.ErrorPipe } {
+                provide { std.sys.Host, std.os.Libc, std.os.ExitCleanup, std.tasks.PoolTasks, terminal.HostSys, console.ErrorPipe, app.Quiet } {
                     let about = settings()
-                    console.run$kinds(about.title(), $shown { state: $start, about },
-                        $draw,
-                        $on)
+                    let run = app.Run.start(mut about)
+                    let code = scope {
+                        let keeper = fork { run.keep_up({ => run.put_by(app.NEWS, []) }) }
+                        let reader = fork { run.read_files({ answer => run.put_by(appdata.FILES, answer) }) }
+                        let code = provide { app.Known(about), $kept, $logged, console.Alone, app.Within(run) } {
+                            console.run_in$kinds(about.title(), $shown { state: $start, about: about.clone() },
+                                $draw,
+                                $on, console.Options { log: app.About.log_file() ?? "" })
+                        }
+                        run.finish()
+                        std.tasks.Task.join_ok(move keeper)
+                        std.tasks.Task.join_ok(move reader)
+                        code
+                    }
+                    run.close()
+                    code
                 }
             }
             """
         .Web => """
 
             @export("bn_start")
-            pub fn start() -> u64 needs { web.Page } { web.start$kinds($shown { state: $start, about: settings() }) }
+            pub fn start() -> u64 needs { web.Page } {
+                let about = settings()
+                provide { app.Known(about), $kept, $logged } { web.start$kinds($shown { state: $start, about: about.clone() }) }
+            }
 
             @export("bn_step")
             pub fn step(handle: u64, event: [u8], now: f64) needs { web.Page } {
-                web.step$kinds(handle, event, now,
-                    $draw,
-                    $on)
+                provide { $kept, $logged } {
+                    web.step$kinds(handle, event, now,
+                        $draw,
+                        $on)
+                }
             }
             """
         .Android | .Ios => {
@@ -266,16 +305,30 @@ fn Project.entry_code(p: Project, parts: Parts, platform: Platform) -> str needs
             let saved = if parts.restore { "saved" } else { "_saved" }
             let kept = if parts.save { "${ns}.save(s.state)" } else { "\"\"" }
             let whose = if parts.save { "s" } else { "_s" }
+            // Files on Android can be in the package of the app or in another app, which only Java reaches.
+            let step = if platform == .Android {
+                "android.step$kinds(handle, event, now,\n            $draw,\n            $on)"
+            } else {
+                "provide { mobile.Alone, mobile.Reads } {\n            mobile.step_in$kinds(handle, event, now,\n                $draw,\n                $on)\n        }"
+            }
             """
 
+                /// What stands around the app here.
+                priv layer System = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, app.Machine, app.SystemLog }
+
                 ${load}@export("bn_app_start")
-                pub fn start($saved: [u8]) -> u64 { $host.start$kinds($shown { state: $again, about: settings() }) }
+                pub fn start($saved: [u8]) -> u64 {
+                    provide { System } {
+                        let s = app.start_on_phone(settings())
+                        provide { $around } { $host.start$kinds($shown { state: $again, about: s.about.clone(), run: s.run }) }
+                    }
+                }
 
                 @export("bn_app_step")
-                pub fn step(handle: u64, event: [u8], now: f64) -> f64 needs { $host.Host } {
-                    $host.step$kinds(handle, event, now,
-                        $draw,
-                        $on)
+                pub fn step(handle: u64, event: [u8], now: f64) -> f64 {
+                    provide { System, $host.Host } {
+                        $step
+                    }
                 }
 
                 @export("bn_app_save")

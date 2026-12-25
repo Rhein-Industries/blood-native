@@ -1,12 +1,147 @@
 # Storage
 
-`appdata.Storage` keeps settings and other small values: text by key, at most 5 MiB. It is a plain value that you can
-hold in your state. `appdata.StorageFile` writes it to disk and reads it back.
-
-Nothing saves by itself. No host does it for you.
+`app.Storage` keeps settings and other small values: text by key, at most 5 MiB. The same calls work on every platform. For
+more there is a database.
 
 ## A first sample
 
+An app that [`blood-native`](command-line.md) made has the storage around it. Ask for it with `needs`:
+
+```blood
+@derive(Copy) pub struct State { pub dark: bool = false }
+
+pub enum Msg { Dark(bool) }
+
+pub fn start() -> State needs { app.Storage } { State { dark: app.Storage.get_as<bool>("dark") ?? false } }
+
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    v.view("page", style.new().fill().pad(16.0).gap(12.0)) { mut v =>
+        base.switch(mut v, "dark", "Dark", s.dark) { on => Msg.Dark(on) }
+    }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) needs { app.Storage, std.Log } {
+    match msg { .Dark(dark) => s.dark = dark }
+    match (try app.Storage.set_as("dark", s.dark)) {
+        .Ok(_) => {}
+        .Err(e) => std.Log.warn("the setting was not kept: $e")
+    }
+}
+```
+
+`package.blood` of the app names `app`: `blood-native add app`. `start` makes the first state in place of `State {}`.
+
+## The calls
+
+| Call | What it does |
+|---|---|
+| `app.Storage.get(key)`, `keys()` | read |
+| `app.Storage.set(key, value)`, `remove(key)`, `clear()` | change; `set` fails with `appdata.StorageFull` if there is no room |
+| `app.Storage.get_as<T>(key)`, `set_as(key, value)` | the same for any value with a JSON form |
+| `app.on_stored(mut v, key) { value => … }` | in `draw`: a message when the value is another one |
+
+`get_as` returns `.None` if the key is missing or does not hold such a value. For a struct, derive `std.Json` and give new fields
+a default, or an older value no longer reads.
+
+`start`, `draw`, `on` and the jobs of [background work](../background-work.md) may all use it. A change is there at once for whoever
+asks next.
+
+## Hearing of changes
+
+`app.on_stored` sends a message when a value is another one than when it was last drawn, whoever changed it:
+
+<!-- blood: new theme -->
+```blood
+pub enum Msg { Theme(str) }
+
+pub fn watch(mut v: native.View<Msg>) needs { app.Storage } {
+    app.on_stored(mut v, "theme") { theme => Msg.Theme(theme ?? "system") }
+}
+```
+
+That can be another part of the app, a job, or the same app in a second window or browser tab. An app that was started twice looks for
+changes of the other one every second. If both changed the same key, the later change counts. With `single_instance` in
+`app.toml` there is only one, and nobody looks.
+
+## When it is written
+
+| Platform | Where | When |
+|---|---|---|
+| Linux, Windows, macOS, terminal | `storage.json` and `storage.log` in the app's data folder | soon after a change, by a thread of its own; the rest when the app ends |
+| iOS, Android | the same, in the app's private folder | at each change, without waiting for the disk |
+| Web | the browser's local storage, for this app and this address of the page | at each change |
+
+An app never waits for the disk on a computer. A program that dies loses what it changed in the last moment. If writing fails,
+the values stay in memory, the log says why, and it is tried again.
+
+On a phone a change is safe when the app is ended, but not if the power goes in the next seconds. A browser may have
+less room, or none in a private window: then `set` fails.
+
+This was run on Linux, in the terminal, and in Chromium. The files were tried under Wine. It was never run on a Mac or a phone.
+
+## In a test
+
+`app.InMemory` is a storage that nobody writes to a disk, with the values that it starts with:
+
+<!-- blood: new tested -->
+```blood
+@derive(Copy) pub struct State { pub dark: bool = false }
+
+pub fn start() -> State needs { app.Storage } { State { dark: app.Storage.get_as<bool>("dark") ?? false } }
+
+test "the app starts as the user left it" (_seed: u64) {
+    provide { app.InMemory([("dark", "true")]) } { assert start().dark }
+}
+```
+
+## The app's folders
+
+`app.About.settings().folders()` tells the folders of the app on a computer, in the terminal and on a phone: `data` for what it must
+not lose, `cache` for what it can make again, `logs`. It needs `std.sys.Env`. They need not exist yet.
+
+| Platform | `data` | `cache` |
+|---|---|---|
+| Linux | `$XDG_DATA_HOME`, else `~/.local/share` | `$XDG_CACHE_HOME`, else `~/.cache` |
+| macOS, iOS | `~/Library/Application Support` | `~/Library/Caches` |
+| Windows | `%APPDATA%` | `%LOCALAPPDATA%` |
+| Android | the folder that the host puts into `$XDG_DATA_HOME` | the one in `$XDG_CACHE_HOME` |
+| Web | none | none |
+
+The app's id is the last folder. `data_dir` and `log_dir` in `app.toml` name other places: absolute, or `${homeDir}/...`.
+Without an `id` in `app.toml` nothing is written, and the storage lasts as long as the app runs.
+
+## A database
+
+For thousands of records, or to search in them, keep a database in the data folder. Blood's own package `bsqlite` reads and writes the
+files of SQLite 3 without any C:
+
+<!-- blood: needs Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] } -->
+<!-- blood: new database -->
+```blood
+/// The notes that have `word` in them, from a database that is made if it is not there.
+pub fn find_notes(file: str, word: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(file)?
+    defer bsqlite.Database.close(move db)
+    let _ = db.exec("CREATE TABLE IF NOT EXISTS notes (id INTEGER PRIMARY KEY, text TEXT NOT NULL)")?
+    let like: Vec<bsqlite.OwnedVal> = [.Text("%$word%")]
+    let rows = db.query_params("SELECT text FROM notes WHERE text LIKE ? ORDER BY id", like.view_of())?
+    [r[0].show() for r in rows.rows]
+}
+```
+
+Call it in a [job](../background-work.md), as a query can take long. Bind values with `?` and never write them into the SQL. What of
+SQLite is missing is in the package's own README: `WITH RECURSIVE` and `ATTACH`, for example. On Windows only one program can have the
+file open for writing. It does not work in a browser, which has no files for it.
+
+## Without `blood-native`
+
+A program that starts its app itself has two ways:
+
+- `app.Run` does all of the above: the head of `app/run.blood` shows the `main`.
+- `appdata.Storage` and `appdata.StorageFile` are the parts it is made of. `Storage` is a plain value for your state, and
+  `StorageFile` writes it when you say so, in the thread that says so:
+
+<!-- blood: new parts -->
 ```blood
 test "a value is kept and read back" (_seed: u64) {
     provide { std.sys.MemFs } {
@@ -20,132 +155,29 @@ test "a value is kept and read back" (_seed: u64) {
 }
 ```
 
-`std.sys.MemFs` keeps the files of a test in memory.
-
-## Where the files go
-
-`appdata.AppDirs.of` gives the folders of an app:
-
-```blood
-pub fn notes_folder() -> Option<str> needs { std.sys.Env } {
-    let dirs = appdata.AppDirs.of("com.example.Notes", appdata.Platform.host())?
-    .Some(dirs.data.clone())
-}
-```
-
-`AppDirs` has `data`, `cache` and `logs`. It is `.None` where the system has no folder for apps.
-
-| Platform | `data` | `cache` |
-|---|---|---|
-| Linux | `$XDG_DATA_HOME`, else `~/.local/share` | `$XDG_CACHE_HOME`, else `~/.cache` |
-| macOS, iOS | `~/Library/Application Support` | `~/Library/Caches` |
-| Windows | `%APPDATA%` | `%LOCALAPPDATA%` |
-| Android | the folder that the host puts into `$XDG_DATA_HOME` | the one in `$XDG_CACHE_HOME` |
-| Web | none | none |
-
-The app's id is added as the last folder. `logs` is inside `data`. On a phone pass `.Ios` or `.Android`:
-`Platform.host()` cannot tell them from macOS and Linux.
-
-## In an app
-
-Open the storage in `main`, keep it and its file in the state, and save in `on` after a change:
-
-<!-- blood: new app -->
-```blood
-pub struct State { pub storage: appdata.Storage, pub file: appdata.StorageFile, pub dark: bool, pub problem: str = "" }
-
-pub enum Msg { Dark(bool) }
-
-pub fn draw(s: State, mut v: native.View<Msg>) {
-    v.view("page", style.new().fill().pad(16.0).gap(12.0)) { mut v =>
-        base.switch(mut v, "dark", "Dark", s.dark) { on => Msg.Dark(on) }
-        if !s.problem.is_empty() { v.text("problem", s.problem) }
-    }
-}
-
-pub fn on(mut s: State, move msg: Msg, mut _cx: native.Cx<Msg>) needs { std.sys.Fs } {
-    match msg { .Dark(dark) => s.dark = dark }
-    try {
-        s.storage.set_as("dark", s.dark)?
-        s.file.save(mut s.storage)?
-    } catch {
-        appdata.StorageFull.OverQuota { .. } => s.problem = "too large"
-        appdata.StorageFull.Refused { .. } => s.problem = "refused"
-        e => s.problem = "$e"
-    }
-}
-
-pub fn main() -> u8 {
-    provide { desktop.Host, desktop.Bell, std.sys.Host } {
-        let dirs = appdata.AppDirs.of("com.example.Notes", appdata.Platform.host()) ?? return 1
-        let opened = appdata.StorageFile.open(dirs.data)
-        if opened.trouble is .Some(t) { std.sys.Stdio.eprintln("$t") }
-        let dark = opened.storage.get_as<bool>("dark") ?? false
-        let appdata.KeptStorage { storage, file, .. } = move opened
-        desktop.run<State, Msg>("Notes", 320.0, 200.0, State { storage: move storage, file: move file, dark }, draw, on)
-    }
-}
-```
-
-A save adds one line to a log and flushes it to disk. That is short for a few settings, so `on` may do it. It runs on the
-window's thread: do not save a large value on each letter.
-
-Keep to one `StorageFile` for a folder. Do not open the folder again in a job while the app has it open.
-
-An `on` with `needs` does not fit the `App` trait of `rig`, whose `on` asks for nothing. Keep the part that you want to test in a
-function without `needs`.
-
-`get_as` returns `.None` if the key is missing or does not hold such a value. For a struct, derive `std.Json` and give
-new fields a default, or an older value no longer reads.
-
-## `Storage`
-
-| Function | What it does |
-|---|---|
-| `get(key)`, `has(key)`, `keys()`, `entries()` | read |
-| `set(key, value)`, `remove(key)`, `clear()` | change; `set` fails with `appdata.StorageFull` over the quota |
-| `get_as<T>(key)`, `set_as(key, value)` | the same for a JSON value |
-| `has_unsaved()`, `take_unsaved()` | the changes that were not written yet |
-| `watch()`, `heard(watcher)` | several parts of an app hear of each other's changes |
-
-`appdata.Storage.new(quota)` and `StorageFile.open(folder, quota)` set another limit than `appdata.STORAGE_QUOTA`.
-
-## What is on disk
-
-`StorageFile` writes two files in its folder: `storage.json`, a JSON object of strings that is only ever replaced
-whole, and `storage.log`, the changes since. A program that dies in the middle of a write loses at most that write.
-`save` adds to the log, and writes `storage.json` anew once the log has grown. `close` saves and folds the log into
-`storage.json`.
-
-`open` does not fail. Look at `trouble`:
+`appdata.AppDirs.of(id, appdata.Platform.host())` gives the folders. `open` does not fail. Look at its `trouble`:
 
 - `SetAside`: the file was damaged. It is now `storage.json.corrupt`, and the app starts empty.
 - `OnlyMemory`: the files could not be read or set aside. They are never written, and what the app keeps lasts only as
-  long as it runs. Tell the user.
+  long as it runs.
 
-## In the browser
+`app.Run` writes both into the log.
 
-There are no files. `web.saved`, `web.save` and `web.erase` keep values in the browser, for this app and this address:
-
-<!-- blood: new browser -->
-```blood
-pub fn remember(name: str) -> bool needs { web.Page } { web.save("name", name) }
-
-pub fn recall() -> Option<str> needs { web.Page } { web.saved("name") }
-```
-
-`save` returns `false` if the browser did not keep the value. Most browsers stop at 5 MB. For more there are the
-private files of the app, with `web.write_file` and `web.read_file`.
+`storage.json` is a JSON object of strings that is only ever replaced whole, and `storage.log` has the changes since. A program
+that dies in the middle of a write loses at most that write. `storage.lock` is empty: programs that share the folder take
+turns with it.
 
 ## Other things that are kept
 
 - The size and place of the window: `system.run` does that, unless `keeps_window` of `system.App` is off.
 - What a user is in the middle of on a phone: see the notes for [iOS](../../mobile/ios/README.md) and
   [Android](../../mobile/android/README.md).
+- Larger things in a browser: the private files of the app, with `web.write_file` and `web.read_file`.
 
 ## Traps
 
 - There is no store for secrets. Nothing here uses the keychain or the secret service of a system. `storage.json` is
   readable text.
-- Do not call `open` or `save` in `draw`, which runs often.
-- `set` on a `Storage` changes memory only. Call `save`.
+- When a mistake in the code ends a step on a phone, the state goes back to what it was before. What the step put into the
+  storage stays.
+- Do not write at each letter that a user types if the value is long: all of it is written each time.

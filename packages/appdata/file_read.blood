@@ -1,0 +1,136 @@
+/// Reading a file wherever the app runs: what an app asks of its host, and what the host answers. The package
+/// `app` has the calls for apps, `app.read_file` and `app.on_file`.
+///
+/// Both go as posts to and from [[FILES]]. A number has four bytes and a size eight, the lowest first, and a text
+/// stands behind its length:
+///
+/// - The question: the name that the app gave it, the size that is too much, the address.
+/// - The answer: a byte with a [[FileProblem]] or `0`, the name, and the file's bytes or a text that says what went
+///   wrong.
+namespace appdata
+
+/// The name of the posts.
+pub const FILES: str = "app.files"
+
+/// How much is read unless the app says otherwise.
+pub const FILE_MOST: u64 = 64 * 1024 * 1024
+
+/// A question for the host.
+@derive(Eq, Show) pub struct FileRead {
+    /// The app's own, for the answer.
+    pub name: str
+    /// A larger file is not read.
+    pub most: u64 = FILE_MOST
+    /// A path, or whatever else the platform has for a file: `blob:` in a browser, `asset:` and `content:` on Android.
+    pub address: str
+}
+
+/// Why a file was not read.
+@derive(Eq) pub enum FileProblem {
+    /// Nothing is there, or no file.
+    NotFound
+    /// The system does not let the app read it.
+    Denied
+    TooLarge
+    /// Anything else, in words.
+    Failed(str)
+}
+
+impl Show for FileProblem {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .NotFound => s.push("there is no such file"),
+            .Denied => s.push("the system does not let the app read the file"),
+            .TooLarge => s.push("the file is too large"),
+            .Failed(why) => s.push(if why.is_empty() { "the file could not be read" } else { why }),
+        }
+    }
+}
+
+/// What came of a question.
+@derive(Eq) pub struct FileContents { pub name: str, pub result: Result<Vec<u8>, FileProblem> }
+
+pub fn FileRead.encode(q: FileRead) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    put_sized(mut out, q.name)
+    out.push_u64_le(q.most)
+    out.push_str(q.address)
+    out.into_vec()
+}
+
+/// `.None` for bytes that are no question.
+pub fn FileRead.decode(bytes: [u8]) -> Option<FileRead> {
+    let (name, at) = sized_at(bytes, 0)?
+    if at + 8 > bytes.len() { return .None }
+    .Some(FileRead { name, most: std.bytes.load_u64_le(bytes, at), address: std.text.from_utf8_lossy(bytes[at + 8..bytes.len()]) })
+}
+
+pub fn FileContents.encode(a: FileContents) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    match a.result {
+        .Ok(bytes) => {
+            out.push_byte(0)
+            put_sized(mut out, a.name)
+            out.push_bytes(bytes)
+        },
+        .Err(problem) => {
+            out.push_byte(match problem { .NotFound => 1, .Denied => 2, .TooLarge => 3, .Failed(_) => 4 })
+            put_sized(mut out, a.name)
+            if problem is .Failed(why) { out.push_str(why) }
+        },
+    }
+    out.into_vec()
+}
+
+/// `.None` for bytes that are no answer.
+pub fn FileContents.decode(bytes: [u8]) -> Option<FileContents> {
+    if bytes.is_empty() { return .None }
+    let (name, at) = sized_at(bytes, 1)?
+    let rest = bytes[at..bytes.len()]
+    let result: Result<Vec<u8>, FileProblem> = match bytes[0] {
+        0 => .Ok(rest.to_vec()),
+        1 => .Err(.NotFound),
+        2 => .Err(.Denied),
+        3 => .Err(.TooLarge),
+        4 => .Err(.Failed(std.text.from_utf8_lossy(rest))),
+        _ => return .None,
+    }
+    .Some(FileContents { name, result: move result })
+}
+
+/// Reads the file at a path as a question asks, for hosts whose files have paths. This waits for the disk.
+pub fn FileRead.answer(q: FileRead) -> FileContents needs { std.sys.Fs } { FileContents { name: q.name.clone(), result: read_at_most(q.address, q.most) } }
+
+priv fn read_at_most(path: str, most: u64) -> Result<Vec<u8>, FileProblem> needs { std.sys.Fs } {
+    try {
+        // Without waiting: a pipe that nobody writes to would hold it up for ever.
+        let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let st = std.sys.Fs.stat_fd(fd)?
+        if !(st.kind is .File) { return .Err(if st.kind is .Dir { .Failed("this is a folder") } else { .NotFound }) }
+        if st.len > most { return .Err(.TooLarge) }
+        let out = std.bytes.Bytes.new()
+        // Some files do not know how long they are, and others grow.
+        while true {
+            let n = std.sys.Fs.read_some_max(fd, mut out, std.num.min<u64>(1024 * 1024, std.num.min(most, 1 << 40) - out.len() + 1))?
+            if n == 0 { break }
+            if out.len() > most { return .Err(.TooLarge) }
+        }
+        .Ok(out.into_vec())
+    } catch {
+        std.sys.IoError { kind, .. } => .Err(match kind { .NotFound => .NotFound, .Denied => .Denied, .IsDir => .Failed("this is a folder"), other => .Failed("$other") }),
+    }
+}
+
+priv fn put_sized(mut out: std.bytes.Bytes, text: str) {
+    out.push_u32_le(text.len().to_u32())
+    out.push_str(text)
+}
+
+/// The text at `at`, and where it ends.
+priv fn sized_at(bytes: [u8], at: u64) -> Option<(str, u64)> {
+    if at + 4 > bytes.len() { return .None }
+    let to = at + 4 + std.bytes.load_u32_le(bytes, at).to_u64()
+    if to > bytes.len() { return .None }
+    .Some((std.text.from_utf8_lossy(bytes[at + 4..to]), to))
+}

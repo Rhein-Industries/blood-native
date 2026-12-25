@@ -8,8 +8,12 @@ namespace appdata
 /// is one change. So a small change costs its own line, not a rewrite of everything, and a program
 /// that dies in the middle of a write loses at most that write.
 ///
-/// One program keeps one `StorageFile` for a folder. It saves when it has handled its events, and
-/// closes it before it ends:
+/// A program keeps one `StorageFile` for a folder. It saves when it has handled its events, and
+/// closes it before it ends. Several programs may have the same folder, as when an app was started
+/// twice: they take turns with a lock on `storage.lock`, each save first takes in what the others
+/// wrote, and the later change of a key counts.
+///
+/// An app that `blood-native` makes has all of this done for it: see `app.Storage`.
 ///
 ///     let kept = appdata.StorageFile.open(dirs.data)
 ///     kept.storage.set("theme", "dark")?
@@ -26,6 +30,21 @@ pub struct StorageFile {
     /// A write failed: the file is written whole next.
     priv behind: bool = false
     priv only_memory: bool = false
+    /// How the files were when this program last read or wrote them.
+    priv seen: Seen = Seen {}
+}
+
+/// What tells whether somebody else wrote the files since.
+@derive(Copy, Eq)
+priv struct Seen { len: u64 = 0, inode: u64 = 0, time: i64 = 0, log_len: u64 = 0, log_inode: u64 = 0 }
+
+/// What [[StorageFile.prepare]] took out of a storage for [[StorageFile.write]].
+pub struct StorageWrite {
+    /// What changed. Give it to [[Storage.put_back]] if it could not be written.
+    pub changes: Vec<StorageChange>
+    /// All entries, if the file is to be written anew.
+    priv whole: Option<Vec<u8>> = .None
+    priv lines: Vec<u8> = []
 }
 
 /// What [[StorageFile.open]] found.
@@ -62,6 +81,9 @@ pub fn StorageFile.open(dir: str, quota: u64 = STORAGE_QUOTA) -> KeptStorage nee
     let file = StorageFile { dir: dir.clone(), mark: mark_of(b"") }
     let trouble: Option<StorageTrouble> = .None
     let entries: Vec<(str, str)> = []
+    // Without a folder there is nothing to read, and none is made for it.
+    let turn = if (std.sys.Fs.exists(dir) ?? false) { file.take_turn() } else { Option<std.os.Fd>.None }
+    file.seen = see(file)
     try {
         let read = read_kept(file)?
         file.mark = read.mark
@@ -85,25 +107,132 @@ pub fn StorageFile.open(dir: str, quota: u64 = STORAGE_QUOTA) -> KeptStorage nee
             }
         },
     }
+    end_turn(move turn)
     KeptStorage { storage: Storage.of(entries, quota), file, trouble }
 }
 
-/// Keeps what changed since the last save. When it fails, the entries stay in `storage` and the
-/// next save writes all of them, so a later save makes up for it.
+/// How the files are now.
+priv fn see(f: StorageFile) -> Seen needs { std.sys.Fs } {
+    let out = Seen {}
+    if (try std.sys.Fs.stat(f.path())) is .Ok(st) { out.len = st.len; out.inode = st.inode; out.time = st.modified.ns }
+    if (try std.sys.Fs.stat(f.log())) is .Ok(st) { out.log_len = st.len; out.log_inode = st.inode }
+    out
+}
+
+/// Waits until no other program is at the files. `.None` where the folder is not there or the system
+/// has no locks for it: then it goes without.
+priv fn StorageFile.take_turn(f: StorageFile) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let opened: Option<std.os.Fd> = try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(in_dir(f.dir, "storage.lock")), .ReadWriteCreateNoFollow, 0o600)
+    match move opened {
+        .Some(fd) => {
+            let _ = try std.sys.Fs.lock(fd, .Exclusive)
+            .Some(move fd)
+        },
+        .None => .None,
+    }
+}
+
+/// Closing the file gives the lock back.
+priv fn end_turn(move turn: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move turn { .Some(fd) => std.sys.Fs.close_quiet(move fd), .None => {} }
+}
+
+/// Whether another program wrote to the files since this one read or wrote them. This only asks for their
+/// size and time, so it can be done often.
+pub fn StorageFile.was_changed(f: StorageFile) -> bool needs { std.sys.Fs } { !f.only_memory && see(f) != f.seen }
+
+/// Everything that is kept, if another program wrote to the files: for [[Storage.reloaded]]. `.None` if none
+/// did, and if what is there cannot be read.
+priv fn StorageFile.take_in(mut f: StorageFile) -> Option<Vec<(str, str)>> needs { std.sys.Fs } {
+    if f.only_memory { return .None }
+    let now = see(f)
+    if now == f.seen { return .None }
+    if now == (Seen {}) {
+        // No program takes both files away. Whoever did it did not mean what the app holds, which is written again.
+        f.behind = true
+        f.log_len = 0
+        return .None
+    }
+    let read = try { read_kept(f)? } catch { ReadError.Io { .. } | ReadError.Damaged { .. } => return .None }
+    f.seen = now
+    f.mark = read.mark
+    f.file_len = read.file_len
+    f.log_len = read.log_len
+    .Some(read.entries)
+}
+
+/// Keeps what changed since the last save, and takes in what another program changed, which the
+/// watchers of `storage` hear. When it fails, the entries stay in `storage` and the next save writes
+/// all of them, so a later save makes up for it.
 pub fn StorageFile.save(mut f: StorageFile, mut storage: Storage) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let changes = storage.take_unsaved()
-    if f.only_memory || (changes.is_empty() && !f.behind) { return }
+    if !storage.has_unsaved() && !f.behind && !f.was_changed() { return }
+    let turn = f.begin()
+    defer turn.end()
+    let w = f.prepare(turn, mut storage)
+    try { f.write(w)? } catch {
+        e => {
+            storage.put_back(w.changes)
+            fail e
+        },
+    }
+}
+
+/// One save at a time: while there is a turn, other programs wait with theirs. End it with
+/// [[StorageTurn.end]].
+pub linear struct StorageTurn { priv lock: Option<std.os.Fd>, priv theirs: Option<Vec<(str, str)>> }
+
+/// The first of three steps of a save, for a program that saves on a thread of its own: this one and
+/// [[StorageFile.write]] wait for the disk, and only [[StorageFile.prepare]] between them needs the
+/// storage. It reads what another program wrote.
+///
+///     let turn = file.begin()
+///     let w = file.prepare(turn, mut storage)
+///     let done = try file.write(w)
+///     turn.end()
+///     if done is .Err(_) { storage.put_back(w.changes) }
+pub fn StorageFile.begin(mut f: StorageFile) -> StorageTurn needs { std.sys.Fs } {
+    if f.only_memory { return StorageTurn { lock: .None, theirs: .None } }
+    // Where it cannot be made, writing says so.
+    let _ = try std.sys.Fs.make_dir_all(f.dir)
+    let lock = f.take_turn()
+    let theirs = f.take_in()
+    StorageTurn { lock: move lock, theirs: move theirs }
+}
+
+/// Lets the next program have its turn.
+pub fn StorageTurn.end(move turn: StorageTurn) needs { std.sys.Fs } {
+    let StorageTurn { lock, .. } = move turn
+    end_turn(move lock)
+}
+
+/// The second step: brings what another program wrote into `storage`, and takes out what is to be written.
+/// It does not wait for anything.
+pub fn StorageFile.prepare(f: StorageFile, turn: StorageTurn, mut storage: Storage) -> StorageWrite {
+    if turn.theirs is .Some(entries) { storage.reloaded(entries) }
+    let w = StorageWrite { changes: storage.take_unsaved() }
+    if f.only_memory || (w.changes.is_empty() && !f.behind) { return w }
     let lines = std.bytes.Bytes.new()
     if f.log_len == 0 { lines.push_str("[\"file\",\"${f.mark}\"]\n") }
-    for change in changes { push_change(mut lines, change) }
-    if f.behind || f.log_len + lines.len() > std.num.max(f.file_len, LOG_MIN) { return write_whole(mut f, storage)? }
-    try { append(mut f, lines)? } catch {
+    for change in w.changes { push_change(mut lines, change) }
+    if f.behind || f.log_len + lines.len() > std.num.max(f.file_len, LOG_MIN) { w.whole = .Some(all_of(storage)) } else { w.lines = lines.into_vec() }
+    w
+}
+
+/// The last step: writes it, and waits until the disk has it unless `waits` is false. Without that wait it
+/// survives the end of the program, though not of the system, which is right where a phone ends an app at
+/// any moment and the thread that draws has to write.
+pub fn StorageFile.write(mut f: StorageFile, w: StorageWrite, waits: bool = true) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        if w.whole is .Some(bytes) { write_whole(mut f, bytes)? } else if !w.lines.is_empty() { append(mut f, w.lines, waits)? } else { return }
+        f.seen = see(f)
+    } catch {
         e => {
             f.behind = true
             fail e
         },
     }
 }
+
 
 /// Whether the last save failed. Another [[StorageFile.save]] tries again.
 pub fn StorageFile.is_behind(f: StorageFile) -> bool { f.behind }
@@ -112,7 +241,18 @@ pub fn StorageFile.is_behind(f: StorageFile) -> bool { f.behind }
 /// loses nothing that was saved.
 pub fn StorageFile.close(mut f: StorageFile, mut storage: Storage) needs { std.sys.Fs } fails { std.sys.IoError } {
     f.save(mut storage)?
-    if f.log_len > 0 { write_whole(mut f, storage)? }
+    f.fold(storage)?
+}
+
+/// Puts the log's changes into the file, as [[StorageFile.close]] does, where `storage` was saved already.
+pub fn StorageFile.fold(mut f: StorageFile, storage: Storage) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if f.only_memory || f.log_len == 0 { return }
+    let lock = f.take_turn()
+    defer end_turn(move lock)
+    // Another program wrote in between: the changes stay in the log, where the next start finds them.
+    if f.was_changed() { return }
+    write_whole(mut f, all_of(storage))?
+    f.seen = see(f)
 }
 
 /// The path of `storage.json`.
@@ -216,7 +356,7 @@ priv fn push_change(mut out: std.bytes.Bytes, change: StorageChange) {
 }
 
 /// Appends whole lines to the log.
-priv fn append(mut f: StorageFile, lines: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn append(mut f: StorageFile, lines: [u8], waits: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
     let is_new = f.log_len == 0
     if is_new { std.sys.Fs.make_dir_all(f.dir)? }
     // Only the person can read it, as the file itself.
@@ -224,16 +364,15 @@ priv fn append(mut f: StorageFile, lines: std.bytes.Bytes) needs { std.sys.Fs } 
     defer std.sys.Fs.close_quiet(move fd)
     // Cuts off a change that was cut short, and a log the file no longer needs.
     if std.sys.Fs.size(fd)? != f.log_len { std.sys.Fs.truncate(fd, f.log_len)? }
-    std.sys.Fs.write_at(fd, f.log_len, lines.view_of())?
-    std.sys.Fs.sync(fd, .Ordered)?
+    std.sys.Fs.write_at(fd, f.log_len, lines)?
+    if waits { std.sys.Fs.sync(fd, .Ordered)? }
     // The name of a new file is kept with its folder.
-    if is_new { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.dir))? }
+    if is_new && waits { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(f.dir))? }
     f.log_len += lines.len()
 }
 
-/// Writes every entry to a new file that takes the place of the old one, then removes the log.
-priv fn write_whole(mut f: StorageFile, storage: Storage) needs { std.sys.Fs } fails { std.sys.IoError } {
-    f.behind = true
+/// Every entry, as the file has them.
+priv fn all_of(storage: Storage) -> Vec<u8> {
     let out = std.bytes.Bytes.with_capacity(storage.bytes() + storage.len() * 6 + 2)
     out.push_byte('{')
     let first = true
@@ -245,8 +384,13 @@ priv fn write_whole(mut f: StorageFile, storage: Storage) needs { std.sys.Fs } f
         std.json.push_str(mut out, value)
     }
     out.push_byte('}')
+    out.into_vec()
+}
+
+/// Writes `bytes` to a new file that takes the place of the old one, then removes the log.
+priv fn write_whole(mut f: StorageFile, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    f.behind = true
     std.sys.Fs.make_dir_all(f.dir)?
-    let bytes = out.into_vec()
     std.sys.Fs.write(f.path(), bytes)?
     f.behind = false
     f.mark = mark_of(bytes)

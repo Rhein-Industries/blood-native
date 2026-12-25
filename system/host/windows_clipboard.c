@@ -31,8 +31,8 @@ static BOOL open_clipboard(const char *tag) {
 /* --- Writing --- */
 
 /* What goes there next. It is made before the clipboard is emptied, so that the user keeps what was there if this fails. */
-enum { MOST_GIVEN = 4 };
-static struct { UINT format; HGLOBAL all; } given[MOST_GIVEN];
+typedef struct { UINT format; HGLOBAL all; } Given;
+static Given *given;
 static int n_given;
 
 static BOOL give(UINT format, const void *head, size_t head_len, const void *bytes, size_t len) {
@@ -42,6 +42,8 @@ static BOOL give(UINT format, const void *head, size_t head_len, const void *byt
     if (head_len) memcpy(p, head, head_len);
     if (len) memcpy(p + head_len, bytes, len);
     GlobalUnlock(all);
+    given = realloc(given, (size_t)(n_given + 1) * sizeof *given);
+    if (!given) abort();
     given[n_given].format = format;
     given[n_given++].all = all;
     return TRUE;
@@ -62,10 +64,8 @@ static BOOL give_html(const char *html) {
     return ok;
 }
 
-static BOOL give_text(In *in) {
-    WCHAR *text = in_wide(in);
-    char *html = in_u8(in) ? in_text(in) : NULL;
-    /* Programs for Windows want both of the characters that end a line. */
+/* Programs for Windows want both of the characters that end a line. */
+static BOOL give_lines(const WCHAR *text) {
     size_t n = 0;
     WCHAR *lines = alloc((wcslen(text) * 2 + 1) * sizeof *lines);
     for (const WCHAR *c = text; *c; c++) {
@@ -73,8 +73,15 @@ static BOOL give_text(In *in) {
         lines[n++] = *c;
     }
     BOOL ok = give(CF_UNICODETEXT, NULL, 0, lines, (n + 1) * sizeof *lines);
-    if (html) ok = give_html(html) && ok;
     free(lines);
+    return ok;
+}
+
+static BOOL give_text(In *in) {
+    WCHAR *text = in_wide(in);
+    char *html = in_u8(in) ? in_text(in) : NULL;
+    BOOL ok = give_lines(text);
+    if (html) ok = give_html(html) && ok;
     free(text);
     free(html);
     return ok;
@@ -135,14 +142,52 @@ static BOOL give_files(In *in) {
     return ok;
 }
 
+/* A text for every program goes in the format that all of them read, and so does a page. */
+static BOOL is_plain(const char *kind) { return _stricmp(kind, "text/plain") == 0 || _stricmp(kind, "text/plain;charset=utf-8") == 0; }
+static BOOL is_page(const char *kind) { return _stricmp(kind, "text/html") == 0; }
+
+static UINT format_of(const char *kind) {
+    WCHAR *name = wide(kind);
+    UINT format = RegisterClipboardFormatW(name);
+    free(name);
+    return format;
+}
+
+/* Data of kinds of the app's own lies in a format with the name of its MIME type, which another copy of it reads. */
+static BOOL give_data(In *in) {
+    uint32_t count = in_u32(in);
+    BOOL ok = count > 0;
+    for (; ok && count > 0 && in->at < in->end; count--) {
+        char *kind = in_text(in);
+        size_t len;
+        const uint8_t *bytes = in_part(in, &len);
+        char *text = alloc(len + 1);
+        if (len) memcpy(text, bytes, len);
+        if (is_plain(kind)) {
+            WCHAR *letters = wide(text);
+            ok = give_lines(letters);
+            free(letters);
+        } else if (is_page(kind)) ok = give_html(text);
+        else if (!len) ok = FALSE; /* the clipboard takes nothing that is empty */
+        else {
+            ok = give(format_of(kind), NULL, 0, bytes, len);
+            if (ok && _stricmp(kind, "image/png") == 0) ok = give(png_format, NULL, 0, bytes, len);
+        }
+        free(text);
+        free(kind);
+    }
+    return ok;
+}
+
 static void copy(uint8_t kind, const char *tag, In *in) {
     formats();
     SetLastError(0);
-    BOOL ok = kind == BN_ASK_COPY ? give_text(in) : kind == BN_ASK_COPY_IMAGE ? give_picture(in) : give_files(in);
+    BOOL ok = kind == BN_ASK_COPY ? give_text(in) : kind == BN_ASK_COPY_IMAGE ? give_picture(in) : kind == BN_ASK_COPY_DATA ? give_data(in) : give_files(in);
     DWORD why = GetLastError();
     if (!ok) {
         if (kind == BN_ASK_COPY_IMAGE) failed(tag, BN_NO_INVALID, "Windows cannot read this picture");
         else if (kind == BN_ASK_COPY_FILES && !why) failed(tag, BN_NO_INVALID, "there are no files to copy, or Explorer has no way to write their paths");
+        else if (kind == BN_ASK_COPY_DATA && !why) failed(tag, BN_NO_INVALID, "there is no data to copy, or a kind of it has no bytes");
         else failed_with(tag, HRESULT_FROM_WIN32(why ? why : ERROR_NOT_ENOUGH_MEMORY));
     } else if (open_clipboard(tag)) {
         EmptyClipboard();
@@ -201,16 +246,20 @@ static char *piece_of(char *all) {
     return s;
 }
 
+/* One character ends a line in an app. */
+static void end_lines_once(WCHAR *text) {
+    size_t n = 0;
+    for (size_t i = 0; text && text[i]; i++) if (text[i] != L'\r' || text[i + 1] != L'\n') text[n++] = text[i];
+    if (text) text[n] = 0;
+}
+
 static void out_clipboard_text(Out *o) {
     size_t len = 0;
     WCHAR *text = (WCHAR *)(void *)taken(CF_UNICODETEXT, &len);
     char *html = (char *)taken(html_format, &len), *piece = html ? piece_of(html) : NULL;
     out_u8(o, text || piece);
     if (text || piece) {
-        size_t n = 0;
-        /* One character ends a line in an app. */
-        for (size_t i = 0; text && text[i]; i++) if (text[i] != L'\r' || text[i + 1] != L'\n') text[n++] = text[i];
-        if (text) text[n] = 0;
+        end_lines_once(text);
         out_wide(o, text ? text : L"");
         out_u8(o, piece != NULL);
         if (piece) out_text(o, piece);
@@ -220,11 +269,25 @@ static void out_clipboard_text(Out *o) {
     free(piece);
 }
 
+/* The formats in which programs leave a picture as the bytes of its file. */
+static const WCHAR *const picture_formats[] = {L"PNG", L"image/png", L"JPEG", L"image/jpeg", L"JFIF", L"image/gif", L"image/webp"};
+
+static BOOL is_picture(const uint8_t *b, size_t n) {
+    return (n >= 8 && memcmp(b, "\x89PNG\r\n\x1a\n", 8) == 0) || (n >= 3 && memcmp(b, "\xff\xd8\xff", 3) == 0) ||
+           (n >= 6 && (memcmp(b, "GIF87a", 6) == 0 || memcmp(b, "GIF89a", 6) == 0)) || (n >= 12 && memcmp(b, "RIFF", 4) == 0 && memcmp(b + 8, "WEBP", 4) == 0) ||
+           (n >= 2 && b[0] == 'B' && b[1] == 'M');
+}
+
 /* The bytes of a picture file. */
 static uint8_t *clipboard_picture(size_t *size) {
     size_t len = 0;
-    uint8_t *png = taken(png_format, &len);
-    if (png) { *size = len; return png; }
+    uint8_t *png;
+    for (size_t i = 0; i < ARRAYSIZE(picture_formats); i++) {
+        uint8_t *file = taken(RegisterClipboardFormatW(picture_formats[i]), &len);
+        /* What says it is one and is none is passed over. */
+        if (file && is_picture(file, len)) { *size = len; return file; }
+        free(file);
+    }
     /* A BMP file is this with a head of its own. */
     uint8_t *dib = taken(CF_DIBV5, &len);
     if (!dib) dib = taken(CF_DIB, &len);
@@ -273,6 +336,30 @@ static void paste_files(const char *tag) {
     tell(&o);
 }
 
+static void paste_data(const char *tag, In *in) {
+    char *kind = in_text(in);
+    formats();
+    UINT format = is_plain(kind) ? CF_UNICODETEXT : is_page(kind) ? html_format : format_of(kind);
+    if (_stricmp(kind, "image/png") == 0 && !IsClipboardFormatAvailable(format)) format = png_format;
+    if (!open_clipboard(tag)) { free(kind); return; }
+    size_t len = 0;
+    uint8_t *all = taken(format, &len);
+    CloseClipboard();
+    char *text = NULL;
+    if (all && is_plain(kind)) {
+        end_lines_once((WCHAR *)(void *)all);
+        text = narrow((WCHAR *)(void *)all);
+    } else if (all && is_page(kind)) text = piece_of((char *)all);
+    Out o = event(BN_TELL_DATA, tag);
+    out_text(&o, kind);
+    out_u8(&o, all != NULL);
+    if (all) out_bytes(&o, text ? (const void *)text : (const void *)all, text ? strlen(text) : len);
+    tell(&o);
+    free(text);
+    free(all);
+    free(kind);
+}
+
 void clipboard_ask(uint8_t kind, const char *tag, In *in) {
     Out o;
     switch (kind) {
@@ -284,11 +371,14 @@ void clipboard_ask(uint8_t kind, const char *tag, In *in) {
         tell(&o);
         break;
     case BN_ASK_PASTE_IMAGE: paste_picture(tag); break;
+    case BN_ASK_PASTE_DATA: paste_data(tag, in); break;
     case BN_ASK_PASTE_FILES: paste_files(tag); break;
     case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE:
         formats();
         o = event(BN_TELL_HAS, tag);
-        out_u8(&o, kind == BN_ASK_HAS_TEXT ? IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 : IsClipboardFormatAvailable(png_format) || IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5));
+        BOOL picture = IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5);
+        for (size_t i = 0; i < ARRAYSIZE(picture_formats); i++) picture |= IsClipboardFormatAvailable(RegisterClipboardFormatW(picture_formats[i]));
+        out_u8(&o, kind == BN_ASK_HAS_TEXT ? IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 : picture);
         tell(&o);
         break;
     default: copy(kind, tag, in); break;

@@ -365,7 +365,7 @@ static void dismissed(void *tag, Object *args) {
     if (args && SUCCEEDED(args->v->QueryInterface(args, &id_dismissed_args, (void **)&d))) d->v->get_Reason(d, &why);
     DROP(d);
     /* 0: the user closed it, 1: the app took it back. 2: its time was up, and it is in the list of notifications from now on. */
-    if (why != 0 && why != 1) return;
+    if (why != 0) return;
     Out o = event(BN_TELL_NOTICE_CLOSED, tag);
     tell(&o);
 }

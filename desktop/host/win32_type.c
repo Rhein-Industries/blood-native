@@ -81,6 +81,25 @@ void bn_type_into(BnView *v) {
     if (v) place();
 }
 
+/* The field that typing goes to although nothing that takes text has the focus. Letters come to it from the core;
+ * what is composed cannot, so an input method works all the while, and the field gets the focus as
+ * soon as that has something. */
+static uint64_t goal;
+
+static BOOL takes_text(const BnView *v) { return v && (v->edit || v->wants & BN_WANTS_TEXT); }
+
+void bn_type_goal(uint64_t id) {
+    goal = id;
+    if (!takes_text(bn_host.focus)) ImmAssociateContextEx(bn_host.window, NULL, id ? IACE_DEFAULT : 0);
+}
+
+void bn_type_goal_now(BOOL composes) {
+    if (!goal || takes_text(bn_host.focus)) return;
+    ImmAssociateContextEx(bn_host.window, NULL, IACE_DEFAULT);
+    BnView *v = composes ? bn_find(goal) : NULL;
+    if (v && takes_text(v)) bn_focus(v, BN_BY_KEY);
+}
+
 /* ---- what is written ---- */
 
 BOOL bn_type_char(WCHAR c) {
@@ -129,7 +148,21 @@ static void tell(HIMC c) {
     free(t);
 }
 
+void bn_type_text(BnView *v, const WCHAR *text) {
+    if (v->edit) {
+        bn_edit_end_composing(v);
+        if (!bn_edit_readonly(v)) bn_edit_type(v, text);
+    } else if (v->wants & BN_WANTS_TEXT) {
+        if (v == typing) bn_type_end();
+        char *s = bn_narrow(text, -1);
+        BnEvent e = {.kind = BN_EV_KEY_TEXT, .id = v->id, .text = s};
+        bn_push(e);
+        free(s);
+    }
+}
+
 BOOL bn_type_ime(UINT msg, WPARAM w, LPARAM l, LRESULT *out) {
+    if (msg == WM_IME_STARTCOMPOSITION) bn_type_goal_now(TRUE);
     if (!typing) return FALSE;
     if (msg == WM_IME_STARTCOMPOSITION) { place(); return TRUE; }
     if (msg == WM_IME_ENDCOMPOSITION) { compose(L"", 0, 0, 0); return TRUE; }
@@ -188,6 +221,13 @@ WCHAR *bn_clipboard(void) {
 }
 
 void bn_paste(BnView *v) {
+    if (v->typing.tells & (BN_TELLS_PASTE | BN_HOLDS_PASTE)) {
+        char *all = bn_pasted(v->typing.paste_most);
+        BnEvent e = {.kind = BN_EV_PASTED, .id = v->id, .text = all};
+        if (*all) bn_push(e);
+        free(all);
+        if (v->typing.tells & BN_HOLDS_PASTE) return;
+    }
     WCHAR *t = bn_clipboard();
     char *s = t ? bn_narrow(t, -1) : NULL;
     BnEvent e = {.kind = BN_EV_PASTE, .id = v->id, .text = s ? s : ""};

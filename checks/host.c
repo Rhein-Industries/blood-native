@@ -42,6 +42,7 @@ static void stops(void) {
 
 #include <limits.h>
 #include "looks.h"
+#include "given.h"
 
 static void look(void) {
     uint32_t f = g_rand_int(dice) & 0x3fff;
@@ -104,7 +105,9 @@ static void content(uint32_t kind) {
         break;
     }
     case BN_KIND_IMAGE: u8((uint8_t)roll(6)); u32(one_in(3) ? g_rand_int(dice) : 0); f32((float)roll(3)); str(one_in(2) ? DOT : one_in(2) ? "data:broken" : "/nowhere.png"); if (one_in(3)) { f32(number()); f32(1); f32(0); f32(number()); u8((uint8_t)roll(2)); } break;
-    case BN_KIND_SCROLL: u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); break;
+    case BN_KIND_SCROLL: u8((uint8_t)roll(2)); u8((uint8_t)roll(2)); u8((uint8_t)roll(2));
+        if (one_in(2)) { u8((uint8_t)roll(2)); u8((uint8_t)roll(4)); u8((uint8_t)roll(2)); f32(one_in(9) ? number() : (float)roll(60)); f32(one_in(3) ? 0.9f : 0); for (int i = 0; i < 4; i++) f32(one_in(9) ? number() : (float)roll(9)); f32(one_in(9) ? number() : 1); f32(one_in(9) ? number() : (float)roll(4)); u8((uint8_t)roll(3)); u8((uint8_t)roll(4)); }
+        break;
     case BN_KIND_INPUT: u8((uint8_t)roll(9)); u8((uint8_t)roll(5)); u8((uint8_t)roll(2)); u8(one_in(5)); u32(one_in(3) ? roll(9) : 0); u32(g_rand_int(dice)); style(); str(words()); str(words()); if (one_in(3)) rare_letters(); break;
     case BN_KIND_CANVAS: drawing(); break;
     case BN_KIND_CONTROL: {
@@ -112,6 +115,7 @@ static void content(uint32_t kind) {
         u8((uint8_t)roll(7)); f64(v); f64(one_in(9) ? (double)number() : 0); f64(one_in(9) ? (double)number() : 1); str(words());
         break;
     }
+    case BN_KIND_NATIVE: given_name(); break;
     default: break;
     }
     GByteArray *part = out;
@@ -139,11 +143,14 @@ static void access_of(void) {
 enum { NODES = 60 };
 static uint32_t kinds[NODES]; /* what the last buffer said a node is */
 
+static void change_ways(void);
+
 static void change(void) {
     uint64_t id = roll(NODES);
+    if (one_in(8)) { change_ways(); return; }
     switch (roll(20)) {
     case 0: case 1: case 2: case 3: {
-        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
+        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 8);
         kinds[id] = kind;
         tell(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((uint8_t)kind); u32(one_in(6) ? roll(3) : 0); u8((uint8_t)roll(50));
         break;
@@ -159,7 +166,9 @@ static void change(void) {
     case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(9)) {
+        switch (roll(10)) {
+        /* Each measures every text anew. */
+        case 9: if (one_in(9)) { static const char *const tags[] = {"", "ja", "zh-Hant-HK", "fa", "x", "\xff-"}; uint32_t n = roll(6); tell(BN_OP_LANGUAGE); u8(n == 3); str(tags[n]); } break;
         case 7: tell(BN_OP_CARRY); u64(id); { uint32_t n = roll(3); u16((uint16_t)n); while (n--) str("/tmp/x"); str(words()); } break;
         case 8: if (one_in(9)) { tell(BN_OP_WINDOW); u8((uint8_t)roll(9)); f32((float)roll(400)); f32((float)roll(400)); } break;
         case 0: tell(BN_OP_FOCUS); u64(id); break;
@@ -172,12 +181,32 @@ static void change(void) {
         }
         break;
     default:
-        if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
+        if (one_in(2)) hand_over(id);
+        else if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
         else if (one_in(20)) { tell(BN_OP_RESIZE); f32(100 + (float)roll(400)); f32(100 + (float)roll(400)); }
         else if (one_in(10)) { tell(BN_OP_COPY); str(words()); if (one_in(2)) str(words()); }
         /* One of a later version, and a known one with more in it. */
         else if (one_in(2)) { tell((uint8_t)(100 + roll(100))); str(words()); }
         else { tell(BN_OP_EXTENT); u64(id); f32((float)roll(90)); f32((float)roll(90)); str(words()); }
+    }
+}
+
+/* What came with fingers, fields and drops. */
+static void change_ways(void) {
+    uint64_t id = roll(NODES);
+    switch (roll(14)) {
+    case 0: case 1: tell(BN_OP_TOUCH); u64(id); for (int i = 0; i < 4; i++) f32(one_in(9) ? number() : (float)roll(20)); u8((uint8_t)roll(256)); u8((uint8_t)roll(2)); f32((float)roll(500)); u8((uint8_t)roll(5)); break;
+    case 2: case 3: tell(BN_OP_TYPING); u64(id); for (int i = 0; i < 8; i++) u8((uint8_t)roll(12)); u32(one_in(2) ? g_rand_int(dice) : 0); u32(one_in(2) ? g_rand_int(dice) : 0); u8((uint8_t)roll(8)); u32(roll(32)); f64(one_in(2) ? 0 : (double)number()); break;
+    case 4: tell(BN_OP_MENU); u64(id); { uint32_t n = roll(4); u16((uint16_t)n); while (n--) { str(words()); str(words()); } } break;
+    case 5: tell(BN_OP_FINGER); u32(roll(4)); u64(roll(3) ? id : 0); break;
+    case 6: tell(BN_OP_TAKE_DROP); u8((uint8_t)roll(2)); break;
+    case 7: tell(BN_OP_INSERT); u64(id); str(words()); break;
+    case 8: tell(BN_OP_END_COMPOSING); u64(id); break;
+    case 9: tell(BN_OP_EDIT); u8((uint8_t)roll(8)); u64(one_in(4) ? 0 : id); break;
+    case 10: tell(BN_OP_TAKE_KEYS); { static const char *const keys[] = {"*", "a", "Enter", "ArrowDown", ""}; uint32_t n = roll(3); u16((uint16_t)n); while (n--) { u32(roll(16)); str(keys[roll(5)]); } } break;
+    case 11: tell(BN_OP_TYPE_INTO); u64(one_in(2) ? 0 : id); break;
+    case 12: tell(BN_OP_PASS_KEY); u8((uint8_t)roll(2)); break;
+    default: tell(BN_OP_ZOOM_TO); u64(id); f32(one_in(9) ? number() : (float)roll(5)); f32(number()); f32(number()); u8((uint8_t)roll(2)); break;
     }
 }
 
@@ -187,6 +216,13 @@ static void poke(void) {
     static const uint32_t what[] = {BN_EV_PRESS, BN_EV_TEXT, BN_EV_NUMBER, BN_EV_FOCUS, BN_EV_SCROLL, BN_EV_HOVER, BN_EV_LINK, BN_PROBE_COMPOSE};
     static const char *const keys[] = {"Tab", "Enter", " ", "Escape", "a", "ArrowDown", "ContextMenu"};
     if (one_in(3)) { const char *k = keys[roll(G_N_ELEMENTS(keys))]; bn_probe(BN_EV_KEY, 0, one_in(3), 0, (const uint8_t *)k, strlen(k)); return; }
+    if (one_in(3)) {
+        /* Fingers that come, go and are lost, and a touchpad. */
+        static double time;
+        double x = (double)roll(500), y = (double)roll(400);
+        if (one_in(6)) bn_pad_pinch(roll(4), x, y, g_rand_double_range(dice, 0, 3), (double)roll(30)); else bn_finger(GINT_TO_POINTER(1 + roll(3)), (int)roll(one_in(3) ? 4 : 2), x, y, time += (double)roll(200));
+        return;
+    }
     const char *t = one_in(2) ? "" : words();
     bn_probe(what[roll(G_N_ELEMENTS(what))], roll(NODES), one_in(2), (double)roll(200), (const uint8_t *)t, strlen(t));
 }
@@ -469,7 +505,7 @@ static void pointer(void) {
     point_at(1, 20, 20); click(2);
     expect("1 down 1 1, 1 up", "the middle button is a button of the pointer");
     click(3);
-    expect("1 context 20 20", "the secondary button asks for the menu and does nothing else");
+    expect("1 down 2 1, 1 context 20 20, 1 up", "the secondary button asks for the menu, and is a button as well");
     point_at(1, 150, 20); click(1);
     expect("", "a press on something disabled is not meant for what is around it");
     point_at(1, 20, 20); button(1, TRUE);
@@ -486,25 +522,6 @@ static void pointer(void) {
     button(1, FALSE);
     expect("", "one that goes away while it is held says nothing more");
     begin(); remove_it(2); end();
-}
-
-/* The press of a finger cannot be made up, but its gesture can. */
-static void finger(void) {
-    begin();
-    create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_WANTS_CONTEXT);
-    create(2, 1, 0, BN_KIND_VIEW, 0); place(2, 30, 40, 50, 50);
-    create(3, 1, 2, BN_KIND_INPUT, 0); place(3, 100, 40, 50, 50); field(3, FALSE, "text");
-    end();
-    drain(50);
-    GListModel *all = gtk_widget_observe_controllers(GTK_WIDGET(bn_stage));
-    for (guint i = 0; i < g_list_model_get_n_items(all); i++) {
-        GObject *c = g_list_model_get_item(all, i);
-        if (GTK_IS_GESTURE_LONG_PRESS(c)) { g_signal_emit_by_name(c, "pressed", 45.0, 55.0); g_signal_emit_by_name(c, "pressed", 115.0, 55.0); }
-        g_object_unref(c);
-    }
-    g_object_unref(all);
-    expect("1 context 35 45", "a finger held on a view asks for the menu of the one around it, but not on a field");
-    begin(); remove_it(1); end();
 }
 
 static void keyboard(void) {
@@ -614,7 +631,7 @@ static void crowd(void) {
 static void rough_hands(uint32_t first, uint32_t seeds) {
     static const guint keys[] = {GDK_KEY_Tab, GDK_KEY_Return, GDK_KEY_space, GDK_KEY_a, GDK_KEY_Escape, GDK_KEY_Down, GDK_KEY_End, GDK_KEY_Page_Up, GDK_KEY_BackSpace, GDK_KEY_F10, GDK_KEY_Menu, GDK_KEY_v};
     static const guint with[] = {0, 0, 0, GDK_KEY_Shift_L, GDK_KEY_Control_L};
-    static struct { guint64 born; gboolean down; } hands[NODES];
+    static struct { guint64 born; int down; } hands[NODES]; /* how many buttons are down there */
     int stray = 0, events = 0, drags = 0;
     /* How much of it reaches the views depends on how busy the computer is, so there is more until it is enough. */
     for (uint32_t s = 0; s < seeds || (drags < (int)seeds && s < 3 * seeds); s++) {
@@ -636,10 +653,10 @@ static void rough_hands(uint32_t first, uint32_t seeds) {
                 BnView *v = g.kind == BN_EV_POINTER && g.id < NODES ? bn_find(g.id) : NULL;
                 if (!v) continue;
                 uint32_t phase = g.code & 0xff;
-                if (hands[g.id].born != v->born) hands[g.id].down = FALSE;
+                if (hands[g.id].born != v->born) hands[g.id].down = 0;
                 hands[g.id].born = v->born;
                 if (phase > 0 && phase < 4 && !hands[g.id].down) stray++;
-                hands[g.id].down = phase < 2;
+                hands[g.id].down += phase == 0 ? 1 : (phase == 2 || phase == 3) && hands[g.id].down ? -1 : 0;
                 drags += phase == 0;
             }
         }
@@ -656,7 +673,6 @@ static void rough_hands(uint32_t first, uint32_t seeds) {
 static void input(void) {
     if (!has_input()) { check(FALSE, "libXtst.so.6 and an X server are needed for a real mouse and keyboard"); return; }
     pointer();
-    finger();
     keyboard();
     wheel();
     rough_hands(20000, 30);
@@ -831,6 +847,19 @@ static void giant_letters(void) {
     if (!all) fprintf(stderr, "      the window is %d by %d\n", shot_w, shot_h);
     check(all && complaints == before, "letters of any size leave what comes after them alone");
     begin(); remove_it(1); end();
+    drain(0);
+}
+
+/* An app that lets a field grow out of nothing starts with letters of next to no size. */
+static void tiny_letters(void) {
+    int before = complaints;
+    begin();
+    for (uint64_t i = 0; i < 4; i++) { create(1 + i, 0, i, BN_KIND_INPUT, 0); place(1 + i, 0, 40 * (float)i, 100, 30); field_of(1 + i, i % 2, "Hg\xf0\x9f\x98\x80", i < 2 ? 1e-30f : 0.001f); }
+    create(5, 0, 4, BN_KIND_TEXT, 0); place(5, 0, 160, 100, 30); letters_of(5, 0, TRUE, "Hg\xf0\x9f\x98\x80", 1e-30f);
+    end();
+    drain(100);
+    check(complaints == before, "letters of next to no size have a font, too");
+    begin(); for (uint64_t i = 1; i < 6; i++) remove_it(i); end();
     drain(0);
 }
 
@@ -1401,6 +1430,7 @@ int main(int argc, char **argv) {
     out = g_byte_array_new();
     dice = g_rand_new_with_seed(1);
     g_log_set_writer_func(on_log, NULL, NULL);
+    bn_add_element(&parts_class);
     if (!strcmp(mode, "desktop")) {
         int r = dark_and_light();
         if (r >= 0) return r;
@@ -1422,6 +1452,7 @@ int main(int argc, char **argv) {
         input();
         pictures();
         rare_all();
+        given_all();
         ends();
         drawings(50 * seeds);
         sides();
@@ -1434,6 +1465,7 @@ int main(int argc, char **argv) {
         slow_to_draw();
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
         cut_short();
         broken_bytes(100 * seeds);
@@ -1444,6 +1476,8 @@ int main(int argc, char **argv) {
         if (has_input()) rough_hands(argc > 3 ? (uint32_t)atoi(argv[3]) : 20000, seeds);
     } else if (!strcmp(mode, "looks")) {
         rare_all();
+    } else if (!strcmp(mode, "given")) {
+        given_all();
     } else if (!strcmp(mode, "cut")) {
         cut_short();
     } else if (!strcmp(mode, "random")) {
@@ -1467,6 +1501,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "extremes")) {
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
     } else if (!strcmp(mode, "broken")) {
         broken_bytes(100 * seeds);

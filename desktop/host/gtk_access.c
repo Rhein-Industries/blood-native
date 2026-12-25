@@ -140,6 +140,8 @@ void bn_view_speak(BnView *v) {
     if (whole) { collect(w, whole); label = whole->str; }
     /* GTK's buttons and boxes read out what is written on them. */
     if (!own || (label && *label)) put(a, GTK_ACCESSIBLE_PROPERTY_LABEL, label);
+    /* What says around a field that it is more than one is a control as well, and needs a name. */
+    if (v->edit && is_more(v->said.role)) put(GTK_ACCESSIBLE(v), GTK_ACCESSIBLE_PROPERTY_LABEL, label);
     if (whole) g_string_free(whole, TRUE);
     /* Only ranges have a value of their own; elsewhere it is part of the description. */
     gboolean ranged = is_range(v->said.role);
@@ -152,6 +154,9 @@ void bn_view_speak(BnView *v) {
     else gtk_accessible_reset_property(a, GTK_ACCESSIBLE_PROPERTY_LEVEL);
     if (GTK_IS_CHECK_BUTTON(w)) {
         gtk_check_button_set_inconsistent(GTK_CHECK_BUTTON(w), v->said.checked == 3);
+    } else if (v->edit) {
+        tri_state(a, GTK_ACCESSIBLE_STATE_SELECTED, v->said.selected);
+        tri_state(a, GTK_ACCESSIBLE_STATE_EXPANDED, v->said.expanded);
     } else if (w == GTK_WIDGET(v)) {
         /* A button that is on is pressed; other things are checked. */
         gboolean button = v->role == BN_ROLE_BUTTON;

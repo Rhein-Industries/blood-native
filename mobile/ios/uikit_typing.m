@@ -146,17 +146,19 @@ void bn_set_typing(BNView *v, BnIn *in) {
 
 BOOL bn_sends_by_return(BNView *v) { return v->typing.on_return == BN_DOES_SEND || v->typing.on_return == BN_DOES_SEND_AND_LEAVE; }
 
-/* A tap puts the caret somewhere after this, so everything is selected later, unless the same gesture selected something. */
+/* A tap puts the caret somewhere after this, so everything is selected later, unless the same gesture selected something, and
+ * where the caret is is told then. */
 void bn_select_if_asked(BNView *v) {
     v->told_caret = CGRectNull;
-    if (!v->typing.select_on_focus) return;
+    if (!v->typing.select_on_focus && !(v->typing.tells & BN_TELLS_CARET)) return;
     __weak BNView *me = v;
     dispatch_async(dispatch_get_main_queue(), ^{
         BNView *v = me;
         if (!v) return;
         UIView<UITextInput> *t = (UIView<UITextInput> *)v->edit;
-        if (!v->typing.select_on_focus || !t.isFirstResponder || !t.selectedTextRange.isEmpty) return;
-        t.selectedTextRange = [t textRangeFromPosition:t.beginningOfDocument toPosition:t.endOfDocument];
+        if (!t.isFirstResponder) return;
+        if (v->typing.select_on_focus && t.selectedTextRange.isEmpty) t.selectedTextRange = [t textRangeFromPosition:t.beginningOfDocument toPosition:t.endOfDocument];
+        bn_caret_moved(v);
     });
 }
 

@@ -97,7 +97,6 @@ assets = ["pictures"]
 
 In the code, `"asset:/pictures/logo.png"` is that file, wherever the app is installed:
 
-<!-- blood: new shipped -->
 ```blood
 fn logo<Msg>(mut v: native.View<Msg>) {
     v.image("logo", native.Image { uri: "asset:/pictures/logo.png" }, style.new().size(60.0, 60.0), "Our logo")
@@ -125,7 +124,7 @@ blood new app
 <!-- blood: file workspace.blood -->
 ```blood
 Workspace {
-    members: ["app", "blood-native/*", "blood-native/packages/*"]
+    members: ["app", "blood-native/*", "blood-native/packages/*", "blood-native/web/*"]
     toolchain: "0.0.20"
 }
 ```
@@ -151,7 +150,6 @@ Package {
 
 The app has a `main` then, in `app/main.blood`:
 
-<!-- blood: new beside -->
 <!-- blood: with
 @derive(Copy) pub struct State {}
 @derive(Copy) pub enum Msg { Start }

@@ -91,6 +91,13 @@ class Docs(unittest.TestCase):
         said = self.run_on({"native/live.blood": "pub bundle Live = { Wire }\n", "README.md": PAGE + "\n`native.Live`\n"})
         self.assertRegex(said, r"^ok:")
 
+    def test_a_file_is_no_name(self):
+        files = {"app/package.blood": 'Package { name: "app" }\n', "README.md": PAGE + "\n`app.toml` and `app.send`\n", "web/README.md": "`app.send(name)`\n"}
+        said = self.run_on(files)
+        self.assertIn("README.md:14: `app` has no public `app.send`", said)
+        self.assertNotIn("app.toml", said)
+        self.assertNotIn("web/README.md", said)
+
     def test_commands(self):
         self.finds("`blood run nobody.main`", "`blood` finds no nobody.main")
         self.finds("```sh\nblood build nobody.main -o x\n```", "`blood` finds no nobody.main")
@@ -113,6 +120,13 @@ class Docs(unittest.TestCase):
         self.finds('```blood\nPackage { deps: [Dep { name: "nothing" }] }\n```', "has no package `nothing`", "the samples use `native`")
         self.finds('```blood\nWorkspace { members: ["blood-native/*"], toolchain: "1.0.0" }\n```', "the toolchain is not the one")
         self.finds('```blood\nWorkspace { members: ["app"], toolchain: "1.2.3" }\n```', "native is needed, and no member")
+        # The app does not use `extra`, but a member does.
+        said = self.run_on({
+            "README.md": PAGE + '\n```blood\nWorkspace { members: ["blood-native/*"], toolchain: "1.2.3" }\n```\n',
+            "more/package.blood": 'Package { name: "more", deps: [Dep { name: "extra" }] }\n',
+            "more/extra/package.blood": 'Package { name: "extra" }\n',
+        })
+        self.assertIn("more/extra is needed, and no member", said)
 
     def test_grants(self):
         page = PAGE + '\n```blood\nPackage { deps: [\n    Dep { name: "native" }\n    Dep { name: "base"%s }\n] }\n```\n'

@@ -164,7 +164,8 @@ def sample_package(page, known):
         if "Workspace {" in text:
             # Whatever an app of the page needs has to be among the members.
             given = [m.removeprefix("blood-native/") for m in re.findall(r'"(blood-native/[^"]+)"', text)]
-            todo = sorted(used)
+            # And what those that are members need, whether the app uses them or not: Blood asks for it.
+            todo = sorted(used | {n for n, folder in known.items() if any(re.fullmatch(m.replace("*", "[^/]+"), folder) for m in given)})
             seen = set(todo)
             while todo:
                 folder = known[todo.pop()]

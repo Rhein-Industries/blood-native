@@ -148,6 +148,7 @@ void CTLineDraw(CTLineRef l, CGContextRef c);
 
 typedef struct { CGFloat m11, m12, m13, m14, m21, m22, m23, m24, m31, m32, m33, m34, m41, m42, m43, m44; } CATransform3D;
 CATransform3D CATransform3DMakeAffineTransform(CGAffineTransform t);
+#define CGAffineTransformMakeScale(x, y) CGAffineTransformScale(CGAffineTransformIdentity, (x), (y))
 
 @class CALayer;
 @protocol CAAction <NSObject>
@@ -223,6 +224,10 @@ CATransform3D CATransform3DMakeAffineTransform(CGAffineTransform t);
 #define BN_LAYERED_VIEW BnLayeredView
 
 #define NSEventMaskAny NSAnyEventMask
+#define NSEventSubtypeTabletPoint NSTabletPointEventSubtype
+#define NSEventSubtypeTabletProximity NSTabletProximityEventSubtype
+#define NSPointingDeviceTypeEraser NSEraserPointingDevice
+#define NSBitmapImageFileTypePNG NSPNGFileType
 #define NSButtonTypeMomentaryPushIn NSMomentaryPushInButton
 #define NSButtonTypeSwitch NSSwitchButton
 #define NSBezelStyleRounded NSRoundedBezelStyle
@@ -246,6 +251,15 @@ void NSAccessibilityPostNotificationWithUserInfo(id element, NSString *name, NSD
 - (void)viewDidChangeEffectiveAppearance;
 - (NSRect)alignmentRectForFrame:(NSRect)f;
 - (NSRect)frameForAlignmentRect:(NSRect)f;
+@end
+
+/* What a field's cell passes on to AppKit, which only asks where AppKit has an answer. */
+@interface NSCell (BnGNUstep)
+- (NSString *)accessibilityRole;
+- (BOOL)isAccessibilityExpanded;
+- (NSArray *)accessibilitySelectedChildren;
+- (NSArray *)accessibilityLinkedUIElements;
+- (BOOL)isAccessibilitySelectorAllowed:(SEL)s;
 @end
 
 @interface NSWindow (BnGNUstep)
@@ -303,6 +317,9 @@ extern NSString *const NSWorkspaceAccessibilityDisplayOptionsDidChangeNotificati
 + (NSFont *)systemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
 + (NSFont *)monospacedSystemFontOfSize:(CGFloat)size weight:(CGFloat)weight;
 @end
+
+/* While this is set, what is asked to be read out goes into it. */
+extern NSMutableArray<NSString *> *bn_heard;
 
 /* Draws with AppKit where `c` draws. On a Mac this makes `c` AppKit's current context. */
 void bn_gnustep_with_context(CGContextRef c, void (^draw)(void));

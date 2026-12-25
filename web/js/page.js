@@ -1,9 +1,12 @@
 // Ported from nsh crates/nsh-platform-web/web/nsh.js (Apache-2.0, Copyright 2026 Longbridge), changed.
-// What the page does for an app besides showing it: it keeps values, asks servers and passes
-// messages on (see web/page.blood).
+// What the page does for an app besides showing it: it keeps values, passes messages on, and has the browser do
+// what the app asks for (see web/page.blood, and `asks` in services.js).
 
 import { Ev } from './wire.js'
 import { boxOf, selected } from './select.js'
+import { Disk } from './disk.js'
+import { Sockets } from './request.js'
+import { asks, tells, plain, readFiles } from './services.js'
 
 const toUtf8 = new TextEncoder()
 const utf8 = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -49,23 +52,25 @@ function stored(f, otherwise) {
   }
 }
 
-/** The folder of the page, or `/` for a page without an address. */
-function folder() {
-  try { return new URL('.', document.baseURI).pathname } catch { return '/' }
-}
-
 export class Page {
   constructor(host) {
     this.host = host
     // All pages of a server share one store, so apps in different folders are kept apart.
-    this.prefix = `native:${host.options.id ?? folder()}:`
+    const name = host.options.id ?? host.base?.pathname ?? '/'
+    this.prefix = `native:${name}:`
+    this.disk = new Disk(name)
     this.running = new Set()
+    this.sockets = new Sockets(host, (from, body, head) => this.send(from, body, 0, { head }))
+    this.notices = new Map()
+    const { data } = host.options
+    this.data = data == null ? null : plain(data)
     this.stop = new AbortController()
     window.addEventListener('storage', (e) => {
       if (e.storageArea !== stored((s) => s)) return
       if (e.key === null) this.send('web.saved')
       else if (e.key.startsWith(this.prefix)) this.send('web.saved', e.key.slice(this.prefix.length))
     }, { signal: this.stop.signal })
+    document.addEventListener('paste', (e) => this.pasted(e), { signal: this.stop.signal, capture: true })
   }
 
   /** The functions that `Page` in web/page.blood names. */
@@ -84,17 +89,12 @@ export class Page {
       bn_saved_keys: (out, cap) => answer(pack(stored((s) => Object.keys(s), []).filter((k) => k.startsWith(this.prefix)).map((k) => k.slice(this.prefix.length))), out, cap),
       bn_save: (key, n, value, len) => stored((s) => { s.setItem(this.prefix + text(key, n), text(value, len)); return 1 }, 0),
       bn_erase: (key, n) => stored((s) => s.removeItem(this.prefix + text(key, n))),
-      bn_request: (name, nn, method, mn, url, un, headers, hn, body, bn) => {
-        const list = unpack(bytes(headers, hn))
-        const pairs = []
-        for (let i = 0; i + 1 < list.length; i += 2) pairs.push([list[i], list[i + 1]])
-        // Copied, as the bytes are the app's again when this returns.
-        this.request(text(name, nn), text(method, mn), text(url, un), pairs, bn >>> 0 ? bytes(body, bn).slice() : undefined)
-      },
-      bn_cancel: (name, n) => {
-        const gone = text(name, n)
-        for (const r of this.running) if (r.name === gone) this.end(r)
-      },
+      bn_ask: (what, wn, name, nn, args, an, data, dn) => this.ask(text(what, wn), text(name, nn), unpack(bytes(args, an)), bytes(data, dn).slice()),
+      bn_tell: (what, wn, args, an, data, dn, out, cap) => answer(tells[text(what, wn)](this, unpack(bytes(args, an)), bytes(data, dn)), out, cap),
+      bn_time: (what, at) => (what === 0 ? performance.now() : what === 1 ? Date.now() : -new Date(at).getTimezoneOffset() || 0),
+      bn_site: (at, len) => host.site.declare(bytes(at, len).slice()),
+      bn_ways: (overlays, page, asked) => { host.site.setWays(overlays >>> 0, page !== 0); host.askToLeave(asked !== 0) },
+      bn_may_end: (may) => { host.mayEnd = may !== 0 },
       bn_focus_link: (id, from, back) => (host.input.focusLink(BigInt.asUintN(64, id), from >>> 0, back !== 0) ? 1 : 0),
       bn_leave: (back) => host.input.leave(back !== 0),
       bn_watch_selection: (on) => { this.watching = on !== 0 },
@@ -126,35 +126,75 @@ export class Page {
     })
   }
 
-  async request(name, method, url, headers, body) {
-    const r = { name, stop: new AbortController() }
-    this.running.add(r)
-    let status = 0
-    let data
-    try {
-      const answer = await fetch(url, { method, headers, body, signal: r.stop.signal })
-      data = await answer.arrayBuffer()
-      status = answer.status
-    } catch (error) {
-      data = error.message
+  /** Starts what the app asks for. Copies all that it gives, as that is the app's again when this returns. */
+  ask(what, name, args, bytes) {
+    const ticket = {
+      name,
+      stop: new AbortController(),
+      answer: (status, body, head, stage = 0, done = 0, total = 0) => {
+        if (!this.running.has(ticket)) return
+        if (!stage) this.running.delete(ticket)
+        if (name) this.send(name, body, status, { head, stage, done, total })
+      },
     }
-    if (!this.running.delete(r)) return
-    this.send(name, data, status)
+    this.running.add(ticket)
+    const failed = (error) => { if (name) ticket.answer(0, error.message); else console.warn(`native: ${error.message}`) }
+    // At once, as browsers allow some of it only while a press is being worked on.
+    try {
+      const done = asks[what](this, ticket, args, bytes)
+      if (done) done.catch(failed).finally(() => this.running.delete(ticket))
+      else this.running.delete(ticket)
+    } catch (error) { failed(error) }
   }
 
-  end(r) {
-    this.running.delete(r)
-    r.stop.abort()
+  /** Ends whatever was asked with this name. */
+  cancel(name) { for (const t of this.running) if (t.name === name) this.end(t) }
+
+  end(t) {
+    this.running.delete(t)
+    t.stop.abort()
   }
 
-  /** Hands the app a message, which it gets as a `web.Message`. */
-  send(name, data, status = 0) {
-    this.host.post({ kind: Ev.MESSAGE, text: name, body: bytesOf(data), code: status })
+  /** The user pasted something. A field that asked for it is told, and an app that watches, whatever takes the text. */
+  async pasted(e) {
+    const { host } = this
+    const inside = host.root.contains(e.target)
+    const field = inside && e.clipboardData && host.views.of(e.target)
+    if (field?.typed?.pastes) {
+      const { held, most } = field.typed
+      // Files first, as the core takes none behind a text: whoever wrote that could make one up in it.
+      const plain = (text) => text.replace(/[\x1e\x1f]/g, '')
+      const all = [...e.clipboardData.files].map((f) => `f${[plain(f.name), '', f.type, f.size, host.keepFile(f), f.size > most ? 'b' : ''].join('\x1f')}`)
+      for (const [mark, type] of [['t', 'text/plain'], ['h', 'text/html']]) {
+        const text = e.clipboardData.getData(type)
+        if (text) all.push(mark + plain(text))
+      }
+      host.post({ kind: Ev.PASTED, id: field.id, text: all.join('\x1e') })
+      if (held) { e.preventDefault(); e.stopImmediatePropagation() }
+    }
+    if (!this.pastes || !e.clipboardData || (!inside && !(host.full && e.target === document.body))) return
+    const { held, most } = this.pastes
+    const view = inside ? host.views.of(e.target) : null
+    const [text, html] = ['text/plain', 'text/html'].map((type) => e.clipboardData.getData(type))
+    // Only good while the event lasts.
+    const files = [...e.clipboardData.files]
+    if (held && !host.input.pasting) { e.preventDefault(); e.stopImmediatePropagation() }
+    const { head, body } = await readFiles(host, files, most)
+    this.send('web.pasted', body, 0, { head: ['clip', text, html, String(view && (view.field || view.typing) ? view.id : 0), ...head] })
+  }
+
+  /** Hands the app a message, which it gets as a `web.Message`: `data` is text, bytes or nothing, and `head` a list of texts. */
+  send(name, data, status = 0, { head = [], stage = 0, done = 0, total = 0 } = {}) {
+    this.host.post({ kind: Ev.MESSAGE, text: name, body: bytesOf(data), head: head.length ? pack(head) : null, code: status, a: stage, b: done, c: total })
   }
 
   close() {
     this.stop.abort()
     cancelAnimationFrame(this.looking)
-    for (const r of this.running) this.end(r)
+    for (const t of this.running) if (!t.lasts) this.end(t)
+    this.sockets.close()
+    this.disk.close()
+    for (const n of this.notices.values()) n.close()
+    if (this.plays) asks.media(this, null, ['', '', '', '', 'stopped'])
   }
 }

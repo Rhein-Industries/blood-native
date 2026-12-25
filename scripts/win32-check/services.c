@@ -260,6 +260,15 @@ static void page_window(void) {
     check("what is not given stays", near_to(now.x, 140) && near_to(now.w, 500) && near_to(now.h, 330), "%s", words(now));
     now = change(0, mode_large);
     check("it gets large", now.mode == 1 && IsZoomed(w) && near_to(now.w, 500) && near_to(now.x, 140) && now.at[2] > 520, "%s", words(now));
+    now = change(3, some_bounds);
+    check("a place takes it out of that", now.mode == 0 && !IsZoomed(w) && near_to(now.w, 420) && near_to(now.x, 140), "%s", words(now));
+    change(3, only_width);
+    change(0, mode_large);
+    now = change(5, this_display);
+    check("and so does the middle", now.mode == 0 && !IsZoomed(w) && near_to(now.at[0] + now.at[2] / 2, r[4] + r[6] / 2), "%s", words(now));
+    change(3, some_bounds);
+    change(3, only_width);
+    now = change(0, mode_large);
     now = change(1, NULL);
     check("is put away", now.minimized && !now.visible && now.mode == 1 && IsIconic(w), "%s", words(now));
     now = change(2, NULL);
@@ -349,7 +358,54 @@ static const uint8_t *png_file(size_t *len) {
     return made;
 }
 
+/* What the user copied stays where the app has nothing to put in its place. */
+static BOOL text_stays(const char *said_so) {
+    size_t len = 0;
+    WCHAR *t = (WCHAR *)(void *)in_clipboard(NULL, CF_UNICODETEXT, &len);
+    BOOL ok = strstr(said_so, "failed 3") && t && wcscmp(t, L"mine") == 0;
+    free(t);
+    return ok;
+}
+
+static void page_hard_clipboard(void) {
+    Out o = ask(BN_ASK_COPY, "c");
+    out_text(&o, "mine"), out_u8(&o, 0);
+    asked(&o, "c");
+    o = ask(BN_ASK_COPY_IMAGE, "i"), out_bytes(&o, "no picture", 10);
+    const char *s = asked(&o, "i");
+    check("what is no picture leaves the clipboard alone", text_stays(s), "%s", s);
+    o = ask(BN_ASK_COPY_FILES, "f"), out_words(&o, 0);
+    s = asked(&o, "f");
+    check("and so do no files", text_stays(s), "%s", s);
+    o = ask(BN_ASK_COPY_FILES, "f"), out_words(&o, 2, "C:\\a.txt", "\\\\?\\C:\\a.txt.");
+    s = asked(&o, "f");
+    check("and a file that Explorer would take for another", text_stays(s), "%s", s);
+
+    /* 9 bytes: no whole number of letters, and no end. */
+    HGLOBAL g = GlobalAlloc(GMEM_FIXED, 9);
+    memcpy((void *)g, "a\0b\0c\0d\0e", 9);
+    if (OpenClipboard(helper)) { EmptyClipboard(); SetClipboardData(CF_UNICODETEXT, g); CloseClipboard(); }
+    In in;
+    o = ask(BN_ASK_PASTE, "p"), send(&o);
+    char *t = answer(BN_TELL_TEXT, "p", 2000, &in, NULL) && in_u8(&in) ? in_text(&in) : copy_text("nothing");
+    check("a text that another program cut off is read to its end", strncmp(t, "abcd", 4) == 0, "%s", t);
+    free(t);
+
+    enum { MANY = 6000000 };
+    char *big = alloc(MANY + 1);
+    for (int i = 0; i < MANY; i++) big[i] = i % 100 == 99 ? '\n' : (char)('a' + i % 26);
+    o = ask(BN_ASK_COPY, "c"), out_text(&o, big), out_u8(&o, 1), out_text(&o, big);
+    s = asked(&o, "c");
+    o = ask(BN_ASK_PASTE, "p"), send(&o);
+    BOOL got = answer(BN_TELL_TEXT, "p", 5000, &in, NULL) && in_u8(&in);
+    t = got ? in_text(&in) : copy_text("");
+    char *h = got && in_u8(&in) ? in_text(&in) : copy_text("");
+    check("millions of letters come back as they were", is_done(s) && strcmp(t, big) == 0 && strcmp(h, big) == 0, "%s, %zu and %zu", s, strlen(t), strlen(h));
+    free(big), free(t), free(h);
+}
+
 static void page_clipboard(void) {
+    page_hard_clipboard();
     size_t len = 0;
     Out o = ask(BN_ASK_COPY, "c");
     out_text(&o, "a\nb \xc3\xbc"), out_u8(&o, 1), out_text(&o, "<b>\xc3\xbc</b>");
@@ -551,7 +607,30 @@ static void dialog(uint8_t kind, const char *name, BOOL folders) {
     free(in);
 }
 
+static void page_paths(void) {
+    static const struct { const WCHAR *path, *plain; } all[] = {
+        {L"C:/a/b c.txt", L"C:\\a\\b c.txt"}, {L"\\\\?\\C:\\a\\b.txt", L"C:\\a\\b.txt"}, {L"\\\\?\\C:\\", L"C:\\"}, {L"\\\\?\\C:\\a\\", L"C:\\a\\"},
+        {L"\\\\?\\UNC\\server\\share\\a", L"\\\\server\\share\\a"}, {L"\\\\?\\unc\\server\\share", L"\\\\server\\share"}, {L"//server/share/a", L"\\\\server\\share\\a"},
+        {L"\\\\?\\UNC\\server", NULL}, {L"\\\\?\\UNC\\server\\", NULL}, {L"\\\\?\\C:\\a.", NULL}, {L"\\\\?\\C:\\a \\b", NULL}, {L"\\\\?\\C:\\a/b", NULL}, {L"\\\\?\\C:\\a\\\\b", NULL},
+        {L"\\\\?\\C:\\..\\b", NULL}, {L"\\\\?\\C:\\nul.txt", NULL}, {L"\\\\?\\C:\\com1", NULL}, {L"\\\\?\\C:\\com\xb2 .x", NULL}, {L"\\\\?\\C:\\com10", L"C:\\com10"}, {L"\\\\?\\C:\\null", L"C:\\null"},
+        {L"\\\\?\\Volume{12}\\a", NULL}, {L"\\\\.\\PhysicalDrive0", NULL}, {L"//?/C:/a", NULL}, {L"", L""}, {L"\\", L"\\"}, {L"C:\\a.", L"C:\\a."}};
+    int wrong = 0;
+    for (size_t i = 0; i < ARRAYSIZE(all); i++) {
+        WCHAR *p = copy_wide(all[i].path);
+        BOOL ok = as_explorer(p);
+        if (ok != (all[i].plain != NULL) || (ok && wcscmp(p, all[i].plain) != 0)) { wrong++; printf("        %ls became %ls, %d\n", all[i].path, p, ok); }
+        free(p);
+    }
+    WCHAR *longer = alloc(400 * sizeof *longer);
+    wcscpy(longer, L"\\\\?\\C:\\");
+    for (int i = 7; i < 300; i++) longer[i] = L'a';
+    check("paths are written as Explorer does, or not at all", !wrong && !as_explorer(longer), "%d of them, or one that is too long", wrong);
+    free(longer);
+    check("and compared as Windows does", same_path(L"\\\\?\\C:\\A b.exe", L"c:/a B.exe") && !same_path(L"C:\\a", L"C:\\b"), "they are not");
+}
+
 static void page_dialogs(void) {
+    page_paths();
     WCHAR *a = in_folder(L"chosen.txt"), *made = in_folder(L"made.txt");
     make_file(a, "x");
     DeleteFileW(made);
@@ -718,6 +797,8 @@ static void menu_text(HWND menu, char *out, size_t room) {
 static void page_tray(void) {
     char text[500];
     const char *s = tray("Tip", FALSE, FALSE, "First");
+    /* The first program that wants one may be ahead of the taskbar. */
+    for (int i = 0; i < 10 && !is_done(s); i++) { go_on(1000); s = tray("Tip", FALSE, FALSE, "First"); }
     check("an icon comes beside the clock", is_done(s), "%s", s);
     forget_posts();
     act(WM_CONTEXTMENU);
@@ -766,6 +847,31 @@ static void page_tray(void) {
     double at[4] = {0};
     for (int i = 0; i < 4 && placed; i++) at[i] = in_f64(&in);
     check("a click on it is told, with its place", placed && at[0] + at[2] > 0, "%d, %g %g %g %g", clicked, at[0], at[1], at[2], at[3]);
+    /* The app takes an icon back while its menu is open. */
+    tray("Tip", FALSE, FALSE, "First");
+    forget_posts();
+    act(WM_CONTEXTMENU);
+    m = window_like(L"#32768", NULL, 3000);
+    go_on(200);
+    o = ask(BN_ASK_NO_TRAY, "icon"), asked(&o, "icon");
+    go_on(300);
+    check("the menu of an icon goes with it", m && !FindWindowW(L"#32768", NULL), "it stays");
+    /* Again and again, with pictures and submenus. */
+    DWORD before = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), icons_before = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    for (int i = 0; i < 2000; i++) {
+        char tip[40];
+        snprintf(tip, sizeof tip, "%d", i);
+        o = event(i % 5 == 4 ? BN_ASK_NO_TRAY : BN_ASK_TRAY, i % 2 ? "one" : "two");
+        if (i % 5 != 4) out_text(&o, i % 3 ? "" : "C:\\not there.png"), out_text(&o, tip), out_text(&o, ""), out_u8(&o, 0), out_u8(&o, 0), out_u32(&o, 0);
+        send(&o);
+    }
+    o = event(BN_ASK_NO_TRAY, "one"), send(&o);
+    o = event(BN_ASK_NO_TRAY, "two"), send(&o);
+    go_on(500);
+    DWORD gdi = GetGuiResources(GetCurrentProcess(), GR_GDIOBJECTS), user = GetGuiResources(GetCurrentProcess(), GR_USEROBJECTS);
+    check("thousands of changes leave nothing behind", gdi <= before + 20 && user <= icons_before + 20, "%lu and %lu things of Windows, first %lu and %lu", gdi, user, before, icons_before);
+    forget_posts();
+    s = tray("Tip", FALSE, FALSE, "First");
     /* Explorer starts anew. */
     PostMessageW(HWND_BROADCAST, RegisterWindowMessageW(L"TaskbarCreated"), 0, 0);
     go_on(300);
@@ -782,6 +888,14 @@ static void page_tray(void) {
     char *label = ready ? in_text(&in) : copy_text("none");
     check("a free one works, and says its keys", strcmp(label, "Ctrl+Alt+Shift+F9") == 0, "%s", label);
     free(label);
+    /* Where the keyboard types it with Shift only, it is the key that has it in the United States. */
+    o = ask(BN_ASK_SHORTCUT, "u"), out_u8(&o, 3), out_text(&o, "/"), out_text(&o, "Check");
+    s = asked(&o, "u");
+    check("a character that needs Shift here has a key, too", strcmp(s, "10") == 0, "%s", s);
+    o = ask(BN_ASK_NO_SHORTCUT, "u"), asked(&o, "u");
+    o = ask(BN_ASK_SHORTCUT, "u"), out_u8(&o, 3), out_text(&o, "\xe4\xb8\xad"), out_text(&o, "Check");
+    s = asked(&o, "u");
+    check("one that no key types is refused", strstr(s, "failed 1") != NULL, "%s", s);
     press(VK_CONTROL, FALSE), press(VK_MENU, FALSE), press(VK_SHIFT, FALSE), press(VK_F9, FALSE), press(VK_F9, TRUE), press(VK_SHIFT, TRUE), press(VK_MENU, TRUE), press(VK_CONTROL, TRUE);
     check("a press on it is told", answer(BN_TELL_SHORTCUT_PRESSED, "s", 3000, &in, NULL), "it is not");
     o = ask(BN_ASK_NO_SHORTCUT, "s"), asked(&o, "s");

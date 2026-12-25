@@ -448,7 +448,7 @@ static void paste_text(BnView *v, GdkClipboard *from) { gdk_clipboard_read_text_
 static void on_goods(const char *goods, gpointer data) {
     BnView *v = who_asked(data);
     if (!v) return;
-    if (*goods) bn_push((BnEvent){.kind = BN_EV_PASTED, .id = v->id, .text = goods});
+    bn_push((BnEvent){.kind = BN_EV_PASTED, .id = v->id, .text = goods});
     char *text = v->typing.tells & BN_HOLDS_PASTE ? NULL : bn_text_in(goods);
     if (!(v->typing.tells & BN_HOLDS_PASTE)) bn_push((BnEvent){.kind = BN_EV_PASTE, .id = v->id, .text = text ? text : ""});
     g_free(text);
@@ -584,7 +584,13 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_ZOOM_TO: { float zoom = bn_f32(in), x = bn_f32(in), y = bn_f32(in); uint8_t smooth = bn_u8(in); if (v && !in->bad) bn_zoom_to(v, zoom, (double)x, (double)y, smooth != 0); break; }
     case BN_OP_SELECT: { uint64_t a = bn_u64(in), b = bn_u64(in); if (v && !in->bad) bn_field_select(v, a, b); break; }
     case BN_OP_TITLE: { char *t = bn_dup(bn_str(in)); if (!in->bad) gtk_window_set_title(GTK_WINDOW(bn_window), t); g_free(t); break; }
-    case BN_OP_COPY: { char *t = bn_dup(bn_str(in)); if (!in->bad) gdk_clipboard_set_text(gtk_widget_get_clipboard(bn_window), t); g_free(t); break; }
+    case BN_OP_COPY: {
+        char *t = bn_dup(bn_str(in)), *html = in->p < in->end ? bn_dup(bn_str(in)) : NULL;
+        if (!in->bad) bn_copy(gtk_widget_get_clipboard(bn_window), t, html);
+        g_free(t);
+        g_free(html);
+        break;
+    }
     case BN_OP_OPEN_URL: { BnStr u = bn_str(in); if (!in->bad) open_url(u); break; }
     case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad) bn_set_size((double)w, (double)h); break; }
     case BN_OP_MINIMIZE: gtk_window_minimize(GTK_WINDOW(bn_window)); break;

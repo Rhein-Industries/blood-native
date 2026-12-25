@@ -29,6 +29,22 @@ static void add_file(GString *l, const char *name, const char *path, const char 
     g_string_append_printf(l, "%sf%s\x1f%s\x1f%s\x1f%s\x1f\x1f%s", l->len ? "\x1e" : "", name, path, kind, bytes, more);
 }
 
+/* ---- copying ---- */
+
+/* Says how it is written, as browsers do: LibreOffice and others take it for Latin letters otherwise. */
+#define HTML_START "<meta http-equiv=\"content-type\" content=\"text/html; charset=utf-8\">"
+
+void bn_copy(GdkClipboard *to, const char *text, const char *html) {
+    if (!html || !*html) { gdk_clipboard_set_text(to, text); return; }
+    char *page = g_strconcat(HTML_START, html, NULL);
+    GBytes *bytes = g_bytes_new_take(page, strlen(page));
+    /* The best form first, for programs that take the first they know. */
+    GdkContentProvider *all = gdk_content_provider_new_union((GdkContentProvider *[]){gdk_content_provider_new_for_bytes("text/html", bytes), gdk_content_provider_new_typed(G_TYPE_STRING, text)}, 2);
+    gdk_clipboard_set_content(to, all);
+    g_object_unref(all);
+    g_bytes_unref(bytes);
+}
+
 /* ---- files of our own ---- */
 
 static char *own_folder;
@@ -84,6 +100,7 @@ static gboolean can_be(Reading *r, GType type) {
     return can;
 }
 static gboolean has(Reading *r, const char *mime) { return gdk_content_formats_contain_mime_type(r->has, mime); }
+static gboolean has_text(Reading *r) { return has(r, "text/plain") || has(r, "text/plain;charset=utf-8") || has(r, "UTF8_STRING") || gdk_content_formats_contain_gtype(r->has, G_TYPE_STRING); }
 
 static void read_value(Reading *r, GType type, GAsyncReadyCallback next) {
     if (GDK_IS_DROP(r->from)) gdk_drop_read_value_async(GDK_DROP(r->from), type, G_PRIORITY_DEFAULT, r->cancel, next, r);
@@ -214,11 +231,11 @@ static void on_texture(GObject *from, GAsyncResult *result, gpointer data) {
     read_html(r);
 }
 
-/* With files there it is only the picture of one of them. */
+/* With files there it is only the picture of one of them, and beside a text that was copied only what that looks like. */
 static void read_picture(Reading *r) {
     r->kind = NULL;
     for (size_t i = G_N_ELEMENTS(pictures); i-- > 0;) if (has(r, pictures[i].kind)) r->kind = pictures[i].kind;
-    if (r->files->len) read_html(r);
+    if (r->files->len || (GDK_IS_CLIPBOARD(r->from) && has_text(r))) read_html(r);
     else if (r->kind) read_bytes(r, r->kind, on_picture);
     else if (can_be(r, GDK_TYPE_TEXTURE)) read_value(r, GDK_TYPE_TEXTURE, on_texture);
     else read_html(r);
@@ -228,6 +245,8 @@ static void read_picture(Reading *r) {
 static void on_html(Reading *r, GBytes *bytes) {
     gsize n = 0;
     const guint8 *p = bytes ? g_bytes_get_data(bytes, &n) : NULL;
+    /* Some end it with a zero. */
+    while (n && !p[n - 1] && !(n > 1 && p[0] >= 0xfe)) n--;
     if (n > 3 && !memcmp(p, "\xef\xbb\xbf", 3)) { p += 3; n -= 3; }
     char *html = !n ? NULL : n > 1 && ((p[0] == 0xff && p[1] == 0xfe) || (p[0] == 0xfe && p[1] == 0xff)) ? from_utf16(p, n, FALSE, TRUE) : g_utf8_make_valid((const char *)p, (gssize)n);
     if (html && *html) add_part(r->rest, BN_GOODS_HTML, html);
@@ -254,8 +273,7 @@ static void on_text(GObject *from, GAsyncResult *result, gpointer data) {
 
 static void read_text(Reading *r) {
     /* The address of a link is there as a text as well. */
-    gboolean plain = has(r, "text/plain") || has(r, "text/plain;charset=utf-8") || has(r, "UTF8_STRING") || gdk_content_formats_contain_gtype(r->has, G_TYPE_STRING);
-    if (plain && !r->any_link && can_be(r, G_TYPE_STRING)) read_value(r, G_TYPE_STRING, on_text); else finish(r);
+    if (has_text(r) && !r->any_link && can_be(r, G_TYPE_STRING)) read_value(r, G_TYPE_STRING, on_text); else finish(r);
 }
 
 static GPtrArray *readings; /* those under way */

@@ -296,6 +296,8 @@ void bn_view_set_items(BnView *v, BnIn *in);
 void bn_view_items(BnView *v);
 
 /* gtk_goods.c */
+/* `html` is the same text as HTML, or NULL. */
+void bn_copy(GdkClipboard *to, const char *text, const char *html);
 /* Called once with all that there was, as in BN_EV_DROP. `data` is freed behind it. */
 typedef void (*BnGoodsDone)(const char *goods, gpointer data);
 /* Reads what a GdkClipboard or a GdkDrop holds. Files with more bytes than `most` are only named, unless it is 0. */

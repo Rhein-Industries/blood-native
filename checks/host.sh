@@ -26,6 +26,9 @@ libs=($(pkg-config --libs gtk4 pangoft2 fontconfig x11) -lm)
 "$cc" "${flags[@]}" -O1 -fsanitize=thread "${host[@]}" checks/host.c -o "$dir/host-tsan" "${libs[@]}"
 "$cc" "${flags[@]}" -O2 "${host[@]}" checks/host.c -o "$dir/host" "${libs[@]}"
 export GSK_RENDERER=${GSK_RENDERER:-cairo}
+# Letters are UTF-8 on every desktop. In the plain C locale GTK itself complains when it pastes other letters than
+# Latin ones that it has to fetch through the X server.
+export LC_CTYPE=C.UTF-8
 # What GTK and its libraries keep until the end is not ours to free.
 export ASAN_OPTIONS=detect_leaks=0:hard_rss_limit_mb=2000
 run() { if [ -n "${DISPLAY:-}" ]; then "$@"; else xvfb-run -a -s "-screen 0 1000x800x24" "$@"; fi; }

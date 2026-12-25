@@ -106,8 +106,8 @@ Missing on all of them: more than one window, sound and video, and changes to th
 
 ## Documentation
 
-[Start here](docs/README.md): installation, your first app, state and messages, components, background work,
-architecture.
+[Start here](docs/README.md): installation, your first app, state and messages, and guides for layout, lists, files, packaging and
+more. Each component has [a page of its own](docs/elements/README.md).
 
 ## Contributing
 

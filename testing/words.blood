@@ -1,0 +1,249 @@
+// Ported in part from nsh crates/nsh-testing/src/headless/selection.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Places in the texts that a platform draws: links to press, and what a user selects with the mouse.
+/// Letters are as wide as `native.Gauge.Estimate` takes them, and lines break where it breaks them.
+namespace testing
+
+/// The text of a node, broken into lines.
+priv struct Lines {
+    all: str
+    /// The byte that each line starts with.
+    starts: Vec<u64> = [0]
+    /// The width of a letter and the height of a line.
+    letter: f64
+    line: f64
+    /// Where the text begins in its node, and the room it has there.
+    x: f64
+    y: f64
+    room: f64
+    align: style.TextAlign
+    rtl: bool
+}
+
+/// A text starts on the side the system's language starts on: the view turned what the app said into that.
+priv fn lines_in_node(scene: native.Scene, i: u64) -> Lines {
+    let n = scene.nodes[i]
+    let .Text(t) = n.content else { return Lines { all: "", letter: 0.0, line: 0.0, x: 0.0, y: 0.0, room: 0.0, align: .Start, rtl: false } }
+    let size = if t.spans.len() > 0 && t.spans[0].style.size > 0.0 { t.spans[0].style.size } else { 14.0 }
+    let x = n.border.left + n.pad.left
+    let l = Lines {
+        all: own_text(n), letter: size * 0.5, line: size * 1.25, x, y: n.border.top + n.pad.top,
+        room: n.frame.w - x - n.border.right - n.pad.right, align: t.align, rtl: scene.mem.env.rtl,
+    }
+    let at: f64 = 0.0
+    let word: f64 = 0.0
+    let word_at: u64 = 0
+    for k in 0..l.all.len() {
+        let c = l.all.byte(k)
+        if c & 0xc0 == 0x80 { continue }
+        if c == '\n' { l.starts.push(k + 1); at = 0.0; word = 0.0; word_at = k + 1; continue }
+        at += l.letter
+        if c == ' ' { word = 0.0; word_at = k + 1; continue }
+        word += l.letter
+        // A hair more than the room is what whole pixels took from it.
+        if t.wrap && at > l.room + 0.5 && at > word { l.starts.push(word_at); at = word }
+    }
+    // In a box that is higher they stand where the text says.
+    let free = n.frame.h - n.border.top - n.border.bottom - n.pad.top - n.pad.bottom - l.starts.len().to_f64() * l.line
+    if free > 0.0 { l.y += free * t.at }
+    move l
+}
+
+/// Where the line `k` ends, a line break left out.
+priv fn line_stop(l: Lines, k: u64) -> u64 {
+    if k + 1 == l.starts.len() { return l.all.len() }
+    let next = l.starts[k + 1]
+    if next > 0 && l.all.byte(next - 1) == '\n' { next - 1 } else { next }
+}
+
+priv fn line_width(l: Lines, from: u64, to: u64) -> f64 { std.text.char_count(l.all[from..to]).to_f64() * l.letter }
+
+/// Where the line `k` begins from the left.
+priv fn line_left(l: Lines, k: u64) -> f64 {
+    let free = std.f64.max(l.room - line_width(l, l.starts[k], line_stop(l, k)), 0.0)
+    l.x + (match l.align {
+        .Center => free / 2.0
+        .End => if l.rtl { 0.0 } else { free }
+        .Left => 0.0
+        .Right => free
+        .Start | .Justify | .Natural => if l.rtl { free } else { 0.0 }
+    })
+}
+
+/// The byte that a cursor put at `p` stands before.
+priv fn byte_at(l: Lines, p: layout.Point) -> u64 {
+    if l.all.is_empty() || l.line <= 0.0 { return 0 }
+    let k = std.num.min(std.f64.max((p.y - l.y) / l.line, 0.0).to_u64(), l.starts.len() - 1)
+    let letters = std.f64.max((p.x - line_left(l, k)) / l.letter, 0.0).round().to_u64()
+    l.starts[k] + char_start(l.all[l.starts[k]..line_stop(l, k)], letters)
+}
+
+/// The byte of the letter under `p`, if there is one.
+priv fn letter_at(l: Lines, p: layout.Point) -> Option<u64> {
+    if l.all.is_empty() || l.line <= 0.0 || p.y < l.y { return .None }
+    let k = ((p.y - l.y) / l.line).to_u64()
+    if k >= l.starts.len() || p.x < line_left(l, k) { return .None }
+    let at = l.starts[k] + char_start(l.all[l.starts[k]..line_stop(l, k)], ((p.x - line_left(l, k)) / l.letter).to_u64())
+    if at < line_stop(l, k) { .Some(at) } else { .None }
+}
+
+/// The boxes around the bytes `from..to`, one for each line they are on, in points of the node.
+priv fn boxes_of(l: Lines, from: u64, to: u64) -> Vec<layout.Rect> {
+    let out: Vec<layout.Rect> = []
+    for k in 0..l.starts.len() {
+        let a = std.num.max(from, l.starts[k])
+        let b = std.num.min(to, line_stop(l, k))
+        if a >= b { continue }
+        out.push(layout.Rect { x: line_left(l, k) + line_width(l, l.starts[k], a), y: l.y + k.to_f64() * l.line, w: line_width(l, a, b), h: l.line })
+    }
+    move out
+}
+
+// ---- links ----
+
+/// A span with a link: its place among the spans, and its bytes in the whole text.
+@derive(Copy) priv struct LinkAt { span: u64, from: u64, to: u64 }
+
+priv fn links_in(n: native.Node) -> Vec<LinkAt> {
+    let out: Vec<LinkAt> = []
+    let .Text(t) = n.content else { return out }
+    let at: u64 = 0
+    for k in 0..t.spans.len() {
+        let end = at + t.spans[k].text.len()
+        if !t.spans[k].link.is_empty() && end > at { out.push(LinkAt { span: k, from: at, to: end }) }
+        at = end
+    }
+    move out
+}
+
+priv fn link_address(n: native.Node, span: u64) -> str { match n.content { .Text(t) if span < t.spans.len() => t.spans[span].link.clone(), _ => "" } }
+priv fn link_text(n: native.Node, span: u64) -> str { match n.content { .Text(t) if span < t.spans.len() => t.spans[span].text.clone(), _ => "" } }
+
+/// The link under `own`, a point of the node, as the place of its span.
+priv fn link_under(scene: native.Scene, i: u64, own: layout.Point) -> Option<u64> {
+    let links = links_in(scene.nodes[i])
+    if links.len() == 0 { return .None }
+    let at = letter_at(lines_in_node(scene, i), own)?
+    for x in links { if at >= x.from && at < x.to { return .Some(x.span) } }
+    .None
+}
+
+/// The links of the texts in what `on` names that have this address or this text.
+priv fn do_press_link<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, on: str, link: str) fails { Failure } {
+    check_free(d.platform)?
+    pump(mut d)?
+    let scene = d.app.scene
+    let p = d.platform
+    let sel = Selector.parse(on)?
+    let found = resolve(p.screen, scene, p.focused, sel)
+    if found.len() == 0 { fail not_there(p, scene, sel, "text") }
+    let seen: Vec<u64> = []
+    let known: Vec<str> = []
+    let hits: Vec<(u64, LinkAt)> = []
+    for i in found {
+        for k in i..p.screen.end[i] {
+            if !p.screen.shown[k] || seen.contains(k) { continue }
+            seen.push(k)
+            for x in links_in(scene.nodes[k]) {
+                let address = link_address(scene.nodes[k], x.span)
+                if address == link || link_text(scene.nodes[k], x.span).trim() == link { hits.push((k, x)) }
+                known.push(move address)
+            }
+        }
+    }
+    if hits.len() == 0 {
+        fail refused(p, scene, .NotFound, "there is no link ${quoted(link)} in `$on`${if known.len() == 0 { ", nor any other" } else { "; it has ${screen_texts(known, 1000)}" }}", found)
+    }
+    if hits.len() > 1 { fail refused(p, scene, .Ambiguous, "`$on` has ${hits.len()} links ${quoted(link)}: name the text that holds the one you mean", [h.0 for h in hits]) }
+    let (i, at) = hits[0]
+    if p.screen.disabled[i] { fail refused(p, scene, .Disabled, "`$on` is disabled", [i]) }
+    let boxes = boxes_of(lines_in_node(scene, i), at.from, at.to)
+    if boxes.len() == 0 { fail refused(p, scene, .NotFound, "the link ${quoted(link)} has no letters to press", [i]) }
+    let id = scene.nodes[i].id
+    go_to(mut d, on, Target { seen: id, taker: id }, .Some(middle(boxes[0])), d.platform.mods, .Any)?
+    press_down(mut d.platform, d.app.scene, 0, d.platform.mods, 1)
+    pump(mut d)?
+    press_up(mut d.platform, d.app.scene, d.platform.mods)
+}
+
+// ---- selecting ----
+
+/// What the user selected in a text that is no field. `text` tells whether it is still the same one.
+priv struct Marked { id: u64, text: str, caret: Caret }
+
+/// Whether the mouse selects in the node: the app allows it, and nothing it is in takes the press.
+priv fn selects(s: Screen, scene: native.Scene, i: u64) -> bool {
+    let .Text(t) = scene.nodes[i].content else { return false }
+    if !t.selectable || s.disabled[i] || s.hidden[i] { return false }
+    for k in outwards(s, i) {
+        let n = scene.nodes[k]
+        if is_pressed(n) || n.wants & native.WANTS_POINTER != 0 || n.kind == .Control { return false }
+    }
+    true
+}
+
+/// Puts the cursor into the text at `own`, a point of the node, or moves its end of the selection there. Two
+/// clicks take the word there, and three all of it.
+priv fn mark_at(mut p: Platform, scene: native.Scene, i: u64, own: layout.Point, clicks: u32, extend: bool) {
+    let n = scene.nodes[i]
+    let l = lines_in_node(scene, i)
+    let at = byte_at(l, own)
+    let caret = caret_at(at)
+    if clicks == 2 {
+        let in_it = letter_at(l, own) ?? at
+        if in_it < l.all.len() && in_word(l.all, in_it) { caret = Caret { anchor: word_before(l.all, after(l.all, in_it)), at: word_after(l.all, in_it) } }
+    }
+    if clicks > 2 { caret = Caret { anchor: 0, at: l.all.len() } }
+    if extend && p.marked is .Some(m) && m.id == n.id { caret = Caret { at, anchor: m.caret.anchor } }
+    p.marked = .Some(Marked { id: n.id, text: l.all.clone(), caret })
+}
+
+/// What the platform does with a key while a text that can be selected has the focus.
+priv fn text_key(mut p: Platform, scene: native.Scene, i: u64, c: Chord, command: u32) -> bool {
+    let n = scene.nodes[i]
+    let .Text(t) = n.content else { return false }
+    if !t.selectable || c.mods != command { return false }
+    match c.key {
+        "a" => p.marked = .Some(Marked { id: n.id, text: own_text(n), caret: Caret { at: own_text(n).len(), anchor: 0 } })
+        "c" => { let picked = marked_text(p); if !picked.is_empty() { p.clipboard = move picked } }
+        _ => return false
+    }
+    true
+}
+
+priv fn marked_text(p: Platform) -> str {
+    match p.marked { .Some(m) => m.text[first_of(m.caret)..last_of(m.caret)].clone(), .None => "" }
+}
+
+/// Selects a part of a text that is no field. Says whether `within` names one, and no field.
+priv fn select_words<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, within: str, from: u64, to: u64) -> bool fails { Failure } {
+    pump(mut d)?
+    let p = d.platform
+    let scene = d.app.scene
+    let texts: Vec<u64> = []
+    for i in resolve(p.screen, scene, p.focused, Selector.parse(within)?) {
+        for k in i..p.screen.end[i] {
+            if !p.screen.shown[k] || texts.contains(k) { continue }
+            if is_typed_into(scene.nodes[k]) { return false }
+            if selects(p.screen, scene, k) { texts.push(k) }
+        }
+    }
+    if texts.len() == 0 { return false }
+    if texts.len() > 1 { fail refused(p, scene, .Ambiguous, "`$within` holds ${texts.len()} texts: say which (`$within >> nth=0`)", texts) }
+    let i = texts[0]
+    let text = own_text(scene.nodes[i])
+    check_part(p, scene, within, text, from, to, i)?
+    let caret = Caret { at: char_start(text, to), anchor: char_start(text, from) }
+    let id = scene.nodes[i].id
+    d.platform.by_key = false
+    d.platform.by_tab = false
+    set_focus(mut d.platform, d.app.scene, id)
+    d.platform.marked = .Some(Marked { id, text: move text, caret })
+    true
+}
+
+/// Fails unless `text` has the characters `from` to `to`.
+priv fn check_part(p: Platform, scene: native.Scene, within: str, text: str, from: u64, to: u64, i: u64) fails { Failure } {
+    let count = std.text.char_count(text)
+    if from <= count && to <= count { return }
+    fail refused(p, scene, .Invalid, "`$within` holds ${if count == 1 { "1 character" } else { "$count characters" }}, so $from to $to cannot be selected", [i])
+}

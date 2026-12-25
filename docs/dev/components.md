@@ -10,6 +10,7 @@
 | `base/<name>.blood` | The component. A family of small ones shares a file. |
 | `base/<name>_tests.blood` | Tests with `rig` that act like a user |
 | `examples/gallery/<name>.blood` | A page with every option and state. Run `scripts/gallery.py` afterwards. |
+| `docs/elements/<name>.md` | Its page for app authors, linked from the index there: see [Writing docs](writing-docs.md). |
 | `packages/<model>/` | The logic, if there is more than a little: which row is next, when a tooltip is due |
 
 ## Form

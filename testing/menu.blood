@@ -1,0 +1,185 @@
+// Ported from nsh crates/nsh-testing/src/menu.rs and headless/menus.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Choosing from menus by what their items say.
+namespace testing
+
+/// How long an item may take to open the menu inside it, in milliseconds.
+priv const SUBMENU_WAIT: f64 = 1000.0
+
+priv fn is_item(n: native.Node) -> bool {
+    match role_of(n) { .MenuItem | .MenuItemCheckbox | .MenuItemRadio | .Option => true, _ => false }
+}
+
+/// The items on offer: of the overlays, the frontmost first. An app without overlays may still show a
+/// list of options in its page.
+priv fn items_of(p: Platform, scene: native.Scene) -> Vec<u64> {
+    let marked: Vec<u64> = [i for i in p.screen.order if p.screen.shown[i] && is_item(scene.nodes[i])]
+    if marked.len() > 0 { return move marked }
+    // A menu whose items carry no role is still a menu if it is what is open.
+    let .Some(o) = front_overlay(p.screen, scene.nodes) else { return [] }
+    [i for i in p.screen.order if p.screen.shown[i] && i != o && p.screen.top[i] == o && takes(scene, i, .Press)]
+}
+
+priv fn item_called(p: Platform, scene: native.Scene, name: str) -> u64 {
+    for i in items_of(p, scene) { if name_of(p.screen, scene.nodes, i) == name { return i } }
+    NONE
+}
+
+priv fn do_choose<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, path: str) fails { Failure } {
+    check_free(d.platform)?
+    pump(mut d)?
+    let parts: Vec<str> = [part.trim() for part in path.split(" > ")]
+    if items_of(d.platform, d.app.scene).len() == 0 { fail refused(d.platform, d.app.scene, .NotFound, "no menu is open", []) }
+    for k in 0..parts.len() {
+        let i = item_called(d.platform, d.app.scene, parts[k])
+        if i == NONE {
+            let there = [name_of(d.platform.screen, d.app.scene.nodes, x) for x in items_of(d.platform, d.app.scene)]
+            fail refused(d.platform, d.app.scene, .NotFound, "the menu has no item ${quoted(parts[k])}; it has ${screen_texts(there)}", [])
+        }
+        let last = k + 1 == parts.len()
+        if is_off(d.platform.screen, d.app.scene.nodes, i) { fail refused(d.platform, d.app.scene, .Disabled, "the ${if last { "menu item" } else { "submenu" }} ${quoted(parts[k])} is disabled", [i]) }
+        let id = d.app.scene.nodes[i].id
+        let sel = "view:$id"
+        if last { do_press(mut d, sel, Pressing {})?; return }
+        // Menus inside menus open under the pointer, some at once, some after a while and some only
+        // when pressed.
+        let before = front_id(d)
+        let touch = d.platform.env.touch
+        if !touch { do_hover(mut d, sel)? }
+        if touch || !opens(mut d, parts[k + 1])? && front_id(d) == before {
+            do_press(mut d, sel, Pressing {})?
+            let _ = opens(mut d, parts[k + 1])?
+        }
+    }
+}
+
+/// One item of a menu, as `Driver.menu` and `Driver.menu_bar` list them.
+@derive(Eq) pub struct MenuEntry {
+    /// What it says, behind the items that lead to it: `Share > Mail`. `choose` takes it as it is.
+    pub label: str
+    pub enabled: bool = true
+    /// Of an item that is turned on and off.
+    pub checked: native.Tri = .Unset
+    /// It opens another menu, whose items follow it once that is open.
+    pub opens: bool = false
+}
+
+/// The item that the overlay `t` belongs to, or `NONE` for a menu that no other item opened.
+priv fn opener_of(p: Platform, scene: native.Scene, t: u64) -> u64 {
+    let around = p.screen.owner[t]
+    let to = match scene.nodes[t].anchor { .Some(a) => index_of(scene, a.to) ?? around, .None => around }
+    for k in outwards(p.screen, to) { if is_item(scene.nodes[k]) { return k } }
+    NONE
+}
+
+/// The labels on the way to the item `i`.
+priv fn way_to(p: Platform, scene: native.Scene, i: u64) -> str {
+    let own = name_of(p.screen, scene.nodes, i)
+    let t = p.screen.top[i]
+    let opener = if t == 0 { NONE } else { opener_of(p, scene, t) }
+    if opener == NONE || p.screen.top[opener] == t { own } else { "${way_to(p, scene, opener)} > $own" }
+}
+
+priv fn entry_of(p: Platform, scene: native.Scene, i: u64) -> MenuEntry {
+    let n = scene.nodes[i]
+    MenuEntry { label: way_to(p, scene, i), enabled: !is_off(p.screen, scene.nodes, i), checked: checked_of(n), opens: n.access.expanded != .Unset }
+}
+
+/// The items in the overlay `t` with those of the menus they opened behind each.
+priv fn list_menu(p: Platform, scene: native.Scene, items: Vec<u64>, t: u64, mut out: Vec<MenuEntry>) {
+    for i in items { if p.screen.top[i] == t { list_item(p, scene, items, i, mut out) } }
+}
+
+priv fn list_item(p: Platform, scene: native.Scene, items: Vec<u64>, i: u64, mut out: Vec<MenuEntry>) {
+    out.push(entry_of(p, scene, i))
+    for t in p.screen.tops { if t != p.screen.top[i] && scene.nodes[t].layer > 0 && opener_of(p, scene, t) == i { list_menu(p, scene, items, t, mut out) } }
+}
+
+/// The items of the menu that is open, from top to bottom, with those of an open submenu behind the item it
+/// belongs to. Empty while no menu is open. Lists of options count, too.
+pub fn Driver.menu<S, Msg>(d: Driver<S, Msg>) -> Vec<MenuEntry> {
+    let p = d.platform
+    let scene = d.app.scene
+    let out: Vec<MenuEntry> = []
+    let items = [i for i in items_of(p, scene) if p.screen.top[i] != 0]
+    for t in p.screen.tops {
+        if scene.nodes[t].layer == 0 { continue }
+        // Those that an item opened come behind it.
+        let from = opener_of(p, scene, t)
+        if from == NONE || !items.contains(from) { list_menu(p, scene, items, t, mut out) }
+    }
+    move out
+}
+
+/// The menus of the menu bar in the window, with the items of an open one behind it. Empty without a bar.
+pub fn Driver.menu_bar<S, Msg>(d: Driver<S, Msg>) -> Vec<MenuEntry> {
+    let p = d.platform
+    let scene = d.app.scene
+    let out: Vec<MenuEntry> = []
+    let items = items_of(p, scene)
+    for i in items {
+        let is_title = false
+        for k in outwards(p.screen, i) { if role_of(scene.nodes[k]) == .MenuBar { is_title = true } }
+        if is_title { list_item(p, scene, items, i, mut out) }
+    }
+    move out
+}
+
+/// The id of the overlay in front, or `0`.
+priv fn front_id<S, Msg>(d: Driver<S, Msg>) -> u64 { match front_overlay(d.platform.screen, d.app.scene.nodes) { .Some(o) => d.app.scene.nodes[o].id, .None => 0 } }
+
+/// Waits for an item to come up.
+priv fn opens<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, name: str) -> bool fails { Failure } {
+    let end = d.platform.now + SUBMENU_WAIT
+    pump(mut d)?
+    while item_called(d.platform, d.app.scene, name) == NONE {
+        let .Some(t) = next_due(d) else { return false }
+        if t > end || d.platform.quit { return false }
+        step_to(mut d, t)?
+    }
+    true
+}
+
+/// Closes the open menu with nothing chosen, along with the one it was opened from. A press on Escape may close
+/// only the innermost.
+priv fn do_close_menu<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+    pump(mut d)?
+    let .Some(front) = front_overlay(d.platform.screen, d.app.scene.nodes) else { fail refused(d.platform, d.app.scene, .NotFound, "no menu is open", []) }
+    let first = front
+    while true {
+        let opener = opener_of(d.platform, d.app.scene, first)
+        let around = if opener == NONE { 0 } else { d.platform.screen.top[opener] }
+        if around == 0 || around == first { break }
+        first = around
+    }
+    let id = d.app.scene.nodes[first].id
+    let shown = tree_text(d.platform, d.app.scene, TreeOptions {})
+    while index_of(d.app.scene, id) is .Some(i) {
+        let at = front_overlay(d.platform.screen, d.app.scene.nodes) ?? i
+        let on = d.app.scene.nodes[at].id
+        tell(mut d.platform, on, .Dismiss {})
+        // It may fade.
+        settle(mut d)?
+        if d.platform.quit { return }
+        let now = tree_text(d.platform, d.app.scene, TreeOptions {})
+        if now == shown {
+            let stays = index_of(d.app.scene, on) ?? i
+            fail refused(d.platform, d.app.scene, .Unexpected, "${called(d.platform, d.app.scene, stays)} stays open when it is dismissed", [stays])
+        }
+        shown = move now
+    }
+}
+
+// ---- back ----
+
+/// Goes back as hosts let a user do it: whoever wants the system's back gets it, and what is open in front is
+/// dismissed otherwise.
+priv fn do_back<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>) fails { Failure } {
+    check_free(d.platform)?
+    pump(mut d)?
+    end_composing(mut d.platform, d.app.scene)
+    pump(mut d)?
+    d.platform.used = false
+    d.platform.pending.push_back(.Back(native.Back { phase: .Commit, progress: 1.0 }))
+    pump(mut d)?
+    if !d.platform.used { fail refused(d.platform, d.app.scene, .NotFound, "there is nothing to go back from: no overlay is open, and no page wants to hear of it (`native.View.on_back`)", []) }
+}

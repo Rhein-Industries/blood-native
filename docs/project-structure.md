@@ -132,7 +132,7 @@ blood new app
 <!-- blood: file workspace.blood -->
 ```blood
 Workspace {
-    members: ["app", "blood-native/*", "blood-native/packages/*", "blood-native/web/*"]
+    members: ["app", "blood-native/*", "blood-native/packages/*", "blood-native/web/*", "blood-native/examples/*"]
     toolchain: "0.0.20"
 }
 ```

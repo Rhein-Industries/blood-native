@@ -4,6 +4,8 @@
     scripts/docs.py          writes docs/samples/ from the pages and the table of packages in the
                              repository map, then checks the links
     scripts/docs.py --check  changes nothing; fails if something is out of date or a link is dead
+                             Both fail if a component of base/ lacks a page in docs/elements/, a line in the
+                             index there, or a use in the gallery.
     scripts/docs.py --web    also asks the web about links to other sites
     scripts/docs.py --app    also makes the apps of docs/first-app.md and docs/project-structure.md from the last
                              commit, as a reader would, in folders outside, and tests and builds them
@@ -224,7 +226,8 @@ def write_packages(known, check):
     page = ROOT / "docs/dev/repository-map.md"
     rows = ["| Package | What it is |", "|---|---|"]
     for name, folder in sorted(known.items()):
-        if not folder.startswith("packages/"): continue
+        # What is deeper belongs to a package, such as the apps that the tool makes.
+        if not folder.startswith("packages/") or folder.count("/") > 1: continue
         about = " ".join(re.findall(r"^/// ?(.*)$", (ROOT / folder / "package.blood").read_text(), re.M))
         about = re.sub(rf"^`{re.escape(name)}`: ", "", about)
         about = re.split(r"(?<=[^.])\.(?= [A-Z]|$)", about)[0]
@@ -255,7 +258,7 @@ def public_names(known):
         names = out[name] = set()
         for f in (ROOT / folder).glob("*.blood"):
             if f.name.endswith("_tests.blood"): continue
-            names |= set(re.findall(r"^(?:@.*\) )?pub (?:fn|struct|enum|const|service|layer|bundle|type) ([\w.]+)", f.read_text(), re.M))
+            names |= set(re.findall(r"^(?:@.*\) )?pub (?:fn|struct|enum|const|service|layer|bundle|trait|type) ([\w.]+)", f.read_text(), re.M))
     return out
 
 
@@ -319,6 +322,43 @@ def check_versions(pages, files):
         if not f.startswith(".github/workflows/"): continue
         for n, line in enumerate((ROOT / f).read_text().split("\n"), 1):
             if (m := re.search(r"setup-blood@\S+ # v(\S+)", line)) and m.group(1) != pin: problem(ROOT / f, n, f"workspace.blood pins {pin}, not {m.group(1)}")
+
+
+# ---- a page and a gallery entry for each component ----
+
+# Files of base/ whose functions are described on the page of another one, and those that are no component.
+PART_OF = {"color_parts": "color-picker", "diff_thread": "diff-view", "rich_toolbar": "rich-editor", "scrollbar": "scroll-area",
+           "selectable": "selectable-text", "rich_bubble": "rich-editor", "rich_places": "rich-editor"}
+NO_COMPONENT = {"look"}  # `icon` is a drawing, and the index says how to use it
+
+
+def components(root):
+    """The components of base/ by the name of their page, with the functions that declare them on a view."""
+    found = {}
+    for f in sorted((root / "base").glob("*.blood")):
+        if f.stem.endswith("_tests") or f.stem in NO_COMPONENT: continue
+        fns = re.findall(r"^pub fn (\w+)(?:<[^\n(]*>)?\(\s*mut \w+: native\.View<", f.read_text(), re.M)
+        if fns: found.setdefault(PART_OF.get(f.stem, f.stem.replace("_", "-")), []).extend(fns)
+    return found
+
+
+def check_components(root):
+    """What the components lack: (the file to change, what is wrong with it)."""
+    elements, out = root / "docs/elements", []
+    index = elements / "README.md"
+    listed = set(re.findall(r"\]\(([\w-]+)\.md\)", index.read_text())) if index.exists() else set()
+    gallery = "\n".join(f.read_text() for f in sorted((root / "examples/gallery").glob("*.blood")) if f.stem != "main")
+    gallery = re.sub(r"//.*", "", gallery)
+    found = components(root)
+    for name, fns in sorted(found.items()):
+        if not (elements / f"{name}.md").exists():
+            out.append((elements / f"{name}.md", f"the component `base.{fns[0]}` has no page"))
+        if not any(re.search(rf"\bbase\.{fn}\b", gallery) for fn in fns):
+            out.append((root / "examples/gallery", f"no page of the gallery uses `base.{fns[0]}` (docs/elements/{name}.md)"))
+    pages = {p.stem for p in elements.glob("*.md")} - {"README"}
+    for name in sorted((pages | found.keys()) - listed):
+        out.append((index, f"the index does not link {name}.md"))
+    return out
 
 
 # ---- links ----
@@ -446,6 +486,7 @@ def main():
     pages = sorted(ROOT / f for f in files if f.endswith(".md"))
     ours = [p for p in pages if p == ROOT / "README.md" or ROOT / "docs" in p.parents]
     write_packages(known, ask.check)
+    for file, text in check_components(ROOT): problem(file, 1, text)
     made = write_samples(ours, known, ask.check)
     names = check_names(pages, known, files)
     check_versions(ours, files)

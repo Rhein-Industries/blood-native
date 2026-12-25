@@ -14,6 +14,7 @@
 | `net/` | Requests, WebSockets and TCP. The hosts in C are in `net/host/`, checks with servers in `net/checks/`. |
 | `packages/` | Models and other packages without platform code, listed below |
 | `examples/` | `examples/counter`, `examples/tasks`, `examples/foldersizes`, `examples/notebook` for the browser, `examples/webreader`, and `examples/gallery` with a page for each component |
+| `testing/` | Drives an app without a window by what is on screen, with selectors, pictures and a trace |
 | `checks/` | A program that drives real widgets, checks of the GTK host in C, and measurements of speed and memory |
 | `docs/` | These pages. `docs/samples/` is written from them by a script. |
 | `scripts/` | Checks and generators |
@@ -46,7 +47,8 @@
 | `scripts/check-gnustep.sh` | The checks of the AppKit host on Linux, with GNUstep in place of AppKit |
 | `scripts/first-mac.sh` | The first run of the AppKit host on a Mac, with a list of what to look at |
 | `scripts/test.py` | All tests, in parts that need less memory |
-| `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, names and commands in the text, and fills in the table below. `scripts/docs_test.py` tests it. |
+| `scripts/docs.py` | Writes the samples of the docs into `docs/samples/`, checks links, names and commands in the text and the pages of the components, and fills in the table below |
+| `scripts/docs_test.py` | Tests these checks |
 | `scripts/gallery.py` | Writes `examples/gallery/main.blood` from the pages next to it; `--check` compares |
 | `scripts/icons.py` | Writes the icons from Lucide's SVG files |
 | `scripts/style-with.py` | Writes `packages/style/with.blood` from the fields of the style structs |

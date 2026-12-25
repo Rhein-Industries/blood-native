@@ -68,7 +68,7 @@ if [ "${1:-}" = --types ]; then
         "$clang" $flags -UGNUSTEP "-I$work" -I. -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -fsyntax-only "$f" || failed=1
     done
     cd ../../system/host
-    for f in macos*.m; do
+    for f in macos*.m apple*.m; do
         "$clang" $flags -UGNUSTEP "-I$work" -I. -I../../desktop/host -include ../../scripts/apple_declarations.h -std=gnu17 -fobjc-arc -Wall -Wextra -Werror -fsyntax-only "$f" || failed=1
     done
     exit $failed
@@ -92,7 +92,7 @@ export PATH=$root/bin:$PATH LD_LIBRARY_PATH=$root/lib
 # In this copy the Linux host is the AppKit one.
 python3 - "$work" <<'PY'
 import glob, json, os, sys
-for package, files, more in [("desktop", "appkit*.m", []), ("system", "macos*.m", ["host/provide.c"])]:
+for package, files, more in [("desktop", "appkit*.m", []), ("system", "[ma][ap][cp]*.m", ["host/provide.c"])]:
     at = os.path.join(sys.argv[1], package)
     sources = more + sorted("host/" + os.path.basename(f) for f in glob.glob(at + "/host/" + files) if not f.endswith("_checks.m"))
     text = open(at + "/package.blood").read()
@@ -101,7 +101,7 @@ for package, files, more in [("desktop", "appkit*.m", []), ("system", "macos*.m"
     open(at + "/package.blood", "w").write(text[:start] + link + "\n        " + text[end:])
 PY
 # A package in the folder of another is not looked for there.
-sed -i "s#../../desktop/host/#$work/desktop/host/#" "$work"/system/host/macos*
+sed -i "s#../../desktop/host/#$work/desktop/host/#" "$work"/system/host/{macos,apple}*
 
 # Its loop of the system is one of GTK's. The host's own checks have one of AppKit's.
 sed -i 's/^#ifdef __linux__/#if 0/' "$work/checks/loop.c"
@@ -121,7 +121,7 @@ BLOOD_CC=$work/cc blood build "$module" -o "${out:=$work/run-checks}"
 [[ $(ldd "$out") == *gnustep-gui* ]] || { echo "not linked against GNUstep" >&2; exit 1; }
 [ "${1:-}" != --app ] || exit 0
 "$work/cc" -fobjc-arc desktop/host/appkit*.m -x c desktop/host/post.c -x none -o "$work/host-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
-"$work/cc" -fobjc-arc $(ls desktop/host/appkit*.m system/host/macos*.m | grep -v '/appkit.*_checks') -x c desktop/host/post.c -x none -o "$work/system-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
+"$work/cc" -fobjc-arc $(ls desktop/host/appkit*.m system/host/{macos,apple}*.m | grep -v '/appkit.*_checks') -x c desktop/host/post.c -x none -o "$work/system-checks" -lgnustep-gui -lgnustep-base -lobjc -lcairo -lm
 run=()
 if [ -z "${DISPLAY:-}" ]; then run=(xvfb-run -a); fi
 # Programs with GNUstep share a process for the clipboard, which they find through this folder and

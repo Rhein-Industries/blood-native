@@ -26,15 +26,16 @@ other = "%{count} files"
 - With `%{place}` instead of `%{count}` the forms are those of an order: `one = "%{place}st"`.
 - One file can have all languages: it says `_version: 2` at the top, and has a text for each language under a key.
 
-Then write the texts as code:
+Every `blood-native build`, `run`, `dev`, `test`, `check` and `package` writes the texts as code, in `app/texts.blood`: an enum
+with a variant for each text and a field for each value. The texts of all languages are in it, so the app needs no files at
+run time. Commit it. A file that cannot be read stops a build, as the app would lack a language.
+
+Without that command, the package behind it does the same. It starts in the folder of the library, because it has to work also
+while your app does not compile:
 
 ```sh
 (cd blood-native && blood run packages/texts -- ../app)
 ```
-
-This makes `app/texts.blood`, with an enum that has a variant for each text and a field for each value. The texts of all
-languages are in it, so the app needs no files at run time. Commit it, and run the command again when a file changes. It
-starts in the folder of the library, because it has to work also while your app does not compile.
 
 <!-- blood: with
 /// What `packages/texts` would have written.
@@ -143,28 +144,30 @@ What the platforms do so far:
 
 ## Before you ship
 
-`--check` writes nothing. It ends with an error if `texts.blood` is not up to date, if a language lacks a text or a form of one,
-or if a translation has another placeholder than the original:
+`blood-native check` warns if a language lacks a text or a form of one, and if a translation has another placeholder than the
+original:
 
 ```text
-app/texts.blood is not up to date
-locales: `de` key "hello" has placeholders `%{nam}` (expected `%{name}` from `en`)
-locales: `de` is missing 1 key: "files.other"
+warn locales: `de` key "hello" has placeholders `%{nam}` (expected `%{name}` from `en`)
+warn locales: `de` is missing 1 key: "files.other"
 ```
 
-The function behind it is `texts.update`, for a tool or a test of your own.
+For a build server, `blood run packages/texts -- --check ../app` writes nothing and ends with an error in these cases, and also
+if `texts.blood` is not up to date. The function behind it is `texts.update`, for a tool or a test of your own.
 
 ## See changes at once
 
-While you work on the texts, let the command watch the files, and tell the app where the newest are:
+Under `blood-native dev`, the running app shows each change of a translation as soon as the file is saved, and stays where it is:
+a half-written form is still there. For a new text or a new value the app is built and started again, as for any other change
+of the code. So far it is only the app on Linux that takes the new words while it runs. On macOS and Windows it is built and
+started again for them too.
+
+Without `blood-native`, let the package watch the files, and tell the app where the newest texts are:
 
 ```sh
 (cd blood-native && blood run packages/texts -- --watch --live /tmp/texts.json ../app) &
 BLOOD_NATIVE_TEXTS=/tmp/texts.json blood run app
 ```
-
-The running app shows each change of a translation as soon as the file is saved, and stays where it is. A new text or a new value
-needs the app compiled again, as the code that says it does. Only the GTK host on Linux watches that file so far.
 
 ## Texts from elsewhere
 
@@ -189,7 +192,8 @@ Times come out in UTC or in a zone that you name. Linux and macOS have files wit
 time_zones = ["Asia/Tokyo", "Europe/Berlin"]
 ```
 
-The command then writes `app/zones.blood` as well, with about a kilobyte for each zone, daylight saving time included:
+Then `app/zones.blood` is written as well, with about a kilobyte for each zone, daylight saving time included. On Windows, which
+has no such files, it stays as it was written on another system:
 
 ```blood
 fn meeting(mut v: native.View<Msg>, at: std.time.Timestamp) {

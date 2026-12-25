@@ -170,14 +170,14 @@ async function open(browser, options = {}) {
 const wait = (page) => page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))))
 
 async function checkTrees(browser) {
-  // The page of a real screen this dense rounds other than the emulated one.
-  const dense = isChromium ? await engine.launch({ args: ['--force-device-scale-factor=1.25'] }) : null
+  // The page of a real screen this dense rounds other than the emulated one, whose lines are never thinner than a point.
+  const [dense, denser] = isChromium ? await Promise.all([1.25, 1.75].map((x) => engine.launch({ args: [`--force-device-scale-factor=${x}`] }))) : [null, null]
   for (const [name, options, prepare, on = browser, from = 1] of [
     ['at one pixel a point', {}],
     ['at two pixels a point', { deviceScaleFactor: 2 }],
     ['at one and a quarter', { viewport: null, deviceScaleFactor: undefined }, null, dense],
     ['at one and a half', { deviceScaleFactor: 1.5 }, null, browser, 1101],
-    ['at three quarters more', { deviceScaleFactor: 1.75 }],
+    ['at three quarters more', { viewport: null, deviceScaleFactor: undefined }, null, denser],
     ['from right to left', {}, () => { document.documentElement.dir = 'rtl' }],
   ]) {
     if (!on) continue
@@ -191,6 +191,7 @@ async function checkTrees(browser) {
     await page.context().close()
   }
   await dense?.close()
+  await denser?.close()
 }
 
 const state = (page) => page.evaluate(() => state())

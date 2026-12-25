@@ -1087,7 +1087,7 @@ void bn_show_cursor(void) {
     (void)sender;
     if (bn_types(self)) { bn_edit_by_key(self, @"c", 0); return; }
     if (!text || !selected.length) return;
-    bn_copy([text.shown substringWithRange:selected]);
+    bn_copy([text.shown substringWithRange:selected], nil);
 }
 - (void)selectAll:(id)sender {
     (void)sender;

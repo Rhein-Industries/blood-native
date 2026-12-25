@@ -156,7 +156,7 @@ void bn_sized(void);     /* the window has another size */
 void bn_surroundings_changed(void);
 void bn_move(BNView *v); /* steps its easing and gliding with every frame until both are over */
 NSString *bn_string(BnStr s);
-void bn_copy(NSString *s); /* to the clipboard */
+void bn_copy(NSString *s, NSString *html); /* to the clipboard; `html` is the same text with its look, or nil */
 double bn_scale(void);
 BOOL bn_is_rtl(void);    /* the system's language is written from the right */
 BOOL bn_may_move(void);  /* unless the user asked for less motion */

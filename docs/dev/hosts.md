@@ -40,6 +40,7 @@ A buffer comes from our own core, but treat it as foreign: check every length, a
 | `scripts/win32-check/run.sh` | builds the Win32 host with MinGW-w64 and runs it under Wine | see the top of the script |
 | `web/checks/check.sh` | drives an app in Chromium | Node with Playwright |
 | `mobile/checks/run.sh` | drives an app from C the way a phone does | Clang |
+| `mobile/android/checks/run.sh` | drives the Android host against Android's code on a desktop computer, through Robolectric | a JDK 17, Maven |
 | `checks/access.py` | uses the task list as a screen reader does, through AT-SPI, then with real keys | D-Bus, AT-SPI, xdotool |
 
 A new host passes the same checks before it counts as working. Say plainly what has only been compiled, what ran

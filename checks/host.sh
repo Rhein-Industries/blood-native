@@ -6,6 +6,7 @@
 # are installed the window is checked on Wayland too, and where mutter is, that a window it suspends is in the
 # background.
 # Usage: checks/host.sh [SEEDS [UPDATES]]
+# With fewer than the usual 10,000 updates the caches that drawing fills are still growing, and the memory seems to as well.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 if [ -n "${BUILD_DIR:-}" ]; then

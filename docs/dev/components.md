@@ -15,9 +15,9 @@
 
 ## Form
 
-- The signature is `base.thing(mut v, "key", data, value, options) { x => Msg.Thing(x) }`. What the component cannot do
-  without is a parameter: the data, the value or whether it is open, the message that closes it, in this order. The rest is in
-  `ThingOptions`, which has defaults and comes last before the closure.
+- The signature is like `base.select(mut v, "key", items, value, options) { x => Msg.Pick(x) }`. What the component cannot
+  do without is a parameter: the data, the value or whether it is open, the message that closes it, in this order. The rest
+  is in a struct with defaults, here `SelectOptions`, which comes last before the closure.
 - Names are those of the table in [Components](../components.md#using-the-components-of-base). Do not add a second one for the same
   thing: it is `enabled` and never `disabled`, `title` for what shows and `label` for what is only heard.
 - Every one takes `label` and `style`, and `enabled` if it does anything. The caller's style goes over the usual look with

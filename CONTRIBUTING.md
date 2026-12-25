@@ -16,8 +16,10 @@ Security problems do not belong in a public issue. Report them privately on GitH
 [Installation](docs/installation.md) lists what each system needs. For all checks on Linux you also need these:
 
 ```sh
-sudo apt install xvfb xauth python3
+sudo apt install xvfb xauth python3 openbox xdotool x11-utils dbus python3-gi gir1.2-gdkpixbuf-2.0 xclip
 ```
+
+`scripts/check.sh` says what it leaves out if one of them is missing.
 
 Then:
 
@@ -51,17 +53,26 @@ scripts/check.sh types tests    # only these parts; the head of the script lists
 
 | Step | On its own |
 |---|---|
-| Docs: samples, links, table of packages, and the gallery's list of pages | `scripts/docs.py --check`, `scripts/gallery.py --check` |
+| Docs: samples, links, names in the text, table of packages, and the gallery's list of pages | `scripts/docs.py --check`, `scripts/gallery.py --check` |
 | Types and ownership | `blood check` |
-| Lint, which has to find nothing in what you changed | `blood lint` |
+| Lint, which has to find nothing in our own code | `scripts/check.sh lint` |
 | All tests, in parts, for 8 GB of memory | `scripts/test.py` |
 | A new app of `blood-native`, from the first command to its package | `scripts/check.sh app` |
 | Real widgets of this platform, on Linux without a display through Xvfb | `scripts/check.sh widgets` |
 | What a screen reader is told of the task list and of every page of the gallery, on Linux | `scripts/check.sh access` |
-| The hosts, a phone's loop, WebAssembly and browsers, each with its own tools | `scripts/check.sh host mobile wasm web gnustep win32` |
+| The network, against servers on your machine | `scripts/check.sh network` |
+| The hosts, a phone's loop, WebAssembly and browsers, each with its own tools | `scripts/check.sh host mobile android wasm web gnustep win32` |
 
 The checks of the GTK host need Clang's sanitizers: `libclang-rt-18-dev` on Ubuntu 24.04. Those with a screen reader need
 `python3-gi`, `gir1.2-atspi-2.0`, `at-spi2-core`, `dbus` and `xdotool`.
+
+If you changed `native/` or `packages/layout`, measure before and after, and put both numbers into the pull request:
+
+```sh
+blood build checks.main --release -o checks-app
+./checks-app speed   # the time of one update with 10,000 and 100,000 nodes
+./checks-app soak    # the memory after 20,000 updates, on Linux
+```
 
 A `skipped` or `refused` test counts as a failure. Do not run two `blood` commands at once in one checkout.
 

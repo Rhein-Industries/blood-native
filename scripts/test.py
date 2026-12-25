@@ -2,7 +2,7 @@
 """Runs all tests of the workspace, a few packages at a time.
 
 In one run they take more than 9 GB of memory, which many machines do not have. A part stays far below that. Every
-package is in exactly one part, so nothing is left out, and the last line adds up what `blood test` counted.
+test is in exactly one part, so nothing is left out, and the last line adds up what `blood test` counted.
 
     scripts/test.py           all of them
     scripts/test.py --show    only prints the parts
@@ -17,20 +17,33 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 
 
 def parts(most):
-    files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, text=True, capture_output=True, check=True).stdout.splitlines()
+    """What each run of `blood test` gets: some packages, or some files of a large one."""
+    files = subprocess.run(["git", "ls-files", "-z", "-co", "--exclude-standard"], cwd=ROOT, text=True, encoding="utf-8", capture_output=True, check=True).stdout.split("\0")
     folders = sorted(f.rpartition("/")[0] for f in files if f.endswith("/package.blood"))
-    counts = dict.fromkeys(folders, 0)
+    tests = {d: {} for d in folders}
     for f in files:
         if not f.endswith(".blood") or not (ROOT / f).exists(): continue
         own = max((d for d in folders if f.startswith(d + "/")), key=len, default=None)
-        if own: counts[own] += len(re.findall(r"^\s*(?:test|prop)\b", (ROOT / f).read_text(), re.M))
-    out, size = [], 0
+        n = len(re.findall(r'^\s*(?:test|property|prop) "', (ROOT / f).read_text(encoding="utf-8"), re.M))
+        if own and n: tests[own][f] = n
+    out, small, size = [], [], 0
     for d in folders:
-        # `base` compiles nearly everything, so it goes alone.
-        if not out or size + counts[d] > most or "base" in (d, out[-1][-1]): out.append([]); size = 0
-        out[-1].append(d)
-        size += counts[d]
-    return out
+        count = sum(tests[d].values())
+        # Without tests of its own, `blood test` would run those of everything that uses it, once more.
+        if not count: continue
+        # `base` alone takes 8 GB. Its largest files first, each to the group that has the fewest tests so far.
+        if count > most // 2:
+            groups = [[0] for _ in range(-(-count * 3 // most))]
+            for f, n in sorted(tests[d].items(), key=lambda x: (-x[1], x[0])):
+                g = min(groups, key=lambda g: g[0])
+                g[0] += n
+                g.append(f)
+            out += [g[1:] for g in groups if g[1:]]
+            continue
+        if small and size + count > most: out.append(small); small, size = [], 0
+        small.append(d)
+        size += count
+    return out + [small] if small else out
 
 
 def main():

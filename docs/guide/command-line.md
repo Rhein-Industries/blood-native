@@ -38,10 +38,10 @@ names are used if they are there:
 - `save(s: State) -> str` and `restore(text: str) -> State` are what a phone keeps when it ends an app. Declare both or
   neither.
 - `do_job` does slow work on other threads ([Background work](../background-work.md)). So far only a desktop does it,
-  and only for an app inside the workspace of blood-native itself. An app elsewhere with background work needs a `main`
-  of its own.
+  and only for an app inside the workspace of blood-native itself. Elsewhere such an app needs a `main` of its own and
+  [the library beside it](../project-structure.md#the-library-beside-the-app).
 
-An app with a `main` of its own, such as the one in [Your first app](../first-app.md), works with the tool too: on a
+An app with a `main` of its own works with the tool too: on a
 desktop that `main` is used.
 
 ## The commands

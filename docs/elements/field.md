@@ -1,6 +1,6 @@
 # Field
 
-There is no `base.field`. A field is what the inputs of `base` share: a title above, a frame around what is typed, and help
+`base` has no component of this name. A field is what the inputs of `base` share: a title above, a frame around what is typed, and help
 or an error below. [Input and text area](text-input.md), [number input](number-input.md) and [OTP input](otp-input.md)
 draw it themselves.
 

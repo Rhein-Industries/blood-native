@@ -131,7 +131,7 @@ def look(process):
     check("the page that is open says so", "current page" in page.get_description(), page.get_description())
     menu = said("File", "button")
     check("a button says that it opens something", has(menu, "HAS_POPUP"), describe(menu))
-    check("and what else there is to say", menu.get_description() == "Has six entries, Opens the menu", menu.get_description())
+    check("and what else there is to say", menu.get_description() == "Has six entries. Opens the menu", menu.get_description())
     letter = said("A letter", "list item")
     check("the app's own actions are offered in words", {a.split(".")[-1] for a in actions(letter)} == {"Put it away", "delete"}, actions(letter))
     card = said("The whole card", "grouping")
@@ -168,6 +168,22 @@ def look(process):
     lines = [text.get_string_at_offset(poem, at, Atspi.TextGranularity.LINE).content for at in (0, 5, 6, 10)]
     check("a caret at the end of a line is in that line, whatever the letters", lines == ["Zwölf", "Zwölf", "שלום", "שלום"], lines)
 
+    chart = said("Sales", "image")
+    check("a chart offers to go on and back", {a.split(".")[-1] for a in actions(chart)} == {"increment", "decrement"}, actions(chart))
+    act(chart, "increment")
+    check("and hears that it is asked to", until(lambda: told.get_name() == "33 increment"), told.get_name())
+    act(chart, "decrement")
+    check("and back", until(lambda: told.get_name() == "33 decrement"), told.get_name())
+    said("Delete", "button")
+    bar = said("Position", "scroll bar")
+    check("a scroll bar has its place", (value.get_current_value(bar), value.get_maximum_value(bar)) == (5.0, 10.0), describe(bar))
+    check("a view that is left out has no name and says nothing", find("Wrapper") is None and not any("Not to be heard" in n.get_description() for n in walk(app)))
+    check("while what is inside is read", find("Still read") is not None)
+    password = said("Password", "button")
+    check("what else there is to say comes as sentences", password.get_description() == "At least 8 characters. Required", password.get_description())
+    other = said("Kennwort", "button")
+    check("also in writing that needs no space between them", other.get_description() == "\u3002Required", other.get_description())
+
     steps = find("Steps")
 
     def hears(step, want):
@@ -184,6 +200,7 @@ def look(process):
     check("the app says something at once", hears("announce at once", ("Said at once", 2)), heard)
     check("or when there is time", hears("announce", ("Said politely", 1)), heard)
     check("what is added to a live part is read", hears("add", ("New here", 1)), heard)
+    check("an alert is read without what is hidden in it", hears("alarm", ("Disk full", 2)), heard)
     heard.clear()
     act(steps, "read heading")
     heading = find("Results")

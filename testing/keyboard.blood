@@ -247,6 +247,38 @@ priv fn tell_key(mut p: Platform, c: Chord, down: bool, repeat: bool = false, wa
     tell(mut p, to, .Key(native.Key { key: c.key.clone(), text: if types { c.key.clone() } else { "" }, code: place_name(c.key), base: move base, mods: c.mods, down, repeat, waits, time: p.now }))
 }
 
+/// What a window does with a key that nobody in the app took, as `desktop` has it: Escape ends the editing of a field,
+/// and on Linux Ctrl+W closes the window and F11 lets it fill the screen or gives it back its size.
+priv fn window_key(mut p: Platform, scene: native.Scene, k: native.Key) {
+    if !k.down || k.repeat { return }
+    if k.key == "Escape" && k.mods == 0 && index_of(scene, p.focused) is .Some(i) && scene.nodes[i].kind == .Input {
+        note(mut p.log, "Escape leaves the field")
+        set_focus(mut p, scene, 0)
+        return
+    }
+    if p.env.os != .Linux { return }
+    if k.key == "F11" && k.mods == 0 { carry_out(mut p, scene, [.Fullscreen(!p.fullscreen)]) }
+    if (k.key == "w" || k.key == "W") && k.mods == native.CTRL { p.pending.push_back(.Close) }
+}
+
+/// Gives a key to the input method while something is being composed, and says whether it did. An app hears nothing of
+/// such a key: Enter puts what is composed into the text, Escape drops it and Backspace takes back a letter. A letter
+/// begins anew, and is not its own.
+priv fn composes_with(mut p: Platform, scene: native.Scene, c: Chord) -> bool {
+    if p.composing.is_empty() || is_modifier(c.key) { return false }
+    if plain(c.mods) == 0 && std.text.grapheme_count(c.key) == 1 { end_composing(mut p, scene); return false }
+    match c.key {
+        "Enter" => finish_composing(mut p, scene)
+        "Escape" => end_composing(mut p, scene)
+        "Backspace" => {
+            let left = p.composing[0..std.text.prev_grapheme(p.composing, p.composing.len())].clone()
+            if left.is_empty() { end_composing(mut p, scene) } else { show_composing(mut p, scene, left) }
+        }
+        _ => {}
+    }
+    true
+}
+
 /// How long a key is held before it repeats, and what the repeats are apart, in milliseconds.
 priv const REPEAT_AFTER: f64 = 500.0
 priv const REPEAT_GAP: f64 = 32.0
@@ -256,7 +288,7 @@ priv fn strike<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, asked: Chord, 
     let command = command_of(d.platform.env)
     let mods = asked.mods | d.platform.mods
     let c = Chord { key: if mods & native.SHIFT != 0 && std.text.grapheme_count(asked.key) == 1 { with_shift(asked.key) } else { asked.key.clone() }, mods }
-    end_composing(mut d.platform, d.app.scene)
+    if composes_with(mut d.platform, d.app.scene, c) { return pump(mut d)? }
     if index_of(d.app.scene, d.platform.focused) is .Some(i) && d.app.scene.nodes[i].content is .Field(_)
         && plain(c.mods) == command && (c.key == "z" || c.key == "Z" || c.key == "y") {
         fail refused(d.platform, d.app.scene, .Unsupported, "undoing in a field is the platform's own business, and nothing here stands in for it", [i])
@@ -359,6 +391,7 @@ priv fn enter<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, into: str) -> u
 
 priv fn do_type<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, into: str, text: str) fails { Failure } {
     let _ = enter(mut d, into)?
+    end_composing(mut d.platform, d.app.scene)
     let at: u64 = 0
     // Each character goes where the focus is by then, as from a keyboard: an app may move it on.
     while at < text.len() && !d.platform.quit {
@@ -372,6 +405,7 @@ priv fn do_type<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, into: str, te
 
 priv fn do_clear<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, into: str) fails { Failure } {
     let _ = enter(mut d, into)?
+    end_composing(mut d.platform, d.app.scene)
     strike(mut d, Chord { key: "a", mods: command_of(d.platform.env) })?
     strike(mut d, Chord { key: "Delete" })?
 }
@@ -391,11 +425,17 @@ priv fn do_paste<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, into: str, w
 /// Shows `text` as what an input method is composing. The app's own editors hear of it, and a field of the
 /// platform tells nobody until it is done.
 priv fn do_compose<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, into: str, text: str) fails { Failure } {
-    let id = enter(mut d, into)?
+    let _ = enter(mut d, into)?
     if text.is_empty() { end_composing(mut d.platform, d.app.scene); return }
-    d.platform.composing = text.clone()
-    if wants(d.app.scene, id, native.WANTS_TEXT) { tell(mut d.platform, id, .Compose { text: text.clone(), from: text.len(), to: text.len() }) }
-    if tells(d.app.scene, id, native.TELLS_COMPOSING) { tell(mut d.platform, id, .Composing(text.clone())) }
+    show_composing(mut d.platform, d.app.scene, text)
+}
+
+/// Shows `text` as what is composed where the focus is.
+priv fn show_composing(mut p: Platform, scene: native.Scene, text: str) {
+    p.composing = text.clone()
+    let id = p.focused
+    if wants(scene, id, native.WANTS_TEXT) { tell(mut p, id, .Compose { text: text.clone(), from: text.len(), to: text.len() }) }
+    if tells(scene, id, native.TELLS_COMPOSING) { tell(mut p, id, .Composing(text.clone())) }
 }
 
 /// Puts what an input method made of it into the text, all at once.
@@ -435,10 +475,10 @@ priv fn do_key_down<S: Storable, Msg: Storable>(mut d: Driver<S, Msg>, name: str
     for key in keys { for k in d.platform.keys { if k.key == key { fail failed(.Invalid, "$key is down already: `key_up` it first") } } }
     let command = command_of(d.platform.env)
     for key in keys {
-        if modifier_of(key) == 0 { end_composing(mut d.platform, d.app.scene) }
         let shown = if d.platform.mods & native.SHIFT != 0 { with_shift(key) } else { key.clone() }
         // A modifier does not hold itself as it goes down, but does as it comes up.
-        let used = key_down(mut d.platform, d.app.scene, Chord { key: shown.clone(), mods: d.platform.mods }, command)
+        let c = Chord { key: move shown, mods: d.platform.mods }
+        let used = composes_with(mut d.platform, d.app.scene, c) || key_down(mut d.platform, d.app.scene, c, command)
         d.platform.keys.push(KeyDown { key: key.clone(), used })
         d.platform.mods |= modifier_of(key)
         pump(mut d)?

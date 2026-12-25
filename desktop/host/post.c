@@ -53,6 +53,18 @@ static uint32_t hidden;
 void bn_start_hidden(void) { hidden = 1; }
 uint32_t bn_starts_hidden(void) { return hidden; }
 
+static char *app_id;
+
+void bn_name_app(const uint8_t *id, size_t len) {
+    char *next = malloc(len + 1);
+    if (!next) return;
+    if (len) memcpy(next, id, len);
+    next[len] = 0;
+    free(app_id);
+    app_id = next;
+}
+const char *bn_app_id(void) { return app_id && *app_id ? app_id : NULL; }
+
 /* ---- turns ---- */
 
 static uint32_t (*turn_of_app)(void *); /* set while bn_wait waits */

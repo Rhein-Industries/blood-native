@@ -6,6 +6,69 @@ for a file or a folder with the file dialogs of the package `system`.
 For values that the app keeps for itself, such as settings, see [Storage](storage.md). For jobs in general see
 [Background work](../background-work.md).
 
+## Read a file, on every platform
+
+`app.read_file` reads one file and tells the app when it has it. The same call reads a file that the user picked, dropped or pasted, and
+one that the app ships, on a computer, in the terminal, in a browser and on a phone:
+
+<!-- blood: new reading -->
+```blood
+pub struct State { pub text: str = "", pub problem: str = "" }
+
+pub enum Msg { Help, Dropped(native.Goods), Read(Result<str, appdata.FileProblem>) }
+
+pub fn draw(s: State, mut v: native.View<Msg>) {
+    app.on_file(mut v, "text") { move r => Msg.Read(app.text_of_file(r)) }
+    v.view("page", style.new().fill().pad(16.0).gap(12.0)) { mut v =>
+        v.button("help", "Help", .Help)
+        if !s.problem.is_empty() { v.text("problem", s.problem) }
+        v.text("text", s.text)
+    }
+    v.on_drop("page") { move goods => Msg.Dropped(move goods) }
+}
+
+pub fn on(mut s: State, move msg: Msg, mut cx: native.Cx<Msg>) needs { app.About } {
+    match move msg {
+        .Help => app.read_file(mut cx, "text", "asset:/help.md")
+        .Dropped(goods) => if !goods.files.is_empty() { app.read_file(mut cx, "text", app.address_of(goods.files[0])) }
+        .Read(.Ok(text)) => s.text = text.clone()
+        .Read(.Err(e)) => s.problem = "$e"
+    }
+}
+```
+
+`app.on_file` gives the bytes, and `app.text_of_file` turns them into text. The name, `"text"` here, says which question the answer is for.
+A file of more than 64 MiB is not read, unless you give another limit after the address.
+
+| Platform | What an address is | Where it is read |
+|---|---|---|
+| Linux, Windows, macOS, terminal | a path | by a thread of its own, one file after the other |
+| Web | what the browser gives for a file, or an address on the page's server | by the browser |
+| Android | a path, `content:` of another app | by a thread of its own |
+| iOS | a path | by the app itself, which stands still meanwhile |
+
+This needs an app made by [`blood-native`](command-line.md), or `app.Beside` around the window: see the head of `app/run.blood`. It was
+run on Linux, in the terminal, in Chromium, and on Android's classes on a desktop computer, never on a phone.
+
+## Files that ship with the app
+
+`assets` in `app.toml` names files and folders that the packages carry. `asset:/sounds/bell.wav` is the address of one, wherever the app
+is installed: `v.image` and `app.read_file` take it. `app.About.asset(address)` gives its place for everything else, which is a
+path on a computer. So an app starts a program that it ships:
+
+<!-- blood: new helper -->
+```blood
+/// The body of a job.
+pub fn convert<Msg>(file: str, t: work.Task<Msg>) -> str needs { app.About, std.sys.Process } fails { work.Failure } {
+    let program = app.About.asset("asset:/bin/convert") ?? ""
+    work.run(work.Program { name: program, args: [file.clone()] }, t)?.text()
+}
+```
+
+The packages keep the right to run it. On phones and on the web an app cannot start programs.
+
+While the app runs from its sources, a file that `assets` does not name is missing as well, so you notice it before the package does.
+
 ## Open a file
 
 This app asks for a text file and shows what is in it:

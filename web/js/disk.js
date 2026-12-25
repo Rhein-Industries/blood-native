@@ -103,9 +103,14 @@ export class Disk {
       writer.onerror = (e) => fail(failed(501, e.message || 'this browser lets nobody write files'))
       writer.postMessage({ folder, name: part, bytes }, [bytes.buffer])
     })
-    if (answer) throw Object.assign(new Error(answer.message), { name: answer.name })
     const inside = await this.into(names.slice(0, -1))
-    await (await inside.getFileHandle(part)).move(inside, names.at(-1))
+    try {
+      if (answer) throw Object.assign(new Error(answer.message), { name: answer.name })
+      await (await inside.getFileHandle(part)).move(inside, names.at(-1))
+    } catch (error) {
+      await inside.removeEntry(part).catch(() => {})
+      throw error
+    }
     return {}
   }
 

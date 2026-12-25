@@ -79,7 +79,7 @@ as it was, the box goes back. That is how you turn down an edit, limit a text or
 |---|---|
 | `cx.focus(path)`, `cx.reveal(path)`, `cx.select(path, from, to)` | focuses, shows or selects in the node at a path of keys |
 | `cx.after(ms, msg, key)`, `cx.stop(key)` | sends a message later ([Background work](background-work.md)) |
-| `cx.call(path, name)` | has a component do something, such as open its list |
+| `cx.call(path, name)` | has a component do what its documentation names, such as `"open"` and `"close"` of `base.select` |
 | `cx.title(text)`, `cx.resize(w, h)`, `cx.fullscreen(on)` | the window |
 | `cx.copy_text(text)`, `cx.open_url(url)` | the clipboard, the browser |
 | `cx.quit()` | ends the app |

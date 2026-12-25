@@ -7,6 +7,9 @@ import { copy, copyImage, readClipboard } from './clipboard.js'
 
 const text = new TextDecoder('utf-8', { ignoreBOM: true })
 
+/** What an app may get in one message. It has 4 GB at most, and a few copies of the message as well. */
+export const LARGEST = 512 * 1024 * 1024
+
 /** Browsers do some things only while the user presses something, and stay silent otherwise. */
 function pressed() {
   if (navigator.userActivation?.isActive === false) throw new Error('browsers allow this only right after the user pressed something')
@@ -30,13 +33,16 @@ function choose(accept, several) {
 export async function readFiles(host, files, most, sizes = []) {
   const head = []
   const parts = []
+  let all = 0
   for (const [i, file] of files.entries()) {
-    const large = file.size > most
+    // Many that are not too large may be so together.
+    const large = file.size > most || all + file.size > LARGEST
     let bytes = new ArrayBuffer(0)
     // A folder, or a file that went meanwhile.
     try { if (!large) bytes = await file.arrayBuffer() } catch { continue }
     head.push(host.keepFile(file), file.name, file.type, String(file.size), String(file.lastModified), String(sizes[i]?.[0] ?? 0), String(sizes[i]?.[1] ?? 0), large ? 'large' : '', String(bytes.byteLength))
     parts.push(bytes)
+    all += bytes.byteLength
   }
   return { head, body: parts.length === 1 ? parts[0] : await new Blob(parts).arrayBuffer() }
 }
@@ -115,7 +121,7 @@ export const asks = {
   },
 
   async copy(page, t, [plainText, has, html]) {
-    await copy(plainText, has ? html : null)
+    await copy(plainText, has ? html : null, (f) => page.host.input.quietly(f))
     t.answer(200, '')
   },
   async copyImage(page, t, [type], bytes) { await copyImage(type, bytes); t.answer(200, '') },
@@ -131,7 +137,7 @@ export const asks = {
     try {
       const shown = new Notification(title, { body, tag: id, silent: !!silent })
       shown.onclick = () => { window.focus(); shown.close(); page.send('web.notice', id, 200) }
-      page.notices.get(id)?.close()
+      // The browser itself puts it in the place of the one before with this id.
       page.notices.set(id, shown)
       shown.onclose = () => { if (page.notices.get(id) === shown) page.notices.delete(id) }
       if (Notification.permission === 'granted') return
@@ -177,9 +183,10 @@ const offers = {
 export const tells = {
   location: (page) => page.host.site.here,
   data: (page) => page.data,
+  log: (page, [level, line]) => { console[level](line) },
   offers: (page, [what]) => (offers[what]?.() ? '1' : ''),
   say: (page, [name, isText], bytes) => (page.sockets.send(name, isText ? text.decode(bytes) : bytes) ? '1' : ''),
   unsent: (page, [name]) => String(page.sockets.unsent(name)),
-  // Cut short, as an answer that is longer than the app thought is asked for again.
-  keep: (page, [name, type], bytes) => page.host.keepFile(new File([bytes], name.slice(0, 80), { type })),
+  // The address says only the end of a long name, as an answer that is longer than the app thought is asked for again.
+  keep: (page, [name, type], bytes) => page.host.keepFile(new File([bytes], name, { type }), name.slice(-80)),
 }

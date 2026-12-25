@@ -37,9 +37,15 @@ export const composes = (e) => e.isComposing || (e.keyCode === 229 && (e.key ===
 /** Sends the edits of the view `v`'s field to `send` and keeps them within its length. */
 export function watchField(v, send, show) {
   const el = v.field
+  // What the user put in beyond the limit goes. A longer text of the app's is never cut.
+  const within = () => {
+    if (!el.bnMax) return
+    const most = Math.max(el.bnMax, charCount(el.bnKnown ?? ''))
+    if (charCount(el.value) > most) el.value = clip(el.value, most)
+  }
   const changed = () => {
     // What could not be stopped below.
-    if (el.bnMax && !el.bnComposing && charCount(el.value) > el.bnMax) el.value = clip(el.value, el.bnMax)
+    if (!el.bnComposing) within()
     if (el.value === el.bnKnown) return
     el.bnKnown = el.value
     send({ kind: Ev.TEXT, id: v.id, text: el.value })
@@ -60,7 +66,7 @@ export function watchField(v, send, show) {
   el.addEventListener('compositionstart', () => { el.bnComposing = true })
   el.addEventListener('compositionend', () => {
     el.bnComposing = false
-    if (el.bnMax && charCount(el.value) > el.bnMax) el.value = clip(el.value, el.bnMax)
+    within()
     // The text the app held back for as long as this took.
     const held = el.bnPending
     el.bnPending = undefined
@@ -76,7 +82,11 @@ const EDITS = new Set(['a', 'c', 'v', 'x', 'y', 'z'])
 /** Whether a field uses the key `e` itself, so that the app does not hear of it. */
 export function fieldTakes(el, e) {
   if (MOVES.has(e.key)) return true
-  if (e.ctrlKey || e.metaKey) return EDITS.has(e.key.toLowerCase()) && !e.altKey
+  if (e.ctrlKey || e.metaKey) {
+    // A letter of another script stands for the one that is on the same key.
+    const latin = e.key > '\x7f' && /^Key([A-Z])$/.exec(e.code)
+    return EDITS.has((latin ? latin[1] : e.key).toLowerCase()) && !e.altKey
+  }
   if (el.localName === 'textarea' && LINES.has(e.key)) return true
   return Array.from(e.key).length === 1
 }

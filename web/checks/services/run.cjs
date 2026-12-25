@@ -177,6 +177,12 @@ async function checkHistory(browser) {
   await go(page, -1)
   check('  to go back through', await where(page), ['/app/notes', '/notes', 1])
   await page.goto(`${home()}../other`)
+  // Where another app has entries of its own.
+  await page.evaluate(async () => {
+    const { run } = await import('/app/js/native.js')
+    await run('/app/app.wasm', document.body.appendChild(document.createElement('div')), { base: '/open/', history: true })
+  })
+  await rest(page)
   await page.goBack()
   await ready(page)
   check('  and from another site', await where(page), ['/app/notes', '/notes', 1])
@@ -230,6 +236,16 @@ async function checkStack(browser) {
   check('after a reload its entry is gone', await where(page), ['/app/notes/2', '/notes/2', 3])
   await page.context().close()
 
+  const replaced = await open(browser, '?q=a')
+  await act(replaced, 'search', 'a')
+  await act(replaced, 'dialogs', 2)
+  await rest(replaced)
+  await act(replaced, 'search', 'b')
+  await rest(replaced)
+  await go(replaced, -1)
+  check('an address that changes under dialogs is there when one closes', await where(replaced), ['/app/?q=b', '/?q=b', 1])
+  await replaced.context().close()
+
   const deep = await open(browser, 'notes/5')
   await act(deep, 'stacked')
   await act(deep, 'route', '/')
@@ -273,6 +289,8 @@ async function checkStack(browser) {
     other.send('do', 'route|/notes/9')
   })
   check('an app in a part of a page leaves the address alone', await where(framed), ['/app/', '/', 0])
+  await framed.evaluate(() => other.close())
+  check('  and takes along only its own part of the head', await framed.evaluate(() => document.querySelectorAll('[data-bn-head]').length), 4)
   await framed.context().close()
 }
 
@@ -308,11 +326,12 @@ async function checkHead(browser) {
     const len = e.check_document(at, path.length, at + 64, (1 << 16) - 64)
     return new TextDecoder().decode(new Uint8Array(e.memory.buffer, at + 64, len))
   })
-  written = document_.replaceAll('https://example.com/app/', home()).replace('src="start.js"', 'src="/app/start.js" data-module="module.js"')
+  written = document_.replaceAll('https://example.com/app/', home()).replace('src="/app/start.js"', '$& data-module="module.js"')
   const bare = await browser.newContext({ javaScriptEnabled: false })
   const still = await bare.newPage()
   await still.goto(`${home()}notes/3`)
   check('a document from a server has all of it without the app', [await still.title(), await still.locator('html').getAttribute('lang'), await still.locator('link[rel=canonical]').getAttribute('href'), await still.locator('meta[name=x]').getAttribute('content'), await still.locator('.bn-copy').first().textContent()], ['Note 3', 'de', `${home()}notes/3`, 'y', '/notes/3'])
+  check('  and finds its pictures and pages from a deeper address', await still.evaluate(() => [document.querySelector('img').naturalWidth, document.querySelector('.bn-copy a').href]), [30, `${home()}notes`])
   await bare.close()
   const taken = await open(browser, 'notes/3')
   await rest(taken)
@@ -346,6 +365,12 @@ async function checkServers(browser) {
   const sent = await ask(3, 'progress', 'api/large')
   check('a request tells how far it is', [sent.includes('progress 0 sent true true '), sent.includes('progress 200 got true 200000.0 '), sent.at(-1) === 'progress 200 200000 bytes'], [true, true, true])
   check('  and that it was sent on', await ask(2, 'progress-fails', 'api/moved').then((l) => l.at(-1)), 'progress 0 the server sent the request on')
+  check('  a limit may be longer than a browser counts', await ask(1, 'limit', 'api/seen', '1e12'), ['limit 200 seen yes at 6 all right'])
+  await ask(2, 'long name', 'api/form')
+  check('a long name is cut in its address, and not for the server', [asked[0].body.includes(`filename="${'\u{1f389}\u00fc'.repeat(60)}.txt"`), asked.length], [true, 1])
+  check('what went wrong is said in words', [
+    ...await ask(1, 'why', 'http://localhost:1/'), ...await ask(1, 'why', 'api/missing'), ...await ask(1, 'why', 'grumble', 'page'), ...await ask(1, 'why', 'api/seen'),
+  ], ['why not: the server cannot be reached, or does not allow this page to ask it', 'why not: the answer has the status 404', 'why not: just so', 'why ok all right'])
   check('  or that nobody is there', await ask(1, 'progress-fails', 'http://localhost:1/'), ['progress 0 the server cannot be reached, or does not allow this page to ask it'])
   await ask(2, 'form', 'api/form')
   const [form, file] = [asked.find((a) => a.body.includes('form-data')), asked.find((a) => !a.body.includes('form-data'))]
@@ -365,6 +390,8 @@ async function checkSockets(browser) {
   check('a socket opens', await ask(1, 'connect', 'chat', 'one,two'), ['chat opened two'])
   check('  says and hears', await ask(3, 'say', 'hell\u00f6'), ['said true true true', 'chat text hell\u00f6', 'chat bytes 3'])
   check('  and closes', await ask(1, 'hang up'), ['chat closed 4001 done'])
+  await ask(1, 'connect', 'chat')
+  check('  with a reason as long as one may be', await ask(1, 'hang up', '\u00fc'.repeat(100)), [`chat closed 4001 ${'\u00fc'.repeat(61)}`])
   check('  after which it takes nothing', await ask(1, 'say', 'x'), ['said false false true'])
   await ask(1, 'connect', 'chat')
   check('  it tells when the connection breaks', await ask(2, 'say', 'break'), ['said true true true', 'chat closed 1006 '])
@@ -405,6 +432,7 @@ async function checkFiles(browser) {
   check('  and removed', [await ask('remove', 'other/two.txt'), (await ask('remove', 'drafts')).slice(0, 10), await ask('remove', 'drafts', 'whole'), await ask('list', '')], ['remove 200 ', 'remove 409', 'remove 200 ', 'list other:true:0:false'])
   await ask('write', 'large', 'x'.repeat(50))
   check('  what is wrong has a status', [await ask('read file', 'large', '10'), await ask('read file', 'other'), await ask('list', 'large'), await ask('read file', '../large'), await ask('move', 'large', 'other')].map((l) => l.split(' ').slice(0, 2).join(' ')), ['read 413', 'read 409', 'list 409', 'read 0', 'move 409'])
+  check('  and words, as far as an app shows them', await ask('why', 'none', 'file'), 'why not: there is nothing at none')
   await page.evaluate(() => { for (let i = 0; i < 50; i++) app.send('do', `write|same|${i}`); app.send('do', 'read file|same') })
   check('  and all is done in order', (await lines(page, 51)).at(-1), 'read 200 49')
   await page.reload()

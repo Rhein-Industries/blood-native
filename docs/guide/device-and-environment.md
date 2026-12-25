@@ -111,12 +111,26 @@ pub fn set_size(msg: SizeMsg, mut cx: native.Cx<SizeMsg>) {
 `cx.zoom` scales the whole interface from 0.5 to 3 times. `cx.text_scale(.Some(1.2))` scales texts alone.
 `cx.appearance(.Dark)` sets light or dark for this app. Save such settings yourself and set them again at the start.
 
+## The app itself
+
+`app.About.settings()` has what `app.toml` says: `name`, `version`, `build`, `id` and more, so that an About window or a report needs no
+second copy in the code. `folders()` tells where the app keeps its files:
+
+<!-- blood: new about -->
+```blood
+pub fn about_text() -> str needs { app.About } {
+    let s = app.About.settings()
+    "${s.name} ${s.version} (${s.build})"
+}
+```
+
+`app.About.asset("asset:/...")` finds a file that the app ships, see [Files](files.md#files-that-ship-with-the-app). For the log and how the last
+run ended see [Log and crashes](log.md).
+
 ## Keeping things
 
-The app saves nothing by itself. `appdata.Storage` is a map of texts in your state, `appdata.StorageFile` keeps it in a
-file (it needs `std.sys.Fs`), and `appdata.AppDirs` finds the app's folders. What survives a restart is what your app
-writes. On Android and iOS the host also asks for state to give back after the system ended the app; see
-[their notes](../../mobile/android/README.md) and [iOS](../../mobile/ios/README.md).
+`app.Storage` keeps settings on every platform: see [Storage](storage.md). On Android and iOS the host also asks for state to give back
+after the system ended the app; see [their notes](../../mobile/android/README.md) and [iOS](../../mobile/ios/README.md).
 
 ## Asking the system
 

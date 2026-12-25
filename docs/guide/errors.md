@@ -92,10 +92,10 @@ A trap, such as an index that is too large, is a bug in the app. What happens th
 
 | Platform | What happens |
 |---|---|
-| Linux, macOS, Windows | the program ends, with the reason on standard error |
-| Terminals | the same; the text is printed after the terminal is back |
+| Linux, macOS, Windows | the program ends, with the reason on standard error and in the [log](log.md#crashes) |
+| Terminals | the same; the text is also printed after the terminal is back |
 | iOS, Android | the app goes on as it was before the event, and hears `v.on_failure` |
-| Web | the app stops; the page hears the error |
+| Web | the app stops; the page hears the error, and the console has it |
 
 `v.on_failure` is how an app on a phone tells the user. It never fires elsewhere:
 

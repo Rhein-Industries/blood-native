@@ -47,6 +47,8 @@ export class Site {
     this.first = { title: document.title, language: document.documentElement.lang }
     this.titles = { head: '', app: '' }
     this.travels = 0
+    // Other apps of the same server have entries of their own.
+    this.store = `native-history:${this.base?.pathname}`
     if (!this.on) return
     this.restore()
     window.addEventListener('popstate', (e) => this.moved(e), { signal: host.stop.signal })
@@ -103,7 +105,7 @@ export class Site {
   restore() {
     const mark = history.state?.bn
     let kept = null
-    try { kept = JSON.parse(sessionStorage.getItem('native-history')) } catch { /* Forbidden, or not ours. */ }
+    try { kept = JSON.parse(sessionStorage.getItem(this.store)) } catch { /* Forbidden, or not ours. */ }
     // The page was loaded again, or the user came back from another site.
     if (mark && kept?.id === mark.id && kept.entries[mark.i]) {
       this.id = kept.id
@@ -129,7 +131,7 @@ export class Site {
       console.warn(`native: ${error.message}`)
       return false
     }
-    try { sessionStorage.setItem('native-history', JSON.stringify({ id: this.id, entries: this.entries })) } catch { /* It only matters after a reload. */ }
+    try { sessionStorage.setItem(this.store, JSON.stringify({ id: this.id, entries: this.entries })) } catch { /* It only matters after a reload. */ }
     return true
   }
 
@@ -225,6 +227,8 @@ export class Site {
       reason = mark.i < from ? 'back' : 'forward'
       this.index = mark.i
       this.entries[mark.i] ??= { url: location.href, depth: this.declared.depth, over: 0 }
+      // The app may have changed its address while the browser was at another entry.
+      if (this.now.url !== location.href) this.write('replaceState', mark.i)
     } else {
       // The user wrote another address, or followed a link to a place on this page.
       this.entries.splice(from + 1, Infinity, { url: location.href, depth: this.declared.depth, over: 0 })
@@ -287,12 +291,12 @@ export class Site {
       }
       for (const [key, all] of own) more.set(key, all)
     }
-    // Those that a server wrote for the first picture are marked in the same way.
-    for (const el of document.head.querySelectorAll('[data-bn-head]')) el.remove()
+    // Those that a server wrote for the first picture are marked in the same way, but with no name of an app.
+    for (const el of document.head.querySelectorAll('[data-bn-head]')) if (['', this.host.name].includes(el.dataset.bnHead)) el.remove()
     const add = (tag, attributes, text = '') => {
       const el = document.createElement(tag)
       for (const [name, value] of Object.entries(attributes)) el.setAttribute(name, value)
-      el.setAttribute('data-bn-head', '')
+      el.setAttribute('data-bn-head', this.host.name)
       el.textContent = text
       document.head.append(el)
     }

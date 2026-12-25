@@ -191,7 +191,7 @@ static void change(void) {
     default:
         if (one_in(4)) { order(BN_OP_TITLE); str(words()); }
         else if (one_in(20)) { order(BN_OP_RESIZE); f32(100 + roll(400)); f32(100 + roll(400)); }
-        else if (one_in(10)) { order(BN_OP_COPY); str(words()); }
+        else if (one_in(10)) { order(BN_OP_COPY); str(words()); if (one_in(2)) str(words()); }
     }
 }
 

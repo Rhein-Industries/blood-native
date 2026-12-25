@@ -40,7 +40,7 @@ static gboolean is_legible(cairo_t *cr, double size, double squeeze) {
     size *= (double)bn_zoomed;
     double most = on_screen(cr, size), area = fabs(m.xx * m.yy - m.xy * m.yx) * size * size * squeeze;
     double least = area / MAX(most, 1e-9);
-    return most <= (double)BN_MOST_LETTERS && least >= 0.1 && most <= least * (double)BN_MOST_FLAT;
+    return most <= (double)BN_MOST_LETTERS && least >= (double)BN_LEAST_LETTERS && most <= least * (double)BN_MOST_FLAT;
 }
 
 static void line_to(cairo_t *cr, double x, double y) { keep_near(cr, &x, &y); cairo_line_to(cr, x, y); }

@@ -400,6 +400,24 @@ static void refont(gboolean many) {
     clear();
 }
 
+/* GTK gives up when a line that is about to drag what is selected in it has nothing selected any more. */
+static void taken_away(void) {
+    one_field(FALSE, "some words", (Ways){0});
+    for (int by_key = 0; by_key < 2; by_key++) {
+        begin(); field(1, FALSE, by_key ? "other words" : "some words"); end();
+        choose(0, 10); drain(20);
+        point_at(1, 20, 30); button(1, TRUE); drain(20);
+        if (by_key) type(GDK_KEY_x, 0); else { begin(); field(1, FALSE, "none"); end(); }
+        drain(20);
+        point_at(1, 90, 30); drain(50);
+        check(gtk_widget_is_focus(bn_find(1)->edit), by_key ? "and so may a key" : "the app may take the selected text away while the pointer holds it");
+        button(1, FALSE); drain(20);
+    }
+    point_at(1, 5, 30); button(1, TRUE); drain(20); point_at(1, 150, 30); drain(20); button(1, FALSE); drain(20);
+    check(gtk_editable_get_selection_bounds(GTK_EDITABLE(bn_find(1)->edit), NULL, NULL), "after which the pointer selects as before");
+    begin(); remove_it(1); end(); drain(0);
+}
+
 static void menus(void) {
     one_field(FALSE, "some words", (Ways){0});
     begin();
@@ -555,7 +573,7 @@ int main(int argc, char **argv) {
     if (!has_input()) { fprintf(stderr, "libXtst.so.6 and an X server are needed for a real mouse and keyboard\n"); return 2; }
     if (all || !strcmp(part, "fingers")) { taps(); shared(); for_itself(); found(); buttons(); }
     if (all || !strcmp(part, "scrolling")) { pulled(); zooms(); }
-    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); refont(FALSE); refont(TRUE); menus(); }
+    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); refont(FALSE); refont(TRUE); taken_away(); menus(); }
     if (all || !strcmp(part, "keys")) { first(); nowhere(); held_down(); }
     if (all || !strcmp(part, "paste")) { pastes(FALSE); pastes(TRUE); }
     bn_close();

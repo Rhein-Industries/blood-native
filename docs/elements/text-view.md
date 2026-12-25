@@ -1,7 +1,7 @@
 # Text view
 
 `base.text_view` shows Markdown or HTML with native text: headings, lists, tasks, tables, code with colors, quotes, alerts,
-pictures, footnotes, details and formulas. The user can select across all of it.
+pictures, footnotes, details and formulas. With `selectable` the user can select across all of it.
 
 ```blood
 pub struct App { pub source: str = "# Notes\n\nSee [the site](https://example.com).", pub link: str = "" }
@@ -25,7 +25,7 @@ Give it the whole text every time. What did not change is not read again.
 | `format` | `.Markdown` | or `.Html` |
 | `reading` | all on | `markup.Options`: `math`, `html`, `alerts`, `links`, `images`, `frontmatter`, `preserve_line_breaks`. |
 | `extensions` | `[]` | Syntax of the app's own. |
-| `selectable` | `true` | |
+| `selectable` | `false` | The user can select across all of it. Inside a selectable area it is part of that either way. |
 | `copies` | `.Plain` | What a copy holds: text, Markdown or HTML. |
 | `orders` | none | A `base.SelectionOrders`: another number in `select_all` or `clear` than before does that once. |
 | `streaming`, `caret` | `false` | The text is still arriving; a bar stands at its end. |

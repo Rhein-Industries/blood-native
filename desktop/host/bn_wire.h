@@ -5,6 +5,7 @@
 #define BLOOD_NATIVE_WIRE_H
 
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,7 +16,8 @@
 typedef struct { const uint8_t *p, *end; int bad; } BnIn;
 typedef struct { const char *p; uint32_t len; } BnStr;
 
-enum { BN_KIND_VIEW, BN_KIND_TEXT, BN_KIND_IMAGE, BN_KIND_SCROLL, BN_KIND_INPUT, BN_KIND_CANVAS, BN_KIND_CONTROL };
+enum { BN_KIND_VIEW, BN_KIND_TEXT, BN_KIND_IMAGE, BN_KIND_SCROLL, BN_KIND_INPUT, BN_KIND_CANVAS, BN_KIND_CONTROL,
+    BN_KIND_NATIVE /* a view that the app or a library makes: see bn_element.h. Its content is its name, a text */ };
 enum { BN_BUTTON, BN_CHECKBOX, BN_SWITCH, BN_SLIDER, BN_PROGRESS, BN_SPINNER };
 /* Changes to nodes, then commands. */
 enum {
@@ -26,6 +28,7 @@ enum {
     BN_OP_MENU,         /* u64 node, u16 count, then bn_action for each: own items in the menu of its selected text */
     BN_OP_CARRY,        /* u64 node, u16 how many files, their paths, a text: what goes along when it is dragged. Nothing
                          * at all takes that back */
+    BN_OP_ATTRS,        /* u64 node of BN_KIND_NATIVE, u16 count, then for each its name and bn_value: only what is another now */
     BN_OP_FOCUS = 20, BN_OP_BLUR, BN_OP_REVEAL, BN_OP_SCROLL_TO, BN_OP_SELECT, BN_OP_TITLE,
     BN_OP_COPY,         /* the text, and if there is more in the operation, the same as HTML */
     BN_OP_OPEN_URL, BN_OP_RESIZE, BN_OP_MINIMIZE, BN_OP_MAXIMIZE, BN_OP_FULLSCREEN,
@@ -54,7 +57,14 @@ enum {
     BN_OP_ZOOM_TO,      /* u64 node, f32 zoom, f32 x, f32 y: where it is scrolled to then, u8 smooth */
     BN_OP_PASS_KEY,     /* u8: the first key that still waits (c: 4 in BN_EV_KEY) goes on to its field, or the app used it */
     BN_OP_WINDOW,         /* u8 BN_WINDOW_*, f32 the least width and height, 0 for none */
-    BN_OP_FONT            /* the path of a file with a font that texts may have from now on */
+    BN_OP_FONT,           /* the path of a file with a font that texts may have from now on */
+    BN_OP_LANGUAGE,       /* u8: written from right to left, and the language that the app is in: de, zh-Hant. Empty: the system's */
+    BN_OP_TELL = 59,      /* u64 node of BN_KIND_NATIVE, the name of a command, then bn_fields: it does that now */
+    BN_OP_FOCUS_INTO,     /* u64 node of BN_KIND_NATIVE, u8: Tab came, or came back, right after BN_OP_FOCUS for the same node */
+    BN_OP_KEEP_PICTURE,   /* a name, then bn_picture: a picture to have for nodes and drawings with the address kept:NAME */
+    BN_OP_DROP_PICTURE,   /* its name: nothing shows it any more */
+    BN_OP_KEEP_FONT,      /* bn_font: one more font that texts may have, answered by BN_EV_FONT */
+    BN_OP_SNAPSHOT        /* u64 node, f32 pixels to a point or 0 for the screen's: answered by BN_EV_SNAPSHOT */
 };
 enum { BN_WINDOW_FRAMED = 1, BN_WINDOW_TRANSPARENT = 2, BN_WINDOW_RESIZABLE = 4 };
 enum { BN_WAIT, BN_STAY };
@@ -571,6 +581,35 @@ static inline BnTextMore bn_text_more(BnIn *in) {
 typedef struct { uint32_t span; float w, h; } BnHole;
 static inline BnHole bn_hole(BnIn *in) { BnHole h; h.span = bn_u32(in); h.w = bn_f32(in); h.h = bn_f32(in); return h; }
 
+/* A picture that the app hands over: the content of a file, or `pixels`, then w * h * 4 bytes in rows from the top without
+ * gaps, red, green, blue and alpha, which the others are not multiplied by. */
+typedef struct { uint8_t pixels; uint32_t w, h, len; const uint8_t *bytes; } BnPicture;
+static inline BnPicture bn_picture(BnIn *in) {
+    BnPicture p;
+    p.pixels = bn_u8(in); p.w = bn_u32(in); p.h = bn_u32(in); p.len = bn_u32(in);
+    p.bytes = p.len ? bn_take(in, p.len) : in->p;
+    if (in->bad || (p.pixels && (uint64_t)p.w * p.h * 4 != p.len)) p.w = p.h = p.len = 0;
+    return p;
+}
+
+/* A font that the app hands over, by the path of its file or as the content of one, then with `bytes`. `family` is what
+ * texts call it, or nothing for the name in it. */
+typedef struct {
+    BnStr family;
+    uint16_t weight;        /* 0: what the font says, or all that a variable one can be */
+    uint8_t slant;          /* 0: what the font says, 1 upright, 2 italic */
+    BnStr path;
+    uint32_t len; const uint8_t *bytes;
+} BnFont;
+static inline BnFont bn_font(BnIn *in) {
+    BnFont f = {{"", 0}, 0, 0, {"", 0}, 0, NULL};
+    f.family = bn_str(in); f.weight = bn_u16(in); f.slant = bn_u8(in);
+    if (!bn_u8(in)) { f.path = bn_str(in); return f; }
+    f.len = bn_u32(in);
+    f.bytes = bn_take(in, f.len);
+    return f;
+}
+
 /* `x` and `y` are where the picture is in its box: a length, and a share of the room that is left, which is below
  * 0 for a picture that is larger. `hard` shows its pixels as squares. `blur` is a radius: the picture itself is blurred,
  * and the edge of its box stays sharp. */
@@ -604,6 +643,125 @@ static inline BnControl bn_control(BnIn *in) {
     c.kind = bn_u8(in); c.value = bn_f64(in); c.lo = bn_f64(in); c.hi = bn_f64(in); c.label = bn_str(in);
     return c;
 }
+
+/* What an attribute of a node of BN_KIND_NATIVE is set to, or something in one. `text` is for BN_VALUE_TEXT and
+ * BN_VALUE_BYTES. A list or fields have `n` in them, to be read from a copy of `in`: with bn_value for a list, and with bn_str
+ * and then bn_value for fields, or by name with bn_named. */
+enum { BN_VALUE_NONE, BN_VALUE_FLAG, BN_VALUE_NUMBER, BN_VALUE_TEXT, BN_VALUE_COLOR, BN_VALUE_BYTES, BN_VALUE_LIST, BN_VALUE_FIELDS };
+typedef struct { uint8_t kind, flag; double number; uint32_t color; BnStr text; uint32_t n; BnIn in; } BnValue;
+
+static inline BnValue bn_value_in(BnIn *in, int deep) {
+    BnValue v;
+    memset(&v, 0, sizeof v);
+    v.text.p = "";
+    v.kind = bn_u8(in);
+    /* The core never writes them deeper than this. */
+    if (deep > 40 || v.kind > BN_VALUE_FIELDS) in->bad = 1;
+    if (in->bad) { v.kind = BN_VALUE_NONE; return v; }
+    if (v.kind == BN_VALUE_FLAG) v.flag = bn_u8(in);
+    if (v.kind == BN_VALUE_NUMBER) v.number = bn_f64(in);
+    if (v.kind == BN_VALUE_COLOR) v.color = bn_u32(in);
+    if (v.kind == BN_VALUE_TEXT || v.kind == BN_VALUE_BYTES) v.text = bn_str(in);
+    if (v.kind == BN_VALUE_LIST || v.kind == BN_VALUE_FIELDS) {
+        v.n = bn_u32(in);
+        v.in = *in;
+        for (uint32_t i = 0; i < v.n && !in->bad; i++) {
+            if (v.kind == BN_VALUE_FIELDS) bn_str(in);
+            bn_value_in(in, deep + 1);
+        }
+        v.in.end = in->p;
+        if (in->bad) v.n = 0;
+    }
+    return v;
+}
+static inline BnValue bn_value(BnIn *in) { return bn_value_in(in, 0); }
+/* What comes with a command: the same as a value of BN_VALUE_FIELDS. */
+static inline BnValue bn_fields(BnIn *in) {
+    BnValue v;
+    memset(&v, 0, sizeof v);
+    v.kind = BN_VALUE_FIELDS;
+    v.text.p = "";
+    v.n = bn_u32(in);
+    v.in = *in;
+    for (uint32_t i = 0; i < v.n && !in->bad; i++) { bn_str(in); bn_value_in(in, 1); }
+    v.in.end = in->p;
+    if (in->bad) v.n = 0;
+    return v;
+}
+static inline int bn_is(BnStr s, const char *name) { return s.len == strlen(name) && memcmp(s.p, name, s.len) == 0; }
+/* What is called `name` in fields, BN_VALUE_NONE if nothing is. The last one of a name counts. */
+static inline BnValue bn_named(BnValue v, const char *name) {
+    BnValue out;
+    memset(&out, 0, sizeof out);
+    out.text.p = "";
+    if (v.kind != BN_VALUE_FIELDS) return out;
+    for (uint32_t i = 0; i < v.n; i++) {
+        BnStr k = bn_str(&v.in);
+        BnValue x = bn_value(&v.in);
+        if (bn_is(k, name)) out = x;
+    }
+    return out;
+}
+
+/* Writes the text of BN_EV_TOLD: the name of what happened, then names and values.
+ *
+ *     BnTell t = bn_tell("moved");
+ *     bn_tell_number(&t, "lat", 52.5);
+ *     bn_tell_open(&t, "marks", '['); ... bn_tell_shut(&t, ']');
+ *     push(node, BN_EV_TOLD, bn_tell_text(&t));   // "" if there was no memory for it
+ *     bn_tell_free(&t);
+ *
+ * In a list the names are "". Fields within it are opened with '{' and shut with '}'. */
+typedef struct { char *p; size_t len, room; int bad; } BnTell;
+static inline void bn_tell_put(BnTell *t, const char *s, size_t n) {
+    if (t->bad) return;
+    if (t->len + n + 1 > t->room) {
+        size_t room = (t->len + n + 1) * 2;
+        char *p = (char *)realloc(t->p, room);
+        if (!p) { t->bad = 1; return; }
+        t->p = p;
+        t->room = room;
+    }
+    /* What parts them stays out of what they say. */
+    for (size_t i = 0; i < n; i++) t->p[t->len++] = s[i] == '\x1f' || !s[i] ? ' ' : s[i];
+    t->p[t->len] = 0;
+}
+static inline void bn_tell_part(BnTell *t, const char *name, const char *kind, const char *s, size_t n) {
+    if (t->bad) return;
+    if (*name) { bn_tell_put(t, " ", 1); if (!t->bad) t->p[t->len - 1] = '\x1f'; bn_tell_put(t, name, strlen(name)); }
+    bn_tell_put(t, " ", 1);
+    if (!t->bad) t->p[t->len - 1] = '\x1f';
+    bn_tell_put(t, kind, strlen(kind));
+    bn_tell_put(t, s, n);
+}
+static inline BnTell bn_tell(const char *what) {
+    BnTell t = {NULL, 0, 0, 0};
+    bn_tell_put(&t, what, strlen(what));
+    return t;
+}
+static inline void bn_tell_flag(BnTell *t, const char *name, int on) { bn_tell_part(t, name, on ? "y" : "n", "", 0); }
+static inline void bn_tell_string(BnTell *t, const char *name, const char *s) { bn_tell_part(t, name, "t", s ? s : "", s ? strlen(s) : 0); }
+static inline void bn_tell_none(BnTell *t, const char *name) { bn_tell_part(t, name, "-", "", 0); }
+/* The point is a point, whatever the locale of the program says. */
+static inline void bn_tell_number(BnTell *t, const char *name, double x) {
+    char raw[48], s[48];
+    size_t n = 0;
+    snprintf(raw, sizeof raw, "%.17g", x - x == 0 ? x : 0.0);
+    for (const char *c = raw; *c; c++) {
+        int plain = (*c >= '0' && *c <= '9') || *c == '-' || *c == '+' || *c == 'e';
+        if (plain || !n || s[n - 1] != '.') s[n++] = plain ? *c : '.';
+    }
+    bn_tell_part(t, name, "#", s, n);
+}
+static inline void bn_tell_color(BnTell *t, const char *name, uint32_t rgba) {
+    char s[16];
+    int n = snprintf(s, sizeof s, "%lu", (unsigned long)rgba);
+    bn_tell_part(t, name, "c", s, (size_t)n);
+}
+static inline void bn_tell_open(BnTell *t, const char *name, char how) { bn_tell_part(t, name, how == '[' ? "[" : "{", "", 0); }
+static inline void bn_tell_shut(BnTell *t, char how) { bn_tell_part(t, "", how == ']' ? "]" : "}", "", 0); }
+static inline const char *bn_tell_text(const BnTell *t) { return t->bad || !t->p ? "" : t->p; }
+static inline void bn_tell_free(BnTell *t) { free(t->p); memset(t, 0, sizeof *t); }
 
 /* The content of a node that scrolls. */
 typedef struct {
@@ -712,6 +870,10 @@ typedef struct {
     BnRect text_caret;                      /* in the node */
     uint32_t n_lines;                       /* read each with bn_line from a copy of `lines` */
     BnIn lines;
+    BnStr href;                             /* where it leads, for what shows that. On a page of the web such a node is a
+                                             * real link; a press on it without a modifier is only told, as ever */
+    BnStr html;                             /* the element it is on a page of the web, such as "article", or nothing. It
+                                             * comes in the buffer that makes the node */
 } BnAccess;
 typedef struct { uint64_t from, to; BnRect box; } BnLine; /* bytes of the part, and where they are in the node */
 static inline BnLine bn_line(BnIn *in) {
@@ -763,6 +925,8 @@ static inline BnAccess bn_access(BnIn *in) {
         else bn_take(in, (size_t)a.n_lines * 32);
         if (in->bad) a.n_lines = 0;
     }
+    if (f & 0x200000) a.href = bn_str(in);
+    if (f & 0x400000) a.html = bn_str(in);
     return a;
 }
 
@@ -836,7 +1000,14 @@ enum {
     BN_EV_TYPING,   /* a key goes to a field, also of a keyboard on the screen: what it types, or its name, such as Backspace */
     BN_EV_MENU_ITEM, /* an own item of the menu of a text: its name, \x1f and the text that is selected */
     BN_EV_ZOOMED, /* a: how many times its size a scrolling node shows its content */
-    BN_EV_CARRIED   /* the drag of a node with BN_OP_CARRY is over; a: something took what it carried */
+    BN_EV_CARRIED,  /* the drag of a node with BN_OP_CARRY is over; a: something took what it carried */
+    BN_EV_TOLD,     /* a node of BN_KIND_NATIVE tells something: `text` is what BnTell wrote */
+    BN_EV_OWN_SIZE, /* a b: how large such a node is by itself */
+    BN_EV_LEAVES,   /* Tab goes on from such a node, or back from it if a is not 0 */
+    BN_EV_PICTURE,  /* how the picture of a node with BN_WANTS_LOAD stands. a 0: b bytes of c are there, c 0 if nobody knows how
+                     * many there are; a 1: it shows, b by c pixels large; a 2: it cannot be read, `text` says why */
+    BN_EV_FONT,     /* a font of BN_OP_KEEP_FONT: its name, \x1f and why it cannot be used. a: it can */
+    BN_EV_SNAPSHOT  /* a 1: `text` is a data: URL of the PNG that BN_OP_SNAPSHOT asked for; a 0: why there is none */
 };
 enum { BN_PINCH_START, BN_PINCH_MOVE, BN_PINCH_END, BN_PINCH_CANCEL };
 enum { BN_SCROLL_REST, BN_SCROLL_DRAG, BN_SCROLL_GLIDE };
@@ -879,16 +1050,21 @@ enum { BN_CLOSE_WINDOW, BN_CLOSE_QUIT, BN_CLOSE_LOGOUT, BN_CLOSE_TERMINATE };
  *   version        of the system: 15.2.1
  *   width_class    compact, regular or nothing, where the system says so itself; the same for height_class
  *   can            what the platform can do, with spaces: hide restart haptics app-settings announce
- *                  windows tray back stick
+ *                  windows tray back stick language
  *   clock          milliseconds since 1970 in UTC, a space, and how many minutes the user is ahead of UTC.
  *                  At the start, after sleep, and when the user changes the clock or travels
  *   languages      what the user reads, the best first: de-AT,en
+ *   formats        whose dates and numbers the user wants, if that is not the first language: de-CH
+ *   separators     the mark before the decimals and the one between thousands, if they are not those of the
+ *                  above: ".'", or "," for none between thousands. Nothing if the user set none
  *   time_zone      Europe/Vienna
  *   hours          12 or 24, if the user set it; nothing if the language says
  *   first_weekday  mon, tue ... in the same way
  *   units          metric, us, uk
  *   temperature    celsius, fahrenheit
  *   short_date     how the user writes one, where the system has a setting for it: dd.MM.yy
+ *   texts          texts of the app that are newer than its own, as {"de":{"hello":"Hallo"}}: during development, the
+ *                  content of the file that the variable BLOOD_NATIVE_TEXTS names, at the start and when it changes
  *   reserved       areas inside the window that the device keeps, with ; between them: "fold 0 400 800 20"
  *                  or "covered" with x, y, width and height in points */
 /* BN_EV_KEY: `text` is the key as the web names it, what it types, its place on the keyboard
@@ -1038,8 +1214,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   them multiplied by the core before they get here.
  *
  * What came later without another version, since a host goes past what it does not know. A host that lacks some of it shows
- * the rest as before. The GTK host has all of it but BnMore, the blur of a picture, and `lang`, `bg_*` and `copies` of letters,
- * which no host has yet:
+ * the rest as before. The GTK host has all of it but BnMore, the blur of a picture, `bg_*` and `copies` of letters, and `href`
+ * and `html` of BnAccess, which no host has yet:
  *
  * - BnRare, for hosts that define BN_KNOWS_RARE before they include this file: filters, what is behind a box, cuts,
  *   masks, turns in space, motion that goes on by itself and times of their own for some of what changes. BN_ANIMATE_FILTER and its like tell what eases of it.
@@ -1047,8 +1223,27 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   shadows, raised letters, features and axes of fonts, colors of the caret and of what is selected, and holes that
  *   other views lie in. A picture has its place and hard pixels.
  * - bn_stick behind a frame, for hosts that say `can stick`.
+ * - Nodes of BN_KIND_NATIVE with BN_OP_ATTRS, BN_OP_TELL, BN_OP_FOCUS_INTO and BN_EV_TOLD, BN_EV_OWN_SIZE, BN_EV_LEAVES:
+ *   bn_element.h says what to do and does most of it.
  * - BN_OP_CARRY and BN_EV_CARRIED, BN_OP_WINDOW with BN_ENV_BARE, and BN_OP_FONT, after which `d` of BN_EV_ENV
  *   goes up.
+ * - `href` and `html` of BnAccess: see there. The first is for every host that can show or copy an address, the other
+ *   for pages of the web.
+ * - BN_OP_KEEP_PICTURE and BN_OP_DROP_PICTURE. They come before the nodes that show the picture. The address that
+ *   nodes and drawings have for it is kept:NAME#NUMBER: another number is another picture, so a host looks for the name
+ *   and leaves the number alone. The core knows how large it is. It may come new for every frame. It stays while the
+ *   host's process does, also if the window or the activity is made anew.
+ * - BN_EV_PICTURE for a node with BN_WANTS_LOAD, before BN_EV_LOADED where that is due too, and as it loads for what
+ *   comes over the net. The size is the picture's own, turned upright.
+ * - BN_OP_KEEP_FONT: also comes before the nodes. Several fonts with one name are the weights and slants of a family: take the
+ *   nearest as CSS does. Measure texts anew then, and have `d` of BN_EV_ENV go up. Always answer, also for one that is
+ *   there already.
+ * - BN_OP_SNAPSHOT: a PNG of the node and what is in it, with nothing behind it, as it looks when the whole buffer has been
+ *   applied and laid out. Always answer.
+ * - BN_OP_LANGUAGE for hosts that say `can language`: texts start on that side from then on, and so do fields and
+ *   whatever else goes by the direction of the window. Letters take the forms that they have in this language, and all texts
+ *   are measured anew if that may change anything (`d` of BN_EV_ENV goes up). Screen readers and the
+ *   system's own menus go by it, too. BN_ENV_RTL stays that of the system.
  *
  * And what came with version 3:
  *
@@ -1075,7 +1270,7 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - A press of the main button on an empty place takes the focus out of a field, see leave_field in
  *   gtk_input.c. For Escape desktop/run.blood sees to it.
  * - A link that is dropped comes as BN_EV_DROP_TEXT with its address.
- * - Start and end of a text go by the system's language (BN_ENV_RTL). The core has turned them round
+ * - Start and end of a text go by the system's language (BN_ENV_RTL), or by BN_OP_LANGUAGE. The core has turned them round
  *   already where a part of the window is written the other way. */
 
 #endif

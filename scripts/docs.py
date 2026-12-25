@@ -232,8 +232,8 @@ def write_packages(known, check):
 # ---- a page and a gallery entry for each component ----
 
 # Files of base/ whose functions are described on the page of another one, and those that are no component.
-PART_OF = {"color_parts": "color-picker", "diff_thread": "diff-view", "rich_toolbar": "rich-editor", "scrollbar": "scroll-area",
-           "selectable": "selectable-text"}
+PART_OF = {"color_parts": "color-picker", "diff_thread": "diff-view", "rich_bubble": "rich-editor", "rich_places": "rich-editor", "rich_toolbar": "rich-editor",
+           "scrollbar": "scroll-area", "selectable": "selectable-text"}
 NO_COMPONENT = {"look"}  # `icon` is a drawing, and the index says how to use it
 
 

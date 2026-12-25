@@ -28,6 +28,11 @@ pub struct Memory {
     priv places: Vec<Place> = []
     /// Where the modal overlay in front stands in `places`, `0` if none is open.
     priv modal: u64 = 0
+    /// The overlays that show, each with when it was opened, and how many were opened so far.
+    priv turns: Map<u64, u64>
+    /// The node that got the focus back from an overlay, for as long as it keeps it, `0` for none.
+    priv returned: u64 = 0
+    priv opened: u64 = 0
     /// How far each node is scrolled, from the left and the top.
     priv scrolls: Map<u64, layout.Point>
     /// How large each scrolling node is with all its content.
@@ -100,6 +105,13 @@ pub struct Memory {
     /// Where the carets of fields stand inside of them, and the field that an input method composes in.
     priv carets: Map<u64, layout.Rect>
     priv composing: u64 = 0
+    /// How large elements say they are by themselves.
+    own_sizes: Map<u64, layout.Size>
+    /// The pictures and the fonts that the app keeps, and how the pictures of nodes stand that something was drawn from.
+    pictures: Map<str, KeptPicture>
+    revs: u64 = 0
+    loads: Map<u64, PictureLoad>
+    fonts: Map<str, FontState>
     /// What is dragged over a node from outside the window.
     priv offered: Option<(u64, Goods)> = .None
     /// The links in texts that the user is at.
@@ -135,6 +147,8 @@ pub struct Memory {
     modal: bool = false
     /// Its `z` twice, and one more for a sticky node, which is in front of others with the same.
     z: i64 = 0
+    /// When it was opened: see `Node.turn`.
+    turn: u64 = 0
     /// It is cut to the shape that `Memory.shapes` has for it.
     shaped: bool = false
 }
@@ -156,8 +170,9 @@ priv const NONE: u64 = 0xffffffffffffffff
 pub fn Memory.new() -> Memory {
     Memory {
         states: Map.new(), locals: Map.new(), beside: Map.new(), index: Map.new(), scrolls: Map.new(), extents: Map.new(), held: Map.new(),
-        spots: Map.new(), shapes: Map.new(), starts: Map.new(), starts_now: Map.new(), adrift: Map.new(), followed: Set.new(), asked: [],
-        watched: Map.new(), endings: Map.new(), zooms: Map.new(), scrolling: Map.new(), state_seen: Set.new(), carets: Map.new(),
+        spots: Map.new(), shapes: Map.new(), turns: Map.new(), starts: Map.new(), starts_now: Map.new(), adrift: Map.new(), followed: Set.new(), asked: [],
+        watched: Map.new(), endings: Map.new(), zooms: Map.new(), scrolling: Map.new(), state_seen: Set.new(), carets: Map.new(), own_sizes: Map.new(),
+        pictures: Map.new(), loads: Map.new(), fonts: Map.new(),
     }
 }
 
@@ -195,8 +210,17 @@ pub fn Memory.focused(m: Memory) -> Option<u64> {
     .None
 }
 
+/// Whether the node `id` has the focus only because an overlay gave it back, which is no visit: a tooltip
+/// stays away.
+pub fn Memory.was_returned_to(m: Memory, id: u64) -> bool { m.returned == id }
+
 /// Whether the keyboard focus is on the node `id` or inside it.
 pub fn Memory.holds_focus(m: Memory, id: u64) -> bool { m.focus_path.contains(id) }
+
+/// Whether the node `id` was a text field in the last layout.
+pub fn Memory.is_field(m: Memory, id: u64) -> bool {
+    match m.index.lookup(id) { .Some(i) if i < m.places.len() && m.places[i].id == id => m.places[i].kind == .Input, _ => false }
+}
 
 /// Whether the node `inner` is `id` or inside it, as the last layout had them.
 pub fn Memory.holds(m: Memory, id: u64, inner: u64) -> bool {
@@ -316,6 +340,7 @@ pub fn Memory.note(mut m: Memory, event: Event) {
         .Active(on) => s.pressed = m.keep_pressed(event.id, on) || m.has_finger(event.id)
         .Focus { on, visible } => {
             if on { m.blur() }
+            if on && event.id != m.returned { m.returned = 0 }
             let _ = m.carets.remove(event.id)
             if m.composing == event.id { m.composing = 0 }
             s.focused = on
@@ -330,6 +355,9 @@ pub fn Memory.note(mut m: Memory, event: Event) {
             return
         }
         .Caret(r) => { m.carets.insert(event.id, r); return }
+        .OwnSize(size) => { m.own_sizes.insert(event.id, size); return }
+        .Picture(p) => { m.load_of(event.id, p.clone()); return }
+        .Loaded(ok) => { m.loaded(event.id, ok); return }
         .Composing(text) => { m.composing = if text.is_empty() { 0 } else { event.id }; return }
         _ => return
     }
@@ -351,6 +379,8 @@ fn Memory.settle(mut m: Memory, nodes: Vec<Node>) {
     for id in m.zooms.keys_view() { if !m.index.contains(id) { gone.push(id) } }
     for id in m.scrolling.keys_view() { if !m.index.contains(id) { gone.push(id) } }
     for id in m.carets.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    for id in m.own_sizes.keys_view() { if !m.index.contains(id) { gone.push(id) } }
+    for id in m.loads.keys_view() { if !m.index.contains(id) { gone.push(id) } }
     if m.offered is .Some(o) && !m.index.contains(o.0) { m.offered = .None }
     m.settle_touches()
     for id in gone { m.drop(id) }
@@ -382,6 +412,11 @@ fn Memory.renew(mut m: Memory, id: u64) {
     let scrolled = m.scrolls.remove(id).is_some() || zoomed
     if m.scrolling.remove(id).is_some() && m.state_seen.contains(id) { m.wants_frame = true }
     let _ = m.carets.remove(id)
+    if m.own_sizes.remove(id).is_some() { m.wants_frame = true }
+    if m.loads.lookup(id) is .Some(l) && !(l.state is .Waiting) {
+        m.load_of(id, .Waiting)
+        m.wants_frame = true
+    }
     if m.composing == id { m.composing = 0 }
     if touched || (scrolled && m.followed.contains(id)) { m.wants_frame = true }
 }
@@ -391,6 +426,7 @@ priv fn Memory.drop(mut m: Memory, id: u64) {
     let _ = m.beside.remove(id)
     let _ = m.watched.remove(id)
     let _ = m.endings.remove(id)
+    let _ = m.loads.remove(id)
     m.renew(id)
 }
 

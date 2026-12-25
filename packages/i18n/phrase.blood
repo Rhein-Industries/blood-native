@@ -1,0 +1,154 @@
+// Ported in part from nsh crates/nsh-core/src/i18n.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Texts that the compiler knows. The package `texts` writes an enum for an app from its translations,
+/// with a variant for each key and a field for each placeholder:
+///
+///     pub enum Text {
+///         /// Hello, %{name}!
+///         Hello { name: str }
+///         /// %{count} files
+///         Files { count: i64 }
+///     }
+///
+/// A key that is not there and a placeholder without a value do not compile then. Such a value says what is
+/// meant and not how it reads, so it can wait in the state of an app: it is put into words where it is shown,
+/// in the language of that moment.
+namespace i18n
+
+/// What an app can say, in the languages it is written in.
+pub trait Phrase {
+    /// Its key in the translations, such as `messages.hello`.
+    fn key(p: Self) -> str
+    /// What stands in the placeholders, by name.
+    fn values(p: Self) -> Vec<(str, str)>
+    /// The number that its form goes by.
+    fn amount(p: Self) -> Amount
+    /// The languages it is written in. The first has every text, and stands in for the others.
+    fn languages() -> Vec<str>
+    /// The text of a key in exactly this language.
+    fn written(language: str, key: str) -> Option<str>
+}
+
+/// Whether two phrases say the same with the same values. What the package `texts` writes compares by it.
+pub fn same_phrase<T: Phrase>(a: T, b: T) -> bool { a.key() == b.key() && a.amount() == b.amount() && a.values() == b.values() }
+
+/// Writes a phrase for a developer: `messages.hello(name: "Ada")`.
+pub fn show_phrase<T: Phrase>(phrase: T, mut s: str) {
+    let parts: Vec<str> = match phrase.amount() { .None => [], .Count(n) => ["count: $n"], .Place(n) => ["place: $n"] }
+    for (name, value) in phrase.values() { parts.push("$name: ${std.text.fmt_quoted(value)}") }
+    s.push(phrase.key())
+    if !parts.is_empty() { s.push("(${std.text.join(parts, ", ")})") }
+}
+
+/// The number in a phrase that has forms: `files.one` and `files.other`.
+@derive(Copy, Eq, Show) pub enum Amount {
+    /// It has only one form.
+    None
+    /// So many things: `1 file`, `2 files`. It is `%{count}` in the text.
+    Count(i64)
+    /// The place in an order: `1st`, `2nd`. It is `%{place}` in the text.
+    Place(i64)
+}
+
+/// The text that stands for one that a language lacks, in the lists of `text_of_key`.
+pub const NO_TEXT: str = "\u{0}"
+
+/// The text of `key`, where `keys` are in order and `texts` has one for each, or `NO_TEXT`.
+pub fn text_of_key(keys: [str], texts: [str], key: str) -> Option<str> {
+    let low: u64 = 0
+    let high = keys.len()
+    while low < high {
+        let middle = (low + high) / 2
+        if keys[middle] < key { low = middle + 1 } else { high = middle }
+    }
+    if low < keys.len() && keys[low] == key && texts[low] != NO_TEXT { .Some(texts[low].clone()) } else { .None }
+}
+
+/// The language that an app written in `offered` shows to someone who reads `wanted`, best first: the
+/// first that is there by its own tag, by a shorter one (`de` for `de-CH`) or by another region
+/// (`zh-Hant` for `zh-TW`, `pt-BR` for `pt-PT`). Chinese goes to the other script only if theirs is not there.
+/// `.None` if they read none of them.
+pub fn best_language(wanted: Vec<str>, offered: Vec<str>) -> Option<str> {
+    let own: Vec<(str, Locale)> = []
+    for tag in offered { if Locale.parse(tag) is .Some(l) { own.push((tag.clone(), l.clone())) } }
+    for tag in wanted {
+        let .Some(l) = Locale.parse(tag) else { continue }
+        let shorter = parents(l.tag())
+        for same_script in [true, false] {
+            for t in shorter {
+                for (name, o) in own { if o.text == t && (!same_script || o.han() == l.han()) { return .Some(name.clone()) } }
+            }
+            if !same_script { break }
+            for (name, o) in own { if o.language() == l.language() && o.han() == l.han() { return .Some(name.clone()) } }
+        }
+    }
+    .None
+}
+
+/// The script of Chinese by its tag or region, and `""` for other languages.
+priv fn Locale.han(l: Locale) -> str {
+    if l.language() != "zh" { return "" }
+    l.script() ?? if in_list(["TW", "HK", "MO"], l.region() ?? "") { "Hant" } else { "Hans" }
+}
+
+/// The language that the phrases `T` are shown in.
+pub fn Messages.language<T: Phrase>(m: Messages) -> str { m.language_among(T.languages()) }
+
+/// The language that an app written in `offered` shows: the best for the languages in `preferred`, or else the
+/// first of `offered`. The translations that were added count too.
+pub fn Messages.language_among(m: Messages, offered: Vec<str>) -> str {
+    let all = offered.clone()
+    for tag in m.translations.locales() { if !all.contains(tag) { all.push(tag.clone()) } }
+    let wanted = [l.tag() for l in m.preferred()]
+    if best_language(wanted, all) is .Some(own) { return own.clone() }
+    if m.chosen.is_none() && m.region_locale is .Some(l) && best_language([l.tag()], all) is .Some(own) { return own.clone() }
+    if all.is_empty() { m.locale().tag() } else { all[0].clone() }
+}
+
+/// The phrase in words: `m.say(Text.Hello { name: "Ada" })`.
+pub fn Messages.say<T: Phrase>(m: Messages, phrase: T) -> str { m.say_in(m.language<T>(), phrase) }
+
+/// The phrase in words of one language, or of a language that stands in for it: a shorter tag, and then the
+/// first language of the phrases. What was added to `translations` is taken before what the phrases bring.
+/// Numbers are written as the user writes them.
+pub fn Messages.say_in<T: Phrase>(m: Messages, language: str, phrase: T) -> str {
+    let key = phrase.key()
+    let amount = phrase.amount()
+    let tags = parents(language)
+    let base = T.languages()
+    // A component may have it by another tag: `zh-Hans` where the app says `zh-CN`.
+    if best_language([language.clone()], base) is .Some(own) && !tags.contains(own) { tags.push(own.clone()) }
+    if !base.is_empty() && !tags.contains(base[0]) { tags.push(base[0].clone()) }
+    let text: Option<str> = .None
+    for tag in tags {
+        for form in forms_of(tag, key, amount) {
+            text = match m.translations.own(tag, form) { .Some(own) => .Some(own.to_owned()), .None => T.written(tag, form) }
+            if text.is_some() { break }
+        }
+        if text.is_some() { break }
+    }
+    let .Some(found) = text else { return "$language.$key" }
+    if !found.contains("%{") { return found }
+    let values = phrase.values()
+    match amount {
+        .None => {}
+        .Count(n) => values.push(("count", m.written_number(language, n)))
+        .Place(n) => values.push(("place", m.written_number(language, n)))
+    }
+    fill(found, values)
+}
+
+priv fn Messages.written_number(m: Messages, language: str, n: i64) -> str {
+    Formats.of(if m.formats.is_empty() { language } else { m.formats }).integer(n)
+}
+
+/// The keys under which the text for an amount can stand, the best first.
+priv fn forms_of(tag: str, key: str, amount: Amount) -> Vec<str> {
+    match amount {
+        .None => [key.clone()]
+        .Count(n) => {
+            let form = cardinal(tag, Operands.of_int(n)).name()
+            if n == 0 { ["$key.zero", "$key.$form", "$key.other", key.clone()] } else { ["$key.$form", "$key.other", key.clone()] }
+        }
+        .Place(n) => ["$key.${ordinal(tag, Operands.of_int(n)).name()}", "$key.other", key.clone()]
+    }
+}

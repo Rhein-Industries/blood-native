@@ -42,6 +42,7 @@ static void stops(void) {
 
 #include <limits.h>
 #include "looks.h"
+#include "given.h"
 
 static void look(void) {
     uint32_t f = g_rand_int(dice) & 0x3fff;
@@ -114,6 +115,7 @@ static void content(uint32_t kind) {
         u8((uint8_t)roll(7)); f64(v); f64(one_in(9) ? (double)number() : 0); f64(one_in(9) ? (double)number() : 1); str(words());
         break;
     }
+    case BN_KIND_NATIVE: given_name(); break;
     default: break;
     }
     GByteArray *part = out;
@@ -148,7 +150,7 @@ static void change(void) {
     if (one_in(8)) { change_ways(); return; }
     switch (roll(20)) {
     case 0: case 1: case 2: case 3: {
-        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 7);
+        uint32_t kind = one_in(2) ? BN_KIND_VIEW : roll(one_in(20) ? 9 : 8);
         kinds[id] = kind;
         tell(BN_OP_CREATE); u64(id); u64(one_in(3) ? 0 : roll(NODES)); u64(one_in(2) ? 0 : roll(NODES)); u8((uint8_t)kind); u32(one_in(6) ? roll(3) : 0); u8((uint8_t)roll(50));
         break;
@@ -164,7 +166,9 @@ static void change(void) {
     case 16: tell(BN_OP_ACCESS); u64(id); access_of(); break;
     case 17: tell(BN_OP_EXTENT); u64(id); f32(number() * 5); f32(number() * 5); break;
     case 18:
-        switch (roll(9)) {
+        switch (roll(10)) {
+        /* Each measures every text anew. */
+        case 9: if (one_in(9)) { static const char *const tags[] = {"", "ja", "zh-Hant-HK", "fa", "x", "\xff-"}; uint32_t n = roll(6); tell(BN_OP_LANGUAGE); u8(n == 3); str(tags[n]); } break;
         case 7: tell(BN_OP_CARRY); u64(id); { uint32_t n = roll(3); u16((uint16_t)n); while (n--) str("/tmp/x"); str(words()); } break;
         case 8: if (one_in(9)) { tell(BN_OP_WINDOW); u8((uint8_t)roll(9)); f32((float)roll(400)); f32((float)roll(400)); } break;
         case 0: tell(BN_OP_FOCUS); u64(id); break;
@@ -177,7 +181,8 @@ static void change(void) {
         }
         break;
     default:
-        if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
+        if (one_in(2)) hand_over(id);
+        else if (one_in(4)) { tell(BN_OP_TITLE); str(words()); }
         else if (one_in(20)) { tell(BN_OP_RESIZE); f32(100 + (float)roll(400)); f32(100 + (float)roll(400)); }
         else if (one_in(10)) { tell(BN_OP_COPY); str(words()); if (one_in(2)) str(words()); }
         /* One of a later version, and a known one with more in it. */
@@ -842,6 +847,19 @@ static void giant_letters(void) {
     if (!all) fprintf(stderr, "      the window is %d by %d\n", shot_w, shot_h);
     check(all && complaints == before, "letters of any size leave what comes after them alone");
     begin(); remove_it(1); end();
+    drain(0);
+}
+
+/* An app that lets a field grow out of nothing starts with letters of next to no size. */
+static void tiny_letters(void) {
+    int before = complaints;
+    begin();
+    for (uint64_t i = 0; i < 4; i++) { create(1 + i, 0, i, BN_KIND_INPUT, 0); place(1 + i, 0, 40 * (float)i, 100, 30); field_of(1 + i, i % 2, "Hg\xf0\x9f\x98\x80", i < 2 ? 1e-30f : 0.001f); }
+    create(5, 0, 4, BN_KIND_TEXT, 0); place(5, 0, 160, 100, 30); letters_of(5, 0, TRUE, "Hg\xf0\x9f\x98\x80", 1e-30f);
+    end();
+    drain(100);
+    check(complaints == before, "letters of next to no size have a font, too");
+    begin(); for (uint64_t i = 1; i < 6; i++) remove_it(i); end();
     drain(0);
 }
 
@@ -1515,6 +1533,7 @@ int main(int argc, char **argv) {
     out = g_byte_array_new();
     dice = g_rand_new_with_seed(1);
     g_log_set_writer_func(on_log, NULL, NULL);
+    bn_add_element(&parts_class);
     if (!strcmp(mode, "desktop")) {
         int r = dark_and_light();
         if (r >= 0) return r;
@@ -1536,6 +1555,7 @@ int main(int argc, char **argv) {
         input();
         pictures();
         rare_all();
+        given_all();
         ends();
         drawings(50 * seeds);
         sides();
@@ -1548,6 +1568,7 @@ int main(int argc, char **argv) {
         slow_to_draw();
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
         cut_short();
         broken_bytes(100 * seeds);
@@ -1558,6 +1579,8 @@ int main(int argc, char **argv) {
         if (has_input()) rough_hands(argc > 3 ? (uint32_t)atoi(argv[3]) : 20000, seeds);
     } else if (!strcmp(mode, "looks")) {
         rare_all();
+    } else if (!strcmp(mode, "given")) {
+        given_all();
     } else if (!strcmp(mode, "cut")) {
         cut_short();
     } else if (!strcmp(mode, "random")) {
@@ -1581,6 +1604,7 @@ int main(int argc, char **argv) {
     } else if (!strcmp(mode, "extremes")) {
         extremes();
         giant_letters();
+        tiny_letters();
         turning();
     } else if (!strcmp(mode, "broken")) {
         broken_bytes(100 * seeds);

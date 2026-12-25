@@ -153,6 +153,8 @@ void bn_view_speak(BnView *v) {
     if (whole) { collect(w, whole); label = whole->str; }
     /* GTK's buttons and boxes read out what is written on them. */
     if (!own || (label && *label)) put(a, GTK_ACCESSIBLE_PROPERTY_LABEL, label);
+    /* What says around a field that it is more than one is a control as well, and needs a name. */
+    if (v->edit && is_more(v->said.role)) put(GTK_ACCESSIBLE(v), GTK_ACCESSIBLE_PROPERTY_LABEL, label);
     if (whole) g_string_free(whole, TRUE);
     /* Only ranges have a value of their own; elsewhere it is part of the description. */
     gboolean ranged = is_range(v->said.role);

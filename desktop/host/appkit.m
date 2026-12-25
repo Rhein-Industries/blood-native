@@ -534,20 +534,24 @@ static void set_box(BNView *v, BnIn *in) {
 }
 
 /* The clipboard belongs to another process, and AppKit throws when that one does not answer. */
-void bn_copy(NSString *s) {
+void bn_copy(NSString *s, NSString *html) {
     @try {
         NSPasteboard *b = NSPasteboard.generalPasteboard;
-        [b declareTypes:@[NSPasteboardTypeString] owner:nil];
+        /* The best form first, for programs that take the first they know. */
+        [b declareTypes:(html.length ? @[NSPasteboardTypeHTML, NSPasteboardTypeString] : @[NSPasteboardTypeString]) owner:nil];
+        /* Programs take it for Latin letters if it does not say how it is written. */
+        if (html.length) [b setString:[@"<meta charset=\"utf-8\">" stringByAppendingString:html] forType:NSPasteboardTypeHTML];
         [b setString:s forType:NSPasteboardTypeString];
     } @catch (NSException *e) { NSLog(@"Nothing was copied: %@", e.reason); }
 }
 
 /* The answer comes also if the clipboard holds no text. */
 static void paste_into(BNView *v) {
-    NSString *s = nil;
-    @try { s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString]; }
-    @catch (NSException *e) { NSLog(@"Nothing was pasted: %@", e.reason); }
-    bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = (s ?: @"")});
+    @try { [(id)v paste:nil]; }
+    @catch (NSException *e) {
+        NSLog(@"Nothing was pasted: %@", e.reason);
+        bn_say(v, (BnEvent){.kind = BN_EV_PASTE, .text = @""});
+    }
 }
 
 /* Names and labels, each pair as one. */
@@ -618,7 +622,7 @@ static BOOL apply(BnIn *all) {
         case BN_OP_SCROLL_TO: { float x = bn_f32(in), y = bn_f32(in); BOOL smooth = bn_u8(in) != 0; if (!in->bad) bn_scroll_to(v, x, y, smooth); break; }
         case BN_OP_SELECT: { uint64_t a = bn_u64(in), b = bn_u64(in); if (!in->bad) bn_select(v, a, b); break; }
         case BN_OP_TITLE: { BnStr t = bn_str(in); if (!in->bad) bn_window.title = bn_string(t); break; }
-        case BN_OP_COPY: { BnStr t = bn_str(in); if (!in->bad) bn_copy(bn_string(t)); break; }
+        case BN_OP_COPY: { NSString *s = bn_string(bn_str(in)), *html = bn_more(in) ? bn_string(bn_str(in)) : nil; if (!in->bad) bn_copy(s, html); break; }
         case BN_OP_OPEN_URL: { BnStr t = bn_str(in); if (!in->bad) open_url(bn_string(t)); break; }
         case BN_OP_RESIZE: { float w = bn_f32(in), h = bn_f32(in); if (!in->bad && w >= 1 && h >= 1) [bn_window setContentSize:NSMakeSize(MIN(w, 30000), MIN(h, 30000))]; break; }
         case BN_OP_PASTE: if (v && !in->bad) paste_into(v); break;

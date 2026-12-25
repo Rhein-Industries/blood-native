@@ -202,13 +202,15 @@ void shared_finger(void) {
     same("a tap presses what is in it", s, "press #3=1");
     bn_touched(0, 100, 100); bn_touched(1, 100, 70); bn_touched(1, 100, 40); Sleep(100); bn_touched(2, 100, 40);
     s = said(ONLY(BN_EV_POINTER) | ONLY(BN_EV_SCROLL));
-    check("a finger that goes up scrolls the list, and the row hears nothing", strncmp(s, "scroll #1=", 10) == 0 && !strstr(s, "pointer"), "%s", s);
+    check("a finger that goes up scrolls the list, while the row hears of it", strstr(s, "scroll #1=") != NULL && strncmp(s, "pointer #2=0:100,100", 20) == 0, "%s", s);
     begin(); op(BN_OP_SCROLL_TO, 1); putf(0); putf(0); put8(0); end();
     said(ANY);
-    bn_touched(0, 100, 30); bn_touched(1, 60, 32); bn_touched(1, 40, 32); bn_touched(2, 40, 32);
+    bn_touched(0, 100, 30); bn_touched(1, 60, 32);
+    begin(); command(BN_OP_FINGER); put32(1); put64(2); end();
+    bn_touched(1, 40, 32); bn_touched(2, 40, 32);
     char got[200] = "";
     for (Event e; take_event(150, &e);) if (e.kind == BN_EV_POINTER || e.kind == BN_EV_SCROLL || e.kind == BN_EV_PRESS) snprintf(got + strlen(got), sizeof got - strlen(got), "%u/%x of %g at %.0f; ", e.kind, e.code, e.d, e.a);
-    same("one that goes aside is the row's", got, "7/10000 of 1 at 100; 7/10001 of 1 at 40; 7/10002 of 1 at 40; ");
+    same("one that goes aside is the row's", got, "7/1010000 of 1 at 100; 7/1010001 of 1 at 40; 7/10002 of 1 at 40; ");
     begin(); op(BN_OP_TOUCH, 2); for (int i = 0; i < 4; i++) putf(0); put8(0); put8(1); putf(0); put8(0); end();
     bn_touched(0, 100, 100); bn_touched(1, 100, 40); bn_touched(2, 100, 40);
     s = said(ONLY(BN_EV_POINTER) | ONLY(BN_EV_SCROLL));

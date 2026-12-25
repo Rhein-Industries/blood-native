@@ -1052,8 +1052,8 @@ BnBrush *bn_gradient(const BnGradient *g, float w, float h) {
 
 /* ---- pictures ---- */
 
-struct BnPicture {
-    BnPicture *next;
+struct BnShown {
+    BnShown *next;
     WCHAR *path;
     int users, w, h;
     UINT32 number, age, used;
@@ -1061,7 +1061,7 @@ struct BnPicture {
     BnBitmap *bitmap;
     BOOL bad;
 };
-static BnPicture *pictures;
+static BnShown *pictures;
 static UINT32 picture_count;
 
 static int digit_of(WCHAR c) {
@@ -1216,7 +1216,7 @@ static BOOL decode(const WCHAR *path, UINT most, BnPixmap *out) {
     return ok;
 }
 
-BnPicture *bn_picture(BnStr uri) {
+BnShown *bn_shown(BnStr uri) {
     WCHAR *path = bn_wide(uri.p, uri.len);
     if (_wcsnicmp(path, L"file:", 5) == 0) {
         WCHAR *plain = bn_alloc((wcslen(path) + MAX_PATH) * sizeof *plain);
@@ -1226,7 +1226,7 @@ BnPicture *bn_picture(BnStr uri) {
     }
     WIN32_FILE_ATTRIBUTE_DATA file;
     if (is_data(path) || !GetFileAttributesExW(path, GetFileExInfoStandard, &file)) memset(&file, 0, sizeof file);
-    for (BnPicture *p = pictures; p; p = p->next) {
+    for (BnShown *p = pictures; p; p = p->next) {
         BOOL same = CompareFileTime(&p->file.ftLastWriteTime, &file.ftLastWriteTime) == 0 && p->file.nFileSizeLow == file.nFileSizeLow && p->file.nFileSizeHigh == file.nFileSizeHigh;
         if (same && wcscmp(p->path, path) == 0) {
             free(path);
@@ -1234,7 +1234,7 @@ BnPicture *bn_picture(BnStr uri) {
             return p;
         }
     }
-    BnPicture *p = bn_alloc(sizeof *p);
+    BnShown *p = bn_alloc(sizeof *p);
     p->path = path;
     p->file = file;
     p->number = ++picture_count;
@@ -1257,17 +1257,17 @@ BnPicture *bn_picture(BnStr uri) {
 }
 
 /* A few pictures that nobody shows now are kept, because a drawing asks for its own every time. */
-void bn_picture_free(BnPicture *p) {
+void bn_picture_free(BnShown *p) {
     if (!p) return;
     p->users--;
     p->used = frame;
     int idle = 0;
-    for (BnPicture *q = pictures; q; q = q->next) idle += q->users <= 0;
+    for (BnShown *q = pictures; q; q = q->next) idle += q->users <= 0;
     while (idle > 16) {
-        BnPicture **oldest = NULL;
-        for (BnPicture **q = &pictures; *q; q = &(*q)->next) if ((*q)->users <= 0 && (!oldest || (*q)->used < (*oldest)->used)) oldest = q;
+        BnShown **oldest = NULL;
+        for (BnShown **q = &pictures; *q; q = &(*q)->next) if ((*q)->users <= 0 && (!oldest || (*q)->used < (*oldest)->used)) oldest = q;
         if (!oldest) return;
-        BnPicture *gone = *oldest;
+        BnShown *gone = *oldest;
         *oldest = gone->next;
         BN_FREE(gone->bitmap);
         free(gone->path);
@@ -1277,7 +1277,7 @@ void bn_picture_free(BnPicture *p) {
 }
 
 BOOL bn_picture_size(BnStr path, int *w, int *h) {
-    BnPicture *p = bn_picture(path);
+    BnShown *p = bn_shown(path);
     *w = p->w;
     *h = p->h;
     BOOL ok = !p->bad;
@@ -1285,7 +1285,7 @@ BOOL bn_picture_size(BnStr path, int *w, int *h) {
     return ok;
 }
 
-BOOL bn_picture_good(BnPicture *p) {
+BOOL bn_picture_good(BnShown *p) {
     BnPixmap m;
     if (p->bad || (p->bitmap && p->age == age)) return !p->bad;
     /* Whether the file is whole only shows when it is read. */
@@ -1299,9 +1299,9 @@ BOOL bn_picture_good(BnPicture *p) {
     return TRUE;
 }
 
-static BOOL load(BnPicture *p, BnPixmap *m) { return !p->bad && bn_gfx.dc && decode(p->path, bn_gfx.dc->v->GetMaximumBitmapSize(bn_gfx.dc), m); }
+static BOOL load(BnShown *p, BnPixmap *m) { return !p->bad && bn_gfx.dc && decode(p->path, bn_gfx.dc->v->GetMaximumBitmapSize(bn_gfx.dc), m); }
 
-BnBitmap *bn_picture_bitmap(BnPicture *p, uint32_t tint, int *w, int *h) {
+BnBitmap *bn_picture_bitmap(BnShown *p, uint32_t tint, int *w, int *h) {
     *w = p->w;
     *h = p->h;
     BnPixmap m;
@@ -1340,7 +1340,7 @@ static size_t drop_kept(void) {
         spares[i].busy = FALSE;
     }
     for (int i = 0; i < (int)ARRAYSIZE(made_list); i++) drop_made(&made_list[i]);
-    for (BnPicture *p = pictures; p; p = p->next) {
+    for (BnShown *p = pictures; p; p = p->next) {
         if (p->bitmap) bytes += (size_t)p->w * (size_t)p->h * 4;
         BN_FREE(p->bitmap);
     }
@@ -1394,7 +1394,7 @@ void bn_gfx_stop(void) {
     BnD2dFactory *factory = bn_gfx.factory;
     bn_gfx_lost();
     while (pictures) {
-        BnPicture *p = pictures;
+        BnShown *p = pictures;
         pictures = p->next;
         free(p->path);
         free(p);

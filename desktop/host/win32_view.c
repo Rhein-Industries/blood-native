@@ -160,8 +160,8 @@ void bn_view_set_content(BnView *v, const uint8_t *bytes, size_t len) {
         if (old && bn_para_selection(old, &from, &to) && wcscmp(bn_para_text(old), bn_para_text(v->para)) == 0) bn_para_select(v->para, from, to);
         bn_para_free(old);
     } else if (v->kind == BN_KIND_IMAGE) {
-        BnPicture *old = v->picture;
-        v->picture = bn_picture(bn_image(&in).uri);
+        BnShown *old = v->picture;
+        v->picture = bn_shown(bn_image(&in).uri);
         if (v->picture != old && v->wants & BN_WANTS_LOAD) bn_tell_loaded(v);
         bn_picture_free(old);
     } else if (v->kind == BN_KIND_INPUT) {

@@ -17,7 +17,7 @@
 typedef struct BnView BnView;
 typedef struct BnPara BnPara;
 typedef struct BnEdit BnEdit;
-typedef struct BnPicture BnPicture;
+typedef struct BnShown BnShown;
 typedef struct BnProvider BnProvider;
 typedef struct BnCarry BnCarry;
 
@@ -99,7 +99,7 @@ struct BnView {
     uint8_t *content;
     size_t content_len;
     BnPara *para;       /* text */
-    BnPicture *picture; /* image */
+    BnShown *picture; /* image */
     BnEdit *edit;       /* field */
     BnControlBox *control;
     BnBitmap *drawing;  /* canvas, as last drawn */
@@ -292,12 +292,12 @@ BnBrush *bn_gradient(const BnGradient *g, float w, float h);
 BnBrush *bn_stops_brush(int kind, const float *v, const BnStop *stops, int n);
 uint32_t bn_color_at(const BnStop *s, int n, float t);
 
-BnPicture *bn_picture(BnStr path);
-void bn_picture_free(BnPicture *p);
+BnShown *bn_shown(BnStr path);
+void bn_picture_free(BnShown *p);
 BOOL bn_picture_size(BnStr path, int *w, int *h);
 /* With a tint, its opacity in that color. The bitmap stays the picture's. */
-BOOL bn_picture_good(BnPicture *p); /* it can be shown */
-BnBitmap *bn_picture_bitmap(BnPicture *p, uint32_t tint, int *w, int *h);
+BOOL bn_picture_good(BnShown *p); /* it can be shown */
+BnBitmap *bn_picture_bitmap(BnShown *p, uint32_t tint, int *w, int *h);
 
 /* ---- win32_text.c: DirectWrite ---- */
 

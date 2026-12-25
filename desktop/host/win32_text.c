@@ -83,7 +83,7 @@ static const WCHAR *known_name(const WCHAR *name) {
 }
 
 /* Families that texts fall back to, by a number from 1 on. */
-static struct { WCHAR name[LF_FACESIZE]; BnFont *font; UINT32 epoch; } fallbacks[256];
+static struct { WCHAR name[LF_FACESIZE]; BnOneFont *font; UINT32 epoch; } fallbacks[256];
 static int n_fallbacks = 1;
 
 static uint8_t fallback_number(const WCHAR *name) {
@@ -93,11 +93,11 @@ static uint8_t fallback_number(const WCHAR *name) {
     return (uint8_t)n_fallbacks++;
 }
 
-static BnFont *font_of(const WCHAR *family) {
+static BnOneFont *font_of(const WCHAR *family) {
     UINT32 at;
     BOOL there = FALSE;
     BnFamily *f = NULL;
-    BnFont *font = NULL;
+    BnOneFont *font = NULL;
     if (!fonts || FAILED(fonts->v->FindFamilyName(fonts, family, &at, &there)) || !there || FAILED(fonts->v->GetFontFamily(fonts, at, &f))) return NULL;
     if (FAILED(f->v->GetFirstMatchingFont(f, 400, 5, 0, &font))) font = NULL;
     BN_FREE(f);
@@ -112,7 +112,7 @@ static BOOL can_write(int number, UINT32 letter) {
         fallbacks[number].font = font_of(fallbacks[number].name);
         fallbacks[number].epoch = epoch;
     }
-    BnFont *f = fallbacks[number].font;
+    BnOneFont *f = fallbacks[number].font;
     return f && SUCCEEDED(f->v->HasCharacter(f, letter, &has)) && has;
 }
 
@@ -174,7 +174,7 @@ BnFontInfo bn_font_info(const BnTextStyle *t) {
         UINT32 at;
         BOOL there = FALSE;
         BnFamily *family = NULL;
-        BnFont *font = NULL;
+        BnOneFont *font = NULL;
         unit.ascent = 0.9f;
         unit.descent = 0.25f;
         if (fonts && SUCCEEDED(fonts->v->FindFamilyName(fonts, f.family, &at, &there)) && there && SUCCEEDED(fonts->v->GetFontFamily(fonts, at, &family)) &&

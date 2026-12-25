@@ -35,6 +35,8 @@ namespace rig
     free: bool = false
     /// The app gave it to a node alone.
     taken: bool = false
+    /// It only closed what was open.
+    spent: bool = false
 }
 
 /// A finger that goes farther does not press any more where it can scroll.
@@ -120,6 +122,11 @@ pub fn Rig.down<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Point
     let id = grip.id
     let touch = grip.kind == .Touch
     r.point_with(touch)
+    let hits = r.app.scene.mem.hits_at(at)
+    if r.beside(if hits.is_empty() { 0 } else { hits[0].id }) {
+        r.hands.push(Hand { grip, from: at, at, told: 0, press: 0, taken: true, spent: true })
+        return
+    }
     r.hands.push(Hand { grip, from: at, at, told, press, free: told == 0 })
     r.tell_hand(r.hands.len() - 1, .Down)
     if r.hand(id) is .Some(i) && r.hands[i].press != 0 && r.wants(press, native.WANTS_ACTIVE) { r.send(press, .Active(true)) }
@@ -129,8 +136,18 @@ pub fn Rig.down<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Point
 
 priv fn Rig.focus_field<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Point) needs { native.Gauge } {
     let hits = r.app.scene.mem.hits_at(at)
-    if hits.is_empty() || hits[0].kind != .Input || r.focus == .Some(hits[0].id) { return }
-    r.move_focus(hits[0].id)
+    if !hits.is_empty() && hits[0].kind == .Input {
+        if r.focus != .Some(hits[0].id) { r.move_focus(hits[0].id) }
+        return
+    }
+    // A press on an empty place ends the editing of a field, as on a desktop.
+    let .Some(now) = r.focus else { return }
+    if r.app.scene.find(now) is .Some(i) && r.app.scene.nodes[i].kind != .Input { return }
+    let uses = native.WANTS_PRESS | native.WANTS_POINTER | native.FOCUSABLE | native.WINDOW_DRAG
+    for h in hits { if h.kind == .Control || r.wants(h.id, uses) { return } }
+    r.focus = .None
+    r.marked = .None
+    r.send(now, .Focus { on: false, visible: false })
 }
 
 /// Ends the press of a hand without pressing anything.
@@ -208,6 +225,7 @@ pub fn Rig.up<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u32 = 1) needs
     let at = r.hands[i].at
     let (press, scrolls) = (r.hands[i].press, r.hands[i].scrolls)
     let (mods, clicks) = (r.hands[i].grip.mods, r.hands[i].grip.clicks)
+    let (spent, button) = (r.hands[i].spent, r.hands[i].grip.button)
     let tapped = r.hands[i].grip.kind == .Touch && !r.hands[i].taken && scrolls == 0
     let (dx, dy) = (at.x - r.hands[i].from.x, at.y - r.hands[i].from.y)
     r.end_press(i)
@@ -215,6 +233,11 @@ pub fn Rig.up<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u32 = 1) needs
     if scrolls != 0 && r.wants(scrolls, native.WANTS_SCROLL_STATE) { r.send(scrolls, .Scrolling(native.ScrollState {})) }
     let on = press != 0 && r.wanting(at, native.WANTS_PRESS | native.WANTS_ACTIVE) == press
     if on && r.wants(press, native.WANTS_PRESS) { r.show(press, .Press { mods, clicks, at: r.within(press, at), window: at, by: .Some(id) }) }
+    // The platform's own box takes a press by itself.
+    let hits = r.app.scene.mem.hits_at(at)
+    if !spent && press == 0 && button == 0 && scrolls == 0 && !hits.is_empty() && hits[0].kind == .Control && dx.abs() <= SLACK && dy.abs() <= SLACK {
+        let _ = r.toggle(hits[0].id)
+    }
     if tapped && dx.abs() <= SLACK && dy.abs() <= SLACK { r.focus_field(at) }
 }
 
@@ -258,9 +281,10 @@ pub fn Rig.click<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, at: layout.Poin
     let button = grip.button
     r.point(at)
     r.down(at, Grip { id: 0, kind: .Mouse, ..grip })
+    let spent = r.hand(0) is .Some(i) && r.hands[i].spent
     r.wait(60.0)
     r.up(0)
-    if button != 2 { return }
+    if button != 2 || spent { return }
     let to = r.wanting(at, native.WANTS_CONTEXT)
     if to != 0 { r.show(to, .Context(r.within(to, at))) }
 }
@@ -329,14 +353,23 @@ pub fn Rig.turn_wheel<S: App<Msg>, Msg: Storable>(
     let (dx, mods, precise) = (turn.dx, turn.mods, turn.precise)
     let zooms = mods & native.CTRL != 0
     let to = r.wanting(at, if zooms { native.WANTS_PINCH | native.WANTS_WHEEL } else { native.WANTS_WHEEL })
-    if to != 0 {
+    let by = if precise { 1.0 } else { WHEEL_STEP }
+    let found = if zooms { 0 } else { r.scroller(at, layout.Point { x: -dx * by, y: -dy * by }) }
+    // What listens hears of the wheel only where nothing further in scrolls with it.
+    if to != 0 && !(found != 0 && r.further_in(at, found, to)) {
         r.show(to, .Wheel(native.Wheel { dx, dy, mods, precise, at: r.within(to, at), window: at }))
         return
     }
-    if zooms { return }
-    let by = if precise { 1.0 } else { WHEEL_STEP }
-    let found = r.scroller(at, layout.Point { x: -dx * by, y: -dy * by })
     if found != 0 { r.scroll_by(found, layout.Point { x: dx * by, y: dy * by }) }
+}
+
+/// Whether `a` stands further in than `b` at `at`.
+priv fn Rig.further_in<S, Msg>(r: Rig<S, Msg>, at: layout.Point, a: u64, b: u64) -> bool {
+    for h in r.app.scene.mem.hits_at(at) {
+        if h.id == b { return false }
+        if h.id == a { return true }
+    }
+    false
 }
 
 /// The user drags something from another program over `at`. `takes` says then whether it may be let go there.
@@ -374,20 +407,24 @@ pub fn Rig.paste<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, move goods: nat
     if tells & native.HOLDS_PASTE == 0 && !text.is_empty() { r.insert(id, text) }
 }
 
-/// What a field shows with `text` after it, as far as it takes that: one line has no breaks, and some hold only so many
-/// characters. The made-up caret is always at the end.
+/// What a field shows once `text` is put into it, as far as it takes that: one line has no breaks, and some hold only so
+/// many characters. The made-up caret is always at the end.
 priv fn Rig.with_more<S, Msg>(r: Rig<S, Msg>, id: u64, text: str) -> Option<str> {
     let .Some(i) = r.app.scene.find(id) else { return .None }
     let .Field(f) = r.app.scene.nodes[i].content else { return .None }
     if f.read_only { return .None }
     let fits = editing.pasted(text, f.multiline)
-    if f.max_len == 0 { return .Some("${f.text}$fits") }
-    let room = f.max_len.to_u64().saturating_sub(std.text.char_count(f.text))
-    .Some("${f.text}${editing.clip_chars(fits, room)}")
+    // What is selected makes way, and else it goes to the end.
+    let (from, to) = r.marked_in(id) ?? (f.text.len(), f.text.len())
+    let before = f.text[0..from].clone()
+    let after = f.text[to..f.text.len()].clone()
+    if f.max_len == 0 { return .Some("$before$fits$after") }
+    let room = f.max_len.to_u64().saturating_sub(std.text.char_count(before) + std.text.char_count(after))
+    .Some("$before${editing.clip_chars(fits, room)}$after")
 }
 
-priv fn Rig.insert<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, text: str) needs { native.Gauge } {
-    if r.with_more(id, text) is .Some(all) { r.send(id, .Text(move all)); return }
+fn Rig.insert<S: App<Msg>, Msg: Storable>(mut r: Rig<S, Msg>, id: u64, text: str) needs { native.Gauge } {
+    if r.with_more(id, text) is .Some(all) { r.marked = .None; r.send(id, .Text(move all)); return }
     if r.wants(id, native.WANTS_TEXT) { r.send(id, .Typed(text.clone())) }
 }
 

@@ -148,7 +148,7 @@ test "a note is added, ticked off and removed" {
         r.move_focus(native.id(["page", "draft"]))
         r.type("Buy milk\n")
         assert r.has_text("Buy milk") && r.has_text("1 to do")
-        r.press(["page", "note-1", "done"])
+        r.send(native.id(["page", "note-1", "done"]), .Toggle(true))
         assert r.has_text("0 to do")
         r.press(["page", "note-1", "remove"])
         assert !r.shows(["page", "note-1"])

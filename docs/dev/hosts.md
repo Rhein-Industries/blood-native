@@ -23,7 +23,9 @@ A buffer comes from our own core, but treat it as foreign: check every length, a
 - A view that is gone sends nothing more, even if its number is used again.
 - The user may be faster than the app. A field that was changed since the last event keeps its text.
 - Never touch a field while an input method composes in it.
-- Transitions run in the host. The core sends the end state only.
+- Transitions run in the host. The core sends the end state only. What else moves (`v.enter`, `v.bind`, layouts) comes as a change for each
+  frame, or, if the host says `can motion`, once as lines over time: the end of `bn_wire.h` says what to do with those, and
+  `BN_KNOWS_MOTION` gives you a player in C.
 - Release what belongs to a view when it goes. `checks/host.sh` measures memory over 10,000 updates.
 
 ## Checks

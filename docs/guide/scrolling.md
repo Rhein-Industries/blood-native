@@ -51,8 +51,8 @@ The hosts read different parts of this. What a host does not read, it does as th
 
 | Host | Reads besides `x`, `y` and `bars` |
 |---|---|
-| Linux, GTK | `by_user`, `bar_inset`, the zoom |
-| Windows | `by_user`, the zoom |
+| Linux, GTK | `by_user`, `bounce`, `wheel`, `smooth_wheel`, `fling`, `bar_inset`, the zoom |
+| Windows | `by_user`, `bounce`, `wheel`, `fling`, `bar_inset`, the zoom |
 | macOS | `by_user`, `bounce`, `wheel`, `smooth_wheel`, `fling`, `bar_inset`, the zoom |
 | iOS | `by_user`, `bounce`, `fling`, `bar_inset`, `drag_keyboard`, `tap_keyboard`, `snap` |
 | Web | all but `fling` |

@@ -245,6 +245,11 @@ static void zooms(void) {
     Got w = {0};
     while (w.kind != BN_EV_WHEEL && (w = next(300)).kind) {}
     check(w.kind == BN_EV_WHEEL && w.id == 3 && w.b == -1 && !strcmp(w.text, "50\x1f" "50\x1f" "370\x1f" "50"), "which goes to a view that asks for pinches, with its place");
+    begin(); wants(2, BN_WANTS_WHEEL); tell(BN_OP_ZOOM_TO); u64(1); f32(1); f32(0); f32(0); u8(0); end(); heard(NULL);
+    x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Control_L), 1, 0); point_at(2, 50, 50); turn(-1); x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Control_L), 0, 0); XSync(screen, False);
+    for (w.kind = 0; w.kind != BN_EV_WHEEL && (w = next(300)).kind;) {}
+    check(w.kind == BN_EV_WHEEL && w.id == 2 && w.mods == BN_CTRL && bn_find(1)->zoom == 1, "or to one further in that asks for the wheel, and what is around it does not zoom");
+    heard(NULL);
     bn_pad_pinch(BN_PINCH_START, 340, 50, 1, 0); bn_pad_pinch(BN_PINCH_MOVE, 340, 50, 1.5, 10); bn_pad_pinch(BN_PINCH_MOVE, 340, 50, 2, 5); bn_pad_pinch(BN_PINCH_END, 340, 50, 1, 0);
     expect("3 pinch 0 1.00 0, 3 pinch 1 2.00 15, 3 pinch 2 2.00 15", "a pinch on a touchpad comes with how far it turned");
     bn_pad_pinch(BN_PINCH_START, 150, 150, 1, 0); bn_pad_pinch(BN_PINCH_MOVE, 150, 150, 0.01, 0); bn_pad_pinch(BN_PINCH_END, 150, 150, 1, 0);
@@ -252,6 +257,64 @@ static void zooms(void) {
     begin(); tell(BN_OP_ZOOM_TO); u64(1); f32(2); f32(0); f32(0); u8(1); end();
     drain(30); float some = bn_find(1)->zoom; spin(500);
     check(some < 2 && bn_find(1)->zoom == 2, "a zoom can take a moment");
+    clear();
+}
+
+/* The words "read this" of view 1, where "this" is a link. */
+static void linked(gboolean selectable) {
+    begin(); create(1, 0, 0, BN_KIND_TEXT, 0); place(1, 10, 10, 200, 30); wants(1, BN_WANTS_PRESS | BN_WANTS_CONTEXT);
+    tell(BN_OP_CONTENT); u64(1); u32(11 + 8 + 5 + 29 + 8 + 4 + 3 + 29);
+    u8(0); u32(0); u8((uint8_t)selectable); u8(0); u32(2);
+    for (int i = 0; i < 2; i++) { str(i ? "this" : "read "); str(i ? "a:b" : ""); u32(0xff); f32(14); u16(0); u8(0); f32(0); f32(0); u8(0); u8(0); u32(0); str(""); }
+    end(); drain(50); rest();
+    double x = 0;
+    for (double at = 0; at < 200; at += 2) if (bn_link_at(bn_find(1), at, 10)) { x = at + 4; break; }
+    check(x > 20, "a text knows where its link is");
+    point_at(1, 10, 10); click(1);
+    expect("1 press 1", selectable ? "also where it can be selected a press beside a link is one on the text" : "a press beside a link is one on the text");
+    rest(); point_at(1, (float)x, 10); click(1);
+    Got g; int links = 0, presses = 0;
+    while ((g = next(150)).kind) { links += g.kind == BN_EV_LINK && !strcmp(g.text, "a:b"); presses += g.kind == BN_EV_PRESS; }
+    if (links != 1 || presses) fprintf(stderr, "      %d links, %d presses\n", links, presses);
+    check(links == 1 && !presses, "one on the link opens only that");
+    rest(); point_at(1, 10, 10); click(3);
+    check(strstr(heard(NULL), "1 context") != NULL, "and the other button asks for the menu of the text");
+    clear();
+}
+
+static int dots_of(uint32_t color) { int n = 0; for (int i = 0; i < shot_w * shot_h; i++) n += (shot[i] & 0xffffff) == color; return n; }
+
+/* A row that is pressed, with words in it that can be selected. */
+static void words_in_row(void) {
+    begin();
+    create(1, 0, 0, BN_KIND_VIEW, 0); place(1, 10, 10, 300, 60); wants(1, BN_WANTS_PRESS | BN_WANTS_ACTIVE);
+    create(2, 1, 0, BN_KIND_TEXT, 0); place(2, 20, 10, 200, 30); letters(2, 0, TRUE, "some words to read");
+    end();
+    drain(50);
+    GtkLabel *l = GTK_LABEL(bn_find(2)->inner);
+    rest(); point_at(2, 20, 8); shoot(); int black = dots_of(0); click(1);
+    expect("1 active, 1 idle, 1 press 1", "a click on words that can be selected presses the row around them");
+    shoot(); int then = dots_of(0);
+    if (then != black) fprintf(stderr, "      %d dots, %d before\n", then, black);
+    check(black > 0 && then == black && gtk_widget_has_focus(GTK_WIDGET(l)), "and shows no caret there, as nobody can write");
+    rest(); point_at(2, 20, 8); button(1, TRUE); point_at(2, 23, 9); button(1, FALSE);
+    expect("1 active, 1 idle, 1 press 1", "also from a hand that trembles");
+    check(!gtk_label_get_selection_bounds(l, NULL, NULL), "which selects nothing");
+    rest(); point_at(2, 5, 8); button(1, TRUE); point_at(2, 40, 8); point_at(2, 80, 8); button(1, FALSE);
+    expect("1 active, 1 idle", "but not one that selects");
+    check(gtk_label_get_selection_bounds(l, NULL, NULL), "as that is what it does");
+    rest(); point_at(2, 40, 8); button(1, TRUE); drain(50);
+    begin(); letters(2, 0, TRUE, "x"); end();
+    point_at(2, 80, 8); drain(50); point_at(2, 120, 20); drain(50); button(1, FALSE); drain(100);
+    check(!bn_find(1)->active && !gtk_label_get_selection_bounds(l, NULL, NULL), "selected words that go away while they are dragged do no harm");
+    rest(); point_at(2, 20, 8); button(1, TRUE); drain(50);
+    begin(); remove_it(2); end(); button(1, FALSE); drain(100);
+    check(!bn_find(1)->active, "a row is let go when the words are gone meanwhile");
+    rest(); point_at(1, 40, 20); click(1);
+    expect("1 active, 1 idle, 1 press 1", "and can be pressed after that");
+    begin(); create(2, 1, 0, BN_KIND_TEXT, 0); place(2, 20, 10, 200, 30); letters(2, 0, TRUE, "some words to read"); end(); drain(50);
+    touch(1, 0, 60, 30); touch(1, 2, 60, 30);
+    expect("1 active, 1 idle, 1 press 1", "a finger presses it as well");
     clear();
 }
 
@@ -308,7 +371,6 @@ static void sends(void) {
     clear();
 }
 
-static int dots_of(uint32_t color) { int n = 0; for (int i = 0; i < shot_w * shot_h; i++) n += (shot[i] & 0xffffff) == color; return n; }
 
 static void settings(void) {
     one_field(FALSE, "words", (Ways){BN_KEYS_DIGITS, BN_CAPS_WORDS, 2, 0, 0, 0x00ff00ff, 0xff0000ff, 0, 0});
@@ -330,6 +392,19 @@ static void settings(void) {
     begin(); typing(1, (Ways){.flags = 2}); end();
     drain(50); point_at(1, 20, 20); click(1); spin(100);
     check(gtk_editable_get_selection_bounds(GTK_EDITABLE(t), NULL, NULL), "also from a press");
+    int from = 0, to = 0;
+    for (int with_shift = 0; with_shift < 2; with_shift++) {
+        begin(); tell(BN_OP_BLUR); end();
+        gtk_editable_select_region(GTK_EDITABLE(t), 0, 0); rest();
+        if (with_shift) { x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 1, 0); XSync(screen, False); }
+        point_at(1, 20, 20); button(1, TRUE); spin(100);
+        if (!with_shift) { point_at(1, 35, 20); spin(50); }
+        button(1, FALSE); spin(100);
+        if (with_shift) { x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 0, 0); XSync(screen, False); }
+        gtk_editable_get_selection_bounds(GTK_EDITABLE(t), &from, &to);
+        if (with_shift) check(from == 0 && to > 0 && to < 5, "or with Shift goes on from where the caret was");
+        else check(from > 0 && to > from, "but one that selects by itself keeps what it took");
+    }
     clear();
 }
 
@@ -340,6 +415,15 @@ static void tells(gboolean many) {
     choose(0, 0);
     while ((g = next(80)).kind) if (g.kind == BN_EV_CARET) then = g;
     check(at.a > then.a + 5 && at.d > 8 && at.b >= 0 && then.a >= 0 && then.a < 5, "a field tells where its caret stands");
+    Got now = {0};
+    int again = 0;
+    begin(); place(1, 10, 10, 260, 90); end();
+    while ((g = next(150)).kind) if (g.kind == BN_EV_CARET) { again++; now = g; }
+    check(many ? !again : again == 1 && about(now.b, then.b + 15, 1), many ? "and not again while it stands there, so that an app can make room for it" : "and once more where it is in a field that has grown");
+    again = 0;
+    begin(); place(1, 30, 30, 260, 90); end();
+    while ((g = next(150)).kind) again += g.kind == BN_EV_CARET;
+    check(!again, "a field that only moves takes it along");
     type(GDK_KEY_x, 0);
     expect("1 types x, 1 text xab", "each key that goes to it, before its text");
     type(GDK_KEY_BackSpace, 0); type(GDK_KEY_BackSpace, 0);
@@ -363,6 +447,25 @@ static void places(void) {
     Got g = next_of(1);
     check(g.kind == BN_EV_SCROLL && about(g.b, 300, 1), "a field of several lines is scrolled by the app, and tells how far");
     g_free(long_one);
+    clear();
+}
+
+/* What is around the text of a field, inside of its border, belongs to it. */
+static void beside(gboolean many) {
+    begin(); create(1, 0, 0, BN_KIND_INPUT, 0); tell(BN_OP_FRAME); u64(1); f32(10); f32(10); f32(200); f32(70); for (int i = 0; i < 4; i++) f32(20); field(1, many, "first words"); wants(1, BN_FOCUSABLE); end();
+    drain(80);
+    int at[3];
+    float xs[] = {5, 195, 50};
+    for (int i = 0; i < 3; i++) {
+        rest(); point_at(1, xs[i], 8); if (i < 2) click(1); else { touch(1, 0, 60, 18); touch(1, 2, 60, 18); }
+        drain(50);
+        at[i] = atoi(strrchr(views(), '|') + 1);
+    }
+    check(at[0] == 0 && at[1] == 11 && at[2] > 1 && at[2] < 9, "a press beside the text of a field sets the caret next to it");
+    x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 1, 0); point_at(1, 195, 8); click(1); x_key(screen, XKeysymToKeycode(screen, GDK_KEY_Shift_L), 0, 0); XSync(screen, False); drain(50);
+    edit(BN_EDIT_CUT); drain(50);
+    char left[32]; g_snprintf(left, sizeof left, " %.*s|", at[2], "first words");
+    check(shows(left), "or selects up to there with Shift");
     clear();
 }
 
@@ -441,6 +544,11 @@ static void menus(void) {
     g_value_init(&v, G_TYPE_STRING);
     check(p && gdk_content_provider_get_value(p, &v, NULL) && !g_strcmp0(g_value_get_string(&v), "read"), "a copy without a field takes what is selected on the page");
     g_value_unset(&v);
+    begin(); tell(BN_OP_MENU); u64(1); u16(1); str("snake_case"); str("Find snake_case"); end();
+    m = gtk_text_get_extra_menu(GTK_TEXT(bn_find(1)->edit));
+    char *shown = NULL;
+    check(g_menu_model_get_item_attribute(m, 0, "label", "s", &shown) && !strcmp(shown, "Find snake__case"), "an underscore in the name of one is shown, and is no sign of a key");
+    g_free(shown);
     begin(); tell(BN_OP_MENU); u64(1); u16(0); end();
     check(!gtk_text_get_extra_menu(GTK_TEXT(bn_find(1)->edit)), "items can be taken back");
     clear();
@@ -515,8 +623,35 @@ static void held_down(void) {
     gtk_window_destroy(GTK_WINDOW(other));
     XSetInputFocus(screen, x_window, RevertToPointerRoot, CurrentTime); XSync(screen, False);
     heard(NULL);
+    /* By their numbers in the kernel: a key of a Japanese keyboard, and some that all have. */
+    static const struct { unsigned at; const char *name; } places[] = {{124, "IntlYen"}, {92, "Convert"}, {99, "PrintScreen"}, {30, "KeyA"}, {158, "BrowserBack"}};
+    int named = 0;
+    for (size_t i = 0; i < G_N_ELEMENTS(places); i++) {
+        x_key(screen, places[i].at + 8, 1, 0); x_key(screen, places[i].at + 8, 0, 0); XSync(screen, False);
+        gboolean is = FALSE;
+        while ((g = next(150)).kind) if (g.kind == BN_EV_KEY && g.a) { char **parts = g_strsplit(g.text, "\x1f", -1); is = g_strv_length(parts) == 4 && !strcmp(parts[2], places[i].name); g_strfreev(parts); }
+        if (is) named++; else fprintf(stderr, "      %s has no such place\n", places[i].name);
+    }
+    check(named == 5, "a key says its place, whatever it types");
     type(XF86XK_AudioPlay, 0); type(XF86XK_AudioRaiseVolume, 0); type(XF86XK_Forward, 0);
     expect("1 key MediaPlayPause, 1 key AudioVolumeUp, 1 key BrowserForward", "keys for music, the volume and the browser have their names");
+    unsigned code = XKeysymToKeycode(screen, GDK_KEY_F9);
+    KeySym was = GDK_KEY_F9, odd[] = {GDK_KEY_dead_acute, GDK_KEY_ISO_Level3_Shift, GDK_KEY_Multi_key, GDK_KEY_Meta_L, 0x1008ff45};
+    const char *const say[] = {"1 key Dead", "1 key AltGraph", "1 key Compose", "1 key Alt", "1 key Unidentified"};
+    gboolean all = TRUE;
+    for (int i = 0; i < 5; i++) {
+        XChangeKeyboardMapping(screen, (int)code, 1, &odd[i], 1); XSync(screen, False); spin(200);
+        x_key(screen, code, 1, 0); x_key(screen, code, 0, 0); XSync(screen, False);
+        const char *got = heard(NULL);
+        if (strcmp(got, say[i])) { all = FALSE; fprintf(stderr, "      %s, not %s\n", got, say[i]); }
+    }
+    XChangeKeyboardMapping(screen, (int)code, 1, &was, 1); XSync(screen, False); spin(300);
+    check(all, "one that types nothing by itself is a key as well");
+    unsigned left = XKeysymToKeycode(screen, GDK_KEY_Shift_L), right = XKeysymToKeycode(screen, GDK_KEY_Shift_R);
+    x_key(screen, left, 1, 0); x_key(screen, right, 1, 0); x_key(screen, left, 0, 0); x_key(screen, right, 0, 0); XSync(screen, False);
+    uint32_t after[2] = {9, 9};
+    for (int i = 0; (g = next(150)).kind;) if (g.kind == BN_EV_KEY && !g.a && i < 2) after[i++] = g.mods;
+    check(after[0] == BN_SHIFT && after[1] == 0, "Shift is held until both of its keys are up");
     clear();
     one_field(FALSE, "", (Ways){0});
     type(GDK_KEY_a, 0);
@@ -552,6 +687,19 @@ static void pastes(gboolean many) {
     char **parts = g_strsplit(g.text, "\x1f", -1);
     gboolean there = g.kind && g_strv_length(parts) == 6 && g_file_test(parts[1], G_FILE_TEST_IS_REGULAR) && !strcmp(parts[5], "t");
     check(there, "another one is in a file for the app");
+    GdkContentProvider *still = gdk_content_provider_new_for_bytes("image/png", g_bytes_new_static(dot, sizeof dot));
+    copied(gdk_content_provider_new_union((GdkContentProvider *[]){g_object_ref(still), OF("text/plain;charset=utf-8", "https://a.example/b.png")}, 2));
+    edit(BN_EDIT_PASTE);
+    const char *both = heard(NULL);
+    check(g_str_has_prefix(both, "1 all fpicture.png|") && strstr(both, ";thttps://a.example/b.png"), "so is one that was copied with a text, as browsers do with its address");
+    copied(gdk_content_provider_new_union((GdkContentProvider *[]){g_object_ref(still), OF("text/uri-list", "file:///nowhere/gone.png\r\nfile:///usr\r\n")}, 2));
+    edit(BN_EDIT_PASTE);
+    both = heard(NULL);
+    check(g_str_has_prefix(both, "1 all fusr|/usr|") && strstr(both, ";fpicture.png|") && !strstr(both, "gone"), "a picture stands for a file that cannot be read");
+    copied(OF("text/uri-list", "file:///nowhere/gone.png\r\n"));
+    edit(BN_EDIT_PASTE);
+    expect("1 all fgone.png|/nowhere/gone.png|image/png|||", "which is named if there is none");
+    copied(still);
     begin(); create(2, 0, 1, BN_KIND_VIEW, 0); wants(2, BN_FOCUSABLE | BN_WANTS_TEXT); typing(2, (Ways){.tells = BN_TELLS_PASTE}); tell(BN_OP_PASTE); u64(2); end();
     const char *all = heard("2 pasted ");
     check(g_str_has_prefix(all, "2 all fpicture.png|") && g_str_has_suffix(all, "2 pasted "), "what the app draws hears of it as well");
@@ -561,6 +709,45 @@ static void pastes(gboolean many) {
     g_strfreev(parts);
     bn_open((const uint8_t *)"Hands", 5, 500, 400);
     begin(); end(); drain(50); has_input();
+}
+
+/* What was read for a view that is gone by then is not for the next one of its number. */
+static void late(gboolean many) {
+    copied(OF("text/plain;charset=utf-8", "late"));
+    one_field(many, "", (Ways){.tells = BN_TELLS_PASTE});
+    edit(BN_EDIT_PASTE);
+    begin(); remove_it(1); end();
+    one_field(many, "new", (Ways){.tells = BN_TELLS_PASTE});
+    drain(200);
+    check(shows(" new|"), "what comes late is not for another field of the same number");
+    clear();
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_FOCUSABLE | BN_WANTS_TEXT); tell(BN_OP_PASTE); u64(1); end();
+    begin(); remove_it(1); end();
+    begin(); create(1, 0, 0, BN_KIND_VIEW, 0); wants(1, BN_FOCUSABLE | BN_WANTS_TEXT); end();
+    expect("", "nor for another view that the app draws");
+    clear();
+}
+
+/* Two megabytes, with letters of all lengths and both directions. */
+static void large(gboolean many) {
+    GString *all = g_string_new(NULL);
+    while (all->len < 2000000) g_string_append(all, "abc \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d \xf0\x9f\x98\x80 e\xcc\x81\n");
+    gsize len = all->len;
+    copied(gdk_content_provider_new_for_bytes("text/plain;charset=utf-8", g_string_free_to_bytes(all)));
+    one_field(many, "", (Ways){0});
+    double from = bn_now();
+    edit(BN_EDIT_PASTE);
+    gsize told = 0, n;
+    gboolean whole = TRUE;
+    while ((n = bn_next(1500))) {
+        uint8_t *p = malloc(n);
+        bn_read(p, n);
+        if (p[0] == BN_EV_TEXT) { told = n - BN_EVENT_HEAD; whole = g_utf8_validate((char *)p + BN_EVENT_HEAD, (gssize)told, NULL); }
+        free(p);
+    }
+    fprintf(stderr, "      %zu of %zu bytes in %.0f ms\n", told, len, bn_now() - from - 1500);
+    check(whole && (many ? told == len : told > 0 && told < len), many ? "a field of several lines takes a text of two megabytes" : "a line takes as much of one as it can hold, and no half letter");
+    clear();
 }
 
 int main(int argc, char **argv) {
@@ -573,9 +760,9 @@ int main(int argc, char **argv) {
     if (!has_input()) { fprintf(stderr, "libXtst.so.6 and an X server are needed for a real mouse and keyboard\n"); return 2; }
     if (all || !strcmp(part, "fingers")) { taps(); shared(); for_itself(); found(); buttons(); }
     if (all || !strcmp(part, "scrolling")) { pulled(); zooms(); }
-    if (all || !strcmp(part, "fields")) { inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); refont(FALSE); refont(TRUE); taken_away(); menus(); }
+    if (all || !strcmp(part, "fields")) { linked(FALSE); linked(TRUE); words_in_row(); inserts(FALSE); inserts(TRUE); sends(); settings(); tells(FALSE); tells(TRUE); places(); beside(FALSE); beside(TRUE); refont(FALSE); refont(TRUE); taken_away(); menus(); }
     if (all || !strcmp(part, "keys")) { first(); nowhere(); held_down(); }
-    if (all || !strcmp(part, "paste")) { pastes(FALSE); pastes(TRUE); }
+    if (all || !strcmp(part, "paste")) { pastes(FALSE); pastes(TRUE); late(FALSE); late(TRUE); large(FALSE); large(TRUE); }
     bn_close();
     check(complaints == 0, "GTK had nothing to complain about");
     fprintf(stderr, "%d passed, %d failed\n", passed, failed);

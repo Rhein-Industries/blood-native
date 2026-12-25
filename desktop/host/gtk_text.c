@@ -782,6 +782,8 @@ static char *css_of(BnTextStyle t, const BnLetters *l, uint32_t hint) {
 
 static void load_sheet(void) {
     GString *all = g_string_new("window.bn-clear { background: none; }\n.bn-plain, .bn-plain text { background: none; } .bn-plain { padding: 0; min-height: 0; }\n"
+        /* Words that can only be read have a caret for the keyboard alone. */
+        ".bn-read:not(:focus-visible) { caret-color: transparent; }\n"
         /* Themes show what is selected in a line only inside an entry of GTK's. */
         ".bn-plain > selection { background-color: rgba(141, 141, 141, 0.5); } .bn-plain > selection:focus-within { background-color: alpha(@theme_selected_bg_color, 0.3); }\n");
     GHashTableIter i;

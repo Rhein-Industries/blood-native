@@ -84,6 +84,7 @@ struct _BnView {
     gboolean composing; /* an input method is at work in `edit` */
     char *preedit;      /* on this, which is no part of the text yet */
     guint caret_due;
+    graphene_rect_t told_caret; /* an app that makes room for it must not hear of the same place again */
     char *held;         /* the text the app wants in `edit` once it is done */
     guint settling;
     guint pulse;        /* moves a progress bar without an end */
@@ -102,7 +103,7 @@ struct _BnView {
     gboolean shares;    /* it hears of fingers and leaves them to others all the same */
     guint reach;        /* how many views, from this one on inwards, can be pointed at whatever is around them */
     gboolean hovered, active;
-    GtkEventController *click, *links_click, *bar, *motion, *wheel, *carrier;
+    GtkEventController *click, *links_click, *text_click, *bar, *motion, *wheel, *carrier;
     GdkContentProvider *carried; /* what goes along when it is dragged */
     GSimpleAction *press; /* for screen readers */
 
@@ -256,6 +257,8 @@ void bn_push_wheel(BnView *v, double x, double y, double dx, double dy, gboolean
 /* The core says whose a finger is, or with 0 that it may scroll. */
 void bn_finger_given(uint32_t id, uint64_t to);
 gboolean bn_mouse_is_down(void);
+gboolean bn_is_pressing(void);     /* the main button or a finger is down, and Shift is not */
+void bn_pointer_lifted(void);
 graphene_point_t bn_pointer_place(void);
 /* The view that has the press of the main button for itself, or NULL. */
 BnView *bn_mouse_raw(void);
@@ -294,6 +297,7 @@ void bn_reveal(BnView *v);
 void bn_field_set(BnView *v, BnIn *in);
 void bn_field_restyle(BnView *v);
 void bn_field_release(BnView *v);
+gboolean bn_field_has_selection(BnView *v);
 gboolean bn_field_writes(BnView *v);
 gboolean bn_field_at_start(BnView *v);
 gboolean bn_field_way(BnView *v, double dy); /* whether it can scroll that way itself */
@@ -301,7 +305,9 @@ void bn_field_scroll_to(BnView *v, double y);
 gboolean bn_field_sends(BnView *v, uint32_t mods);
 void bn_field_submit(BnView *v);
 void bn_field_typed(BnView *v, const char *key);
+void bn_field_press(BnView *v, double x, double y, gboolean on); /* beside its text, inside of its border; `on`: the selection goes on to there */
 void bn_field_caret(BnView *v); /* it may have moved */
+void bn_field_caret_anew(BnView *v); /* and is told in any case */
 void bn_field_select(BnView *v, uint64_t from, uint64_t to);
 void bn_field_select_all(BnView *v);
 void bn_field_insert(BnView *v, const char *text);

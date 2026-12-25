@@ -80,7 +80,8 @@ typedef struct {
     GdkContentFormats *has;
     double most;
     GString *files, *rest;
-    gboolean any_link;
+    GString *closed;   /* files that this program may not read, while there may be a picture in their place */
+    gboolean any_link, pictured;
     const char *kind;  /* of the picture that is read */
     BnGoodsDone done;
     gpointer data;
@@ -148,7 +149,9 @@ static void add_address(Reading *r, GFile *f) {
         GStatBuf s;
         gboolean there = g_stat(path, &s) == 0, plain = there && S_ISREG(s.st_mode), large = plain && r->most > 0 && (double)s.st_size > r->most;
         char *name = g_path_get_basename(path), *type = g_content_type_guess(name, NULL, 0, NULL), *kind = there && S_ISDIR(s.st_mode) ? g_strdup("inode/directory") : g_content_type_get_mime_type(type);
-        add_file(r->files, name, large ? "" : path, kind && strcmp(kind, "application/octet-stream") ? kind : "", plain ? (double)s.st_size : -1, large ? "b" : "");
+        /* A program in a sandbox copies a picture as a file of its own, and as what is in it. */
+        gboolean stays = !r->closed || (there && !plain) || g_access(path, R_OK) == 0;
+        add_file(stays ? r->files : r->closed, name, large ? "" : path, kind && strcmp(kind, "application/octet-stream") ? kind : "", plain ? (double)s.st_size : -1, large ? "b" : "");
         g_free(kind);
         g_free(type);
         g_free(name);
@@ -209,15 +212,25 @@ static void add_picture(Reading *r, const char *name, const char *kind, GBytes *
     gsize n = 0;
     const void *p = bytes ? g_bytes_get_data(bytes, &n) : NULL;
     if (!n) return;
+    r->pictured = TRUE;
     if (r->most > 0 && (double)n > r->most) { add_file(r->files, name, "", kind, (double)n, "b"); return; }
     char *path = new_path(name);
     if (path && g_file_set_contents(path, p, (gssize)n, NULL)) add_file(r->files, name, path, kind, (double)n, "t");
     g_free(path);
 }
 
+/* Without a picture the files are named that could not be read. */
+static void end_picture(Reading *r) {
+    if (r->closed && r->closed->len && !r->pictured) {
+        if (r->files->len) g_string_append_c(r->files, '\x1e');
+        g_string_append(r->files, r->closed->str);
+    }
+    read_html(r);
+}
+
 static void on_picture(Reading *r, GBytes *bytes) {
     for (size_t i = 0; i < G_N_ELEMENTS(pictures); i++) if (!strcmp(pictures[i].kind, r->kind)) add_picture(r, pictures[i].file, r->kind, bytes);
-    read_html(r);
+    end_picture(r);
 }
 
 static void on_texture(GObject *from, GAsyncResult *result, gpointer data) {
@@ -228,17 +241,17 @@ static void on_texture(GObject *from, GAsyncResult *result, gpointer data) {
     GBytes *png = t ? gdk_texture_save_to_png_bytes(t) : NULL;
     add_picture(r, "picture.png", "image/png", png);
     if (png) g_bytes_unref(png);
-    read_html(r);
+    end_picture(r);
 }
 
-/* With files there it is only the picture of one of them, and beside a text that was copied only what that looks like. */
+/* With files there it is only the picture of one of them, unless they cannot be read. */
 static void read_picture(Reading *r) {
     r->kind = NULL;
     for (size_t i = G_N_ELEMENTS(pictures); i-- > 0;) if (has(r, pictures[i].kind)) r->kind = pictures[i].kind;
-    if (r->files->len || (GDK_IS_CLIPBOARD(r->from) && has_text(r))) read_html(r);
+    if (r->files->len && !(r->closed && r->closed->len)) end_picture(r);
     else if (r->kind) read_bytes(r, r->kind, on_picture);
     else if (can_be(r, GDK_TYPE_TEXTURE)) read_value(r, GDK_TYPE_TEXTURE, on_texture);
-    else read_html(r);
+    else end_picture(r);
 }
 
 /* UTF-8, or UTF-16 with a mark, as Firefox writes it. */
@@ -285,24 +298,24 @@ static void finish(Reading *r) {
     g_free(r->data);
     g_string_free(r->files, TRUE);
     g_string_free(r->rest, TRUE);
+    if (r->closed) g_string_free(r->closed, TRUE);
     gdk_content_formats_unref(r->has);
     g_object_unref(r->cancel);
     g_object_unref(r->from);
     g_free(r);
 }
 
-void bn_read_goods(GObject *from, double most, BnGoodsDone done, gpointer data) {
+static Reading *new_reading(GObject *from, GdkContentFormats *has, double most, BnGoodsDone done, gpointer data) {
     Reading *r = g_new0(Reading, 1);
-    r->from = g_object_ref(from);
-    r->has = gdk_content_formats_ref(GDK_IS_DROP(from) ? gdk_drop_get_formats(GDK_DROP(from)) : gdk_clipboard_get_formats(GDK_CLIPBOARD(from)));
-    r->most = most;
-    r->files = g_string_new(NULL);
-    r->rest = g_string_new(NULL);
-    r->done = done;
-    r->data = data;
-    r->cancel = g_cancellable_new();
+    *r = (Reading){.from = g_object_ref(from), .has = gdk_content_formats_ref(has), .most = most, .files = g_string_new(NULL), .rest = g_string_new(NULL), .done = done, .data = data, .cancel = g_cancellable_new()};
     if (!readings) readings = g_ptr_array_new();
     g_ptr_array_add(readings, r);
+    return r;
+}
+
+void bn_read_goods(GObject *from, double most, BnGoodsDone done, gpointer data) {
+    Reading *r = new_reading(from, GDK_IS_DROP(from) ? gdk_drop_get_formats(GDK_DROP(from)) : gdk_clipboard_get_formats(GDK_CLIPBOARD(from)), most, done, data);
+    if (can_be(r, GDK_TYPE_TEXTURE)) r->closed = g_string_new(NULL);
     if (can_be(r, GDK_TYPE_FILE_LIST)) read_value(r, GDK_TYPE_FILE_LIST, on_files); else read_link(r);
 }
 
@@ -410,10 +423,7 @@ static void on_only_files(GObject *from, GAsyncResult *result, gpointer data) {
 }
 
 void bn_read_files(GObject *from, BnGoodsDone done, gpointer data) {
-    Reading *r = g_new0(Reading, 1);
-    *r = (Reading){.from = g_object_ref(from), .has = gdk_content_formats_ref(gdk_drop_get_formats(GDK_DROP(from))), .files = g_string_new(NULL), .rest = g_string_new(NULL), .done = done, .data = data, .cancel = g_cancellable_new()};
-    if (!readings) readings = g_ptr_array_new();
-    g_ptr_array_add(readings, r);
+    Reading *r = new_reading(from, gdk_drop_get_formats(GDK_DROP(from)), 0, done, data);
     read_value(r, GDK_TYPE_FILE_LIST, on_only_files);
 }
 

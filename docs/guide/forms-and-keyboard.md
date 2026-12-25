@@ -82,9 +82,12 @@ pub fn code(text: str, mut v: native.View<CodeMsg>) {
 }
 ```
 
-The GTK, Windows and macOS hosts also read `keyboard` and `on_return`. A desktop has no keys on the screen of its
-own, so most of `keyboard` is a hint to the system's input methods there. **The Android, iOS and web hosts skip
-`keyboard` and `on_return`**, and none of the hosts reads `autofill` yet. `max_len` and `purpose` work.
+The macOS, iOS and web hosts read `keyboard`, `autofill` and `on_return`. The GTK host reads `keyboard`, as a hint to the
+system's input methods and without `label` and `look`, and `on_return`; the Windows host reads `on_return` alone. **The
+Android host skips all three.** `max_len` and `purpose` work. In a field of one line GTK holds no more than 65,534 bytes.
+
+With `on_return: .Send` a field of several lines sends `v.on_submit` for Enter, and Shift or Alt with Enter breaks the
+line.
 
 The keyboard on the screen covers part of the window. `v.env().insets.keyboard` says how much:
 `base.safe_area` with `edges: base.SafeEdges { keyboard: true }` moves its content up.

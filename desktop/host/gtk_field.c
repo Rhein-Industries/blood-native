@@ -1,6 +1,7 @@
 // Ported in part from nsh crates/nsh-platform-linux/src/text_input.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
 /* Fields: GTK's own widgets for a line and for several, what the app says of typing into them, and what they tell. */
 #include "gtk_host.h"
+#include <math.h>
 #include <string.h>
 
 /* ---- the text ---- */
@@ -28,6 +29,8 @@ static gboolean selection_of(BnView *v, int *from, int *to) {
     *to = gtk_text_iter_get_offset(&z);
     return some;
 }
+
+gboolean bn_field_has_selection(BnView *v) { int from, to; return v->edit && selection_of(v, &from, &to); }
 
 gboolean bn_field_writes(BnView *v) {
     return v->edit && gtk_widget_is_sensitive(v->edit) && (is_line(v) ? gtk_editable_get_editable(GTK_EDITABLE(v->edit)) : gtk_text_view_get_editable(GTK_TEXT_VIEW(v->edit)));
@@ -57,13 +60,22 @@ static gboolean on_caret_due(gpointer data) {
         r = GRAPHENE_RECT_INIT((float)x, (float)y, (float)box.width, (float)box.height);
     }
     graphene_point_t p;
-    if (gtk_widget_compute_point(v->edit, GTK_WIDGET(v), &r.origin, &p)) bn_push((BnEvent){.kind = BN_EV_CARET, .id = v->id, .a = (double)p.x, .b = (double)p.y, .c = (double)r.size.width, .d = (double)r.size.height});
+    if (!gtk_widget_compute_point(v->edit, GTK_WIDGET(v), &r.origin, &p)) return G_SOURCE_REMOVE;
+    r.origin = p;
+    if (graphene_rect_equal(&r, &v->told_caret)) return G_SOURCE_REMOVE;
+    v->told_caret = r;
+    bn_push((BnEvent){.kind = BN_EV_CARET, .id = v->id, .a = (double)p.x, .b = (double)p.y, .c = (double)r.size.width, .d = (double)r.size.height});
     return G_SOURCE_REMOVE;
 }
 
 /* The place is known once GTK has laid the text out. */
 void bn_field_caret(BnView *v) {
     if (v->edit && v->typing.tells & BN_TELLS_CARET && !v->caret_due) v->caret_due = g_idle_add_full(GDK_PRIORITY_REDRAW + 5, on_caret_due, v, NULL);
+}
+
+void bn_field_caret_anew(BnView *v) {
+    v->told_caret = GRAPHENE_RECT_INIT(-1, -1, -1, -1);
+    bn_field_caret(v);
 }
 
 static void on_text(gpointer source, gpointer data) {
@@ -226,6 +238,34 @@ void bn_field_select(BnView *v, uint64_t from, uint64_t to) {
     gtk_text_view_scroll_mark_onscreen(GTK_TEXT_VIEW(v->edit), gtk_text_buffer_get_insert(buffer_of(v)));
 }
 
+/* GTK's widget is as large as the text may be, without the room around it. */
+void bn_field_press(BnView *v, double x, double y, gboolean on) {
+    graphene_point_t p;
+    if (!gtk_widget_compute_point(GTK_WIDGET(v), v->edit, &GRAPHENE_POINT_INIT((float)x, (float)y), &p)) return;
+    if (is_line(v)) {
+        GtkEditable *e = GTK_EDITABLE(v->edit);
+        int len = gtk_text_get_text_length(GTK_TEXT(v->edit)), best = 0;
+        double least = G_MAXDOUBLE;
+        /* Letters that run the other way stand in no order. A line as long as that is no line to look at. */
+        for (int i = 0; i <= MIN(len, 5000); i++) {
+            graphene_rect_t r;
+            gtk_text_compute_cursor_extents(GTK_TEXT(v->edit), (gsize)i, &r, NULL);
+            double far = fabs((double)(r.origin.x + r.size.width / 2 - p.x));
+            if (far < least) { least = far; best = i; }
+        }
+        int from = 0, to = 0, at = gtk_editable_get_position(e);
+        if (on) gtk_editable_select_region(e, gtk_editable_get_selection_bounds(e, &from, &to) && at == from ? to : from == to ? at : from, best);
+        else gtk_editable_set_position(e, best);
+        return;
+    }
+    GtkTextIter at;
+    int bx, by;
+    gtk_text_view_window_to_buffer_coords(GTK_TEXT_VIEW(v->edit), GTK_TEXT_WINDOW_WIDGET, (int)p.x, (int)p.y, &bx, &by);
+    gtk_text_view_get_iter_at_location(GTK_TEXT_VIEW(v->edit), &at, MAX(bx, 0), MAX(by, 0));
+    if (on) gtk_text_buffer_move_mark(buffer_of(v), gtk_text_buffer_get_insert(buffer_of(v)), &at);
+    else gtk_text_buffer_place_cursor(buffer_of(v), &at);
+}
+
 /* GTK keeps the input method of its widgets to itself, but hands it to the controller of their keys. */
 static GtkIMContext *im_of(GtkWidget *edit) {
     GListModel *all = gtk_widget_observe_controllers(edit);
@@ -356,7 +396,11 @@ void bn_view_set_items(BnView *v, BnIn *in) {
     for (; n && !in->bad; n--) {
         BnAction a = bn_action(in);
         char *name = bn_dup(a.name), *label = bn_dup(a.label);
-        GMenuItem *one = g_menu_item_new(*label ? label : name, NULL);
+        /* GTK takes a single _ for the sign of a letter to press. */
+        GString *shown = g_string_new(*label ? label : name);
+        g_string_replace(shown, "_", "__", 0);
+        GMenuItem *one = g_menu_item_new(shown->str, NULL);
+        g_string_free(shown, TRUE);
         g_menu_item_set_action_and_target(one, "items.item", "s", name);
         g_menu_append_item(all, one);
         g_object_unref(one);
@@ -506,6 +550,7 @@ static void set_ways(BnView *v, BnField f) {
         gtk_editable_set_alignment(GTK_EDITABLE(t), f.align == BN_ALIGN_CENTER ? 0.5f : f.align == BN_ALIGN_END ? 1 : 0);
     }
     g_free(hint);
+    bn_field_caret(v);
 }
 
 void bn_field_set(BnView *v, BnIn *in) {

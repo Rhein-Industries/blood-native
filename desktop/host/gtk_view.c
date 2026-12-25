@@ -621,6 +621,8 @@ static void size_allocate(GtkWidget *w, int width, int height, int baseline) {
     }
     gsk_transform_unref(moved);
     if (v == bn_stage) bn_root_resized(width, height);
+    /* A line stands in the middle of its field, so its caret may be elsewhere now. */
+    if (v->edit) bn_field_caret(v);
 }
 
 /* ---- keyboard focus ---- */

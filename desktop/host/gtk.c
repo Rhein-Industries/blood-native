@@ -569,8 +569,10 @@ static void apply(BnIn *in, uint8_t op) {
     case BN_OP_TYPING: {
         BnTyping t = bn_typing(in);
         if (!v || in->bad) break;
+        gboolean carets = t.tells & ~v->typing.tells & BN_TELLS_CARET;
         v->typing = t;
         bn_field_restyle(v);
+        if (carets) bn_field_caret_anew(v);
         break;
     }
     case BN_OP_MENU: if (v) bn_view_set_items(v, in); break;

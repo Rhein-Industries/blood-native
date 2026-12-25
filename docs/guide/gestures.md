@@ -172,7 +172,8 @@ gestures of a touchpad were made up in the checks.
   goes down on it from scrolling. On iOS, think before you put a long press on every row of a long list.
 - In a browser a drag begins or the list scrolls: once the browser scrolls with a finger, no drag comes of that finger any
   more.
-- The GTK, macOS and web hosts pass the pinch of a touchpad to `on_pinch`. The macOS host was never run on a Mac.
+- The GTK, macOS and web hosts pass the pinch of a touchpad to `on_pinch`, and GTK and macOS its turn as well. The macOS
+  host was never run on a Mac.
 - A GTK app never sees `env.touch`: see [Device and environment](device-and-environment.md#what-each-host-reports).
 
 ## Traps

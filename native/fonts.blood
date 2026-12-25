@@ -1,0 +1,160 @@
+// Ported in part from nsh crates/nsh-core/src/core/fonts.rs and src/text.rs (Apache-2.0, Copyright 2026 Longbridge), changed.
+/// Fonts that come with the app, or that it loads while it runs. They are for this app alone.
+///
+///     let brand = cx.keep_font(native.Font { from: .Bytes(bytes) })    // the name in the file, such as "Pacifico"
+///     cx.keep_font(native.Font { from: .File("$dir/text-regular.ttf"), family: "Text" })
+///     cx.keep_font(native.Font { from: .File("$dir/text-bold.ttf"), family: "Text", weight: 700 })
+///
+/// Texts name one in `style.Style.family`, also in a list such as `"Brand, sans-serif"`, which shows another one until the
+/// first is there. Texts that named it before are laid out again.
+namespace native
+
+/// Where a font comes from: a file (`.ttf`, `.otf`), or the content of one.
+@derive(Eq) pub enum FontSource { File(str), Bytes(Vec<u8>) }
+
+/// One face of a family. Several with the same `family` add up: a text gets the one that is nearest to its weight and slant.
+@derive(Eq) pub struct Font {
+    pub from: FontSource
+    /// What texts call it. Empty: the name of the family in the file.
+    pub family: str = ""
+    /// `100` to `900`. `0`: what the file says, and for a variable font all that it can be.
+    pub weight: u32 = 0
+    /// `.None`: what the file says.
+    pub italic: Option<bool> = .None
+}
+
+/// How the fonts that are kept under a name stand.
+@derive(Eq, Show) pub enum FontState {
+    /// None was kept under this name.
+    Unknown
+    /// The platform did not say yet that it has them.
+    Loading
+    Ready
+    /// One of them cannot be used, and why.
+    Failed(str)
+}
+
+/// What a font file says of itself.
+@derive(Eq, Show) pub struct FontFace {
+    pub family: str
+    /// `400` for a regular one.
+    pub weight: u32 = 400
+    pub italic: bool = false
+    /// It has axes, such as one for its weight: see `style.Style.font_axis`.
+    pub variable: bool = false
+}
+
+/// Adds a font to those that the texts of this app can have, for as long as it runs. Returns the name for
+/// `style.Style.family`: the given one, or the one in its bytes, or nothing for a file without a given name.
+/// `View.font_state` says what became of it. So far the GTK host alone does this.
+pub fn Cx.keep_font<Msg>(mut cx: Cx<Msg>, move font: Font) -> str {
+    let own = move font
+    if own.family.is_empty() && own.from is .Bytes(b) && face_of(b) is .Some(f) { own.family = f.family }
+    let name = own.family.clone()
+    cx.commands.push(.KeepFont(move own))
+    name
+}
+
+/// How the fonts stand that `Cx.keep_font` has under this name.
+pub fn View.font_state<Msg>(v: View<Msg>, family: str) -> FontState { v.mem.fonts.lookup(family) ?? .Unknown }
+
+fn Memory.keep_font(mut m: Memory, f: Font) { if !f.family.is_empty() { m.fonts.insert(f.family.clone(), .Loading) } }
+
+/// What a host says of a font: its name, and why it cannot be used behind a U+001F.
+fn Memory.font_told(mut m: Memory, ok: bool, text: str) {
+    let parts = text.split("\u{1f}")
+    let name = parts.get(0) ?? ""
+    let was = m.fonts.lookup(name) ?? .Unknown
+    // Another face of the family that is there does not make up for one that is missing.
+    if ok && !(was is .Failed(_)) { m.fonts.insert(name.clone(), .Ready) }
+    if !ok { m.fonts.insert(name.clone(), .Failed(parts.get(1) ?? "")) }
+}
+
+fn Out.font(mut o: Out, f: Font) {
+    o.text(f.family)
+    o.u16(std.num.min(f.weight, 1000).to_u16())
+    o.u8(match f.italic { .None => 0, .Some(false) => 1, .Some(true) => 2 })
+    match f.from {
+        .File(path) => { o.u8(0); o.text(path) }
+        .Bytes(b) => { o.u8(1); o.u32(b.len().to_u32()); o.b.push_bytes(b) }
+    }
+}
+
+// ---- what a font file says ----
+
+@derive(Copy) priv struct Broken {}
+
+priv fn uint_at(b: [u8], at: u64, n: u64) -> u64 fails { Broken } {
+    if at > b.len() || b.len() - at < n { fail Broken {} }
+    let x: u64 = 0
+    for i in at..at + n { x = (x << 8) | b[i].to_u64() }
+    x
+}
+
+/// Where the table `tag` of the font that starts at `from` begins and how long it is.
+priv fn table_of(b: [u8], from: u64, tag: str) -> Option<(u64, u64)> fails { Broken } {
+    for i in 0..uint_at(b, from + 4, 2)? {
+        let at = from + 12 + i * 16
+        let _ = uint_at(b, at, 4)?
+        if b[at] == tag.byte(0) && b[at + 1] == tag.byte(1) && b[at + 2] == tag.byte(2) && b[at + 3] == tag.byte(3) { return .Some((uint_at(b, at + 8, 4)?, uint_at(b, at + 12, 4)?)) }
+    }
+    .None
+}
+
+/// The name `id` in the table at `at`: in English for Windows if there is such a one, else the first that can be read.
+priv fn name_of(b: [u8], at: u64, id: u64) -> str fails { Broken } {
+    let texts = at + uint_at(b, at + 4, 2)?
+    let best = ""
+    for i in 0..uint_at(b, at + 2, 2)? {
+        let r = at + 6 + i * 12
+        if uint_at(b, r + 6, 2)? != id { continue }
+        let (system, language) = (uint_at(b, r, 2)?, uint_at(b, r + 4, 2)?)
+        let (from, len) = (texts + uint_at(b, r + 10, 2)?, uint_at(b, r + 8, 2)?)
+        let _ = uint_at(b, from, 0)?
+        if from + len > b.len() { fail Broken {} }
+        let said = ""
+        if system == 1 {
+            if b[from..from + len].any({ x => x >= 0x80 }) { continue }
+            said = std.text.from_utf8_lossy(b[from..from + len])
+        } else {
+            let k: u64 = 0
+            while k + 1 < len {
+                let c = uint_at(b, from + k, 2)?.to_u32()
+                k += 2
+                if c >= 0xd800 && c < 0xdc00 && k + 1 < len {
+                    c = 0x10000 + ((c - 0xd800) << 10) + ((uint_at(b, from + k, 2)?.to_u32() & 0x3ff))
+                    k += 2
+                }
+                said.push_scalar(c)
+            }
+        }
+        if system == 3 && language == 0x409 { return said }
+        if best.is_empty() { best = move said }
+    }
+    best
+}
+
+/// Reads what a TrueType or OpenType font says of itself: of a collection, its first one. `.None` for what is no such
+/// font, also for a compressed one (WOFF), whose name only the platform reads.
+pub fn face_of(bytes: [u8]) -> Option<FontFace> {
+    try {
+        let start = uint_at(bytes, 0, 4)?
+        // "ttcf"
+        let from = if start == 0x74746366 { uint_at(bytes, 12, 4)? } else { 0 }
+        let kind = uint_at(bytes, from, 4)?
+        // Version 1, "OTTO" and "true".
+        if !(kind == 0x00010000 || kind == 0x4f54544f || kind == 0x74727565) { return .None }
+        let .Some((names, _)) = table_of(bytes, from, "name")? else { return .None }
+        // The name of the whole family, which Windows' own of four faces may be a part of.
+        let family = name_of(bytes, names, 16)?
+        if family.is_empty() { family = name_of(bytes, names, 1)? }
+        if family.is_empty() { return .None }
+        let face = FontFace { family: move family }
+        if table_of(bytes, from, "OS/2")? is .Some((at, len)) && len >= 64 {
+            face.weight = uint_at(bytes, at + 4, 2)?.to_u32()
+            face.italic = uint_at(bytes, at + 62, 2)? & 0x201 != 0
+        }
+        face.variable = table_of(bytes, from, "fvar")?.is_some()
+        .Some(move face)
+    } catch { Broken { .. } => .None }
+}

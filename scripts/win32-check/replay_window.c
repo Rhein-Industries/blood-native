@@ -727,6 +727,26 @@ static void links_by_key(void) {
     said(ANY);
     same("where nothing else takes the focus a link does", tab_to(FALSE, 0), "asked, #3.1, view 0");
     remove_all();
+    /* With a core that leads through the links of a text itself, the text has the focus, and the host adds no stops. */
+    begin();
+    create(2, 0, 0, BN_KIND_VIEW, 0); frame(2, 0, 0, 90, 30); wants(2, stop | BN_WANTS_PRESS);
+    create(3, 0, 2, BN_KIND_TEXT, 0); frame(3, 0, 40, 250, 30); label(3, "the manual", "https://example.org/a");
+    wants(3, stop | BN_WANTS_PRESS | BN_WANTS_KEYS);
+    create(4, 0, 3, BN_KIND_VIEW, 0); frame(4, 0, 80, 90, 30); wants(4, stop | BN_WANTS_PRESS);
+    op(BN_OP_FOCUS, 2);
+    end();
+    said(ANY);
+    same("a text that takes the focus gets it from the core", tab_to(FALSE, 3), "asked, none, view 3");
+    said(ANY);
+    type(VK_RETURN);
+    same("which hears of Enter in it, once", said(MAIN), "key #3=Enter|; key #3=Enter| up");
+    same("and leads on from there", tab_to(FALSE, 4), "asked, none, view 4");
+    same("and back", tab_to(TRUE, 3), "asked, none, view 3");
+    begin(); op(BN_OP_FOCUS, 2); end();
+    said(ANY);
+    check("a screen reader goes to its link", bn_focus_link(bn_find(3), 1), "it does not");
+    same("by giving it the focus", tab_to(FALSE, 0), "asked, none, view 3");
+    remove_all();
 }
 
 void page_window(void) {

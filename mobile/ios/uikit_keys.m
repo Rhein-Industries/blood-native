@@ -318,6 +318,13 @@ static BOOL is_taken(BNKey *k) {
     return NO;
 }
 
+/* What a field on an iPad does with Command or Control and a key: moving, deleting, and what the edit menu has. */
+static BOOL edits_with(BNKey *k) {
+    static NSString *const names[] = {@"ArrowLeft", @"ArrowRight", @"ArrowUp", @"ArrowDown", @"Backspace", @"Delete", @"Home", @"End", @" "};
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) if ([k->name isEqual:names[i]]) return YES;
+    return k->name.length == 1 && [k->mods & BN_SUPER ? @"acvxzbiu" : @"abdefhknoptv" containsString:k->name.lowercaseString];
+}
+
 /* Whether the app has a use for it. It answers in the update that the key brings. In the middle of another one it cannot,
  * and the key goes on. */
 static BOOL uses(BNView *v, BNKey *k) {
@@ -372,8 +379,11 @@ BOOL bn_presses(NSSet<UIPress *> *presses, BOOL down, UIView *in) {
             if (k) push_key(v, k, NO, NO, 0);
             continue;
         }
-        /* Nothing that is typed into a field with a secret goes elsewhere. */
-        if (down && text && !composes && !(v->typing.secret || v->purpose == 1) && is_taken(k) && uses(v, k)) {
+        /* The app is asked first about what it wants before the field has it, and about shortcuts that mean nothing in a field.
+         * Nothing that is typed into one with a secret goes elsewhere. */
+        BOOL secret = v && (v->typing.secret || v->purpose == 1);
+        BOOL asked_first = down && text && !composes && ((!secret && is_taken(k)) || (k->mods & (BN_SUPER | BN_CTRL) && !edits_with(k)));
+        if (asked_first && uses(v, k)) {
             if (!held_back) held_back = [NSMutableSet set];
             [held_back addObject:number];
             stop_repeating();

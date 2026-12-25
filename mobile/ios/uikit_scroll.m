@@ -16,7 +16,8 @@ static CGPoint farthest(BNView *v) {
     return CGPointMake(MAX(all.width * zoom - page.width, 0), MAX(all.height * zoom + s.contentInset.bottom - page.height, 0));
 }
 
-static BOOL zooms(BNView *v) { return v->by_user && v->scroll.zoom_max > v->scroll.zoom_min && v->scroll.zoom_max > 0; }
+/* One that the user cannot scroll is still zoomed by the app. */
+static BOOL zooms(BNView *v) { const BnScroll *s = &v->scroll; return s->zoom_max > 0 && s->zoom_max >= s->zoom_min && (s->zoom_min != 1 || s->zoom_max != 1); }
 
 double bn_zoomed(BNView *v) {
     double z = v->holder ? area_of(v).zoomScale : 1;
@@ -41,17 +42,29 @@ static void moved_by(BNView *v, uint8_t what) {
 static CGPoint pulled(CGPoint p, CGPoint end) { return CGPointMake(p.x < 0 ? p.x : MAX(p.x - end.x, 0), p.y < 0 ? p.y : MAX(p.y - end.y, 0)); }
 
 /* While a finger takes the keyboard along nobody but its own guide says where it is. */
-static void follow_keyboard(BNView *v) {
+static void follow_keyboard(void) {
     if (bn_keyboard() <= 0) return;
     UIView *all = bn_stage.superview;
     CGRect at = all.keyboardLayoutGuide.layoutFrame;
     double height = MAX(0, MIN(CGRectGetMaxY(all.bounds) - CGRectGetMinY(at), all.bounds.size.height));
-    (void)v;
     /* It never comes farther up this way. Once it is gone the guide stands at the edge that the page keeps clear of. */
     if (height >= bn_keyboard() || at.size.height <= 0) return;
     if (height <= bn_safe_area().bottom + 0.5) height = 0;
     bn_set_keyboard(height, 0, 0);
     bn_keyboard_dragged(height);
+}
+
+/* Where a finger that let go at `at`, `fast` points a millisecond, leaves a view that would glide to `goal`: at the nearest place if
+ * it is slow, at the next one if not. Pages go one at a time from where they are. packages/scrolling/behavior.blood has the
+ * same. */
+static double rest_at(const BnScroll *how, double at, double goal, double fast, double page, double most) {
+    const double SLOW = 0.3, SLACK = 0.5;
+    double every = how->snap == 1 ? page : how->snap == 2 ? how->snap_by : 0, from = how->snap == 2 ? how->snap_from : 0;
+    if (every < 1) return goal;
+    double k = ((how->snap == 1 ? at : goal) - from) / every, off = SLACK / every;
+    if (how->snap == 1) k = fast > SLOW ? floor(k + off) + 1 : fast < -SLOW ? ceil(k - off) - 1 : round(k);
+    else k = fast > SLOW ? ceil(k - off) : fast < -SLOW ? floor(k + off) : round(k);
+    return MAX(0, MIN(from + k * every, most));
 }
 
 @implementation BNScroll
@@ -89,7 +102,7 @@ static void follow_keyboard(BNView *v) {
     }
     BOOL news = v->moved_by != BN_SCROLL_REST && !CGPointEqualToPoint(over, v->past);
     v->past = v->moved_by != BN_SCROLL_REST ? over : CGPointZero;
-    if (s.keyboardDismissMode == UIScrollViewKeyboardDismissModeInteractive && s.isDragging) follow_keyboard(v);
+    if (s.keyboardDismissMode == UIScrollViewKeyboardDismissModeInteractive && s.isDragging) follow_keyboard();
     /* The bounce past the ends is only for the eye. */
     p.x = MAX(0, MIN(p.x, end.x));
     p.y = MAX(0, MIN(p.y, end.y));
@@ -118,8 +131,13 @@ static void follow_keyboard(BNView *v) {
     (void)s;
     BNView *v = owner;
     if (stopped) { *to = stop_at; return; }
+    if (!v) return;
     /* UIKit counts in points a millisecond here. */
-    if (v) v->speed = CGPointMake(fast.x * 1000, fast.y * 1000);
+    v->speed = CGPointMake(fast.x * 1000, fast.y * 1000);
+    CGPoint p = s.contentOffset, end = farthest(v);
+    /* What is pulled past an edge goes back there. */
+    if (v->scroll_y) { if (p.y >= 0 && p.y <= end.y) to->y = rest_at(&v->scroll, p.y, to->y, fast.y, s.bounds.size.height, end.y); }
+    else if (p.x >= 0 && p.x <= end.x) to->x = rest_at(&v->scroll, p.x, to->x, fast.x, s.bounds.size.width, end.x);
 }
 - (void)scrollViewDidEndDragging:(UIScrollView *)s willDecelerate:(BOOL)goes_on {
     (void)s;
@@ -190,12 +208,14 @@ void bn_set_scroll(BNView *v, BnIn *in) {
     double least = zooms(v) ? MAX(c.zoom_min, 0.01) : 1, most = zooms(v) ? MAX(c.zoom_max, least) : 1;
     if (s.minimumZoomScale != least) s.minimumZoomScale = least;
     if (s.maximumZoomScale != most) s.maximumZoomScale = most;
+    s.pinchGestureRecognizer.enabled = v->by_user;
     if (bn_zoomed(v) < least || bn_zoomed(v) > most) { s.zoomScale = MAX(least, MIN(bn_zoomed(v), most)); bn_sharpen(v); }
     s.bounces = c.bounce != 2;
     /* What scrolls downwards alone can be pulled even if all of it fits, as everywhere on iOS. */
     s.alwaysBounceVertical = v->scroll_y && (c.bounce == 1 || (c.bounce == 0 && !v->scroll_x));
     s.alwaysBounceHorizontal = v->scroll_x && c.bounce == 1;
-    s.decelerationRate = c.fling > 0 ? MIN(c.fling, 0.9999) : UIScrollViewDecelerationRateNormal;
+    /* What goes to a place of its own is there soon. */
+    s.decelerationRate = c.fling > 0 ? MIN(c.fling, 0.9999) : c.snap ? UIScrollViewDecelerationRateFast : UIScrollViewDecelerationRateNormal;
     s.keyboardDismissMode = drags[c.drag_keyboard <= 2 ? c.drag_keyboard : 0];
     place_bars(v);
 }
@@ -231,7 +251,7 @@ BOOL bn_stop_scrolls(BNView *from, BNView *by, BOOL across) {
         if (v->holder) {
             BNScroll *s = area_of(v);
             s.pinchGestureRecognizer.enabled = NO;
-            s.pinchGestureRecognizer.enabled = zooms(v);
+            s.pinchGestureRecognizer.enabled = v->by_user;
             /* One that the finger would not move either has nothing to do with it. */
             BOOL could = v->by_user && (across ? v->scroll_x : v->scroll_y);
             if (inside && (s.isDragging || could)) {

@@ -127,6 +127,41 @@ made itself the delegate of the notification center before the app has started, 
 
 There is no camera, location or speech here yet: use posts and code of your own for them.
 
+## Fingers, the keyboard and scrolling
+
+All of this is written as on every other platform, and `input/` is an app that has each of it on a page and says what it
+hears. Build it like the example, and try it first when something feels wrong.
+
+- **Drags share a finger with what scrolls.** `v.on_pan("row", native.PanOptions { way: .Horizontal }) { p => … }` on a row
+  of a list gets the fingers that go to the side, and the list the others. In a sheet with a list in it the list goes first
+  and the sheet once that is at its top, and back again with the same finger. `v.on_pinch`, `v.on_long_press` and fingers one
+  by one (`WANTS_POINTER`) work beside each other. A slider in such a row keeps its fingers.
+- **A pencil** says how hard it is pressed and how it leans (`native.Pointer`), and a node that wants the pointer for itself
+  hears of each place that it was at, not just of one for each frame.
+- **`v.press_area`** makes what is small easier to hit.
+- **A bar over the keyboard** is a row at the lower end of the page, over `env().insets.keyboard`. Everything that moves
+  because of the keyboard moves along with it. Give the page `env().keyboard_transition()` if it also changes in other
+  ways at that moment. A finger that takes the keyboard along (`drag_keyboard: .Follows`) takes the bar along as well.
+- **Fields** say with `keyboard`, `autofill`, `on_return`, `caret`, `selection`, `hide_caret` and `select_on_focus` what
+  iOS is told: the keys, what the return key says and does, codes out of messages, passwords, capitals, corrections, and
+  with these quotes and dashes. iOS has one color for the caret, its handles and the selection: that of the caret, or else
+  that of the selection. A code, a password and a name that iOS shall save also need the capability *Associated Domains*
+  with `webcredentials:example.com`.
+- **A field tells** where its caret is, what is composed, which key it gets, and what is pasted, pictures and files
+  included, to whoever asks with `v.on_caret`, `v.on_composing`, `v.on_typing` and `v.on_paste`. iOS asks the user before
+  an app reads what another one copied, unless they paste with the system's own menu. `v.on_selection_item` adds to that menu.
+- **Shortcuts on a keyboard that is attached** go to the app first where the app asks for them, also while a field has the focus.
+- **An editor that the app draws** gets what is typed and composed, the keyboard that `v.use_keyboard` asks for, and arrow
+  keys while the user moves the caret by holding the space bar.
+- **Scrolling** zooms with `zoom_max`, comes to rest at places with `snap`, tells with `v.on_scrolling` and
+  `v.scroll_state` who moves it and how far it is pulled, and calls `v.on_pull` for a list that loads anew. Nodes with
+  `sticky` stay in the same frame. Where something floats over the upper or lower edge, say with `bar_inset` how far it
+  reaches: from iOS 26 on what scrolls under it fades out there.
+- `v.on_drop` takes what is dragged over from another app, and `v.carry` gives files and texts to one.
+
+Two fingers in one window that do different things have a limit: once a node has one of them for a drag, no other scroll
+view starts to scroll until all fingers are up.
+
 ## What your app should do on a phone
 
 - **Keep clear of the edges.** The page covers the whole screen, also under the notch. `env().insets`
@@ -147,7 +182,7 @@ There is no camera, location or speech here yet: use posts and code of your own 
 A long press comes as `Context`, as the right mouse button does. In a node with `WANTS_TEXT` that does
 not ask for it, one opens the system's edit menu: what is pasted comes as `Paste`, and Cut, Copy and
 Select All come as the keys Command+X, C and A. A finger that moves in a scrolling
-node scrolls it, unless it started on a node with `WANTS_POINTER`.
+node scrolls it, unless it started on a node with `WANTS_POINTER`, which can leave some ways to it with `v.leave_ways`.
 
 If the app fails (a trap in Blood), it goes on as it was before the event, with a new view, and hears of it
 in `v.on_failure`. What it had asked iOS for, such as a dark look, still holds. The reason goes to the log. The
@@ -164,9 +199,11 @@ the user comes back to it.
 | `uikit_controller.m` | the notch, the keyboard, dark mode, language, the status bar, turning |
 | `uikit_system.m` | the user's settings, the network and the clock as the app hears of them, taps for the hand |
 | `uikit.m` | the queue of events, the clock, and the changes from the app |
-| `uikit_view.m`, `uikit_scroll.m` | the view of a node, easing, scrolling |
-| `uikit_field.m`, `uikit_control.m` | text fields, buttons, switches, sliders, progress |
-| `uikit_touch.m`, `uikit_keys.m` | fingers, going back, mice, trackpads, keyboards, focus |
+| `uikit_view.m`, `uikit_scroll.m` | the view of a node, easing, what stays in sight, scrolling and zooming |
+| `uikit_field.m`, `uikit_typing.m` | the text in fields; the keyboard, what the system fills in, menus and pasting |
+| `uikit_control.m` | buttons, switches, sliders, progress |
+| `uikit_touch.m`, `uikit_keys.m` | fingers and whose they are, going back, mice, trackpads, keyboards, focus |
+| `uikit_goods.m` | what is dropped, pasted and dragged out |
 | `uikit_access.m` | VoiceOver |
 | `uikit_app.m` | the app's delegate: why it started, links, files, remote notifications |
 | `uikit_ask.m`, `uikit_alert.m`, `uikit_pick.m`, `uikit_clipboard.m` | what the package `system` asks for |

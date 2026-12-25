@@ -34,8 +34,8 @@ static NSString *clean(NSString *s) {
     [self add:at file:file.lastPathComponent path:large ? @"" : file.path kind:mime size:size flags:large ? [flags stringByAppendingString:@"b"] : flags];
 }
 - (void)addLink:(NSURL *)u {
-    NSString *s = u.absoluteString;
-    if (s.length && !u.isFileURL && ![links containsObject:clean(s)]) [links addObject:clean(s)];
+    NSString *s = u.absoluteString, *way = u.scheme.lowercaseString;
+    if (([way isEqual:@"http"] || [way isEqual:@"https"]) && ![links containsObject:clean(s)]) [links addObject:clean(s)];
 }
 - (void)addKind:(NSString *)mime { if (![kinds containsObject:mime]) [kinds addObject:mime]; }
 - (NSString *)said {
@@ -237,6 +237,7 @@ static __weak BNView *packed; /* is on its way */
     (void)i;
     BNView *v = bn_usable(bn_hit([s locationInView:self]));
     while (v && !v->carried) v = bn_parent(v);
+    if (!v) return @[];
     NSMutableArray<UIDragItem *> *all = [NSMutableArray array];
     for (NSString *path in v->carried) {
         NSItemProvider *p = path.isAbsolutePath ? [[NSItemProvider alloc] initWithContentsOfURL:[NSURL fileURLWithPath:path]] : nil;

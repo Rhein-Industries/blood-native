@@ -409,11 +409,22 @@ static void finger_down(BNFinger *f, UITouch *t, UIEvent *e) {
 
 static BOOL over(BNFinger *f, BNView *v) { return reaches(v, [v convertPoint:f->at fromView:bn_stage], f->mouse ? 0 : SLIP); }
 
+static uint8_t way_of(BNFinger *f) {
+    double dx = f->at.x - f->start.x, dy = f->at.y - f->start.y;
+    return fabs(dx) > fabs(dy) ? (dx < 0 ? BN_WAY_LEFT : BN_WAY_RIGHT) : dy < 0 ? BN_WAY_UP : BN_WAY_DOWN;
+}
+
+/* Whether something between the finger and the node that has it for good scrolls with it: that is nearer. */
+static BOOL scrolls_inside(BNFinger *f) {
+    uint8_t way = way_of(f);
+    for (BNView *s = f->hit; s && s != f->alone; s = bn_parent(s)) if (bn_scrolls(s, way)) return YES;
+    return NO;
+}
+
 /* Whether a finger that belongs to one node goes a way that the node leaves to what scrolls around it. */
 static BOOL leaves(BNFinger *f) {
     BNView *v = f->alone;
-    double dx = f->at.x - f->start.x, dy = f->at.y - f->start.y;
-    uint8_t way = fabs(dx) > fabs(dy) ? (dx < 0 ? BN_WAY_LEFT : BN_WAY_RIGHT) : dy < 0 ? BN_WAY_UP : BN_WAY_DOWN;
+    uint8_t way = way_of(f);
     if (!v || f->mouse || !(v->touch.leaves & way)) return NO;
     for (BNView *s = bn_parent(v); s; s = bn_parent(s)) if (bn_scrolls(s, way)) return YES;
     return NO;
@@ -440,7 +451,7 @@ static void finger_moved(BNFinger *f, UITouch *t, UIEvent *e) {
             f->hears = f->alone = nil;
             f->asks = NO;
         } else if (f->alone && !f->mouse) {
-            f->taken = YES;
+            f->taken = !scrolls_inside(f);
             f->asks = NO;
         }
     }
@@ -514,7 +525,7 @@ static BOOL by_fingers; /* and not by a wheel or a touchpad, which have no touch
 
 static void look_at_gate(BOOL moved) {
     BNGate *g = gate;
-    if (!g->sees || !fingers.count) return;
+    if (!g || !g->sees || !fingers.count) return;
     BOOL asks = NO, taken = NO;
     for (BNFinger *f in fingers.objectEnumerator) { asks = asks || f->asks; taken = taken || f->taken; }
     if (g.state == UIGestureRecognizerStatePossible) {
@@ -563,6 +574,7 @@ static void look_at_gate(BOOL moved) {
 - (void)done:(NSSet<UITouch *> *)touches {
     for (UITouch *t in touches) {
         BNFinger *f = [fingers objectForKey:t];
+        if (!f) continue; /* it went down on a stage that is gone */
         BNView *hit = f->hit;
         /* The scroll view hears of the end after this, and must not go off with it. */
         if (f->owner && hit) dispatch_async(dispatch_get_main_queue(), ^{ bn_free_scrolls(hit); });
@@ -594,15 +606,17 @@ static void look_at_gate(BOOL moved) {
 void bn_finger_to(uint32_t number, uint64_t node) {
     BNFinger *f = nil;
     for (BNFinger *one in fingers.objectEnumerator) if (one->number == number) f = one;
+    if (!f) return;
     BNView *v = node ? bn_find(node) : nil, *hit = f->hit;
     /* The page itself has no view. */
-    if (!f || (node > 1 && !v)) return;
+    if (node > 1 && !v) return;
     if (!node) {
         /* One that is a node's alone is that until it has moved. */
         if (!f->alone) f->asks = NO;
         /* The app may give it back after it had it. */
         if (f->owner) bn_free_scrolls(hit);
         f->owner = nil;
+        if (!f->alone) f->taken = NO;
         return;
     }
     drop_rest(f);
@@ -827,7 +841,7 @@ static BOOL backs; /* the app has something to go back to; it says so once, what
     (void)i, (void)c;
     BNView *v = picked;
     /* UIKit asks the one that hears the keys what it can do. What is selected in an editor of its own the app knows. */
-    if (!v) return bn_menu_with_own(bn_focused(), s, @"");
+    if (!v) return bn_focused() ? bn_menu_with_own(bn_focused(), s, @"") : [UIMenu menuWithChildren:s];
     UIAction *copy = [UIAction actionWithTitle:bn_word(@"Copy") image:nil identifier:nil handler:^(UIAction *a) { [bn_stage copy:a]; }];
     UIAction *all = [UIAction actionWithTitle:bn_word(@"Select All") image:nil identifier:nil handler:^(UIAction *a) { [bn_stage selectAll:a]; }];
     return bn_menu_with_own(v, @[copy, all], [v->text.shown substringWithRange:v->selected]);

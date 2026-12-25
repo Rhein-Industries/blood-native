@@ -153,8 +153,9 @@ void bn_select_if_asked(BNView *v) {
     __weak BNView *me = v;
     dispatch_async(dispatch_get_main_queue(), ^{
         BNView *v = me;
+        if (!v) return;
         UIView<UITextInput> *t = (UIView<UITextInput> *)v->edit;
-        if (!v || !v->typing.select_on_focus || !t.isFirstResponder || !t.selectedTextRange.isEmpty) return;
+        if (!v->typing.select_on_focus || !t.isFirstResponder || !t.selectedTextRange.isEmpty) return;
         t.selectedTextRange = [t textRangeFromPosition:t.beginningOfDocument toPosition:t.endOfDocument];
     });
 }

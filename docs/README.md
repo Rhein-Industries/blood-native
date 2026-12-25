@@ -48,7 +48,8 @@ The library draws again and changes only the native views that differ.
 5. [Components](components.md): use them and write your own
 6. [Background work](background-work.md): timers, files, programs, loading, progress
 7. [The window](window.md): its keys and size, a title bar of your own, what is dropped on it
-8. [Networking](networking.md): requests, streams, WebSockets, tests without a network
+8. [The desktop around the window](system.md): dialogs, notifications, the panel, links, media keys, displays
+9. [Networking](networking.md): requests, streams, WebSockets, tests without a network
 
 Then:
 

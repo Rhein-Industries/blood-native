@@ -45,7 +45,7 @@ static WCHAR *program_of(const WCHAR *command) {
 
 static BOOL starts_this(const WCHAR *command) {
     WCHAR *p = command ? program_of(command) : NULL;
-    BOOL same = p && _wcsicmp(p, program) == 0;
+    BOOL same = p && same_path(p, program);
     free(p);
     return same;
 }

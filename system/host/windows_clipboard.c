@@ -10,13 +10,16 @@
 
 static UINT html_format, png_format, effect_format;
 
+static void formats(void) {
+    if (html_format) return;
+    html_format = RegisterClipboardFormatW(L"HTML Format");
+    png_format = RegisterClipboardFormatW(L"PNG");
+    effect_format = RegisterClipboardFormatW(L"Preferred DropEffect");
+}
+
 /* Another program may have it open for a moment. */
 static BOOL open_clipboard(const char *tag) {
-    if (!html_format) {
-        html_format = RegisterClipboardFormatW(L"HTML Format");
-        png_format = RegisterClipboardFormatW(L"PNG");
-        effect_format = RegisterClipboardFormatW(L"Preferred DropEffect");
-    }
+    formats();
     for (int i = 0; i < 20; i++) {
         if (OpenClipboard(helper)) return TRUE;
         Sleep(10);
@@ -27,6 +30,11 @@ static BOOL open_clipboard(const char *tag) {
 
 /* --- Writing --- */
 
+/* What goes there next. It is made before the clipboard is emptied, so that the user keeps what was there if this fails. */
+enum { MOST_GIVEN = 4 };
+static struct { UINT format; HGLOBAL all; } given[MOST_GIVEN];
+static int n_given;
+
 static BOOL give(UINT format, const void *head, size_t head_len, const void *bytes, size_t len) {
     HGLOBAL all = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, head_len + len);
     BYTE *p = all ? GlobalLock(all) : NULL;
@@ -34,9 +42,9 @@ static BOOL give(UINT format, const void *head, size_t head_len, const void *byt
     if (head_len) memcpy(p, head, head_len);
     if (len) memcpy(p + head_len, bytes, len);
     GlobalUnlock(all);
-    if (SetClipboardData(format, all)) return TRUE;
-    GlobalFree(all);
-    return FALSE;
+    given[n_given].format = format;
+    given[n_given++].all = all;
+    return TRUE;
 }
 
 /* A head that says in bytes where the page and the piece of it begin and end. */
@@ -111,40 +119,54 @@ static BOOL give_files(In *in) {
     DROPFILES head = {.pFiles = sizeof head, .fWide = TRUE};
     DWORD copy = DROPEFFECT_COPY;
     size_t n = 0, at = 0;
-    for (WCHAR **p = paths; *p; p++) n += wcslen(*p) + 1;
+    BOOL ok = *paths != NULL;
+    for (WCHAR **p = paths; *p; p++) {
+        ok &= as_explorer(*p);
+        n += wcslen(*p) + 1;
+    }
     WCHAR *list = alloc((n + 1) * sizeof *list);
     for (WCHAR **p = paths; *p; p++) {
-        for (const WCHAR *c = *p; *c; c++) list[at++] = *c == L'/' ? L'\\' : *c;
-        at++;
+        wcscpy(list + at, *p);
+        at += wcslen(*p) + 1;
     }
-    BOOL ok = *paths && give(CF_HDROP, &head, sizeof head, list, (n + 1) * sizeof *list) && give(effect_format, NULL, 0, &copy, sizeof copy);
+    ok = ok && give(CF_HDROP, &head, sizeof head, list, (n + 1) * sizeof *list) && give(effect_format, NULL, 0, &copy, sizeof copy);
     free(list);
     free_wides(paths);
     return ok;
 }
 
 static void copy(uint8_t kind, const char *tag, In *in) {
-    if (!open_clipboard(tag)) return;
-    EmptyClipboard();
+    formats();
     SetLastError(0);
     BOOL ok = kind == BN_ASK_COPY ? give_text(in) : kind == BN_ASK_COPY_IMAGE ? give_picture(in) : give_files(in);
     DWORD why = GetLastError();
-    CloseClipboard();
-    if (ok) done(tag);
-    else if (kind == BN_ASK_COPY_IMAGE) failed(tag, BN_NO_INVALID, "Windows cannot read this picture");
-    else if (kind == BN_ASK_COPY_FILES && !why) failed(tag, BN_NO_INVALID, "there are no files to copy");
-    else failed_with(tag, HRESULT_FROM_WIN32(why));
+    if (!ok) {
+        if (kind == BN_ASK_COPY_IMAGE) failed(tag, BN_NO_INVALID, "Windows cannot read this picture");
+        else if (kind == BN_ASK_COPY_FILES && !why) failed(tag, BN_NO_INVALID, "there are no files to copy, or Explorer has no way to write their paths");
+        else failed_with(tag, HRESULT_FROM_WIN32(why ? why : ERROR_NOT_ENOUGH_MEMORY));
+    } else if (open_clipboard(tag)) {
+        EmptyClipboard();
+        for (int i = 0; i < n_given; i++) {
+            /* From then on it belongs to the clipboard. */
+            if (SetClipboardData(given[i].format, given[i].all)) given[i].all = NULL;
+            else ok = FALSE, why = GetLastError();
+        }
+        CloseClipboard();
+        if (ok) done(tag);
+        else failed_with(tag, HRESULT_FROM_WIN32(why));
+    }
+    while (n_given) if (given[--n_given].all) GlobalFree(given[n_given].all);
 }
 
 /* --- Reading --- */
 
-/* What the clipboard holds in a format, with a zero behind it. The caller frees it. */
+/* What the clipboard holds in a format, with a zero of two bytes behind it, even if its length is odd. The caller frees it. */
 static uint8_t *taken(UINT format, size_t *len) {
     HGLOBAL all = GetClipboardData(format);
     const void *p = all ? GlobalLock(all) : NULL;
     if (!p) return NULL;
     *len = GlobalSize(all);
-    uint8_t *own = alloc(*len + 2);
+    uint8_t *own = alloc(*len + 3);
     memcpy(own, p, *len);
     GlobalUnlock(all);
     return own;
@@ -264,7 +286,7 @@ void clipboard_ask(uint8_t kind, const char *tag, In *in) {
     case BN_ASK_PASTE_IMAGE: paste_picture(tag); break;
     case BN_ASK_PASTE_FILES: paste_files(tag); break;
     case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE:
-        if (!png_format) png_format = RegisterClipboardFormatW(L"PNG");
+        formats();
         o = event(BN_TELL_HAS, tag);
         out_u8(&o, kind == BN_ASK_HAS_TEXT ? IsClipboardFormatAvailable(CF_UNICODETEXT) != 0 : IsClipboardFormatAvailable(png_format) || IsClipboardFormatAvailable(CF_DIB) || IsClipboardFormatAvailable(CF_DIBV5));
         tell(&o);

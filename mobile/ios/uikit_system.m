@@ -2,7 +2,9 @@
 /* What surrounds the app besides its window, as BN_EV_FACTS of desktop/host/bn_wire.h has it, and small
  * things the app asks of the system. */
 #import "uikit_host.h"
+#import <CoreTelephony/CTCellularData.h>
 #import <Network/Network.h>
+#import <objc/message.h>
 
 /* ---- the user's habits ---- */
 
@@ -39,6 +41,16 @@ static NSString *own(NSString *set, NSString *usual) { return [set isEqual:usual
 /* ---- the network ---- */
 
 static NSString *network = @""; /* nothing until the system has said something */
+static BOOL cellular_off;       /* the user took it from this app */
+
+/* It says so only as long as somebody keeps it. */
+static void watch_cellular(void) {
+    static CTCellularData *data;
+    data = [CTCellularData new];
+    data.cellularDataRestrictionDidUpdateNotifier = ^(CTCellularDataRestrictedState s) {
+        dispatch_async(dispatch_get_main_queue(), ^{ cellular_off = s == kCTCellularDataRestricted; bn_push_facts(); });
+    };
+}
 
 static void watch_network(void) {
     static nw_path_monitor_t monitor;
@@ -58,6 +70,56 @@ static void watch_network(void) {
         bn_push_facts();
     });
     nw_path_monitor_start(monitor);
+    watch_cellular();
+}
+
+static NSString *connection(void) { return !cellular_off ? network : network.length ? [network stringByAppendingString:@" cellular-off"] : @"cellular-off"; }
+
+/* ---- what the device keeps ---- */
+
+/* These came with iOS 26 and 27.1. They are asked for by name, so that the host builds with older SDKs. */
+#define ASK(type, ...) ((type(*)(id, SEL, ##__VA_ARGS__))(void *)objc_msgSend)
+
+/* On an iPad in a window the buttons of the window cover a corner. The system says so as an inset that both sides get
+ * for round corners, so only what one side has over the other counts. */
+UIEdgeInsets bn_safe_area(void) {
+    UIEdgeInsets e = bn_stage.safeAreaInsets;
+    Class regions = NSClassFromString(@"UIViewLayoutRegion");
+    SEL make = NSSelectorFromString(@"safeAreaLayoutRegionWithCornerAdaptation:"), measure = NSSelectorFromString(@"edgeInsetsForLayoutRegion:");
+    if (![regions respondsToSelector:make] || ![bn_stage respondsToSelector:measure]) return e;
+    const NSInteger across = 1; /* UIViewLayoutRegionAdaptivityAxisHorizontal */
+    id region = ASK(id, NSInteger)(regions, make, across);
+    /* Not a message like the others: Intel's chips have another way for a result of this size. */
+    UIEdgeInsets c = ((UIEdgeInsets(*)(id, SEL, id))(void *)[bn_stage methodForSelector:measure])(bn_stage, measure, region);
+    if (c.left > c.right) e.left = MAX(e.left, c.left);
+    else if (c.right > c.left) e.right = MAX(e.right, c.right);
+    return e;
+}
+
+static NSString *reserved(void) {
+    static NSString *const kinds[][2] = {{@"occlusionRegionKind", @"covered"}, {@"divisionRegionKind", @"fold"}};
+    Class kind = NSClassFromString(@"UIViewReservedRegionKind");
+    SEL find = NSSelectorFromString(@"reservedRegionsOfKind:");
+    NSMutableArray<NSString *> *all = [NSMutableArray array];
+    for (int i = 0; i < 2 && [bn_stage respondsToSelector:find]; i++) {
+        SEL name = NSSelectorFromString(kinds[i][0]);
+        if (![kind respondsToSelector:name]) continue;
+        NSArray *found = ASK(id, id)(bn_stage, find, ASK(id)(kind, name));
+        for (id one in found) {
+            CGRect r = [[one valueForKey:@"frame"] CGRectValue];
+            [all addObject:[NSString stringWithFormat:@"%@ %g %g %g %g", kinds[i][1], r.origin.x, r.origin.y, r.size.width, r.size.height]];
+        }
+    }
+    return [all componentsJoinedByString:@";"];
+}
+
+/* A screen that folds keeps its size, so nothing else says that the areas are others now. */
+void bn_watch_fold(UIView *stage) {
+    Class hinge = NSClassFromString(@"UIHingeInteraction");
+    SEL make = NSSelectorFromString(@"initWithUpdateHandler:");
+    if (![hinge instancesRespondToSelector:make]) return;
+    id<UIInteraction> i = ASK(id, void (^)(id, id))([hinge alloc], make, ^(id who, id update) { (void)who, (void)update; bn_push_facts(); });
+    if (i) [stage addInteraction:i];
 }
 
 /* ---- telling ---- */
@@ -97,7 +159,7 @@ void bn_push_facts(void) {
         @"text_scale", [NSString stringWithFormat:@"%g", body / 17],
         @"screen_reader", UIAccessibilityIsVoiceOverRunning() ? @"1" : @"0", @"background", behind ? @"1" : @"0",
         @"width_class", class_name(t.horizontalSizeClass), @"height_class", class_name(t.verticalSizeClass),
-        @"network", network,
+        @"network", connection(), @"reserved", reserved(),
         @"languages", [languages componentsJoinedByString:@","], @"time_zone", NSTimeZone.systemTimeZone.name,
         @"hours", own(hours(now), hours(usual)), @"first_weekday", own(first_day(now), first_day(usual)),
         @"units", own(units(now), units(usual)), @"temperature", temperature(now)];

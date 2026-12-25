@@ -391,7 +391,18 @@ final class Drawing {
             p.setStrokeMiter(now.miter);
             if (now.dash != null) p.setPathEffect(new DashPathEffect(now.dash, now.dashOffset));
         }
-        if (now.shadow >>> 24 != 0) p.setShadowLayer(Math.max((now.shadowBlur / 2 - 0.5f) / LookPainter.SIGMA, 0.01f), now.shadowX, now.shadowY, fade(now.shadow, now.alpha));
+        if (now.shadow >>> 24 != 0) shadow(p);
+    }
+
+    /**
+     * Android moves a shadow layer's offset with the canvas, and a drawing's own transform leaves it
+     * where it is, as on the web. So it goes the other way round first.
+     */
+    private void shadow(Paint p) {
+        float[] by = {now.shadowX, now.shadowY};
+        Matrix back = new Matrix();
+        if (now.matrix.invert(back)) back.mapVectors(by);
+        p.setShadowLayer(Math.max((now.shadowBlur / 2 - 0.5f) / LookPainter.SIGMA, 0.01f), by[0], by[1], fade(now.shadow, now.alpha));
     }
 
     /**

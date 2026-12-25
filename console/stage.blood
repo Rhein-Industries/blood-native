@@ -105,17 +105,21 @@ pub struct Stage {
     priv offered: Option<native.Key> = .None
     /// It was asked again as if Command were held instead of Ctrl.
     priv retried: bool = false
-    /// The key itself, while the app is asked about it like that and nothing else has a use for it.
+    /// The key itself, while the app is asked about it as another one and nothing else has a use for it.
     priv first: Option<native.Key> = .None
     /// The keys that the app wants first, `*` for all.
     priv taken: Vec<native.TakenKey> = []
     /// The keys that are down, for a terminal that tells when they come up.
     priv down: Vec<native.Key> = []
     priv tells_up: bool = false
-    /// The text that the last key or press ended the selection of, for a command that came of it.
+    /// The text that a selection was made in, up to the end of the selection.
+    priv mark_text: str = ""
+    /// The text that the last key or press ended the selection of, for a command that came of it, also out of a menu.
     priv unmarked: str = ""
     /// Fields that get the clipboard's text typed, rather than hear of it.
     priv awaits: Vec<u64> = []
+    /// What was pasted that looks like paths, until it is known whether they lead to files.
+    priv maybe_files: Vec<str> = []
     /// Where the caret was last told to be in a field that tells it, and in which.
     priv caret_told: Option<(u64, layout.Rect)> = .None
     /// The open search, and what was looked for last.
@@ -193,7 +197,7 @@ pub fn Stage.tell(mut s: Stage, move e: native.Signal) { s.push(move e) }
 priv fn Stage.unsettled(s: Stage) -> bool {
     if s.later.len() > 0 { return true }
     for e in s.queue {
-        if e is .Input(i) && i.input is .Key(_) | .Press { .. } | .Toggle(_) | .Submit | .Context(_) | .Dismiss { .. } { return true }
+        if e is .Input(i) && (i.input is .Key(_) | .Press { .. } | .Toggle(_) | .Submit | .Context(_) | .Dismiss { .. } || i.input is .Pasted(g) && !g.files.is_empty()) { return true }
     }
     false
 }
@@ -320,7 +324,7 @@ pub fn Stage.show(mut s: Stage, nodes: Vec<native.Node>, u: native.Update) {
     for c in u.commands { if c is .Focus(_) | .Blur { moves = true } }
     if std.mem.replace(mut s.spare, .None) is .Some(k) {
         let first = std.mem.replace(mut s.first, .None)
-        if !u.used && !moves { if first is .Some(f) { s.fall_back(nodes, f) } else { s.leave_over(nodes, k) } }
+        if !u.used && !moves { if first is .Some(f) { if arrow_of(k).is_none() && k.mods != 0 { s.ask_as_arrow(nodes, f) } else { s.fall_back(nodes, f) } } else { s.leave_over(nodes, k) } }
     }
     // What is under the pointer now is found out with the next frame, not at once: a box that
     // moves away from the pointer when it is hovered would keep the app busy without end.
@@ -338,7 +342,12 @@ pub fn Stage.show(mut s: Stage, nodes: Vec<native.Node>, u: native.Update) {
 /// Lets go of what the pointer held or marked, if that is gone.
 priv fn Stage.forget(mut s: Stage, nodes: Vec<native.Node>) {
     if s.pic.touch.held != 0 && s.index(s.pic.touch.held).is_none() { s.pic.touch.held = 0 }
-    if s.pic.touch.marked != 0 && !(s.index(s.pic.touch.marked) is .Some(i) && nodes[i].content is .Text(_)) { s.pic.touch.marked = 0 }
+    // A selection stays while the text up to its end is the same, as when a log grows.
+    if s.pic.touch.marked != 0 && !(s.index(s.pic.touch.marked) is .Some(i) && nodes[i].content is .Text(t) && Flow.of(t, s.pic.method).text.starts_with(s.mark_text)) {
+        s.pic.touch.marked = 0
+        s.stale = true
+        if s.grip is .Text { .. } { s.grip = .None; s.gripped = 0 }
+    }
     if s.pressed != 0 && s.index(s.pressed).is_none() { s.pressed = 0 }
     if s.pointed != 0 && s.index(s.pointed).is_none() { s.pointed = 0 }
     if s.gripped != 0 && s.index(s.gripped).is_none() { s.gripped = 0; s.grip = .None }
@@ -520,7 +529,8 @@ priv fn Stage.obey(mut s: Stage, nodes: Vec<native.Node>, c: native.Command) {
 }
 
 /// Gives a node the text that was asked for it with `Errand.Fetch` or `Errand.FetchSelected`.
-pub fn Stage.hand(mut s: Stage, id: u64, text: str) {
+pub fn Stage.hand(mut s: Stage, id: u64, given: str) {
+    let text = lines_as_one(given)
     let n = s.awaits.len()
     s.awaits.retain { x => x != id }
     if s.awaits.len() < n { s.later.push(.Into(id, text.clone())) } else { s.send(id, .Paste(text.clone())) }
@@ -561,9 +571,29 @@ priv fn Stage.tell_paste(mut s: Stage, nodes: Vec<native.Node>, i: u64, text: st
     // Terminals paste the paths of files that are dropped on them.
     let files = [native.GoodsFile { name: last_name(p), path: p.clone() } for p in dropped(text)]
     let only = !files.is_empty()
+    if only { s.maybe_files.push(text.clone()) }
     s.send(nodes[i].id, .Pasted(native.Goods { files: move files, text: if only { "" } else { text.clone() } }))
     only || (tells & native.HOLDS_PASTE) != 0
 }
+
+/// Terminals send line breaks in what is pasted as the Enter key does, and Windows copies them as two characters.
+priv fn lines_as_one(text: str) -> str { if text.contains("\r") { text.replace("\r\n", "\n").replace("\r", "\n") } else { text.clone() } }
+
+/// What was pasted looks like paths, but no such files are there: then it is a text like any other.
+fn Stage.paste_words(mut s: Stage, nodes: Vec<native.Node>, id: u64) {
+    let text = s.pasted_words()
+    if text.is_empty() { return }
+    let .Some(i) = s.index(id) else { return }
+    let tells = nodes[i].typing.tells
+    if (tells & native.TELLS_PASTE) != 0 {
+        s.send(id, .Pasted(native.Goods { text: text.clone() }))
+        if (tells & native.HOLDS_PASTE) != 0 { return }
+    }
+    if nodes[i].content is .Field(_) { s.type_text(nodes, id, text) } else { s.hand(id, text) }
+}
+
+/// The text of the oldest paste that looked like files, now that this is settled.
+fn Stage.pasted_words(mut s: Stage) -> str { if s.maybe_files.is_empty() { "" } else { (try s.maybe_files.remove(0)).ok() ?? "" } }
 
 priv fn last_name(path: str) -> str {
     let from = path.len()
@@ -630,7 +660,8 @@ priv fn Stage.typed_into(s: Stage, nodes: Vec<native.Node>) -> Option<u64> {
 priv fn Stage.caret(s: Stage, nodes: Vec<native.Node>) -> Option<Mark> {
     let .Some(i) = s.typed_into(nodes) else { return .None }
     let .Some(t) = s.types_at else { return .None }
-    if t.0 != nodes[i].id { return .None }
+    // Without a height there is none to be seen, as while the program in a terminal hides its own.
+    if t.0 != nodes[i].id || t.1.h <= 0.0 { return .None }
     let p = s.place(i)
     let at = Mark { x: p.rect.left + cell_of(t.1.x / s.cell.w + 0.01), y: p.rect.top + cell_of((t.1.y + t.1.h / 2.0) / s.cell.h) }
     if p.shown && p.seen().has(at.x, at.y) { .Some(at) } else { .None }
@@ -842,7 +873,8 @@ priv fn Stage.go(mut s: Stage, nodes: Vec<native.Node>, i: u64, keyed: bool, who
 /// What a key does here if the app has no use for it.
 @derive(Copy, Eq, Show) priv enum Move { Next, Previous, Up, Down, Left, Right, PageUp, PageDown, Start, End, Back, Find, FindBack, Leave, Help }
 
-priv fn move_of(k: native.Key) -> Option<Move> {
+priv fn move_of(given: native.Key) -> Option<Move> {
+    let k = latin(given)
     if k.mods == native.CTRL {
         return match k.key {
             "n" => .Some(.Next), "p" => .Some(.Previous), "f" => .Some(.Right), "b" => .Some(.Left)
@@ -879,6 +911,8 @@ pub fn Stage.key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if nodes.len() == 0 { return }
     let timed = k.clone()
     if timed.time == 0.0 { timed.time = s.clock }
+    // Two quick Escapes, which terminals cannot tell from Escape with Alt.
+    if timed.key == "Escape" && timed.mods == native.ALT { timed.mods = 0 }
     s.take_key(nodes, timed)
     s.tell_selection(nodes)
     s.tell_caret(nodes)
@@ -888,11 +922,11 @@ priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     if s.unsettled() { s.later.push(.Key(k.clone())); return }
     if !k.down { s.key_up(nodes, k); return }
     if s.log_key(k) { return }
-    s.unmarked = ""
-    if !k.repeat && !s.down.any({ x => x.key == k.key }) && s.down.len() < 32 { s.down.push(k.clone()) }
+    s.forget_unmarked(nodes)
     let alone = is_modifier(k)
-    if !alone && std.mem.replace(mut s.helps, false) && k.key.lower() == "e" { s.errands.push(.Log); return }
+    if !alone && std.mem.replace(mut s.helps, false) && (k.key.lower() == "e" || k.code == "KeyE") { s.errands.push(.Log); return }
     if !alone && s.search_key(nodes, k) { return }
+    if !s.down.any({ x => same_key(x, k) }) && s.down.len() < 32 { s.down.push(k.clone()) }
     if !alone { s.keyed = true; s.tabbed = k.key == "Tab" && (k.mods & ~native.SHIFT) == 0 }
     if !alone { s.show_focus(nodes, true) }
     if !alone && s.is_offered(nodes, k) {
@@ -905,6 +939,9 @@ priv fn Stage.take_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     }
     s.use_key(nodes, k, false)
 }
+
+/// While a menu is open the text that was selected before stays what its Copy is for.
+priv fn Stage.forget_unmarked(mut s: Stage, nodes: Vec<native.Node>) { if s.top_overlay(nodes).is_none() { s.unmarked = "" } }
 
 priv fn is_modifier(k: native.Key) -> bool { match k.key { "Shift" | "Control" | "Alt" | "Meta" => true, _ => false } }
 
@@ -949,14 +986,32 @@ priv fn Stage.leave_over(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
         s.send(if s.pic.touch.focus != 0 { s.pic.touch.focus } else { native.ROOT }, .Key(with_command(k, false)))
         return
     }
-    s.fall_back(nodes, k)
+    s.ask_as_arrow(nodes, k)
 }
 
-/// A key came up. Terminals that tell of it tell of every key.
+/// The arrow that Ctrl+F or Ctrl+B stands for.
+priv fn arrow_of(k: native.Key) -> Option<str> { if k.mods != native.CTRL { .None } else { match latin(k).key { "f" => .Some("ArrowRight"), "b" => .Some("ArrowLeft"), _ => .None } } }
+
+/// Something in the app may have a use for the arrow that a key stands for, as tabs and sliders have, before it moves the
+/// focus.
+priv fn Stage.ask_as_arrow(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
+    let .Some(arrow) = arrow_of(k) else { s.fall_back(nodes, k); return }
+    s.first = .Some(k.clone())
+    s.send(if s.pic.touch.focus != 0 { s.pic.touch.focus } else { native.ROOT }, .Key(native.Key { key: arrow.clone(), repeat: k.repeat, time: k.time }))
+}
+
+/// Whether two events are of one key. What it is called changes with Shift, and the place on the keyboard does not.
+priv fn same_key(a: native.Key, b: native.Key) -> bool {
+    if !a.base.is_empty() && !b.base.is_empty() { a.base == b.base } else { a.key.lower() == b.key.lower() }
+}
+
+/// A key came up. Terminals that tell of it tell of every key, also of one that went down before the app was there, as the
+/// Enter that started it, or in the log or a search: the app hears only the end of what it could know of.
 priv fn Stage.key_up(mut s: Stage, nodes: Vec<native.Node>, k: native.Key) {
     s.tells_up = true
-    s.down.retain { x => x.key.lower() != k.key.lower() }
-    if s.shows_log() || s.edits() { return }
+    let held = s.down.len()
+    s.down.retain { x => !same_key(x, k) }
+    if s.down.len() == held || s.shows_log() || s.edits() { return }
     let at = s.index(s.pic.touch.focus)
     s.send(if at is .Some(i) { nodes[i].id } else { native.ROOT }, .Key(k.clone()))
 }
@@ -981,12 +1036,12 @@ priv fn Stage.use_key(mut s: Stage, nodes: Vec<native.Node>, k: native.Key, aske
     // Words that are hidden alone leave the clipboard as it is.
     if copies(k) && marked is .Some(t) { if !t.is_empty() { s.copy_out(t) }; return }
     if s.pic.touch.marked != 0 && !alone {
-        if k.key.lower() == "a" && k.mods == native.CTRL { s.mark_all(nodes); return }
-        // Any other key ends the selection, and Escape does nothing else.
+        if latin(k).key.lower() == "a" && ((k.mods & ~native.SHIFT) == native.CTRL || k.mods == native.SUPER) { s.mark_all(nodes); return }
+        // Any other key ends the selection, and Escape and Ctrl+G do nothing else.
         s.unmarked = s.marked_text(nodes) ?? ""
         s.pic.touch.marked = 0
         s.stale = true
-        if marked.is_some() && k.key == "Escape" { return }
+        if marked.is_some() && move_of(k) == .Some(.Back) { return }
     }
     if k.key == "Escape" && k.mods == 0 {
         if s.top_overlay(nodes) is .Some(top) { s.send(nodes[top].id, .Dismiss {}); return }
@@ -1023,7 +1078,7 @@ priv fn Stage.middle(s: Stage, i: u64) -> (layout.Point, layout.Point) {
 }
 
 priv fn copies(k: native.Key) -> bool {
-    match k.key.lower() {
+    match latin(k).key.lower() {
         "c" => k.mods == native.CTRL || k.mods == native.CTRL | native.SHIFT || k.mods == native.SUPER
         "insert" => k.mods == native.CTRL
         "w" => k.mods == native.ALT
@@ -1306,7 +1361,7 @@ priv fn Stage.scroller(s: Stage, nodes: Vec<native.Node>, focus: Option<u64>, si
 /// Text from the clipboard or from an input method.
 pub fn Stage.paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     if nodes.len() == 0 { return }
-    s.take_paste(nodes, text)
+    s.take_paste(nodes, lines_as_one(text))
     s.tell_selection(nodes)
     s.tell_caret(nodes)
 }
@@ -1328,6 +1383,7 @@ priv fn Stage.take_paste(mut s: Stage, nodes: Vec<native.Node>, text: str) {
     let .Some(to) = s.wanting(nodes, i, native.WANTS_DROP) else { return }
     let files = dropped(text)
     let place = s.local(nodes, to, at.x, at.y)
+    if !files.is_empty() { s.maybe_files.push(text.clone()) }
     let all = native.Goods { files: [native.GoodsFile { name: last_name(p), path: p.clone() } for p in files], text: if files.is_empty() { text.clone() } else { "" } }
     s.send(nodes[to].id, .Drop { what: if files.len() > 0 { .Files(move files) } else { .Text(text.clone()) }, at: place, all: move all })
 }
@@ -1356,7 +1412,13 @@ fn dropped(text: str) -> Vec<str> {
     }
     if any { out.push(word.clone()) }
     for p in mut out {
-        if p.starts_with("file://") { p = p[7..p.len()].clone() }
+        if p.starts_with("file://") {
+            // The address of a file has the name of this computer, or none, and some characters as `%20`.
+            let from = (try p[7..p.len()].find("/")).ok() ?? 0
+            let path = ""
+            if (try std.url.decode_segment(p[7 + from..p.len()], mut path)).is_err() || path.contains("\u{0}") { return [] }
+            p = move path
+        }
         if !p.starts_with("/") { return [] }
     }
     out
@@ -1486,7 +1548,7 @@ priv fn Stage.press_on(mut s: Stage, nodes: Vec<native.Node>, m: Mouse, now: f64
     s.keyed = false
     s.tabbed = false
     s.helps = false
-    s.unmarked = ""
+    s.forget_unmarked(nodes)
     s.end_search()
     let here = Mark { x: m.x, y: m.y }
     s.clicks = if here == s.down_at && m.button == s.button && now - s.down_ms < CLICK_MS { s.clicks % 3 + 1 } else { 1 }
@@ -1828,6 +1890,8 @@ priv fn Stage.pull_bar(mut s: Stage, nodes: Vec<native.Node>, i: u64, down: bool
     let p = s.place(i)
     let long = if down { track.height() } else { track.width() }
     let range = if down { p.range_y } else { p.range_x }
+    // What it scrolls may have become as small as its box while the thumb was held.
+    if long < 1 || range < 1 { return }
     let (_, size) = thumb_of(long, range, 0)
     if long <= size { return }
     let at = std.num.clamp(to - (if down { track.top } else { track.left }), 0, long - size)
@@ -1873,6 +1937,7 @@ priv fn Stage.start_mark(mut s: Stage, nodes: Vec<native.Node>, i: u64, m: Mouse
     s.pic.touch.marked = nodes[i].id
     s.pic.touch.from = a
     s.pic.touch.to = b
+    s.mark_text = flow.text[0..b].clone()
     s.stale = true
 }
 
@@ -1898,13 +1963,16 @@ priv fn Stage.mark_to(mut s: Stage, nodes: Vec<native.Node>, i: u64, m: Mouse, f
     s.pic.touch.from = std.num.min(a, from)
     s.pic.touch.to = std.num.max(if here < from { to } else { b }, to)
     if unit == .Char && here < from { s.pic.touch.to = std.num.max(from, after) }
+    s.mark_text = flow.text[0..std.num.min(s.pic.touch.to, flow.text.len())].clone()
     s.stale = true
 }
 
 priv fn Stage.mark_all(mut s: Stage, nodes: Vec<native.Node>) {
     if s.index(s.pic.touch.marked) is .Some(i) && nodes[i].content is .Text(t) {
         s.pic.touch.from = 0
-        s.pic.touch.to = Flow.of(t, s.pic.method).text.len()
+        let all = Flow.of(t, s.pic.method).text.clone()
+        s.pic.touch.to = all.len()
+        s.mark_text = move all
         s.stale = true
     }
 }

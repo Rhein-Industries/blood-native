@@ -820,7 +820,7 @@ static BnRect rect(BnIn *in) {
 static void draw_picture(Canvas *c, BnIn *in) {
     BnRect src = rect(in), dst = rect(in);
     int w, h;
-    BnPicture *p = bn_picture(bn_str(in));
+    BnShown *p = bn_shown(bn_str(in));
     Mark k;
     memset(&k, 0, sizeof k);
     k.what = PICTURE;

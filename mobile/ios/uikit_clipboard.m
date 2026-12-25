@@ -26,13 +26,17 @@ static void refused(NSString *tag) { sys_failed(tag, BN_NO_DENIED, @"the person 
 
 /* ---- text ---- */
 
-/* In UTF-8, or with a mark that says UTF-16, or in what `encoding` names. */
+/* In UTF-8, or with a mark that says UTF-16, or in what `encoding` names. Bytes that are no letters become marks. */
 static NSString *decoded(NSData *d, NSString *encoding) {
     const uint8_t *b = d.bytes;
     BOOL marked = d.length >= 2 && ((b[0] == 0xff && b[1] == 0xfe) || (b[0] == 0xfe && b[1] == 0xff));
-    NSStringEncoding e = marked || [encoding isEqual:@"utf-16"] ? NSUTF16StringEncoding
-        : [encoding isEqual:@"utf-16le"] ? NSUTF16LittleEndianStringEncoding : [encoding isEqual:@"utf-16be"] ? NSUTF16BigEndianStringEncoding : NSUTF8StringEncoding;
-    return d ? [[NSString alloc] initWithData:d encoding:e] : nil;
+    CFStringEncoding named = encoding.length ? CFStringConvertIANACharSetNameToEncoding((__bridge CFStringRef)encoding) : kCFStringEncodingInvalidId;
+    NSStringEncoding e = marked ? NSUTF16StringEncoding : named != kCFStringEncodingInvalidId ? CFStringConvertEncodingToNSStringEncoding(named) : NSUTF8StringEncoding;
+    if (!d.length) return nil;
+    NSString *s = [[NSString alloc] initWithData:d encoding:e];
+    if (s) return s;
+    [NSString stringEncodingForData:d encodingOptions:@{NSStringEncodingDetectionSuggestedEncodingsKey: @[@(e)], NSStringEncodingDetectionUseOnlySuggestedEncodingsKey: @YES} convertedString:&s usedLossyConversion:NULL];
+    return s;
 }
 
 /* The page in what Safari and Mail copy. */
@@ -41,7 +45,7 @@ static NSString *page_in(NSData *archive) {
     NSDictionary *page = [all isKindOfClass:[NSDictionary class]] ? all[@"WebMainResource"] : nil;
     if (![page isKindOfClass:[NSDictionary class]]) return nil;
     id d = page[@"WebResourceData"], e = page[@"WebResourceTextEncodingName"];
-    return [d isKindOfClass:[NSData class]] ? decoded(d, [e isKindOfClass:[NSString class]] ? [e lowercaseString] : nil) : nil;
+    return [d isKindOfClass:[NSData class]] ? decoded(d, [e isKindOfClass:[NSString class]] ? e : nil) : nil;
 }
 
 static NSString *rich_as_page(NSData *d, NSString *kind) {
@@ -50,7 +54,7 @@ static NSString *rich_as_page(NSData *d, NSString *kind) {
     return decoded(made, nil);
 }
 
-static NSString *html_now(void) {
+NSString *sys_page_on_board(void) {
     NSString *s = decoded([board() dataForPasteboardType:UTTypeHTML.identifier], nil);
     if (!s.length) s = page_in([board() dataForPasteboardType:UTTypeWebArchive.identifier]);
     if (!s.length) s = rich_as_page([board() dataForPasteboardType:UTTypeFlatRTFD.identifier], NSRTFDTextDocumentType);
@@ -61,7 +65,7 @@ static NSString *html_now(void) {
 static void paste_text(NSString *tag) {
     NSString *text = board().string;
     if (!text && board().hasStrings) { refused(tag); return; }
-    NSString *html = html_now();
+    NSString *html = sys_page_on_board();
     NSMutableData *o = sys_event(BN_TELL_TEXT, tag);
     sys_put_u8(o, text || html);
     if (text || html) {

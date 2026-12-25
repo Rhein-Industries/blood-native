@@ -7,6 +7,11 @@ import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.RectF;
 import android.view.KeyEvent;
+import android.graphics.Canvas;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.Arrays;
+import org.robolectric.RuntimeEnvironment;
 import org.junit.After;
 import org.junit.Test;
 import org.junit.runner.RunWith;
@@ -243,6 +248,20 @@ public class LooksTest {
     private static final int[] BLENDED = {0xff4060e0, 0xff4060e0, 0, 0xff4060e0, 0xffc08040, 0xffc08040, 0, 0xffc08040, 0xffffe0ff, 0xff4060e0,
             0, 0xff303038, 0xffd0b0e8, 0xffa16170, 0xff406040, 0xffc080e0, 0xffffcdff, 0xff040026, 0xff6060d1, 0xffa87070,
             0xff8020a0, 0xffa080b0, 0xff6f89ef, 0xffcd7d2d, 0xff6a88ff, 0xff985818};
+
+    /** A shadow falls as far, and the same way, however the drawing is turned or made larger. */
+    @Test public void shadowsStayOutOfTheTransform() {
+        ByteBuffer d = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN);
+        d.putInt(3);
+        d.put((byte) 4).putFloat(2).putFloat(2);
+        d.put((byte) 23).putFloat(30).putFloat(0).putFloat(0).putInt(0xff0000ff);
+        d.put((byte) 11).putFloat(5).putFloat(10).putFloat(10).putFloat(10);
+        Bitmap b = Bitmap.createBitmap(100, 50, Bitmap.Config.ARGB_8888);
+        Drawing.replay(Arrays.copyOf(d.array(), d.position()), false, new Canvas(b), 100, 50, new Units(RuntimeEnvironment.getApplication()), () -> {});
+        // The square is at 10 to 30, so its shadow at 40 to 60.
+        assertEquals(0xffff0000, b.getPixel(50, 30));
+        assertEquals(0, b.getPixel(80, 30));
+    }
 
     @Test public void blending() {
         look();

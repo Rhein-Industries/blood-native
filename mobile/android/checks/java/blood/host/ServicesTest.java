@@ -596,6 +596,13 @@ public class ServicesTest {
         board().setPrimaryClip(ClipData.newPlainText("", "milk"));
         ask("paste");
         has(heard(), "text: \"milk\", html: None");
+        // The same by the core's own words, without the package `system`.
+        ask("copy-html");
+        assertEquals("milk", board().getPrimaryClip().getItemAt(0).getText().toString());
+        assertEquals("<i>milk</i>", board().getPrimaryClip().getItemAt(0).getHtmlText());
+        ask("copy-text");
+        assertEquals("salt", board().getPrimaryClip().getItemAt(0).getText().toString());
+        assertNull(board().getPrimaryClip().getItemAt(0).getHtmlText());
         board().setPrimaryClip(ClipData.newRawUri("", theirs("text/plain", "one.txt")));
         ask("paste");
         has(heard(), "item: None");

@@ -15,13 +15,15 @@
     a->_otherwise = event;
     return a;
 }
-- (void)give:(NSMutableData *)event {
+- (BOOL)give:(NSMutableData *)event {
     @synchronized (self) {
-        if (!_otherwise) return;
+        if (!_otherwise) return NO;
         _otherwise = nil;
     }
     sys_tell(event);
+    return YES;
 }
+- (void)forget { @synchronized (self) { _otherwise = nil; } }
 - (void)dealloc { if (_otherwise) sys_tell(_otherwise); }
 @end
 
@@ -33,26 +35,45 @@ static UIViewController *top(void) {
     return c;
 }
 
+static char leaving; /* on what is to go as soon as it can */
+
+static void leave(UIViewController *c) {
+    /* UIKit takes nothing away that is still coming up. */
+    if (c.presentingViewController && !c.isBeingPresented && !c.isBeingDismissed) [c.presentingViewController dismissViewControllerAnimated:YES completion:nil];
+}
+
+void sys_dismiss(UIViewController *c) {
+    if (!c) return;
+    objc_setAssociatedObject(c, &leaving, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    leave(c);
+}
+
 /* Without a window to show it in `c` goes, and says itself that nothing was chosen. */
-static void show(UIViewController *c) {
+static void show(UIViewController *c, void (^then)(void)) {
+    if (objc_getAssociatedObject(c, &leaving)) return;
     UIViewController *over = top();
     /* UIKit drops what is shown over something that moves. */
     if (over.isBeingPresented || over.presentedViewController.isBeingDismissed) {
         id<UIViewControllerTransitionCoordinator> moves = over.transitionCoordinator;
         BOOL waits = [moves animateAlongsideTransition:nil completion:^(id<UIViewControllerTransitionCoordinatorContext> x) {
             (void)x;
-            dispatch_async(dispatch_get_main_queue(), ^{ show(c); });
+            dispatch_async(dispatch_get_main_queue(), ^{ show(c, then); });
         }];
         if (waits) return;
     }
-    [over presentViewController:c animated:YES completion:nil];
+    __weak UIViewController *shown = c;
+    [over presentViewController:c animated:YES completion:^{
+        if (then) then();
+        if (shown && objc_getAssociatedObject(shown, &leaving)) leave(shown);
+    }];
 }
 
-void sys_present(UIViewController *c, id with) {
+void sys_present(UIViewController *c, id with, void (^then)(void)) {
     static char kept;
     if (with) objc_setAssociatedObject(c, &kept, with, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if ([with conformsToProtocol:@protocol(UIAdaptivePresentationControllerDelegate)]) c.presentationController.delegate = with;
     c.overrideUserInterfaceStyle = bn_appearance();
-    show(c);
+    show(c, then);
 }
 
 /* Not on an iPhone: with a source given iOS 26 draws a list of actions there as a bubble without its cancel button. */
@@ -104,8 +125,8 @@ static void open_url(NSString *tag, NSString *address) {
 }
 
 /* iOS sleeps when its screen goes dark, so both that may be asked for come to the same. */
+static NSMutableSet<NSString *> *why;
 static void keep_awake(uint8_t kind, NSString *tag) {
-    static NSMutableSet<NSString *> *why;
     if (!why) why = [NSMutableSet set];
     if (kind == BN_ASK_KEEP_AWAKE) [why addObject:tag]; else [why removeObject:tag];
     UIApplication.sharedApplication.idleTimerDisabled = why.count > 0;
@@ -129,6 +150,7 @@ static void answer(uint8_t kind, NSString *tag, In *in) {
     case BN_ASK_PICTURES: sys_pictures(tag, in); break;
     case BN_ASK_OPEN_URL: open_url(tag, sys_text(in)); break;
     case BN_ASK_ALERT: sys_alert(tag, in); break;
+    case BN_ASK_CLOSE_ALERT: sys_alert_close(tag); break;
     case BN_ASK_COPY: case BN_ASK_COPY_IMAGE: case BN_ASK_COPY_FILES: case BN_ASK_COPY_DATA: case BN_ASK_PASTE: case BN_ASK_PASTE_IMAGE:
     case BN_ASK_PASTE_FILES: case BN_ASK_PASTE_DATA: case BN_ASK_HAS_TEXT: case BN_ASK_HAS_IMAGE: sys_clipboard(kind, tag, in); break;
     case BN_ASK_NOTIFY: case BN_ASK_WITHDRAW: case BN_ASK_WITHDRAW_ALL: case BN_ASK_MAY_NOTIFY: case BN_ASK_BADGE: case BN_ASK_IN_FRONT:
@@ -154,4 +176,15 @@ void bn_sys_ask(const uint8_t *bytes, size_t len) {
         @try { answer(kind, tag, &in); }
         @catch (NSException *x) { sys_failed(tag, BN_NO_BROKEN, x.reason ?: x.name); }
     });
+}
+
+/* The app has ended itself, but its program goes on and may start it anew. Nothing of the one before goes on or
+ * answers the next. */
+void bn_sys_stop(void) {
+    sys_alert_stop();
+    sys_push_stop();
+    sys_media_stop();
+    sys_handoff_stop();
+    [why removeAllObjects];
+    UIApplication.sharedApplication.idleTimerDisabled = NO;
 }

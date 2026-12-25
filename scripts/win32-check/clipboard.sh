@@ -7,6 +7,8 @@
 # FOLDER (/tmp/win32-clipboard unless given) gets everything that is made and has to lie outside of the repository. Needs
 # what run.sh needs, and clang.
 set -euo pipefail
+# Bash writes the letters it compares with only in such a locale.
+export LC_ALL=C.UTF-8
 
 here=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$here/../.." && pwd)
@@ -24,6 +26,8 @@ cp "$here"/clipboard/*.blood "$out/copy/clipcheck"
 sed -i 's/^        "console",/        "console",\n        "clipcheck",/' "$out/copy/workspace.blood"
 # They are no part of what `console` offers.
 sed -i 's/^fn windows_/pub fn windows_/' "$out/copy/console/clipboard.blood"
+# The copy has none of Blood's own packages yet.
+(cd "$out/copy" && ${BLOOD:-blood} pkg fetch >/dev/null)
 (cd "$out/copy" && ${BLOOD:-blood} build clipcheck.main --emit-ir --target x86_64-pc-windows-msvc -o "$out/ir")
 mkdir "$out/ir/objects"
 (cd "$out/ir" && ls -- *.ll | xargs -P "$(nproc)" -I{} "${CLANG:-clang}" --target=x86_64-pc-windows-msvc -O1 -Wno-override-module -c {} -o objects/{}.o)

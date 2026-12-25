@@ -16,8 +16,9 @@ mkdir -p "$out/classes" "$to" "$root/proc" "$root/dev/socket" "$root/vendor" "$r
 (cd "$here/../../.." && env -u BLOOD_CC blood build mobile/android/checks --target aarch64-unknown-linux-android28 --emit cdylib -o "$to/libchecks.so")
 
 java=$here/../java/blood/host
+# Not the view, which needs the main thread of a real app.
 javac -nowarn --release 11 -cp "$ANDROID_JAR" -d "$out/classes" "$java/Events.java" "$java/Screen.java" "$java/Program.java" \
-    "$java/Trap.java" "$java/NativeProgram.java" "$java/Wire.java" "$here/arm/OnArt.java"
+    "$java/Trap.java" "$java/NativeProgram.java" "$java/Wire.java" "$here"/arm/*.java
 java -cp "$R8_JAR" com.android.tools.r8.D8 --min-api 28 --lib "$ANDROID_JAR" --output "$to/app.zip" "$out"/classes/blood/host/*.class
 
 [ -e "$root/dev/urandom" ] || mknod -m 666 "$root/dev/urandom" c 1 9

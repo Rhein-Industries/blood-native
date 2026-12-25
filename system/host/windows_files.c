@@ -209,12 +209,6 @@ static HRESULT reveal(const WCHAR *path) {
  * flags that keep it silent it does not ask first. The app asked for the bin, so that is refused. */
 #define NO_BIN HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED)
 
-/* Hears of what IFileOperation is about to delete, and whether it goes to the bin. */
-typedef struct {
-    IFileOperationProgressSink face;
-    BOOL refused;
-} Sink;
-
 static HRESULT STDMETHODCALLTYPE sink_query(IFileOperationProgressSink *s, REFIID id, void **out) {
     if (!IsEqualIID(id, &IID_IUnknown) && !IsEqualIID(id, &IID_IFileOperationProgressSink)) { *out = NULL; return E_NOINTERFACE; }
     *out = s;
@@ -231,16 +225,30 @@ static HRESULT STDMETHODCALLTYPE sink_moved(IFileOperationProgressSink *s, DWORD
 static HRESULT STDMETHODCALLTYPE sink_delete(IFileOperationProgressSink *s, DWORD flags, IShellItem *i) {
     (void)i;
     if (flags & 0x80 /* TSF_DELETE_RECYCLE_IF_POSSIBLE: it goes to the bin */) return S_OK;
-    ((Sink *)(void *)s)->refused = TRUE;
+    ((TrashSink *)(void *)s)->refused = TRUE;
     return E_ABORT;
 }
-static HRESULT STDMETHODCALLTYPE sink_deleted(IFileOperationProgressSink *s, DWORD f, IShellItem *i, HRESULT hr, IShellItem *made) { return (void)s, (void)f, (void)i, (void)hr, (void)made, S_OK; }
+/* `made` is the item in the bin, under the name that Windows gave it there. */
+static HRESULT STDMETHODCALLTYPE sink_deleted(IFileOperationProgressSink *s, DWORD f, IShellItem *i, HRESULT hr, IShellItem *made) {
+    (void)f, (void)i;
+    WCHAR *path = NULL;
+    if (SUCCEEDED(hr) && made && SUCCEEDED(IShellItem_GetDisplayName(made, SIGDN_FILESYSPATH, &path))) {
+        free(((TrashSink *)(void *)s)->went);
+        ((TrashSink *)(void *)s)->went = copy_wide(path);
+        CoTaskMemFree(path);
+    }
+    return S_OK;
+}
 static HRESULT STDMETHODCALLTYPE sink_made(IFileOperationProgressSink *s, DWORD f, IShellItem *to, LPCWSTR n, LPCWSTR like, DWORD attributes, HRESULT hr, IShellItem *made) { return (void)s, (void)f, (void)to, (void)n, (void)like, (void)attributes, (void)hr, (void)made, S_OK; }
 static HRESULT STDMETHODCALLTYPE sink_progress(IFileOperationProgressSink *s, UINT total, UINT so_far) { return (void)s, (void)total, (void)so_far, S_OK; }
 
 static IFileOperationProgressSinkVtbl sink_table = {
     sink_query, sink_count, sink_count, sink_quiet, sink_finished, sink_named, sink_renamed, sink_move, sink_moved, sink_move, sink_moved,
     sink_delete, sink_deleted, sink_named, sink_made, sink_progress, sink_quiet, sink_quiet, sink_quiet};
+
+void trash_sink(TrashSink *s) {
+    *s = (TrashSink){{&sink_table}, FALSE, NULL};
+}
 
 /* For the older call, which tells nothing: only the drives that are built in have a bin for certain. */
 static BOOL has_bin(const WCHAR *path) {
@@ -260,12 +268,14 @@ static HRESULT trash_as_before(const WCHAR *path) {
     return !code && !op.fAnyOperationsAborted ? S_OK : code && code < 0x70 ? HRESULT_FROM_WIN32((DWORD)code) : E_FAIL;
 }
 
-static HRESULT trash(const WCHAR *path) {
+/* `went` gets the place in the bin, if Windows says one; the caller frees it. */
+static HRESULT trash(const WCHAR *path, WCHAR **went) {
     enum { RECYCLE = 0x00080000 /* FOFX_RECYCLEONDELETE */ };
     IFileOperation *op = NULL;
     IShellItem *item = NULL;
     BOOL stopped = FALSE;
-    Sink sink = {{&sink_table}, FALSE};
+    TrashSink sink;
+    trash_sink(&sink);
     HRESULT hr = SHCreateItemFromParsingName(path, NULL, &IID_IShellItem, (void **)&item);
     if (FAILED(hr)) return hr;
     hr = CoCreateInstance(&CLSID_FileOperation, NULL, CLSCTX_INPROC_SERVER, &IID_IFileOperation, (void **)&op);
@@ -275,6 +285,8 @@ static HRESULT trash(const WCHAR *path) {
     if (SUCCEEDED(hr) && SUCCEEDED(IFileOperation_GetAnyOperationsAborted(op, &stopped)) && stopped) hr = HRESULT_FROM_WIN32(ERROR_CANCELLED);
     DROP(item);
     DROP(op);
+    if (SUCCEEDED(hr)) *went = sink.went;
+    else free(sink.went);
     if (sink.refused) return NO_BIN;
     return hr == E_NOTIMPL || hr == REGDB_E_CLASSNOTREG || hr == E_NOINTERFACE ? trash_as_before(path) : hr;
 }
@@ -282,19 +294,26 @@ static HRESULT trash(const WCHAR *path) {
 void files_job(uint8_t kind, const char *tag, In *in, HWND owner) {
     if (kind == BN_ASK_OPEN) { open_dialog(tag, in, owner); return; }
     if (kind == BN_ASK_SAVE) { save_dialog(tag, in, owner); return; }
-    WCHAR *what = in_wide(in);
+    WCHAR *what = in_wide(in), *went = NULL;
+    /* A flag behind the path: whether the app wants to know where the file lies then. */
+    BOOL where = kind == BN_ASK_TRASH && in_u8(in);
     HRESULT hr;
     if (kind == BN_ASK_OPEN_URL) hr = open_with_shell(what);
     else {
         /* Windows would look for a program of that name elsewhere. */
         if (!as_explorer(what) || !is_whole(what)) hr = E_INVALIDARG;
         else if (GetFileAttributesW(what) == INVALID_FILE_ATTRIBUTES) hr = HRESULT_FROM_WIN32(GetLastError());
-        else hr = kind == BN_ASK_OPEN_PATH ? open_with_shell(what) : kind == BN_ASK_REVEAL ? reveal(what) : trash(what);
+        else hr = kind == BN_ASK_OPEN_PATH ? open_with_shell(what) : kind == BN_ASK_REVEAL ? reveal(what) : trash(what, &went);
     }
-    if (SUCCEEDED(hr)) done(tag);
+    if (SUCCEEDED(hr) && where && went) {
+        Out path = {NULL, 0, 0};
+        out_wide(&path, went);
+        tell_files(tag, 1, &path);
+    } else if (SUCCEEDED(hr)) done(tag);
     else if (kind == BN_ASK_TRASH && hr == NO_BIN) failed(tag, BN_NO_UNAVAILABLE, "there is no Recycle Bin for this, so it would be gone for good");
     else failed_with(tag, hr);
     free(what);
+    free(went);
 }
 
 /* --- Message boxes --- */

@@ -63,7 +63,7 @@ enum {
     BN_OP_FOCUS_INTO,     /* u64 node of BN_KIND_NATIVE, u8: Tab came, or came back, right after BN_OP_FOCUS for the same node */
     BN_OP_KEEP_PICTURE,   /* a name, then bn_picture: a picture to have for nodes and drawings with the address kept:NAME */
     BN_OP_DROP_PICTURE,   /* its name: nothing shows it any more */
-    BN_OP_KEEP_FONT,      /* bn_font: one more font that texts may have, answered by BN_EV_FONT */
+    BN_OP_KEEP_FONT,      /* bn_kept_font: one more font that texts may have, answered by BN_EV_FONT */
     BN_OP_SNAPSHOT        /* u64 node, f32 pixels to a point or 0 for the screen's: answered by BN_EV_SNAPSHOT */
 };
 enum { BN_WINDOW_FRAMED = 1, BN_WINDOW_TRANSPARENT = 2, BN_WINDOW_RESIZABLE = 4 };
@@ -601,7 +601,7 @@ typedef struct {
     BnStr path;
     uint32_t len; const uint8_t *bytes;
 } BnFont;
-static inline BnFont bn_font(BnIn *in) {
+static inline BnFont bn_kept_font(BnIn *in) {
     BnFont f = {{"", 0}, 0, 0, {"", 0}, 0, NULL};
     f.family = bn_str(in); f.weight = bn_u16(in); f.slant = bn_u8(in);
     if (!bn_u8(in)) { f.path = bn_str(in); return f; }
@@ -775,6 +775,9 @@ typedef struct {
     float zoom_min, zoom_max; /* the user may zoom between these, both 1 if not */
     uint8_t drag_keyboard; /* a drag: 0 leaves the keyboard on the screen, 1 puts it away, 2 takes it along */
     uint8_t tap_keyboard;  /* a tap: 0 as the platform does, 1 puts it away, 2 only if nothing is pressed, 3 leaves it */
+    uint8_t snap;          /* where a finger leaves it: 0 anywhere, 1 at multiples of its size, one at a time, 2 at multiples of
+                            * `snap_by` points, `snap_from` farther. Down if it scrolls that way, else to the side */
+    float snap_by, snap_from;
 } BnScroll;
 static inline BnScroll bn_scroll(BnIn *in) {
     BnScroll s;
@@ -782,6 +785,8 @@ static inline BnScroll bn_scroll(BnIn *in) {
     s.wheel = bn_f32(in); s.fling = bn_f32(in);
     s.bar_inset.top = bn_f32(in); s.bar_inset.right = bn_f32(in); s.bar_inset.bottom = bn_f32(in); s.bar_inset.left = bn_f32(in);
     s.zoom_min = bn_f32(in); s.zoom_max = bn_f32(in); s.drag_keyboard = bn_u8(in); s.tap_keyboard = bn_u8(in);
+    s.snap = 0; s.snap_by = s.snap_from = 0;
+    if (bn_more(in)) { s.snap = bn_u8(in); s.snap_by = bn_f32(in); s.snap_from = bn_f32(in); }
     return s;
 }
 
@@ -1223,6 +1228,8 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  *   shadows, raised letters, features and axes of fonts, colors of the caret and of what is selected, and holes that
  *   other views lie in. A picture has its place and hard pixels.
  * - bn_stick behind a frame, for hosts that say `can stick`.
+ * - `snap` of BnScroll, which only the iOS host follows: where the platform cannot say where a fling ends, base/scroll_area.blood
+ *   scrolls on once it rests.
  * - Nodes of BN_KIND_NATIVE with BN_OP_ATTRS, BN_OP_TELL, BN_OP_FOCUS_INTO and BN_EV_TOLD, BN_EV_OWN_SIZE, BN_EV_LEAVES:
  *   bn_element.h says what to do and does most of it.
  * - BN_OP_CARRY and BN_EV_CARRIED, BN_OP_WINDOW with BN_ENV_BARE, and BN_OP_FONT, after which `d` of BN_EV_ENV
@@ -1261,7 +1268,7 @@ enum { BN_OS_LINUX, BN_OS_MACOS, BN_OS_WINDOWS, BN_OS_IOS, BN_OS_ANDROID, BN_OS_
  * - BN_ENV_MAXIMIZED and the like, where there are windows.
  * - Of what BN_OP_ACCESS says, whatever the system has a word for. An empty `value` takes back the one
  *   before. When assistive technology asks a node with `ranged` for more or less, send ArrowUp or
- *   ArrowDown to it as a key that goes down.
+ *   ArrowDown to it as a key that goes down and comes up.
  * - Where there are windows: BN_WINDOW_DRAG is a title bar, with all that the system does there on a double
  *   click or the secondary button, but what can be pressed in it is pressed. BN_RESIZE_* sizes the
  *   window, under the system's cursor for that edge. BN_OP_RESTORE undoes minimized, maximized and full

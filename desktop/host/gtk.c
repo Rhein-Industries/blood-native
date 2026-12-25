@@ -261,6 +261,7 @@ static gboolean on_close(GtkWindow *w, gpointer data) {
 
 /* The desktop finds an app's icon, and screen readers its name, by the name of the program. */
 static void name_program(const char *title) {
+    if (bn_app_id()) g_set_prgname(bn_app_id());
     char *path = g_get_prgname() ? NULL : g_file_read_link("/proc/self/exe", NULL), *name = path ? g_path_get_basename(path) : NULL;
     if (name) g_set_prgname(name);
     g_free(name);

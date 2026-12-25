@@ -24,7 +24,7 @@ NAMES = {'session_01KbH56zYQ5onMdxPAvJf6UH': 'A', 'session_01KbH571eirr2TaTCc6B3
          'session_01KbH573Cox5fxxSPbz6VWhH': 'C', 'session_01KbH56xprUpMJxrQFRLXuyS': 'D'}
 GENERATED = {'package.lock', 'examples/gallery/main.blood'}
 MEMBERS = 'workspace.blood'    # its list of members is joined name by name, not line by line
-MOST = 6    # branches in one landing
+MOST = 8    # branches in one landing
 LONG = int(os.environ.get('LAND_LONG', 1800))    # seconds of a turn
 NEED = int(os.environ.get('LAND_NEED', 720))    # what a landing needs of it
 FREE = int(os.environ.get('LAND_FREE', 600))    # after which a machine without a place in the order lands

@@ -49,8 +49,8 @@ function plain(t) {
   return t.spans.length === 1 && !t.spans[0].link && !t.spans[0].style.bg
 }
 
-/** Makes `box` show the text `t` (see `readText`). */
-export function fillText(box, t) {
+/** Makes `box` show the text `t` (see `readText`). `resolve` gives the whole address of a link. */
+export function fillText(box, t, resolve = (link) => link) {
   box.className = 'bn-copy'
   let css = ''
   if (!t.wrap) box.classList.add('bn-nowrap')
@@ -75,7 +75,7 @@ export function fillText(box, t) {
     return
   }
   box.replaceChildren(...t.spans.map((s) => {
-    const href = s.link && safeUrl(s.link)
+    const href = s.link && safeUrl(resolve(s.link))
     const el = document.createElement(s.link ? 'a' : 'span')
     el.bnLink = s.link
     if (href) {

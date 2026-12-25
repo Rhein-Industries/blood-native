@@ -45,7 +45,8 @@ pub fn main() -> u8 {
 }
 ```
 
-`net.Live` brings the real network. In the app's `package.blood`, `net` needs `allow_ffi: true`.
+`net.Live` brings the real network. In the app's `package.blood`, `net` needs `allow_ffi: true`. As it works
+in the background, the library has to be part of your workspace: [The library beside the app](project-structure.md#the-library-beside-the-app).
 
 `fetch_json`, `fetch_text` and `fetch_bytes` fail when the status is not a good one. `fetch` returns every answer, also a
 404, with `status`, `headers`, `body` and the final address. It fails only if there is no answer. A `net.Failure` is a

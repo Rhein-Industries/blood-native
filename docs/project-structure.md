@@ -37,7 +37,8 @@ tests, which is why each part carries its name.
 
 Code that needs no window, such as the reading of a file format, is best in a package of its own, in a folder inside the app's.
 Then its tests are quick, and it cannot reach the window by accident. Add its folder to `members` in `workspace.blood` and its
-name to `deps`.
+name to `deps`. So far this needs [the library beside the app](#the-library-beside-the-app): in an app that fetches it, `blood-native test`
+reports errors from the library's packages as soon as the app has a second package.
 
 ## `package.blood`
 
@@ -49,6 +50,13 @@ name to `deps`.
 
 `blood-native add NAME` and `blood-native remove NAME` change `deps` for you, and with it `grants` in `workspace.blood`, which says what
 fetched packages may reach for. `blood-native add` alone lists the packages of the library. `blood guide packages` explains the rest.
+
+Two things can stop `add` at the moment:
+
+| It says | Do this |
+|---|---|
+| `build/platforms/... requires capabilities` | Delete the folder `build/` and run it again. The next build writes it anew. |
+| `is pinned twice with different rev` | The library has changed since your last command. Run `blood-native update`, then `add` again. |
 
 ## `app.toml`
 

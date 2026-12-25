@@ -1,5 +1,5 @@
 """What the checks of the running app share: its folders, and waiting for something to be there."""
-import json, os, pathlib, sys, time
+import json, os, pathlib, re, sys, time
 
 
 class Home:
@@ -16,6 +16,14 @@ class Home:
     def log(self):
         file = self.logs / "app.log"
         return file.read_text() if file.exists() else ""
+
+    def last_words(self):
+        """What stands in the log behind its last line."""
+        out = []
+        for line in self.log().splitlines():
+            if re.match(r"\d{4}-\d\d-\d\dT[\d:.]+Z ", line): out = []
+            elif out or not line.startswith("    "): out.append(line)
+        return "\n".join(out)
 
     def kept(self):
         """The values as the files have them."""

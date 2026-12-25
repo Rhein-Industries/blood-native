@@ -3,11 +3,12 @@
 # its values, reads its files and leaves its log as docs/guide/storage.md and log.md say: in a window on Linux, in a terminal and
 # in Chromium. The app takes blood-native from the last commit of this checkout.
 #   check-running.sh [desktop] [terminal] [web]      all of them without a word
+# KEEP=FOLDER makes it there, in a folder that is empty, and leaves it.
 # Needs git, xdotool and xprop (and Xvfb without a display), Python 3, and Node with Playwright for the web.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+work=${KEEP:-$(mktemp -d)}
+[ -n "${KEEP:-}" ] && mkdir -p "$work" || trap 'rm -rf "$work"' EXIT
 tool="$work/blood-native"
 say() { echo "check-running: $*"; }
 (cd "$root" && blood build blood_native.main --dev -o "$tool") >/dev/null

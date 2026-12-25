@@ -65,8 +65,7 @@ ends(two, 0)
 # A mistake ends the first one. Its reason is in the file at once, although nobody saw it.
 key(one, "x")
 ends(one, 101)
-last = home.log().rstrip().splitlines()[-1]
-expect(f"the last line is {last}", last.startswith("blood trap: bounds_check"))
+expect("the reason is not at the end of the log", home.last_words().startswith("blood trap: bounds_check"))
 expect("the note of the crash is gone", home.notes() == [f"run-{one.pid}"])
 
 # The next one knows of it, has all values, and ends well. Its errors go to a file that somebody reads, and into the log.
@@ -79,7 +78,7 @@ key(three, "x")
 ends(three, 101)
 until("the reason on standard error", lambda: "blood trap: bounds_check" in errors.read_text())
 expect("lines on standard error: " + errors.read_text(), "INFO app: up count=3" in errors.read_text())
-until("the reason in the log", lambda: home.log().rstrip().splitlines()[-1].startswith("blood trap: bounds_check"))
+until("the reason in the log", lambda: home.last_words().startswith("blood trap: bounds_check"))
 until("the end of the process that copies", lambda: subprocess.run(["pgrep", "-f", str(program)], capture_output=True).returncode != 0)
 
 # One that somebody ends from outside says nothing.

@@ -349,6 +349,24 @@ static void helpers_and_focus(void) {
     /* What the app has chosen before counts, and so does what the user does with the first press. */
     begin(); order(BN_OP_BLUR); order(BN_OP_SELECT); u64(3); u64(4); u64(6); focus_on(3); apply(); run(1);
     CHECK(NSEqualRanges(bn_field_caret(bn_find(3)), NSMakeRange(4, 2)));
+    begin(); order(BN_OP_BLUR); typing(2, 0, 0, 0, 2, 0); apply(); run(1);
+    for (uint64_t id = 2; id < 4; id++) {
+        double y = id == 2 ? 8 : 80;
+        /* The release is there before the press is looked at, as for a loop that follows the mouse. */
+        [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, 30, y, 1) atStart:NO];
+        mouse(NSEventTypeLeftMouseDown, 30, y, 1); run(1);
+        CHECK(NSEqualRanges(bn_field_caret(bn_find(id)), NSMakeRange(0, 9)));
+        /* A second press puts the caret there. */
+        [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, 30, y, 1) atStart:NO];
+        mouse(NSEventTypeLeftMouseDown, 30, y, 1); run(1);
+        CHECK(bn_field_caret(bn_find(id)).length == 0);
+        begin(); order(BN_OP_BLUR); apply(); run(1);
+        held_down = NSEventModifierFlagShift;
+        [NSApp postEvent:mouse_event(NSEventTypeLeftMouseUp, 30, y, 1) atStart:NO];
+        mouse(NSEventTypeLeftMouseDown, 30, y, 1); run(1);
+        held_down = 0;
+        CHECK(bn_field_caret(bn_find(id)).length < 9);
+    }
     begin(); focus_on(4); apply(); run(1);
     line = (NSTextView *)((NSTextField *)bn_find(4)->edit).currentEditor;
     CHECK(!line.automaticQuoteSubstitutionEnabled); CHECK(NSEqualRanges(line.selectedRange, NSMakeRange(4, 0))); CHECK(![line.insertionPointColor isEqual:NSColor.clearColor]);

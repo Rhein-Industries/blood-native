@@ -117,6 +117,9 @@ static void let_space_go(void) {
     if (v) set_active(v, NO);
 }
 
+static __weak BNView *pressed_from;
+BNView *bn_focused_before(void) { return pressed_from; }
+
 BNView *bn_focused(void) { return bn_owner(bn_window.firstResponder); }
 
 /* The focus stays where it is when the window goes to the back. */
@@ -1194,6 +1197,7 @@ void bn_show_cursor(void) {
     case NSEventTypeLeftMouseDown: case NSEventTypeRightMouseDown: case NSEventTypeOtherMouseDown:
         bn_hint_gone(nil);
         by_keys = by_tab = NO;
+        pressed_from = bn_focused();
         swallow = press_outside(e);
         if (swallow) return;
         break;

@@ -324,6 +324,7 @@ NSString *bn_key_name(NSEvent *e);    /* as on the web, or nil if it has none */
 uint32_t bn_mods(NSEventModifierFlags f);
 void bn_send_waiting_key(NSEvent *e); /* to the app, which has to answer */
 BNView *bn_focused(void);
+BNView *bn_focused_before(void);      /* when the last press began */
 BOOL bn_types(BNView *v);             /* an editor that the app draws */
 void bn_take_finger(uint32_t finger, BNView *node); /* what else the pointer did is over */
 void bn_let_go(NSPoint in_window);    /* the release went elsewhere */

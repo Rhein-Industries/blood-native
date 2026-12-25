@@ -59,7 +59,7 @@ static BOOL same(id a, id b) { return a == b || [a isEqual:b]; }
 - (void)textViewDidChangeSelection:(NSNotification *)note;
 @end
 static void selection_changed(BNView *v);
-static void select_all_if_asked(BNView *v, NSEvent *e, BOOL had);
+static void select_all_if_asked(BNView *v, NSEvent *e);
 static void as_the_user(BNView *v, void (^what)(void));
 
 #ifdef GNUSTEP
@@ -90,10 +90,8 @@ static void as_the_user(BNView *v, void (^what)(void));
         return [super isAccessibilitySelectorAllowed:s]; \
     } \
     - (void)mouseDown:(NSEvent *)e { \
-        BNView *v = bn_owner(self); \
-        BOOL had = v && v->focused; \
         [super mouseDown:e]; \
-        select_all_if_asked(v, e, had); \
+        select_all_if_asked(bn_owner(self), e); \
     }
 
 @interface BNField : NSTextField
@@ -127,10 +125,8 @@ static BOOL inserting; /* a text is on its way in that was told, or that the app
     return v && bn_is_bent(v) ? bn_on_screen(v, [v convertRect:[self.window convertRectFromScreen:at] fromView:nil]) : at;
 }
 - (void)mouseDown:(NSEvent *)e {
-    BNView *v = bn_owner(self);
-    BOOL had = v && v->focused;
     [super mouseDown:e];
-    select_all_if_asked(v, e, had);
+    select_all_if_asked(bn_owner(self), e);
 }
 /* What is typed goes through these, from a key or an input method, before the text changes. */
 - (void)typed:(id)s by:(void (^)(void))insert {
@@ -400,9 +396,10 @@ static void say_caret(void) {
     bn_say(v, (BnEvent){.kind = BN_EV_CARET, .a = r.origin.x, .b = r.origin.y, .c = r.size.width, .d = r.size.height});
 }
 
-static void select_all_if_asked(BNView *v, NSEvent *e, BOOL had) {
+/* After the first press on a field, which has given it the focus already before the field hears of it. */
+static void select_all_if_asked(BNView *v, NSEvent *e) {
     BOOL plain = e.clickCount == 1 && !(e.modifierFlags & (NSEventModifierFlagShift | NSEventModifierFlagControl));
-    NSTextView *t = v && !had && plain && v->typing.select_on_focus ? editor_of(v) : nil;
+    NSTextView *t = v && v != bn_focused_before() && plain && v->typing.select_on_focus ? editor_of(v) : nil;
     /* Who has selected something with the first press means that. */
     if (t && !t.selectedRange.length) t.selectedRange = NSMakeRange(0, t.string.length);
 }
@@ -890,6 +887,7 @@ void bn_bent_moved(BNView *v, NSEvent *e) {
 
 void bn_bent_up(BNView *v, NSEvent *e) {
     [button_of(v) highlight:NO];
+    if (e && v->edit) select_all_if_asked(v, e);
     if (e && !v->edit && v->control <= BN_SWITCH && is_over(v, e)) bn_press_control(v);
 }
 

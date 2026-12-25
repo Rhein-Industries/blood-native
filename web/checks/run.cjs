@@ -1041,7 +1041,7 @@ async function checkDrops(browser) {
   check('  once over it, then with their names', await log(page), ['pad over true', 'pad files a b.txt \u00fc#1.txt'])
   check('  the page can read them', await page.evaluate(async () => { const [url, file] = [...app.files][1]; return [file.name, await (await fetch(url)).text(), app.file(`${url}#x`) === file] }), ['\u00fc#1.txt', 'two', true])
   // The address the app gets, name and all, is one that `web.request` can read.
-  await page.evaluate(async () => { const [url, file] = [...app.files][1]; await app.page.request('file', 'GET', `${url}#${encodeURIComponent(file.name)}`, []) })
+  await page.evaluate(async () => { const [url, file] = [...app.files][1]; app.page.ask('request', 'file', ['GET', `${url}#${encodeURIComponent(file.name)}`, 'same-origin', 'follow', 'default', '', '', '0', '', '', '0'], new Uint8Array()); await new Promise((done) => setTimeout(done, 50)) })
   check('  and so can the app', await log(page), ['file 200 two'])
   await drop('page/pad', 'some text')
   check('text can be dropped', await log(page), ['pad over true', 'pad text some text 3 3'])
